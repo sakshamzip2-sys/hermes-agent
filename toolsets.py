@@ -280,6 +280,16 @@ TOOLSETS = {
         "includes": [],
     },
 
+    "task_checklist": {
+        "description": (
+            "Post and maintain a live multi-stage task checklist in a chat, "
+            "ticking stages off as the agent works (the message is edited in "
+            "place). Gated to live messaging platforms; meaningless on the CLI."
+        ),
+        "tools": ["task_checklist"],
+        "includes": [],
+    },
+
     "discord": {
         "description": "Discord read and participate tools (fetch messages, search members, create threads)",
         "tools": ["discord"],
