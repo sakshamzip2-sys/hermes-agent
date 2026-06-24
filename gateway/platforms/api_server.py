@@ -5064,6 +5064,53 @@ class APIServerAdapter(BasePlatformAdapter):
         except Exception as e:
             return web.json_response({"error": str(e)}, status=500)
 
+    async def _handle_list_channels(self, request: "web.Request") -> "web.Response":
+        """GET /api/channels - delivery targets for the Schedule "deliver to"
+        dropdown.
+
+        Always returns the two infrastructure targets that
+        ``get_connected_platforms()`` never yields ("origin" = reply where the
+        job was created, and the web/desktop dashboard), then every connected
+        messaging channel. Degrades to web/desktop only if gateway config is
+        unavailable, so the dropdown is never empty.
+        """
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        channels = [
+            {"id": "origin", "label": "Reply where created", "group": "default"},
+            {"id": "local", "label": "Web / Desktop", "platform": "local", "group": "default"},
+        ]
+        try:
+            # Use the object loader (GatewayConfig) - get_connected_platforms()
+            # and get_home_channel() are methods on it. gateway.run's raw-dict
+            # loader has no such methods, so the endpoint would always degrade.
+            from gateway.config import load_gateway_config
+
+            cfg = load_gateway_config()
+            for platform in cfg.get_connected_platforms():
+                pid = platform.value
+                # Already represented by the web/desktop default target.
+                if pid in ("local", "api_server", "webhook", "msgraph_webhook"):
+                    continue
+                try:
+                    home = cfg.get_home_channel(platform)
+                except Exception:
+                    home = None
+                entry = {
+                    "id": pid,
+                    "platform": pid,
+                    "group": "connected",
+                    "has_home": home is not None,
+                    "label": (home.name if home and getattr(home, "name", None) else pid.replace("_", " ").title()),
+                }
+                if home and getattr(home, "chat_id", None):
+                    entry["chat_id"] = home.chat_id
+                channels.append(entry)
+        except Exception as e:
+            logger.warning("channels endpoint degraded to web/desktop only: %s", e)
+        return web.json_response({"channels": channels})
+
     async def _handle_get_job(self, request: "web.Request") -> "web.Response":
         """GET /api/jobs/{job_id} — get a single cron job."""
         auth_err = self._check_auth(request)
@@ -6270,6 +6317,8 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_post("/api/jobs/{job_id}/pause", self._handle_pause_job)
             self._app.router.add_post("/api/jobs/{job_id}/resume", self._handle_resume_job)
             self._app.router.add_post("/api/jobs/{job_id}/run", self._handle_run_job)
+            # Delivery targets for the Schedule tab's "deliver to" dropdown.
+            self._app.router.add_get("/api/channels", self._handle_list_channels)
             # Parallel-agents read-only surface (oc_flow / oc_agents / oc_teams plugins)
             self._app.router.add_get("/api/parallel-agents", self._handle_parallel_agents)
             # Parallel-agents drill-down: per-entity detail, control, and chat bridge.
