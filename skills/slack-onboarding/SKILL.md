@@ -119,6 +119,15 @@ Then, in Slack: `@OpenComputer hi` → expect a reply. If no reply, see
 - **`missing_scope, needed: connections:write`** → the app-level token has the wrong scope.
   Regenerate it with `connections:write` (Step 3).
 - **`not_in_channel` when posting** → invite the bot: `/invite @OpenComputer`.
+- **Connected but ignores @mentions, log says `Unauthorized user: U… on slack`** → an allowlist for
+  another platform (e.g. `TELEGRAM_ALLOWED_USERS`) puts the gateway in allowlist mode for ALL
+  platforms. Add the Slack user IDs (printed in the warning): `SLACK_ALLOWED_USERS=U0XXXX,U0YYYY` in
+  `~/.hermes/.env`, then restart. (`SLACK_ALLOW_ALL_USERS=true` opens it to the whole workspace — only
+  on a trusted one.)
+- **Restarts do nothing / "Gateway already running (PID …)" / stale-looking logs** → an orphan
+  manually-started gateway holds port :8642 and the lock. Kill it (`kill -9 <pid>`) and make the
+  launchd gateway run `oc gateway run --replace` so it always takes over cleanly. Active logs are the
+  newest-mtime files in `~/Library/Logs/opencomputer/`.
 - **Config changes ignored after editing `~/.hermes/config.yaml` or `.env`** → the gateway
   reads them at startup; restart it: `launchctl kickstart -k gui/$(id -u)/ai.opencomputer.gateway`
   (macOS) or restart `hermes gateway run`.

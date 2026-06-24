@@ -23,6 +23,35 @@ re-run `go_live.sh`. (Scopes on an existing app-level token cannot be edited; ge
 **Cause:** the bot is not a member of the channel.
 **Fix:** in that Slack channel, type `/invite @OpenComputer`. DMs never need this.
 
+## Gateway connected to Slack but ignores @mentions: `WARNING gateway.run: Unauthorized user: U... on slack`
+**Cause:** an allowlist exists for ANY platform (e.g. `TELEGRAM_ALLOWED_USERS` is set), which puts
+the gateway in allowlist mode for ALL platforms. With no `SLACK_ALLOWED_USERS`, every Slack user is
+denied. The Slack adapter IS connected (`gateway_state.json` slack state = "connected"); messages
+are received then rejected.
+**Find the user's Slack ID:** it is printed in the warning, e.g. `Unauthorized user: U0BAL0LUTGX`.
+**Fix (scoped, preferred):** add the IDs to `~/.hermes/.env`:
+`SLACK_ALLOWED_USERS=U0XXXXXXX,U0YYYYYYY` then restart the gateway.
+**Fix (open workspace, broader — only if intended):** `SLACK_ALLOW_ALL_USERS=true`. This lets ANY
+workspace member invoke a shell-capable agent; use only on a trusted workspace.
+
+## Restarts seem to do nothing; logs look stale; "❌ Gateway already running (PID …)"
+**Cause:** a gateway started manually via `oc gateway restart` (or an old run) diverged from the
+launchd-managed one and holds port :8642 with a stale lock. `launchctl kickstart` then spawns a
+launchd gateway that fails to bind the port and exits (crash-loops), so config/token/library changes
+never take effect — and you may be reading a stale log file while the live process logs elsewhere.
+**Diagnose:**
+- `lsof -nP -iTCP:8642 -sTCP:LISTEN` → the PID actually serving.
+- `ps -o pid,lstart -p <pid>` → if it started long before your changes, it is stale.
+- `ls -lat ~/Library/Logs/opencomputer/` → the log with the newest mtime is the ACTIVE one
+  (`gateway.out.log` for stdout/banner, `gateway.err.log` for Python logging/warnings).
+**Fix:**
+1. Kill the stale process: `kill -9 <pid>` (verify with `ps -p <pid>`; a `ZN <defunct>` is dead).
+2. Make the launchd gateway self-healing so this cannot recur: ensure its plist runs
+   `oc gateway run --replace` (the `--replace` flag makes it take over any stale lock instead of
+   aborting). Edit `~/Library/LaunchAgents/ai.opencomputer.gateway.plist` ProgramArguments, then
+   `launchctl bootout gui/$(id -u)/ai.opencomputer.gateway && launchctl bootstrap gui/$(id -u) <plist>`.
+3. After that, logs always land in `~/Library/Logs/opencomputer/gateway.{out,err}.log`.
+
 ## Install button greyed out: "Add at least one permission scope to install this app"
 **Cause:** stale browser page rendered before the manifest applied the scopes (or the app
 genuinely has no bot scopes).
