@@ -98,7 +98,19 @@ TOOLSETS = {
         "tools": ["web_search", "web_extract"],
         "includes": []  # No other toolsets included
     },
-    
+
+    # Standalone configurable key for the always-on structured HTTP tool.
+    # http_request lives inside every ``hermes-*`` composite (it is in
+    # _HERMES_CORE_TOOLS) but, lacking a configurable key, the platform-toolset
+    # resolver's key round-trip silently dropped it from every gateway. This
+    # one-tool toolset lets the subset-inference path re-emit it so messaging
+    # gateways actually expose http_request again.
+    "http_request": {
+        "description": "Structured HTTP requests (SSRF-gated)",
+        "tools": ["http_request"],
+        "includes": []
+    },
+
     "search": {
         "description": "Web search only (no content extraction/scraping)",
         "tools": ["web_search"],

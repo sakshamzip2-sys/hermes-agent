@@ -1207,14 +1207,26 @@ class SlackAdapter(BasePlatformAdapter):
             # Controlled via platform config: gateway.slack.reply_broadcast
             broadcast = self.config.extra.get("reply_broadcast", False)
 
+            # reply_to_mode controls per-chunk threading for multi-part replies
+            # (documented in slack.md): "all" threads every chunk; "first"
+            # anchors only the first chunk to the thread and posts continuation
+            # chunks to the channel directly; "off" is already handled in
+            # _resolve_thread_ts (thread_ts is None). Unset keeps the
+            # backward-compatible default of threading every chunk.
+            _reply_to_mode = str(self.config.extra.get("reply_to_mode") or "").strip().lower()
+
             for i, chunk in enumerate(chunks):
                 kwargs = {
                     "channel": chat_id,
                     "text": chunk,
                     "mrkdwn": True,
                 }
-                if thread_ts:
-                    kwargs["thread_ts"] = thread_ts
+                # In "first" mode, only chunk 0 is anchored to the thread.
+                _chunk_thread_ts = thread_ts
+                if thread_ts and _reply_to_mode == "first" and i > 0:
+                    _chunk_thread_ts = None
+                if _chunk_thread_ts:
+                    kwargs["thread_ts"] = _chunk_thread_ts
                     # Only broadcast the first chunk of the first reply
                     if broadcast and i == 0:
                         kwargs["reply_broadcast"] = True
