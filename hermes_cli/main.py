@@ -302,6 +302,7 @@ from hermes_cli.subcommands.mcp import build_mcp_parser
 from hermes_cli.subcommands.claw import build_claw_parser
 from hermes_cli.subcommands.audit import build_audit_parser
 from hermes_cli.subcommands.spend import build_spend_parser
+from hermes_cli.subcommands.bundles import build_bundles_parser
 
 
 def _require_tty(command_name: str) -> None:
@@ -11078,6 +11079,13 @@ def cmd_audit(args):
     run_audit_command(args)
 
 
+def cmd_bundles(args):
+    """List channel access bundles (per-channel compartments)."""
+    from hermes_cli.bundles_cmd import run_bundles_command
+
+    run_bundles_command(args)
+
+
 def cmd_spend(args):
     """View per-channel / org monthly token spend and limits."""
     from hermes_cli.spend import run_spend_command
@@ -12507,6 +12515,11 @@ def main():
     # spend command  (parser built in hermes_cli/subcommands/spend.py)
     # =========================================================================
     build_spend_parser(subparsers, cmd_spend=cmd_spend)
+
+    # =========================================================================
+    # bundles command  (parser built in hermes_cli/subcommands/bundles.py)
+    # =========================================================================
+    build_bundles_parser(subparsers, cmd_bundles=cmd_bundles)
 
     # =========================================================================
     # prompt-size command  (parser built in hermes_cli/subcommands/prompt_size.py)

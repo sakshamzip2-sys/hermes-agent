@@ -3337,6 +3337,7 @@ class APIServerAdapter(BasePlatformAdapter):
             #     nothing at all.
             usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             agent_error = None
+            result = None
             try:
                 result, agent_usage = await agent_task
                 usage = agent_usage or usage
@@ -3347,6 +3348,36 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception as exc:
                 agent_error = str(exc) or "The model request failed."
                 logger.warning("Agent task %s failed: %s", completion_id, exc)
+
+            # Audit + spend for STREAMING web-UI turns (mirrors the non-streaming
+            # wires). Fail-open: recording must never disrupt the SSE stream.
+            try:
+                from gateway.run import _load_gateway_config as _sse_load_cfg, cfg_get as _sse_cfg_get
+                _sse_cfg = _sse_load_cfg()
+                _sse_res = result if isinstance(result, dict) else {}
+                if _sse_cfg_get(_sse_cfg, "audit", "enabled", default=False):
+                    from gateway.audit_logger import record as _sse_audit, _extract_tool_calls
+                    _sse_audit(
+                        platform="api_server", workspace_id="",
+                        channel_id=session_id or "", user_id="", user_name="",
+                        session_id=_sse_res.get("session_id", session_id) or "",
+                        profile_slug="", model=model or "",
+                        prompt_tokens=int(usage.get("input_tokens") or 0),
+                        completion_tokens=int(usage.get("output_tokens") or 0),
+                        tool_calls=_extract_tool_calls(_sse_res.get("messages") or []),
+                        duration_ms=0, ok=not bool(agent_error),
+                        error=agent_error or None, config=_sse_cfg,
+                    )
+                if _sse_cfg_get(_sse_cfg, "spend_limits", "enabled", default=False):
+                    from gateway.spend_tracker import record as _sse_spend
+                    _sse_spend(
+                        platform="api_server", channel_id=session_id or "",
+                        prompt_tokens=int(usage.get("input_tokens") or 0),
+                        completion_tokens=int(usage.get("output_tokens") or 0),
+                        model=model or "", config=_sse_cfg,
+                    )
+            except Exception as _sse_aud_exc:
+                logger.debug("streaming audit/spend record failed (non-fatal): %s", _sse_aud_exc)
 
             if agent_error:
                 # Surface the failure: a visible content delta so the UI shows a

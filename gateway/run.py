@@ -10998,6 +10998,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             agent_cfg = user_config.get("agent") or {}
             disabled_toolsets = agent_cfg.get("disabled_toolsets") or None
 
+            # Channel Access Bundle compartment (same as the live message path):
+            # scope a background/cron turn's toolsets to the channel's bundle.
+            # Fail-open + never-empties.
+            try:
+                from gateway.bundle_resolver import effective_toolsets_for_channel
+                _bg_chan = getattr(source, "chat_id", "") or ""
+                _bg_scoped = effective_toolsets_for_channel(
+                    _bg_chan, enabled_toolsets, user_config
+                )
+                if _bg_scoped and set(_bg_scoped) != set(enabled_toolsets):
+                    enabled_toolsets = sorted(_bg_scoped)
+            except Exception:
+                pass
+
             pr = self._provider_routing
             max_iterations = int(os.getenv("HERMES_MAX_ITERATIONS", "90"))
             reasoning_config = self._resolve_session_reasoning_config(source=source)
@@ -14233,6 +14247,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
             except Exception as _oexc:  # pragma: no cover - never break a turn
                 logger.debug("persona overrides for %s failed: %s", persona_slug, _oexc)
+
+        # Channel Access Bundle: if this channel has a bundle declaring
+        # allowed_toolsets, intersect that per-channel allowlist with the
+        # platform/persona toolsets (the channel compartment). Fail-open and
+        # NEVER-EMPTIES: an empty or errored intersection leaves the toolsets
+        # unchanged, so a misconfigured bundle can never mute the agent.
+        try:
+            from gateway.bundle_resolver import effective_toolsets_for_channel
+            _bundle_chan = getattr(source, "chat_id", "") or ""
+            _scoped_ts = effective_toolsets_for_channel(
+                _bundle_chan, enabled_toolsets, user_config
+            )
+            if _scoped_ts and set(_scoped_ts) != set(enabled_toolsets):
+                enabled_toolsets = sorted(_scoped_ts)
+                logger.info(
+                    "channel %s: access-bundle scoped toolsets=%s",
+                    _bundle_chan, enabled_toolsets,
+                )
+        except Exception as _bexc:  # pragma: no cover - never break a turn
+            logger.debug("access-bundle toolset filter failed: %s", _bexc)
 
         display_config = user_config.get("display", {})
         if not isinstance(display_config, dict):
