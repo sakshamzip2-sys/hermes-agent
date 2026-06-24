@@ -302,6 +302,49 @@ def _resolve_slack_proxy_url() -> Optional[str]:
     return proxy_url
 
 
+# Default text triggers that activate the bot in a channel in addition to the
+# native ``<@bot_id>`` Slack mention. An "@"-prefixed entry (e.g. "@oc") is an
+# addressing tag; any other entry (e.g. "hey opencomputer") is a free-text phrase
+# trigger. Override via ``slack: mention_patterns: [...]`` (empty list disables).
+_DEFAULT_MENTION_PATTERNS = ("@oc", "@opencomputer")
+
+
+def _compile_mention_triggers(patterns):
+    """Compile (detect_re, strip_re) from a list of mention patterns.
+
+    ``detect_re`` matches when any pattern is present (used to decide the bot was
+    addressed). ``strip_re`` matches only the "@"-prefixed tag forms, so we can
+    cleanly remove "@oc" from the prompt while leaving natural-language phrase
+    triggers ("hey opencomputer, ...") in place. Either may be ``None``.
+
+    "@"-tags use a lookbehind + word boundary so they never match inside an email
+    ("x@oc"), Slack's own "<@U123>" encoding, or a longer word ("@oceanography").
+    Phrase triggers are plain case-insensitive substrings.
+    """
+    tags, phrases = [], []
+    for p in patterns:
+        if not isinstance(p, str):
+            continue
+        s = p.strip()
+        if not s:
+            continue
+        if s.startswith("@"):
+            tag = s[1:].strip().lower()
+            if tag:
+                tags.append(re.escape(tag))
+        else:
+            phrases.append(re.escape(s.lower()))
+    strip_re = None
+    detect_alts = []
+    if tags:
+        tag_src = r"(?<![\w@])@(?:" + "|".join(tags) + r")\b"
+        strip_re = re.compile(tag_src, re.IGNORECASE)
+        detect_alts.append(tag_src)
+    detect_alts.extend(phrases)
+    detect_re = re.compile("|".join(detect_alts), re.IGNORECASE) if detect_alts else None
+    return detect_re, strip_re
+
+
 class SlackAdapter(BasePlatformAdapter):
     """
     Slack bot adapter using Socket Mode.
@@ -2483,7 +2526,14 @@ class SlackAdapter(BasePlatformAdapter):
         #   4. There's an existing session for this thread (survives restarts)
         bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
         routing_text = original_text or ""
-        is_mentioned = bot_uid and f"<@{bot_uid}>" in routing_text
+        is_real_mention = bool(bot_uid) and f"<@{bot_uid}>" in routing_text
+        # Text triggers: let users address the bot as "@oc" / "@OpenComputer" (an
+        # addressing tag) or via a configured phrase, even when it is not a real
+        # Slack user mention. "@"-tags require the prefix + a word boundary, so a
+        # bare "oc" never fires.
+        _trigger_re, _strip_re = _compile_mention_triggers(self._slack_mention_patterns())
+        is_text_mention = bool(_trigger_re and _trigger_re.search(routing_text))
+        is_mentioned = is_real_mention or is_text_mention
         event_thread_ts = event.get("thread_ts")
         is_thread_reply = bool(event_thread_ts and event_thread_ts != ts)
 
@@ -2523,8 +2573,14 @@ class SlackAdapter(BasePlatformAdapter):
                     return
 
         if is_mentioned:
-            # Strip the bot mention from the text
-            text = text.replace(f"<@{bot_uid}>", "").strip()
+            # Strip the bot mention from the text (real <@id> mention and/or any
+            # "@oc" text tag) so the agent sees a clean prompt. Phrase triggers are
+            # natural language and left in place.
+            if bot_uid:
+                text = text.replace(f"<@{bot_uid}>", "")
+            if _strip_re is not None:
+                text = _strip_re.sub("", text)
+            text = text.strip()
             # Register this thread so all future messages auto-trigger the bot.
             # Skipped in strict mode: strict_mention=true bots must be
             # re-mentioned every turn, so remembering the thread would
@@ -3813,3 +3869,21 @@ class SlackAdapter(BasePlatformAdapter):
         if isinstance(raw, str) and raw.strip():
             return {part.strip() for part in raw.split(",") if part.strip()}
         return set()
+
+    def _slack_mention_patterns(self) -> list:
+        """Text triggers that activate the bot in addition to the native mention.
+
+        An "@"-prefixed entry ("@oc", "@OpenComputer") is an addressing tag; any
+        other entry ("hey opencomputer") is a free-text phrase trigger. Defaults to
+        ("@oc", "@opencomputer"). Configure via ``slack: mention_patterns: [...]``
+        (an empty list disables them; the native ``<@bot>`` mention always works).
+        """
+        raw = self.config.extra.get("mention_patterns")
+        if raw is None:
+            env = os.getenv("SLACK_MENTION_PATTERNS")
+            raw = env if env is not None else list(_DEFAULT_MENTION_PATTERNS)
+        if isinstance(raw, str):
+            raw = [part.strip() for part in raw.split(",")]
+        if not isinstance(raw, (list, tuple)):
+            return list(_DEFAULT_MENTION_PATTERNS)
+        return [a.strip() for a in raw if isinstance(a, str) and a.strip()]

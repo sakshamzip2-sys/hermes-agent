@@ -3820,3 +3820,67 @@ class TestSlashEphemeralAck:
         # the normal single-user case; the ContextVar path is the precise one.
         # The key invariant is: when the ContextVar IS set, it matches exactly.
         assert ctx is not None  # fallback path finds the entry
+
+
+# ---------------------------------------------------------------------------
+# TestAtOcTagEndToEnd — full inbound Slack event -> mention activation -> clean
+# prompt, driven through the real _handle_slack_message handler.
+# ---------------------------------------------------------------------------
+
+
+class TestAtOcTagEndToEnd:
+    @pytest.mark.asyncio
+    async def test_at_oc_tag_activates_and_strips(self, adapter):
+        # _resolve_user_name is the only network call in the path; stub it.
+        adapter._resolve_user_name = AsyncMock(return_value="alice")
+        event = {
+            "type": "message",
+            "channel": "C123",
+            "user": "U_alice",
+            "text": "@oc Build me a DCF model for Apple",
+            "ts": "1700000000.000100",
+            "channel_type": "channel",
+            "team": "T1",
+        }
+        await adapter._handle_slack_message(event)
+        adapter.handle_message.assert_awaited_once()
+        ev = adapter.handle_message.await_args.args[0]
+        # The @oc tag activated the bot AND was stripped from the prompt the agent
+        # (and the auto-router) sees.
+        assert ev.text == "Build me a DCF model for Apple"
+        assert ev.source.platform.value == "slack"
+        assert ev.source.chat_id == "C123"
+        assert ev.source.user_id == "U_alice"
+
+    @pytest.mark.asyncio
+    async def test_native_bot_mention_activates_and_strips(self, adapter):
+        adapter._resolve_user_name = AsyncMock(return_value="alice")
+        event = {
+            "type": "message",
+            "channel": "C123",
+            "user": "U_alice",
+            "text": "<@U_BOT> draft an NDA",
+            "ts": "1700000000.000150",
+            "channel_type": "channel",
+            "team": "T1",
+        }
+        await adapter._handle_slack_message(event)
+        adapter.handle_message.assert_awaited_once()
+        ev = adapter.handle_message.await_args.args[0]
+        assert ev.text == "draft an NDA"
+
+    @pytest.mark.asyncio
+    async def test_channel_message_without_mention_is_ignored(self, adapter):
+        adapter._resolve_user_name = AsyncMock(return_value="alice")
+        event = {
+            "type": "message",
+            "channel": "C123",
+            "user": "U_alice",
+            "text": "just chatting in the channel, no mention here",
+            "ts": "1700000000.000200",
+            "channel_type": "channel",
+            "team": "T1",
+        }
+        await adapter._handle_slack_message(event)
+        # require_mention defaults True: no tag, no thread, no session -> ignored.
+        adapter.handle_message.assert_not_awaited()

@@ -342,6 +342,18 @@ def build_session_context_prompt(
             "current message's Slack block/attachment payload when available, but "
             "you still cannot call Slack APIs yourself."
         )
+        lines.append("")
+        lines.append(
+            "**Specialist agents & routing:** OpenComputer is a powerful generalist, "
+            "and it also has specialist profile agents (finance, legal, deep-research, "
+            "coder, knowledge-work, and more). Clearly domain-specific requests are "
+            "routed automatically to the right specialist; you handle everything else "
+            "directly as the capable generalist. Do not over-defer: general, quick, "
+            "cross-domain, and conversational questions are yours to answer. Users can "
+            "type `/agent` to list or switch specialists, `/agent off` to return to the "
+            "generalist, and address you with `@oc` or `@OpenComputer`. Keep Slack "
+            "replies focused and skimmable; use threads to keep a topic together."
+        )
     elif context.source.platform == Platform.DISCORD:
         # Inject the Discord IDs block only when the agent actually has
         # Discord tools loaded this session — i.e. the user opted into

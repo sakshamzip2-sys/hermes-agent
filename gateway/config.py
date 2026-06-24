@@ -1060,6 +1060,14 @@ def load_gateway_config() -> GatewayConfig:
                     if isinstance(ac, list):
                         ac = ",".join(str(v) for v in ac)
                     os.environ["SLACK_ALLOWED_CHANNELS"] = str(ac)
+                # mention_patterns: text triggers ("@oc", "@OpenComputer", or a
+                # free-text phrase) that activate the bot in channel text. Empty
+                # list disables them; the native <@bot> mention always works.
+                mp = slack_cfg.get("mention_patterns")
+                if mp is not None and not os.getenv("SLACK_MENTION_PATTERNS"):
+                    if isinstance(mp, (list, tuple)):
+                        mp = ",".join(str(v) for v in mp)
+                    os.environ["SLACK_MENTION_PATTERNS"] = str(mp)
 
             # Bridge top-level require_mention to Telegram when the telegram: section
             # does not already provide one.  Users often write "require_mention: true"
