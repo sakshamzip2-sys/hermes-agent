@@ -1398,7 +1398,12 @@ class SlackAdapter(BasePlatformAdapter):
         # top-level message. reply_to is the incoming message's own id, so
         # when thread_id == reply_to the "thread" is synthetic and we reply
         # directly in the channel instead.
-        if not self.config.extra.get("reply_in_thread", True):
+        #
+        # reply_to_mode: "off" (documented in slack.md) disables threading the
+        # same way as reply_in_thread: false. Additive — only the explicit "off"
+        # value changes behavior; "first"/"all"/unset keep the default threading.
+        _reply_to_mode = str(self.config.extra.get("reply_to_mode") or "").strip().lower()
+        if not self.config.extra.get("reply_in_thread", True) or _reply_to_mode == "off":
             md = metadata or {}
             existing_thread = md.get("thread_id") or md.get("thread_ts")
             if existing_thread and reply_to and existing_thread == reply_to:

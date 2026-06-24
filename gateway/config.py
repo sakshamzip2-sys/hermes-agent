@@ -949,6 +949,12 @@ def load_gateway_config() -> GatewayConfig:
                     bridged["reply_prefix"] = platform_cfg["reply_prefix"]
                 if "reply_in_thread" in platform_cfg:
                     bridged["reply_in_thread"] = platform_cfg["reply_in_thread"]
+                # reply_to_mode: documented for Slack ("off"/"first"/"all").
+                # Bridge it into extra so the Slack adapter can honor "off"
+                # (no threading), matching the docs. Additive: only the "off"
+                # value changes behavior, and only when explicitly set.
+                if "reply_to_mode" in platform_cfg:
+                    bridged["reply_to_mode"] = platform_cfg["reply_to_mode"]
                 if "require_mention" in platform_cfg:
                     bridged["require_mention"] = platform_cfg["require_mention"]
                 if plat == Platform.TELEGRAM and "allowed_chats" in platform_cfg:
@@ -1084,6 +1090,20 @@ def load_gateway_config() -> GatewayConfig:
                     os.environ["SLACK_FREE_RESPONSE_CHANNELS"] = str(frc)
                 if "reactions" in slack_cfg and not os.getenv("SLACK_REACTIONS"):
                     os.environ["SLACK_REACTIONS"] = str(slack_cfg["reactions"]).lower()
+                # home_channel from config.yaml -> SLACK_HOME_CHANNEL env, so the
+                # existing cron/proactive-delivery consumer (which reads the env
+                # var) honors a config.yaml value too. Env still takes precedence.
+                _slack_home = slack_cfg.get("home_channel")
+                if _slack_home and not os.getenv("SLACK_HOME_CHANNEL"):
+                    if isinstance(_slack_home, dict):
+                        _hc_id = _slack_home.get("id") or _slack_home.get("channel")
+                        _hc_name = _slack_home.get("name")
+                        if _hc_id:
+                            os.environ["SLACK_HOME_CHANNEL"] = str(_hc_id)
+                        if _hc_name and not os.getenv("SLACK_HOME_CHANNEL_NAME"):
+                            os.environ["SLACK_HOME_CHANNEL_NAME"] = str(_hc_name)
+                    else:
+                        os.environ["SLACK_HOME_CHANNEL"] = str(_slack_home)
                 # allowed_channels: if set, bot ONLY responds in these channels (whitelist)
                 ac = slack_cfg.get("allowed_channels")
                 if ac is not None and not os.getenv("SLACK_ALLOWED_CHANNELS"):
