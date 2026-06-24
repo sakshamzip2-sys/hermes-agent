@@ -179,20 +179,27 @@ class TestPlatformDefaults:
     """Built-in defaults reflect platform capability tiers."""
 
     def test_high_tier_platforms(self):
-        """Discord defaults to 'all'; Telegram defaults quiet for mobile."""
+        """Messaging channels hide tool-call progress by default.
+
+        Telegram and Discord are tier_high transports, but tool breadcrumbs are
+        chat noise, so tool_progress defaults to 'off' on both. (Other tier_high
+        settings like tool_preview_length still apply.)
+        """
         from gateway.display_config import resolve_display_setting
 
-        # Telegram: tier_high transport, but quiet mobile default.
         assert resolve_display_setting({}, "telegram", "tool_progress") == "off"
-        # Discord: pure tier_high.
-        assert resolve_display_setting({}, "discord", "tool_progress") == "all"
+        assert resolve_display_setting({}, "discord", "tool_progress") == "off"
 
     def test_medium_tier_platforms(self):
-        """Mattermost, Matrix, Feishu, WhatsApp default to 'new' tool progress."""
+        """Mattermost, Matrix, Feishu, WhatsApp hide tool-call progress by default.
+
+        Tool breadcrumbs are noise on a chat channel; the final answer is what
+        users want. tool_progress defaults to 'off' on every messaging platform.
+        """
         from gateway.display_config import resolve_display_setting
 
         for plat in ("mattermost", "matrix", "feishu", "whatsapp"):
-            assert resolve_display_setting({}, plat, "tool_progress") == "new", plat
+            assert resolve_display_setting({}, plat, "tool_progress") == "off", plat
 
     def test_slack_defaults_tool_progress_off(self):
         """Slack defaults to quiet tool progress (permanent chat noise otherwise)."""

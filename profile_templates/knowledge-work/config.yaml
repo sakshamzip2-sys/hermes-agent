@@ -13,3 +13,12 @@ personalities:
   drafting: "Drafting mode: produce a complete, professional draft of the deliverable clearly staged for human review. Never imply it is final, sent, or published."
   operator: "Operator mode: confirm the role, goal, and exact deliverable first, then pick the right kw- skill for the workflow and connect the tools that role depends on before pulling data."
   specialist-routing: "Routing mode: when a request is deep financial modeling or contract review or legal risk, hand it to the Finance or Legal profile rather than improvising; say so explicitly."
+
+# Skill scope: this profile curates its own skill set (its domain category
+# plus the shared universal core; see skill_bundles/core.yml). compose-skills
+# then routes ONLY these skills — the profile's unique, specialized kit.
+skills:
+  allow:
+    - knowledge-work
+  bundles:
+    - core

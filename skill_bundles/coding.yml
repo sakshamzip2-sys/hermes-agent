@@ -1,0 +1,31 @@
+# Skill bundle: coding
+#
+# The full software-engineering lifecycle skill set for the Coder profile. A
+# profile opts in from its own config.yaml:
+#
+#   skills:
+#     bundles: [coding]
+#
+# Each token below matches a skill's category directory, its directory name, or
+# its frontmatter `name` (see agent/skill_utils.resolve_profile_skill_scope).
+# Bundles keep the per-profile scope DRY: edit the set here once instead of in
+# every profile's config. User overrides live at ~/.hermes/skill_bundles/coding.yml.
+name: coding
+description: Full software-engineering lifecycle skills (plan, implement, test, debug, secure, review, ship).
+
+# Whole skill categories (top-level dirs under skills/) granted to this bundle.
+categories:
+  - software-development
+  - devops
+  - github
+  - mlops
+
+# Individual cross-cutting skills granted regardless of their category dir.
+skills:
+  - verification-before-completion
+  - silent-failure-hunter
+  - swe-full-cycle
+  # compose-skills: the in-task skill composer. Every profile must be able to
+  # call its own curated skills; the unscoped profiles see it for free, so it is
+  # added here to keep the scoped coder profile in parity.
+  - compose-skills

@@ -610,13 +610,22 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     Returns:
         List of skill metadata dicts (name, description, category).
     """
-    from agent.skill_utils import get_external_skills_dirs, iter_skill_index_files
+    from agent.skill_utils import (
+        get_external_skills_dirs,
+        iter_skill_index_files,
+        resolve_profile_skill_scope,
+        skill_in_profile_scope,
+    )
 
     skills = []
     seen_names: set = set()
 
     # Load disabled set once (not per-skill)
     disabled = set() if skip_disabled else _get_disabled_skill_names()
+    # Per-profile skill scope. Offer surface only: the config/management UI calls
+    # with skip_disabled=True and must see EVERY skill, so it gets no scope.
+    # None ⇒ no restriction (default-off), identical to prior behavior.
+    profile_scope = None if skip_disabled else resolve_profile_skill_scope()
 
     # Scan local dir first, then external dirs (local takes precedence)
     dirs_to_scan = []
@@ -659,6 +668,11 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
                     description = description[:MAX_DESCRIPTION_LENGTH - 3] + "..."
 
                 category = _get_category_from_path(skill_md)
+
+                if not skill_in_profile_scope(
+                    profile_scope, category, name, skill_dir.name
+                ):
+                    continue
 
                 seen_names.add(name)
                 skills.append({
@@ -1607,6 +1621,35 @@ def _skill_view_with_bump(args, **kw):
     """Invoke skill_view, then bump view_count on success. Best-effort: a
     telemetry failure never breaks the tool call."""
     name = args.get("name", "")
+    # Enforce the active profile's skill scope on the MODEL tool path, mirroring
+    # skill_run. A scoped profile must not load a skill outside its curated set
+    # even by name — otherwise the per-profile "unique set" is only a discovery
+    # filter on the verb (skill_view) the composer uses first. Internal callers
+    # (slash commands, preload) invoke skill_view() directly and are unaffected.
+    # Qualified plugin skills (``ns:skill``) are resolved by the plugin path and
+    # exempted here. The check reuses the canonical scoped catalog so it matches
+    # exactly what skills_list shows.
+    if name and ":" not in name:
+        try:
+            from agent.skill_utils import resolve_profile_skill_scope
+
+            if resolve_profile_skill_scope() is not None:
+                visible = {s["name"] for s in _find_all_skills()}
+                base = str(name).split("/")[-1]
+                if base not in visible and name not in visible:
+                    return json.dumps(
+                        {
+                            "success": False,
+                            "error": (
+                                f"skill {name!r} is not in this profile's curated "
+                                "skill set; use skills_list to see the skills you "
+                                "can view."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+        except Exception:  # noqa: BLE001 — scope check must never break a view
+            pass
     result = skill_view(
         name, file_path=args.get("file_path"), task_id=kw.get("task_id")
     )
