@@ -132,15 +132,40 @@ def parse_frontmatter(content: str) -> Tuple[Dict[str, Any], str]:
     frontmatter: Dict[str, Any] = {}
     body = content
 
-    if not content.startswith("---"):
-        return frontmatter, body
+    # Strip a leading UTF-8 BOM (U+FEFF). ``read_text("utf-8")`` keeps the BOM
+    # (only ``utf-8-sig`` removes it), which would make the ``---`` fence check
+    # below fail and silently drop the frontmatter of BOM-prefixed SKILL.md
+    # files (common in editors that author non-ASCII content). Only LEADING BOMs
+    # are stripped here, and (below) any BOM *inside the frontmatter block*; BOMs
+    # in the body are left untouched — a skill body may legitimately contain
+    # U+FEFF (e.g. a code example that lists invisible characters to detect).
+    if content.startswith("﻿"):
+        content = content.lstrip("﻿")
+        body = content
 
-    end_match = re.search(r"\n---\s*\n", content[3:])
+    # Locate the opening fence, tolerating a BOM that sits *after* leading
+    # whitespace (e.g. an editor that saved ``\n﻿---`` or ``﻿\n---``). A bare
+    # ``startswith("---")`` would miss those and silently drop the frontmatter,
+    # the same failure class the leading-BOM strip above guards against.
+    open_match = re.match(r"[\s﻿]*---", content)
+    if open_match is None:
+        return frontmatter, body
+    open_end = open_match.end()
+
+    # Match the closing fence, also tolerating a stray BOM/space before it
+    # (e.g. ``\n﻿---\n``) so a BOM hugging the closing fence cannot blank out
+    # the whole block.
+    end_match = re.search(r"\n[\s﻿]*---\s*\n", content[open_end:])
     if not end_match:
         return frontmatter, body
 
-    yaml_content = content[3 : end_match.start() + 3]
-    body = content[end_match.end() + 3 :]
+    # Strip any BOM that slipped *inside* the frontmatter block, which would
+    # otherwise corrupt a parsed value (e.g. ``name: ﻿foo``) or break the YAML.
+    # The body slice is taken before this so body BOMs are preserved — a skill
+    # body may legitimately contain U+FEFF (e.g. an invisible-character data
+    # literal in a prompt-injection-detection example).
+    yaml_content = content[open_end : end_match.start() + open_end].replace("﻿", "")
+    body = content[end_match.end() + open_end :]
 
     try:
         parsed = yaml_load(yaml_content)

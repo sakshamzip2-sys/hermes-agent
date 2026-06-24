@@ -63,6 +63,12 @@ MAX_CLASSIFY_CHARS = 4000
 # deep-research vs sage all do "research", so their lines stress the difference).
 # Any agent slug not listed here still routes fine via a SOUL-derived fallback.
 _CURATED_DOMAINS: Dict[str, str] = {
+    "security": (
+        "Defensive and authorized-offensive security: DFIR and memory forensics, "
+        "malware and binary reverse-engineering, threat intel, cloud/web/network "
+        "pentest (signed scope), detection engineering, and CTF. Carries the "
+        "cybersecurity + reverse-engineering skill packs."
+    ),
     "finance": (
         "Equity research and financial modeling: DCF, comps, LBO, valuation, "
         "earnings and statement analysis, investment memos, audit and reconciliation."

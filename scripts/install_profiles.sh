@@ -67,6 +67,16 @@ for template in "$templates_dir"/*/; do
   # copies the contents into an existing dest dir without nesting.
   mkdir -p "$dest"
   cp -R "$template/." "$dest/"
+
+  # Substitute the <REPO> placeholder (templates that point
+  # skills.external_dirs at vendored packs, e.g. the security profile) with the
+  # absolute repo root, so a fresh install resolves the packs instead of leaving
+  # a literal "<REPO>/vendor/..." path that never exists.
+  if [ -f "$dest/config.yaml" ] && grep -q '<REPO>' "$dest/config.yaml" 2>/dev/null; then
+    sed "s#<REPO>#${repo_root}#g" "$dest/config.yaml" > "$dest/config.yaml.tmp" \
+      && mv "$dest/config.yaml.tmp" "$dest/config.yaml"
+    echo "  resolved <REPO> -> $repo_root in $name/config.yaml"
+  fi
   echo "installed $name"
   installed=$((installed + 1))
 done

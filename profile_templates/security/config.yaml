@@ -1,0 +1,95 @@
+# Security profile — skill scope + vendored-pack discovery + offensive-tool gating.
+#
+# This profile is the ISOLATED home for the offensive/defensive cybersecurity and
+# reverse-engineering skill packs. They are mounted HERE (not in the global
+# ~/.hermes/config.yaml) so the default agent stays lean (~24K tokens of skill index
+# removed) and 150+ executable offensive skills are not advertised in-context to a
+# general agent.
+#
+# Install / recreate this profile (the installer substitutes <REPO> with the repo
+# root automatically):
+#   scripts/install_profiles.sh ~/.hermes/profiles          # CLI home: `security chat`
+#   scripts/install_profiles.sh ~/.hermes/agent-profiles     # delegation/gallery home
+# A bare `oc profile create security` seeds bundled skills but NOT this overlay;
+# prefer the installer so external_dirs + the approvals gate are wired.
+
+# Security work demands a precise, instruction-faithful model.
+model: claude-sonnet-4-6
+
+personalities:
+  dfir: "DFIR mode: build a defensible timeline, preserve chain of custody, record hashes/IOCs, and state confidence per finding. Never fabricate an artifact."
+  redteam: "Authorized red-team mode: act ONLY within a stated, signed scope; confirm scope before any offensive action; make every technique legible so a blue team can detect it."
+  blueteam: "Blue-team mode: prioritize detection, containment, and hardening; map findings to MITRE ATT&CK / NIST CSF and propose concrete detections."
+
+skills:
+  # Discover the two vendored packs ONLY in this profile. The installer substitutes
+  # <REPO> with the absolute repo root (external_dirs resolve against HERMES_HOME,
+  # not the repo, so a repo-relative path will not work — an absolute path is required).
+  external_dirs:
+    - <REPO>/vendor/anthropic-cybersecurity-skills   # 817 skills, pinned v1.3.0 -> category: cybersecurity
+    - <REPO>/vendor/reverse-skill                     # 54 skills,  pinned v2.0.0 -> category: reverse-engineering
+
+  # Scope: the cybersecurity bundle (categories cybersecurity + reverse-engineering,
+  # plus skill-security-scan and compose-skills) and the universal core.
+  bundles:
+    - cybersecurity
+    - core
+  allow:
+    - cybersecurity
+    - reverse-engineering
+
+# Offensive-tool gating — backs the SOUL.md promise that "approvals gate execution".
+# Smart approvals + an explicit ask-list for offensive binaries means running an
+# attack tool prompts for confirmation rather than firing silently.
+approvals:
+  mode: smart
+  destructive_slash_confirm: true
+
+# Offensive sub-agents must NOT get unrestricted tools.
+delegation:
+  subagent_unrestricted_tools: false
+
+permissions:
+  mode: normal
+  allow: []
+  # Reading THIS host's own agent secrets is out of scope for a security engagement.
+  deny:
+    - Bash(*~/.hermes/.env*)
+    - Bash(*~/.hermes/config.yaml*)
+    - Bash(*ANTHROPIC_API_KEY*)
+  # Running an offensive binary prompts for confirmation (authorized-scope check).
+  ask:
+    - Bash(*nmap*)
+    - Bash(*masscan*)
+    - Bash(*sqlmap*)
+    - Bash(*msfconsole*)
+    - Bash(*msfvenom*)
+    - Bash(*metasploit*)
+    - Bash(*frida*)
+    - Bash(*objection*)
+    - Bash(*crackle*)
+    - Bash(*responder*)
+    - Bash(*hydra*)
+    - Bash(*gobuster*)
+    - Bash(*ffuf*)
+    - Bash(*nikto*)
+    - Bash(*hashcat*)
+    - Bash(*john*)
+    - Bash(*aircrack-ng*)
+    - Bash(*bettercap*)
+    - Bash(*mimikatz*)
+    - Bash(*secretsdump*)
+    - Bash(*impacket*)
+    - Bash(*certipy*)
+    - Bash(*bloodhound*)
+    - Bash(*evil-winrm*)
+    - Bash(*netexec*)
+    - Bash(*crackmapexec*)
+    - Bash(*sliver*)
+    - Bash(*havoc*)
+    - Bash(*setoolkit*)
+    - Bash(*ettercap*)
+    - Bash(*wifite*)
+    - Bash(*hcxdumptool*)
+    - Bash(*apktool*)
+    - Bash(*jadx*)

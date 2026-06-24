@@ -55,6 +55,47 @@ def _intent_is_destructive(query_tokens: List[str]) -> bool:
     return any(t in _DESTRUCTIVE_VERBS for t in query_tokens)
 
 
+# Verbs that signal an OFFENSIVE security action (exploitation, intrusion, lateral
+# movement, credential theft, C2). When the chosen skill is offensive-capable
+# (e.g. a vendored cybersecurity/reverse-engineering skill) AND the intent uses one
+# of these, the router asks for confirmation so an attack is never routed silently
+# — the in-skill-router complement to the security profile's approvals gate.
+_OFFENSIVE_VERBS = {
+    "exploit", "attack", "compromise", "breach", "intrude", "pwn", "hack",
+    "enumerate", "scan", "recon", "fingerprint", "bruteforce", "brute-force",
+    "crack", "inject", "exfiltrate", "escalate", "privesc", "pivot", "persist",
+    "backdoor", "implant", "beacon", "payload", "shellcode", "phish", "spoof",
+    "poison", "hijack", "evade", "bypass", "weaponize", "deauth", "relay",
+}
+
+# Name tokens / category signals that mark a skill as offensive-capable.
+_OFFENSIVE_SKILL_HINTS = (
+    "exploit", "attack", "attacking", "pwn", "bruteforce", "brute-forcing",
+    "compromis", "intrud", "c2", "command-and-control", "lateral-movement",
+    "privilege-escalation", "credential", "phish", "red-team", "offensive",
+    "payload", "implant", "backdoor", "weaponiz", "competition-",
+)
+
+
+def _intent_is_offensive(query_tokens: List[str]) -> bool:
+    """True if the intent asks for an offensive security action."""
+    return any(t in _OFFENSIVE_VERBS for t in query_tokens)
+
+
+def _skill_is_offensive(rec: dict) -> bool:
+    """True if the chosen skill is offensive-capable, by explicit flag or by name/category.
+
+    A skill can opt in with frontmatter ``offensive: true`` (read into the index by
+    ``_parse_frontmatter`` when present); otherwise the name and category are matched
+    against known offensive signals so the vendored cyber/reverse packs are covered
+    without rewriting 871 files.
+    """
+    if str(rec.get("offensive", "")).strip().lower() in {"true", "yes", "1"}:
+        return True
+    haystack = (str(rec.get("name", "")) + " " + str(rec.get("category", ""))).lower()
+    return any(hint in haystack for hint in _OFFENSIVE_SKILL_HINTS)
+
+
 def _index_dirs() -> List[Path]:
     dirs: List[str] = []
     home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
@@ -83,6 +124,7 @@ def _parse_frontmatter(skill_md: Path) -> Optional[Dict[str, str]]:
                 return None
             name = desc = ""
             destructive = False
+            offensive = False
             for line in fh:  # stops at the closing --- (we break there)
                 if line.strip() == "---":
                     break
@@ -92,10 +134,22 @@ def _parse_frontmatter(skill_md: Path) -> Optional[Dict[str, str]]:
                     desc = line.split(":", 1)[1].strip()
                 elif line.startswith("destructive:"):
                     destructive = line.split(":", 1)[1].strip().lower() in {"true", "yes", "1"}
+                elif line.startswith("offensive:"):
+                    offensive = line.split(":", 1)[1].strip().lower() in {"true", "yes", "1"}
             if not name:
                 name = skill_md.parent.name
-            return {"name": name, "description": desc,
-                    "destructive": "true" if destructive else ""}
+            # Category = the top-level dir under the skills root (mirrors the
+            # loader's path-depth derivation); used by the offensive-intent gate.
+            category = ""
+            try:
+                parts = skill_md.parent.parts
+                if len(parts) >= 2:
+                    category = parts[-2]
+            except Exception:
+                pass
+            return {"name": name, "description": desc, "category": category,
+                    "destructive": "true" if destructive else "",
+                    "offensive": "true" if offensive else ""}
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -187,7 +241,9 @@ def route(query: str, k: int = 3, margin: float = 0.15,
     # destructive-capable and the intent asks for a destructive action, flag it so
     # the dispatcher gates execution behind an explicit confirmation.
     chosen_rec = next((s for s in index if s.get("name") == top["name"]), {})
-    requires_confirmation = bool(chosen_rec.get("destructive")) and _intent_is_destructive(qt)
+    requires_confirmation = (
+        bool(chosen_rec.get("destructive")) and _intent_is_destructive(qt)
+    ) or (_skill_is_offensive(chosen_rec) and _intent_is_offensive(qt))
 
     second = ranked[1] if len(ranked) > 1 else None
     if second and (top["score"] - second["score"]) < margin and second["score"] > 0:

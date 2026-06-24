@@ -146,3 +146,13 @@ apps/desktop/demo/
 # reproducible. Dirs first, then files, so git can descend into the re-included dirs.
 !skills/knowledge-work/**/
 !skills/knowledge-work/**
+
+# Vendored Anthropic-Cybersecurity-Skills pack (pinned to tag v1.3.0). Track it
+# IN FULL for reproducibility, same as the knowledge-work pack above: the generic
+# hygiene rules (data/, examples/, images/, export*, *.pem) would otherwise eat
+# legitimately-named files if an upstream skill ships them. Dirs first, then files,
+# so git can descend into the re-included tree.
+!vendor/anthropic-cybersecurity-skills/**/
+!vendor/anthropic-cybersecurity-skills/**
+!vendor/reverse-skill/**/
+!vendor/reverse-skill/**

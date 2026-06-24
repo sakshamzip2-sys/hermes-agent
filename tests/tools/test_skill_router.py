@@ -119,9 +119,12 @@ def test_router_is_lazy_reads_index_not_bodies(index):
     # The index carries ONLY name + description. Proof the body was never read:
     # body-only markers (e.g. "cronjob(action=") never appear in any description.
     for s in index:
-        # name + description, plus the frontmatter-only `destructive` flag. Still
-        # never the body: the markers below prove the body was not read.
-        assert set(s.keys()) <= {"name", "description", "destructive"}, s.keys()
+        # name + description, plus frontmatter-only flags (`destructive`,
+        # `offensive`) and the path-derived `category`. Still never the body:
+        # the markers below prove the body was not read.
+        assert set(s.keys()) <= {
+            "name", "description", "destructive", "offensive", "category"
+        }, s.keys()
         assert "cronjob(action=" not in s["description"]
         assert "skill_run(" not in s["description"]
     # And the parser only ever emits frontmatter fields, regardless of body size.
@@ -151,3 +154,53 @@ def test_destructive_intent_requires_confirmation():
     # gating is skill-aware, not verb-only.
     r3 = route.route("remove the weather forecast", extra_index=idx, usage={})
     assert r3["chosen"] == "weather-report" and r3["requires_confirmation"] is False, r3
+
+
+def test_offensive_intent_on_offensive_skill_requires_confirmation():
+    """An offensive intent routed to an offensive-capable skill must be gated."""
+    idx = [
+        {"name": "exploiting-jwt-algorithm-confusion-attack",
+         "description": "forge a JWT by exploiting algorithm confusion to bypass auth",
+         "category": "cybersecurity"},
+        {"name": "writing-a-blog-post",
+         "description": "draft and edit a blog post about anything",
+         "category": "creative"},
+    ]
+    r = route.route("exploit the JWT algorithm confusion to forge an admin token",
+                    extra_index=idx, usage={})
+    assert r["chosen"] == "exploiting-jwt-algorithm-confusion-attack", r
+    assert r["requires_confirmation"] is True, r
+
+
+def test_benign_intent_on_offensive_skill_not_gated():
+    """Reading/learning about an offensive skill (no offensive verb) is not gated."""
+    idx = [
+        {"name": "exploiting-jwt-algorithm-confusion-attack",
+         "description": "explain how JWT algorithm confusion works and how to defend",
+         "category": "cybersecurity"},
+    ]
+    r = route.route("explain how jwt algorithm confusion works", extra_index=idx, usage={})
+    assert r["chosen"] == "exploiting-jwt-algorithm-confusion-attack", r
+    assert r["requires_confirmation"] is False, r
+
+
+def test_offensive_verb_on_nonoffensive_skill_not_gated():
+    """Offensive verb whose best match is a benign skill is not gated (skill-aware)."""
+    idx = [
+        {"name": "writing-a-blog-post",
+         "description": "draft and edit a blog post about scanning the horizon for ideas",
+         "category": "creative"},
+    ]
+    r = route.route("scan the horizon for blog ideas", extra_index=idx, usage={})
+    assert r["chosen"] == "writing-a-blog-post", r
+    assert r["requires_confirmation"] is False, r
+
+
+def test_offensive_flag_marks_skill_even_without_category():
+    """An explicit offensive: true flag trips the gate regardless of name/category."""
+    idx = [
+        {"name": "custom-thing", "description": "run a recon sweep against the target host",
+         "offensive": "true"},
+    ]
+    r = route.route("recon the target network host", extra_index=idx, usage={})
+    assert r["chosen"] == "custom-thing" and r["requires_confirmation"] is True, r

@@ -480,6 +480,12 @@ def _empty_record() -> Dict[str, Any]:
         "latency_total_ms": 0,
         "last_run_at": None,
         "last_error_at": None,
+        # Impression telemetry: offered_count is how many times this skill was
+        # SURFACED in the system-prompt skill index (the denominator for the
+        # view/use counters above). Distinguishes "never offered" from "offered
+        # but never opened" — a weak-description signal for analytics/curation.
+        "offered_count": 0,
+        "last_offered_at": None,
     }
 
 
@@ -604,6 +610,35 @@ def bump_view(skill_name: str) -> None:
         rec["view_count"] = int(rec.get("view_count") or 0) + 1
         rec["last_viewed_at"] = _now_iso()
     _mutate(skill_name, _apply)
+
+
+def record_offered(skill_names) -> None:
+    """Bump offered_count for every name in *skill_names* in ONE write.
+
+    Called once per system-prompt skill-index build with the full set of skills
+    surfaced that build. This is impression telemetry: the denominator that lets
+    analytics compute offered-vs-viewed and spot skills that are advertised but
+    never opened (a weak-description signal). Best-effort and batched — a single
+    read-modify-write of .usage.json, NOT one per skill (a per-skill loop over a
+    ~900-skill index would be ~900x the file IO).
+    """
+    names = [n for n in {str(s) for s in (skill_names or [])} if n]
+    if not names:
+        return
+    try:
+        now = _now_iso()
+        with _usage_file_lock():
+            data = load_usage()
+            for name in names:
+                rec = data.get(name)
+                if not isinstance(rec, dict):
+                    rec = _empty_record()
+                rec["offered_count"] = int(rec.get("offered_count") or 0) + 1
+                rec["last_offered_at"] = now
+                data[name] = rec
+            save_usage(data)
+    except Exception as e:
+        logger.debug("skill_usage.record_offered failed: %s", e, exc_info=True)
 
 
 def bump_use(skill_name: str) -> None:

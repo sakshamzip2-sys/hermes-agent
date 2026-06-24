@@ -834,9 +834,19 @@ Two parallel surfaces:
   `autonomous-ai-agents`, `blockchain`, `communication`, `creative`,
   `devops`, `email`, `health`, `mcp`, `migration`, `mlops`, `productivity`,
   `research`, `security`, `web-development`.
+- **`vendor/`** — pinned third-party skill packs, discovered via
+  `skills.external_dirs` (a live filesystem walk, no sync step). The offensive
+  `vendor/anthropic-cybersecurity-skills` (817, category `cybersecurity`) and
+  `vendor/reverse-skill` (54, category `reverse-engineering`) packs are isolated
+  to the **`security` profile** (`profile_templates/security/`), NOT mounted
+  globally, so the default agent stays lean and offensive skills are not
+  advertised to a general agent. They are gated by the profile's approvals/
+  permissions block. See each `vendor/*/VENDOR.md` for the pinned ref and how to
+  toggle/update. Use the **`skill-search`** edge skill (FTS5 top-K) to retrieve
+  from the large security catalog instead of carrying every description.
 
 When reviewing skill PRs, check which directory they target — heavy-dep or
-niche skills belong in `optional-skills/`.
+niche skills belong in `optional-skills/`; pinned third-party packs in `vendor/`.
 
 ### SKILL.md frontmatter
 
