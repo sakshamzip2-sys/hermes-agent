@@ -989,6 +989,36 @@ def load_gateway_config() -> GatewayConfig:
                         bridged["channel_prompts"] = {str(k): v for k, v in channel_prompts.items()}
                     else:
                         bridged["channel_prompts"] = channel_prompts
+                # Channel Access Bundles: materialize each bundle's system_prompt
+                # / allowed_skills into the existing channel_prompts /
+                # channel_skill_bindings paths so bundles take effect through the
+                # already-tested per-channel resolvers. Explicit platform config
+                # wins (setdefault / id-dedupe). Fail-open: a malformed bundle
+                # must never break config loading.
+                if plat in {Platform.SLACK, Platform.DISCORD}:
+                    try:
+                        from gateway.bundle_resolver import (
+                            bundle_channel_prompts as _bundle_prompts,
+                            bundle_skill_bindings as _bundle_binds,
+                        )
+                        _bp = _bundle_prompts(yaml_cfg)
+                        if _bp:
+                            _cp = dict(bridged.get("channel_prompts") or {})
+                            for _cid, _prompt in _bp.items():
+                                _cp.setdefault(str(_cid), _prompt)
+                            bridged["channel_prompts"] = _cp
+                        _bb = _bundle_binds(yaml_cfg)
+                        if _bb:
+                            _binds = list(bridged.get("channel_skill_bindings") or [])
+                            _bound_ids = {
+                                str(_e.get("id")) for _e in _binds if isinstance(_e, dict)
+                            }
+                            for _entry in _bb:
+                                if str(_entry["id"]) not in _bound_ids:
+                                    _binds.append(_entry)
+                            bridged["channel_skill_bindings"] = _binds
+                    except Exception:
+                        pass
                 if "gateway_restart_notification" in platform_cfg:
                     bridged["gateway_restart_notification"] = platform_cfg["gateway_restart_notification"]
                 enabled_was_explicit = _cfg_toplevel and "enabled" in platform_cfg

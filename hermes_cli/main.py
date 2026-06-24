@@ -300,6 +300,8 @@ from hermes_cli.subcommands.pairing import build_pairing_parser
 from hermes_cli.subcommands.plugins import build_plugins_parser
 from hermes_cli.subcommands.mcp import build_mcp_parser
 from hermes_cli.subcommands.claw import build_claw_parser
+from hermes_cli.subcommands.audit import build_audit_parser
+from hermes_cli.subcommands.spend import build_spend_parser
 
 
 def _require_tty(command_name: str) -> None:
@@ -11067,6 +11069,20 @@ def cmd_logs(args):
         since=getattr(args, "since", None),
         component=getattr(args, "component", None),
     )
+
+
+def cmd_audit(args):
+    """View the AI action audit log."""
+    from hermes_cli.audit import run_audit_command
+
+    run_audit_command(args)
+
+
+def cmd_spend(args):
+    """View per-channel / org monthly token spend and limits."""
+    from hermes_cli.spend import run_spend_command
+
+    run_spend_command(args)
 # Top-level subcommands that argparse knows about WITHOUT running plugin
 # discovery.  Used to short-circuit eager plugin imports (which can take
 # 500ms+ pulling in google.cloud.pubsub_v1, aiohttp, grpc, etc.) when the
@@ -12481,6 +12497,16 @@ def main():
     # logs command  (parser built in hermes_cli/subcommands/logs.py)
     # =========================================================================
     build_logs_parser(subparsers, cmd_logs=cmd_logs)
+
+    # =========================================================================
+    # audit command  (parser built in hermes_cli/subcommands/audit.py)
+    # =========================================================================
+    build_audit_parser(subparsers, cmd_audit=cmd_audit)
+
+    # =========================================================================
+    # spend command  (parser built in hermes_cli/subcommands/spend.py)
+    # =========================================================================
+    build_spend_parser(subparsers, cmd_spend=cmd_spend)
 
     # =========================================================================
     # prompt-size command  (parser built in hermes_cli/subcommands/prompt_size.py)
