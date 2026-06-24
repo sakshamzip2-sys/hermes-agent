@@ -1215,6 +1215,7 @@ class SlackAdapter(BasePlatformAdapter):
             # backward-compatible default of threading every chunk.
             _reply_to_mode = str(self.config.extra.get("reply_to_mode") or "").strip().lower()
 
+            first_result = None
             for i, chunk in enumerate(chunks):
                 kwargs = {
                     "channel": chat_id,
@@ -1232,16 +1233,24 @@ class SlackAdapter(BasePlatformAdapter):
                         kwargs["reply_broadcast"] = True
 
                 last_result = await self._get_client(chat_id).chat_postMessage(**kwargs)
+                if i == 0:
+                    first_result = last_result
 
             # Clear Slack Assistant status as soon as the final message is posted.
             if thread_ts:
                 await self.stop_typing(chat_id)
 
-            # Track the sent message ts so we can auto-respond to thread
-            # replies without requiring @mention.
-            sent_ts = last_result.get("ts") if last_result else None
-            if sent_ts:
-                self._bot_message_ts.add(sent_ts)
+            # Track the bot's IN-THREAD reply ts so we auto-respond to thread
+            # replies without requiring @mention. Use the FIRST chunk's ts (the
+            # thread-anchored reply), NOT last_result: in reply_to_mode="first"
+            # the trailing chunks are top-level channel messages, and tracking
+            # one of those would make a thread reply under a continuation
+            # message look like a reply to the bot and wrongly auto-engage.
+            tracked_ts = (first_result.get("ts") if first_result else None) or (
+                last_result.get("ts") if last_result else None
+            )
+            if tracked_ts:
+                self._bot_message_ts.add(tracked_ts)
                 # Also register the thread root so replies-to-my-replies work
                 if thread_ts:
                     self._bot_message_ts.add(thread_ts)
@@ -1252,7 +1261,7 @@ class SlackAdapter(BasePlatformAdapter):
 
             return SendResult(
                 success=True,
-                message_id=sent_ts,
+                message_id=tracked_ts,
                 raw_response=last_result,
             )
 

@@ -156,3 +156,42 @@ def test_reply_to_mode_unset_is_backward_compatible_all():
     posted = _capture_chunk_thread_ts({})
     # Unset keeps the original behavior: every chunk threaded.
     assert posted == ["100.1", "100.1", "100.1"]
+
+
+def _capture_tracked_ts(mode_extra: dict, n_chunks: int = 3):
+    """Send an n-chunk reply and return (bot_message_ts set, SendResult)."""
+    adapter = _make_adapter_with_extra({"reply_in_thread": True, **mode_extra})
+    adapter.truncate_message = lambda text, maxlen: [f"part{i}" for i in range(n_chunks)]
+    adapter.format_message = lambda text: text
+    adapter.stop_typing = AsyncMock()
+    adapter._bot_message_ts = set()
+    adapter._BOT_TS_MAX = 5000
+    adapter._app = MagicMock()
+    adapter._pop_slash_context = lambda chat_id: None
+
+    n = {"i": 0}
+    client = MagicMock()
+
+    async def _post(**kwargs):
+        # chunk i gets ts "chunk.i"; thread_ts="100.1" when threaded.
+        idx = n["i"]; n["i"] += 1
+        return {"ts": f"chunk.{idx}"}
+
+    client.chat_postMessage = _post
+    adapter._get_client = lambda chat_id: client
+    res = asyncio.run(
+        adapter.send("C0CHAN", "hi", reply_to="100.1", metadata={"thread_id": "100.1"})
+    )
+    return adapter._bot_message_ts, res
+
+
+def test_first_mode_tracks_thread_anchor_not_continuation_chunk():
+    # The edge-case fix: in "first" mode, the trailing top-level continuation
+    # chunks (chunk.1, chunk.2) must NOT be tracked as bot thread messages —
+    # only the first (threaded) chunk + the thread root.
+    tracked, res = _capture_tracked_ts({"reply_to_mode": "first"})
+    assert "chunk.0" in tracked          # the threaded reply IS tracked
+    assert "chunk.1" not in tracked      # continuation chunk NOT tracked
+    assert "chunk.2" not in tracked
+    assert "100.1" in tracked            # thread root tracked
+    assert res.message_id == "chunk.0"   # returned id is the anchored reply
