@@ -118,7 +118,11 @@ _PLATFORM_DEFAULTS: dict[str, dict[str, Any]] = {
     # Tier 2 — edit support, often customer/workspace channels
     # Messaging channels hide tool-call progress by default — tool breadcrumbs
     # are chat noise and (on Bolt/Slack) post permanent lines (hermes-agent#14663).
-    "slack":           {**_TIER_MEDIUM, "tool_progress": "off"},
+    # Slack supports message editing (chat.update), so token streaming via
+    # progressive edits works well. Enable it explicitly (Slack-scoped) so the
+    # experience matches CLI/WebUI instead of a frozen pause then a wall of text;
+    # users can still opt out via display.platforms.slack.streaming: false.
+    "slack":           {**_TIER_MEDIUM, "tool_progress": "off", "streaming": True},
     "mattermost":      {**_TIER_MEDIUM, "tool_progress": "off"},
     "matrix":          {**_TIER_MEDIUM, "tool_progress": "off"},
     "feishu":          {**_TIER_MEDIUM, "tool_progress": "off"},

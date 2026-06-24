@@ -3533,6 +3533,86 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 logger.warning("persona profile db unavailable for %s: %s", slug, exc)
                 return None
 
+    async def _maybe_auto_route(self, source, event) -> tuple:
+        """Auto-route a conversation to a specialist agent when the prompt fits.
+
+        Returns ``(slug, profile_dir, note)`` when a specialist should handle the
+        turn, else ``(None, None, None)`` to answer as the default OpenComputer
+        agent. ``note`` is an optional system line prepended to the turn context so
+        the specialist briefly identifies itself. Never raises: any failure falls
+        open to the default agent, so routing can never break or block a turn.
+
+        Called only when no explicit per-chat binding resolved. With
+        ``personas.auto_route.sticky`` on (default) each user is classified at most
+        once per conversation: a specialist match persists a user-scoped binding,
+        and either outcome marks an in-memory per-user "decided" key so a
+        stays-as-generalist outcome is not re-classified every message. The key is
+        per user, so in a shared multi-user channel each user gets their own
+        routing decision. The decision is made by :mod:`gateway.agent_router`.
+        """
+        try:
+            from gateway import agent_router as router
+            from gateway import persona_bindings as pb
+        except Exception:
+            return None, None, None
+        try:
+            cfg = _load_gateway_config()
+        except Exception:
+            cfg = None
+        platform = getattr(source, "platform", None)
+        try:
+            if not router.is_auto_route_enabled(cfg, platform):
+                return None, None, None
+            sticky = router.is_sticky(cfg)
+            dkey = pb.binding_key(source, scope="user")
+            decided = None
+            if sticky:
+                decided = getattr(self, "_auto_route_decided", None)
+                if decided is None:
+                    decided = self._auto_route_decided = OrderedDict()
+                if dkey and dkey in decided:
+                    return None, None, None
+                # Mark decided BEFORE the await so two concurrent messages from the
+                # same user can't both pass the check and double-classify.
+                if dkey:
+                    decided[dkey] = True
+                    while len(decided) > 5000:
+                        decided.popitem(last=False)
+            text = getattr(event, "text", None) or ""
+            decision = await router.route_message(text, platform, config=cfg)
+            if not decision.routed or not decision.slug:
+                return None, None, None
+            slug = decision.slug
+            if not pb.agent_exists(slug):
+                return None, None, None
+            from hermes_constants import get_hermes_home
+            profile_dir = get_hermes_home() / "agent-profiles" / slug
+            if sticky:
+                try:
+                    # User-scoped so a sticky auto-route in a shared multi-user
+                    # channel never leaks onto another user.
+                    pb.set_bound_slug(source, slug, scope="user")
+                except Exception:
+                    logger.debug("auto-route: sticky bind failed", exc_info=True)
+            plat_name = getattr(platform, "value", platform)
+            logger.info(
+                "auto-route: %s chat=%s -> %s (conf=%.2f, %s)",
+                plat_name, getattr(source, "chat_id", "?"), slug,
+                decision.confidence, decision.reason,
+            )
+            note = None
+            if router.should_announce(cfg):
+                note = (
+                    "[System note: This conversation was automatically routed to you, the "
+                    f"'{slug}' specialist agent, because the user's request matches your domain. "
+                    f"Open with one short line noting you are the {slug} specialist, then help. "
+                    "The user can send '/agent off' to return to the general OpenComputer agent.]"
+                )
+            return slug, profile_dir, note
+        except Exception:
+            logger.debug("auto-route failed; using default agent", exc_info=True)
+            return None, None, None
+
     async def _handle_adapter_fatal_error(self, adapter: BasePlatformAdapter) -> None:
         """React to an adapter failure after startup.
 
@@ -9077,12 +9157,28 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # at the agent executor dispatch propagates it into the worker thread.
         # Reset in the finally below.
         _persona_slug, _persona_dir = self._resolve_chat_persona(source)
+        # Automatic routing: when no explicit /agent binding (or operator default)
+        # resolved, let the router brain decide whether a specialist should handle
+        # this turn, or whether the powerful default agent answers directly. Fail
+        # open. Returns an optional system note to prepend to the turn context.
+        _auto_route_note = None
+        if not _persona_slug:
+            _ar_slug, _ar_dir, _auto_route_note = await self._maybe_auto_route(
+                source, event,
+            )
+            if _ar_slug:
+                _persona_slug, _persona_dir = _ar_slug, _ar_dir
         _persona_db = None
         _persona_home_token = None
         if _persona_slug and _persona_dir is not None:
             _persona_db = self._get_persona_profile_db(_persona_slug, _persona_dir)
             if _persona_db is None:
+                logger.warning(
+                    "persona: profile db unavailable for '%s'; answering as the default agent",
+                    _persona_slug,
+                )
                 _persona_slug = None  # fail open to the default agent
+                _auto_route_note = None  # don't tell the default agent it's a specialist
         # NOTE: the HERMES_HOME override that loads the agent's SOUL is applied
         # below as the FIRST statement inside the agent-run try (so its finally
         # always resets it). History load here uses _persona_db explicitly, so
@@ -9100,7 +9196,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # Build the context prompt to inject
         context_prompt = build_session_context_prompt(context, redact_pii=_redact_pii)
-        
+
+        # Auto-route announce: if the router engaged a specialist this turn (and
+        # announce is on), prepend a system note so the specialist briefly
+        # identifies itself. Mirrors the auto-reset notice prepend below.
+        if _auto_route_note:
+            context_prompt = _auto_route_note + "\n\n" + context_prompt
+
         # If the previous session expired and was auto-reset, prepend a notice
         # so the agent knows this is a fresh conversation (not an intentional /reset).
         if getattr(session_entry, 'was_auto_reset', False):

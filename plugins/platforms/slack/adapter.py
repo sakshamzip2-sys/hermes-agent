@@ -960,7 +960,7 @@ class SlackAdapter(BasePlatformAdapter):
             # Register message event handler
             @self._app.event("message")
             async def handle_message_event(event, say):
-                await self._handle_slack_message(event)
+                await self._handle_slack_message_guarded(event)
 
             # Handle app_mention explicitly. In some Slack app configurations,
             # channel mentions arrive only as app_mention events rather than the
@@ -971,7 +971,7 @@ class SlackAdapter(BasePlatformAdapter):
             # _handle_slack_message (MessageDeduplicator) suppresses the second.
             @self._app.event("app_mention")
             async def handle_app_mention(event, say):
-                await self._handle_slack_message(event)
+                await self._handle_slack_message_guarded(event)
 
             # File lifecycle events can arrive around snippet uploads even when
             # the actual user message is what we care about. Ack them so Slack
@@ -1702,6 +1702,39 @@ class SlackAdapter(BasePlatformAdapter):
         # 2) Protect inline code (`...`)
         text = re.sub(r"(`[^`]+`)", lambda m: _ph(m.group(0)), text)
 
+        # 2b) Convert GFM tables → a fenced code block.  Slack mrkdwn has no table
+        #     primitive, so a markdown table otherwise renders as raw "| a | b |"
+        #     pipes in a proportional font (unreadable).  Wrapping the table in a
+        #     code block renders it monospace, preserving column alignment.
+        def _convert_tables(s: str) -> str:
+            lines = s.split("\n")
+            out: list = []
+            i = 0
+
+            def _is_row(ln: str) -> bool:
+                t = ln.strip()
+                return t.startswith("|") and t.count("|") >= 2
+
+            def _is_sep(ln: str) -> bool:
+                t = ln.strip().strip("|").strip()
+                return bool(t) and "-" in t and all(c in "-:| " for c in t)
+
+            while i < len(lines):
+                if _is_row(lines[i]) and i + 1 < len(lines) and _is_sep(lines[i + 1]):
+                    block = [lines[i], lines[i + 1]]
+                    j = i + 2
+                    while j < len(lines) and _is_row(lines[j]):
+                        block.append(lines[j])
+                        j += 1
+                    out.append(_ph("```\n" + "\n".join(block) + "\n```"))
+                    i = j
+                else:
+                    out.append(lines[i])
+                    i += 1
+            return "\n".join(out)
+
+        text = _convert_tables(text)
+
         # 3) Convert markdown links [text](url) → <url|text>
         def _convert_markdown_link(m):
             label = m.group(1)
@@ -2348,6 +2381,29 @@ class SlackAdapter(BasePlatformAdapter):
         if thread_ts and thread_ts != ts:
             fallback_event["thread_ts"] = thread_ts
         await self._handle_slack_message(fallback_event)
+
+    async def _handle_slack_message_guarded(self, event: dict) -> None:
+        """Wrap _handle_slack_message so an unexpected error never leaves the user
+        in silence.  On any exception, log it and post a short, visible notice to
+        the channel/thread instead of failing quietly (the #1 "no reply" cause).
+        """
+        try:
+            await self._handle_slack_message(event)
+        except Exception as e:  # pragma: no cover - defensive top-level guard
+            logger.exception("[Slack] Error handling event: %s", e)
+            try:
+                channel_id = event.get("channel") or event.get("channel_id") or ""
+                thread_ts = event.get("thread_ts") or event.get("ts")
+                if channel_id:
+                    metadata = {"thread_id": thread_ts} if thread_ts else None
+                    await self.send(
+                        chat_id=channel_id,
+                        content=f"⚠️ Sorry, I hit an error ({type(e).__name__}) handling that. "
+                                f"Please try again, or `/new` to start a fresh session.",
+                        metadata=metadata,
+                    )
+            except Exception:
+                pass  # last resort — never let error reporting crash the handler
 
     async def _handle_slack_message(self, event: dict) -> None:
         """Handle an incoming Slack message event."""

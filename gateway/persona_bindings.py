@@ -145,8 +145,17 @@ def _store_path() -> Path:
     return _hermes_home() / "persona_bindings.json"
 
 
-def binding_key(source: Any) -> Optional[str]:
-    """Stable per-chat key: ``<platform>:<chat_id>[:t<thread_id>]``.
+def binding_key(source: Any, *, scope: str = "chat") -> Optional[str]:
+    """Stable key for a chat's persona binding.
+
+    ``scope="chat"`` (default): ``<platform>:<chat_id>[:t<thread_id>]`` -- shared by
+    every user in the chat/thread. This is the deliberate semantics of the manual
+    ``/agent`` command (a person pins the conversation) and the fallback lookup.
+
+    ``scope="user"``: ``<platform>:<chat_id>:u<user_id>[:t<thread_id>]`` -- isolated
+    to one user, so an *automatic* routing decision for one user in a shared
+    multi-user channel never leaks onto another user. Falls back to the chat-scoped
+    key when the source carries no ``user_id`` (cannot isolate without one).
 
     A thread/topic (Discord thread, Telegram forum topic) binds independently of
     its parent channel so different topics in one server can run different agents.
@@ -159,6 +168,10 @@ def binding_key(source: Any) -> Optional[str]:
     if not platform or not chat_id:
         return None
     key = f"{platform}:{chat_id}"
+    if scope == "user":
+        user_id = getattr(source, "user_id", None)
+        if user_id:
+            key = f"{key}:u{user_id}"
     thread_id = getattr(source, "thread_id", None)
     if thread_id:
         key = f"{key}:t{thread_id}"
@@ -192,18 +205,34 @@ def _write_all(binds: Dict[str, str]) -> None:
 
 
 def get_bound_slug(source: Any) -> Optional[str]:
-    """Return the slug this chat is bound to, or None. Never raises."""
-    key = binding_key(source)
-    if not key:
-        return None
+    """Return the slug this chat is bound to, or None. Never raises.
+
+    Checks the per-user binding first (so a user's own automatic or explicit
+    binding wins), then the chat-wide binding (manual ``/agent`` or operator
+    intent). This is what keeps one user's auto-routed specialist from leaking
+    onto another user in a shared channel.
+    """
     with _lock:
-        slug = _read_all().get(key)
-    return slug if (slug and is_valid_slug(slug)) else None
+        binds = _read_all()
+    for scope in ("user", "chat"):
+        key = binding_key(source, scope=scope)
+        if not key:
+            continue
+        slug = binds.get(key)
+        if slug and is_valid_slug(slug):
+            return slug
+    return None
 
 
-def set_bound_slug(source: Any, slug: str) -> bool:
-    """Bind this chat to *slug*. Returns True on success. Never raises."""
-    key = binding_key(source)
+def set_bound_slug(source: Any, slug: str, *, scope: str = "chat") -> bool:
+    """Bind this chat (``scope="chat"``) or this user-in-chat (``scope="user"``)
+    to *slug*. Returns True on success. Never raises.
+
+    Automatic routing uses ``scope="user"`` so its sticky binding cannot leak
+    across users in a shared channel; the manual ``/agent`` command uses the
+    default chat scope.
+    """
+    key = binding_key(source, scope=scope)
     s = normalize_slug(slug)
     if not key or not s:
         return False
@@ -216,17 +245,25 @@ def set_bound_slug(source: Any, slug: str) -> bool:
 
 
 def clear_bound_slug(source: Any) -> Optional[str]:
-    """Clear this chat's binding. Returns the previous slug or None. Never raises."""
-    key = binding_key(source)
-    if not key:
-        return None
+    """Clear this chat's binding(s). Returns a previous slug or None. Never raises.
+
+    Clears BOTH the per-user and chat-wide keys so ``/agent off`` fully resets the
+    current user (including an automatic routing binding) however it was set.
+    """
+    prev = None
     with _lock:
         binds = _read_all()
-        prev = binds.pop(key, None)
-        if prev is not None:
+        changed = False
+        for scope in ("user", "chat"):
+            key = binding_key(source, scope=scope)
+            if key and key in binds:
+                popped = binds.pop(key, None)
+                prev = prev or popped
+                changed = True
+        if changed:
             _write_all(binds)
     if prev:
-        logger.info("persona bindings: cleared %s (was %s)", key, prev)
+        logger.info("persona bindings: cleared %s (was %s)", binding_key(source), prev)
     return prev
 
 
