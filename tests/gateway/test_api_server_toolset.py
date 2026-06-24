@@ -1,8 +1,27 @@
 """Tests for hermes-api-server toolset and API server tool availability."""
 from unittest.mock import patch, MagicMock
 
+import pytest
 
 from toolsets import resolve_toolset, get_toolset, validate_toolset
+
+
+@pytest.fixture(autouse=True)
+def _isolate_plugin_discovery():
+    """``_get_platform_tools`` consults plugin-provided toolset keys via the
+    ``_plugin_manager`` singleton. Other tests in a full run can leave that
+    singleton in a discovered state whose keys shift the subset-inference
+    resolution, intermittently dropping built-in keys (e.g. ``terminal``) from
+    the api_server default. Reset the singleton before AND after each test in
+    this module so these built-in-default assertions are deterministic
+    regardless of test ordering."""
+    try:
+        import hermes_cli.plugins as _plugins_mod
+        _plugins_mod._plugin_manager = None
+        yield
+        _plugins_mod._plugin_manager = None
+    except Exception:
+        yield
 
 
 class TestHermesApiServerToolset:

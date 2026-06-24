@@ -151,6 +151,9 @@ async def test_prepare_inbound_message_text_transcribes_queued_voice_event():
     runner._model = "test-model"
     runner._base_url = ""
     runner._has_setup_skill = lambda: False
+    # __init__ sets this (run.py:2263); __new__ bypasses it. The transcribe
+    # path reads self._echo_voice_transcript, so set it like a real runner does.
+    runner._echo_voice_transcript = False
 
     source = SessionSource(
         platform=Platform.TELEGRAM,
