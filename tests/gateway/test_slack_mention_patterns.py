@@ -149,3 +149,34 @@ def test_patterns_from_env_csv(monkeypatch):
 def test_patterns_config_extra_beats_env(monkeypatch):
     monkeypatch.setenv("SLACK_MENTION_PATTERNS", "@fromenv")
     assert _patterns({"mention_patterns": ["@fromconfig"]}) == ["@fromconfig"]
+
+
+# ---------------------------------------------------------------------------
+# format_message: GFM table -> code block (Slack has no native tables)
+# ---------------------------------------------------------------------------
+
+def _adapter():
+    from gateway.config import PlatformConfig
+    return slack_mod.SlackAdapter(PlatformConfig(enabled=True, token="xoxb-x"))
+
+
+def test_format_message_wraps_table_in_code_block():
+    a = _adapter()
+    md = "| Field | Value |\n|---|---|\n| Name | foo |\n| Age | 3 |"
+    out = a.format_message(md)
+    assert "```" in out                      # wrapped in a code fence
+    assert "| Field | Value |" in out        # pipes preserved (monospace alignment)
+
+
+def test_format_message_non_table_unaffected():
+    a = _adapter()
+    out = a.format_message("just a normal line with a | pipe in it")
+    assert "```" not in out                   # a lone pipe is not a table
+
+
+def test_format_message_table_with_surrounding_text():
+    a = _adapter()
+    md = "Results:\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nThanks."
+    out = a.format_message(md)
+    assert "Results:" in out and "Thanks." in out
+    assert "```" in out

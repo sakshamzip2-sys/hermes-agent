@@ -3289,14 +3289,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     decided = self._auto_route_decided = OrderedDict()
                 if dkey and dkey in decided:
                     return None, None, None
+                # Mark decided BEFORE the await so two concurrent messages from the
+                # same user can't both pass the check and double-classify (the
+                # classifier call below is an await point). Bounded LRU eviction.
+                if dkey:
+                    decided[dkey] = True
+                    while len(decided) > 5000:
+                        decided.popitem(last=False)
             text = getattr(event, "text", None) or ""
             decision = await router.route_message(text, platform, config=cfg)
-            # Mark this user-conversation decided so a "main" outcome (no binding)
-            # is not re-classified on every subsequent message.
-            if sticky and dkey and decided is not None:
-                decided[dkey] = True
-                while len(decided) > 5000:
-                    decided.popitem(last=False)
             if not decision.routed or not decision.slug:
                 return None, None, None
             slug = decision.slug

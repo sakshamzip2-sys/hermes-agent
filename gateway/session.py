@@ -354,6 +354,15 @@ def build_session_context_prompt(
             "generalist, and address you with `@oc` or `@OpenComputer`. Keep Slack "
             "replies focused and skimmable; use threads to keep a topic together."
         )
+        lines.append("")
+        lines.append(
+            "**Formatting for Slack (mrkdwn):** Slack does NOT render Markdown tables, "
+            "`#` headings, or `**bold**`. Write so it renders cleanly: use `*bold*` (single "
+            "asterisks), `_italic_`, `• ` or `- ` bullet lists, and ``code`` / triple-backtick "
+            "code blocks. AVOID Markdown tables (`| a | b |`) — use a bullet list of "
+            "`*key:* value` lines instead, or a code block if columns must align. Keep "
+            "messages concise; very long replies are split across messages."
+        )
     elif context.source.platform == Platform.DISCORD:
         # Inject the Discord IDs block only when the agent actually has
         # Discord tools loaded this session — i.e. the user opted into
