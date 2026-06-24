@@ -25,3 +25,12 @@ ic-memo, nav-tieout) are copied from financial-services/plugins/agent-plugins/*/
 
 Apache 2.0 permits this use and redistribution with attribution and a statement of
 changes, both provided here.
+
+## Original to OpenComputer (not from financial-services)
+The `quant-research-loop` skill is original work written for this profile. It
+applies the "loop engineering" / maker-checker idea (an independent verifier grades
+the generator's output, lessons are written back as rules, stop conditions are
+externally checkable) to systematic strategy research. It deliberately diverges
+from the popular "auto-execute" framing of that idea: execution is gated behind
+human sign-off to honor this profile's AI-drafts-humans-sign-off boundary. No code
+was copied from financial-services for this skill.
