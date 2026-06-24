@@ -248,6 +248,23 @@ def _normalize_job_record(job: Dict[str, Any]) -> Dict[str, Any]:
         state = "scheduled" if normalized.get("enabled", True) else "paused"
     normalized["state"] = state
 
+    # Derived read-only ``source``: which channel created the job, so the UI can
+    # show a clean badge (web / telegram / slack / whatsapp ...) without parsing
+    # the origin dict. Purely additive on read; storage is untouched and old
+    # jobs with no origin read as "web".
+    origin = normalized.get("origin") or job.get("origin")
+    origin_platform = ""
+    if isinstance(origin, dict):
+        origin_platform = _coerce_job_text(origin.get("platform")).strip().lower()
+    if origin_platform in ("", "api_server", "webhook", "msgraph_webhook", "local"):
+        normalized["source"] = "web"
+    else:
+        normalized["source"] = origin_platform
+    if isinstance(origin, dict):
+        source_label = _coerce_job_text(origin.get("chat_name")).strip()
+        if source_label:
+            normalized["source_label"] = source_label
+
     return normalized
 
 
