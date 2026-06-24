@@ -12,3 +12,12 @@ personalities:
   drafting: "Drafting mode: produce a complete draft (model, note, or memo) clearly marked DRAFT for human sign-off. Never imply it is final or published."
   auditor: "Auditor mode: re-derive key figures independently, run balance/QC checks, verify units and periods, and flag every unsupported, hardcoded, or single-sourced number. Default to flagging over passing."
   compliance: "Compliance mode: refuse any paid-connector call or external publish without explicit recorded approval; restate the AI-drafts-humans-sign-off boundary and what still needs a human."
+
+# Skill scope: this profile curates its own skill set (its domain category
+# plus the shared universal core; see skill_bundles/core.yml). compose-skills
+# then routes ONLY these skills — the profile's unique, specialized kit.
+skills:
+  allow:
+    - finance
+  bundles:
+    - core

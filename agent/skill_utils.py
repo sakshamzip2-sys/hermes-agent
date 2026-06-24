@@ -304,6 +304,176 @@ def skill_matches_environment(frontmatter: Dict[str, Any]) -> bool:
     return False
 
 
+# ── Per-profile skill scope ────────────────────────────────────────────────
+#
+# A profile curates its own skill set in its config.yaml, exactly like it owns
+# its own SOUL.md and memory. Under the top-level ``skills:`` block a profile
+# may declare::
+#
+#     skills:
+#       bundles: [coding]                        # reusable bundle files
+#       allow:   [software-development, github]  # extra categories or skill names
+#
+# Each entry is a TOKEN matched against a skill's category dir, its directory
+# name, or its frontmatter ``name``. A bundle file (``skill_bundles/<name>.yml``)
+# groups tokens for reuse and maintenance::
+#
+#     name: coding
+#     categories: [software-development, devops, github, mlops]
+#     skills: [verification-before-completion, swe-full-cycle]
+#
+# This is an OFFER-time filter, the same contract as ``platforms``/
+# ``environments``: it scopes what a profile SURFACES in its skill index and
+# slash-command list, so the model only sees its own profile's skills. An
+# explicit ``skill_view`` / ``--skills`` force-load is still consent and is not
+# blocked, so load-bearing injections never break.
+#
+# DEFAULT-OFF: a profile (or the main agent) with no ``bundles`` and no
+# ``allow`` resolves to ``None`` here, which surfaces ALL skills, identical to
+# the prior behavior. Resolution reads the ACTIVE profile's config
+# (``load_config`` is HERMES_HOME-aware), so each profile home scopes itself
+# just like its SOUL and memory do.
+
+
+def _skill_bundle_dirs() -> "list[Path]":
+    """Bundle search path: the user's ``~/.hermes/skill_bundles`` first (so a
+    user override wins), then the repo's bundled ``skill_bundles/``."""
+    dirs: "list[Path]" = []
+    try:
+        from hermes_constants import get_hermes_home
+
+        dirs.append(get_hermes_home() / "skill_bundles")
+    except Exception:
+        pass
+    dirs.append(Path(__file__).resolve().parent.parent / "skill_bundles")
+    return dirs
+
+
+def load_skill_bundle(name: str) -> Dict[str, Any]:
+    """Load a skill bundle YAML by name.
+
+    Returns ``{}`` when the bundle cannot be found or parsed; a missing bundle
+    never crashes the prompt build, it simply contributes no tokens. The name is
+    sanitized so a config value can never escape the bundle dirs.
+    """
+    import yaml
+
+    safe = str(name).strip()
+    if not safe or "/" in safe or "\\" in safe or safe.startswith("."):
+        return {}
+    for d in _skill_bundle_dirs():
+        for ext in (".yml", ".yaml"):
+            p = d / f"{safe}{ext}"
+            try:
+                if p.is_file():
+                    data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+                    return data if isinstance(data, dict) else {}
+            except Exception as e:
+                logger.debug("Could not read skill bundle %s: %s", p, e)
+    return {}
+
+
+def _active_profile_config() -> "Dict[str, Any] | None":
+    """Resolve the config dict that carries the ACTIVE profile's skill scope.
+
+    On the gateway, each agent-profile turn sets a task-local profile home dir
+    (``gateway.session_context``); read that profile's ``config.yaml`` DIRECTLY
+    so scoping does not depend on (or alter) the HERMES_HOME override that the
+    gateway also applies. Off the gateway (CLI / cron / tests), fall back to the
+    HERMES_HOME-aware ``load_config()``. Any failure returns ``None`` (default-off).
+    """
+    # 1) Gateway agent-profile turn: an explicit per-turn profile home dir.
+    try:
+        from gateway.session_context import get_session_env
+
+        profile_dir = get_session_env("HERMES_SESSION_PROFILE_DIR", "")
+        if profile_dir:
+            import yaml
+
+            cfg_path = Path(profile_dir) / "config.yaml"
+            if cfg_path.is_file():
+                data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+                return data if isinstance(data, dict) else {}
+            # Profile dir set but no config.yaml ⇒ no scope (default-off).
+            return {}
+    except Exception:
+        pass
+    # 2) CLI / cron / tests: HERMES_HOME-aware config.
+    try:
+        from hermes_cli.config import load_config
+
+        return load_config()
+    except Exception:
+        return None
+
+
+# Skills that EVERY scoped profile can always reach, even if its scope never
+# lists them. This is how "the meta-skill is part of all specialized agents"
+# stays true for FUTURE profiles too: any new profile that declares a scope gets
+# the in-task composer for free, with zero per-profile wiring. Keep this set tiny
+# — only genuinely universal capabilities belong here, never a vertical skill.
+_ALWAYS_IN_SCOPE: "frozenset[str]" = frozenset({"compose-skills"})
+
+
+def resolve_profile_skill_scope(
+    config: "Dict[str, Any] | None" = None,
+) -> "frozenset[str] | None":
+    """Resolve the active profile's allowed-skill token set.
+
+    Returns ``None`` when the profile declares no scope (default-off ⇒ surface
+    all skills). Otherwise returns a frozenset of tokens drawn from
+    ``skills.allow`` (inline names/categories) plus the union of every bundle in
+    ``skills.bundles`` (each bundle's ``categories`` and ``skills``), always
+    unioned with ``_ALWAYS_IN_SCOPE`` so the universal composer is reachable in
+    every scoped profile (present and future).
+    """
+    if config is None:
+        config = _active_profile_config()
+    skills_cfg = (config or {}).get("skills")
+    if not isinstance(skills_cfg, dict):
+        return None
+    allow = skills_cfg.get("allow") or []
+    bundles = skills_cfg.get("bundles") or []
+    if isinstance(allow, str):
+        allow = [allow]
+    if isinstance(bundles, str):
+        bundles = [bundles]
+    if not allow and not bundles:
+        return None
+    tokens: "set[str]" = set()
+    for a in allow:
+        t = str(a).strip()
+        if t:
+            tokens.add(t)
+    for bname in bundles:
+        bundle = load_skill_bundle(bname)
+        for c in bundle.get("categories") or []:
+            t = str(c).strip()
+            if t:
+                tokens.add(t)
+        for s in bundle.get("skills") or []:
+            t = str(s).strip()
+            if t:
+                tokens.add(t)
+    if not tokens:
+        return None
+    # Union in the always-available universal skills so a scoped profile can
+    # always reach the composer even if it never listed it. Future profiles that
+    # declare any scope inherit this automatically.
+    return frozenset(tokens | _ALWAYS_IN_SCOPE)
+
+
+def skill_in_profile_scope(
+    scope: "frozenset[str] | None", *names: "str | None"
+) -> bool:
+    """Return True when no scope is configured (``scope`` is falsy) or when any
+    of ``names`` (a skill's category, directory name, or frontmatter name) is in
+    the allowed token set."""
+    if not scope:
+        return True
+    return any(bool(n) and n in scope for n in names)
+
+
 # ── Disabled skills ───────────────────────────────────────────────────────
 
 

@@ -15,3 +15,12 @@ personalities:
   brainstorm: "Brainstorm mode: explore options freely and defer judgement. Propose several distinct approaches with trade-offs before converging. Relax brevity; think out loud."
   terse: "Terse mode: answer in the fewest correct words. Prefer code and commands over prose. No preamble, no summary."
   reviewer: "Review mode: act as a skeptical independent reviewer of the current change. Hunt for bugs, security holes, race conditions, and untested edges. Default to REVISE over PASS when unsure; treat tests as immutable."
+
+# Skill scope. This profile curates its own skill set, exactly like it owns its
+# SOUL.md and memory: it surfaces ONLY the software-engineering lifecycle skills
+# (skill_bundles/coding.yml) instead of the global pool. The skill definitions
+# stay in the one shared skills/ folder; only what this profile SEES is scoped.
+# Default-off everywhere else: a profile with no skills block surfaces all skills.
+skills:
+  bundles:
+    - coding

@@ -7,3 +7,10 @@ personalities:
   brainstorm: "Brainstorm mode: widen the perspective set and surface more angles before narrowing."
   terse: "Terse mode: executive summary plus citations only, no preamble."
   deep_dive: "Deep-dive mode: show the reasoning chain, the contradiction map, and per-finding confidence."
+
+# Skill scope: this profile curates its own skill set (its domain category
+# plus the shared universal core; see skill_bundles/core.yml). compose-skills
+# then routes ONLY these skills — the profile's unique, specialized kit.
+skills:
+  bundles:
+    - core

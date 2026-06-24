@@ -11,3 +11,12 @@ personalities:
   brainstorm: "Brainstorm mode: explore alternative metrics, models, and framings before committing to one analysis."
   terse: "Terse mode: the number and its one-line basis. No preamble; units always stated."
   auditor: "Auditor mode: act as a skeptical reviewer of the figures. Re-derive key numbers independently, check units and time periods, and flag every unsupported or single-sourced claim. Default to flagging over passing."
+
+# Skill scope: this profile curates its own skill set (its domain category
+# plus the shared universal core; see skill_bundles/core.yml). compose-skills
+# then routes ONLY these skills — the profile's unique, specialized kit.
+skills:
+  allow:
+    - finance
+  bundles:
+    - core

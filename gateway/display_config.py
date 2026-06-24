@@ -111,19 +111,21 @@ _PLATFORM_DEFAULTS: dict[str, dict[str, Any]] = {
         "tool_progress": "off",
         "busy_ack_detail": False,
     },
-    "discord":     _TIER_HIGH,
+    # Discord: hide tool-call progress by default. Tool breadcrumbs are noise on
+    # a chat channel; the final answer is what users want there.
+    "discord":     {**_TIER_HIGH, "tool_progress": "off"},
 
     # Tier 2 — edit support, often customer/workspace channels
-    # Slack: tool_progress off by default — Bolt posts cannot be edited like CLI;
-    # "new"/"all" spam permanent lines in channels (hermes-agent#14663).
+    # Messaging channels hide tool-call progress by default — tool breadcrumbs
+    # are chat noise and (on Bolt/Slack) post permanent lines (hermes-agent#14663).
     "slack":           {**_TIER_MEDIUM, "tool_progress": "off"},
-    "mattermost":      _TIER_MEDIUM,
-    "matrix":          _TIER_MEDIUM,
-    "feishu":          _TIER_MEDIUM,
+    "mattermost":      {**_TIER_MEDIUM, "tool_progress": "off"},
+    "matrix":          {**_TIER_MEDIUM, "tool_progress": "off"},
+    "feishu":          {**_TIER_MEDIUM, "tool_progress": "off"},
 
     # Tier 3 — no edit support, progress messages are permanent
     "signal":          _TIER_LOW,
-    "whatsapp":        _TIER_MEDIUM,  # Baileys bridge supports /edit
+    "whatsapp":        {**_TIER_MEDIUM, "tool_progress": "off"},  # Baileys bridge supports /edit
     # WhatsApp Cloud API: Meta added message editing in 2023 but the
     # OpenComputer Cloud adapter doesn't implement edit_message yet, so we
     # stay on TIER_LOW (tool_progress off) to avoid spamming each

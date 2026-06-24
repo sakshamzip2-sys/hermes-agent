@@ -1,0 +1,55 @@
+# Skill bundle: core
+#
+# The universal, cross-cutting skill set that EVERY specialized profile keeps,
+# regardless of its vertical. A profile opts in from its own config.yaml:
+#
+#   skills:
+#     allow: [<its-domain-category>]
+#     bundles: [core]
+#
+# Purpose: per-profile skill curation makes each agent's compose-skills route a
+# UNIQUE, specialized set. Without a generous shared core, scoping a broad agent
+# (sage, atlas) to a single vertical would starve it. core keeps the universal
+# tools (compose-skills, memory, research, office/productivity, quality) so a
+# scoped profile loses only the OTHER verticals' noise, never its general reach.
+#
+# Each token below matches a skill's category directory, its directory name, or
+# its frontmatter `name` (see agent/skill_utils.resolve_profile_skill_scope).
+# User overrides live at ~/.hermes/skill_bundles/core.yml.
+name: core
+description: Universal cross-cutting skills every specialized profile keeps (compose, memory, research, productivity, quality).
+
+# Whole cross-cutting categories granted to every profile.
+categories:
+  - research
+  - productivity
+  - creative
+  - media
+  - note-taking
+  - autonomous-ai-agents
+  - data-science
+
+# Individual universal skills granted regardless of their category dir.
+# NOTE: the front-door routers (skill-router, intent-dispatcher) are intentionally
+# omitted — inside a scoped profile, compose-skills is the in-task composer, the
+# same way the coder profile has compose-skills but not the front-door routers.
+skills:
+  - compose-skills
+  - memory-manage
+  - project-memory
+  - reset-safe-memory
+  - mermaid-maker
+  - prompt-optimization
+  - browser-control
+  - verification-before-completion
+  - silent-failure-hunter
+  - parallel-agents
+  - cron-scheduling
+  - skills-manage
+  - profiles-manage
+  - bundles-manage
+  - gateway-control
+  - curator-maintenance
+  - skill-security-scan
+  - soul-grader
+  - agent-eval

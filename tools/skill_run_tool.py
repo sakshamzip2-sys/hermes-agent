@@ -77,12 +77,22 @@ def _resolve_skill(name: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     external skill dirs both work; reads the FULL SKILL.md (not the truncated
     preview) because the body becomes the subagent's task on the fork path.
     """
-    from agent.skill_utils import get_external_skills_dirs, iter_skill_index_files
+    from agent.skill_utils import (
+        get_external_skills_dirs,
+        iter_skill_index_files,
+        resolve_profile_skill_scope,
+        skill_in_profile_scope,
+    )
+    from tools.skills_tool import _get_category_from_path
 
     dirs = []
     if SKILLS_DIR.exists():
         dirs.append(SKILLS_DIR)
     dirs.extend(get_external_skills_dirs())
+
+    # Resolve the active profile's skill scope ONCE. None ⇒ no scope (unscoped
+    # profile) ⇒ everything allowed, identical to prior behaviour.
+    profile_scope = resolve_profile_skill_scope()
 
     for scan_dir in dirs:
         for skill_md in iter_skill_index_files(scan_dir, "SKILL.md"):
@@ -105,6 +115,18 @@ def _resolve_skill(name: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
                 return None, "__environment__"
             if _is_skill_disabled(fm_name):
                 return None, "__disabled__"
+            # Enforce the profile's skill scope at EXECUTION, not just discovery.
+            # A scoped profile (e.g. coder) must not run a skill outside its
+            # curated set even when the name is known. This makes the curated set
+            # a hard boundary instead of an instruction-only one, matching the
+            # scope filter skills_list applies in skills_tool._find_all_skills.
+            if not skill_in_profile_scope(
+                profile_scope,
+                _get_category_from_path(skill_md),
+                fm_name,
+                skill_md.parent.name,
+            ):
+                return None, "__out_of_scope__"
             return frontmatter, body
     return None, None
 
@@ -162,6 +184,10 @@ def _skill_run_impl(
             "__platform__": f"skill {name!r} is not available on this platform.",
             "__environment__": f"skill {name!r} is not available in this environment.",
             "__disabled__": f"skill {name!r} is disabled for this profile.",
+            "__out_of_scope__": (
+                f"skill {name!r} is not in this profile's curated skill set; "
+                "use skills_list to see the skills you can run."
+            ),
         }.get(body or "", f"skill {name!r} not found")
         return json.dumps({"success": False, "error": _reason}, ensure_ascii=False)
 
