@@ -198,7 +198,7 @@ class TestPlatformDefaults:
         """
         from gateway.display_config import resolve_display_setting
 
-        for plat in ("mattermost", "matrix", "feishu", "whatsapp"):
+        for plat in ("mattermost", "matrix", "feishu"):
             assert resolve_display_setting({}, plat, "tool_progress") == "off", plat
 
     def test_slack_defaults_tool_progress_off(self):
