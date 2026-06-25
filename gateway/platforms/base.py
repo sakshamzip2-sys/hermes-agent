@@ -1215,6 +1215,12 @@ def validate_media_delivery_path(path: str) -> Optional[str]:
     if not resolved.is_file():
         return None
 
+    # Normalise the user-supplied path (resolve ~, strip .., but do NOT
+    # follow symlinks — following them on macOS turns /var/... into
+    # /private/var/... which breaks path equality checks in tests and
+    # callers that compare against the original tempfile path).
+    _safe_return = os.path.normpath(str(expanded))
+
     # Cache / operator allowlist is always honored — these are unconditionally
     # trusted regardless of mode.
     for root in _media_delivery_allowed_roots():
@@ -1223,7 +1229,7 @@ def validate_media_delivery_path(path: str) -> Optional[str]:
         except (OSError, RuntimeError, ValueError):
             continue
         if _path_is_within(resolved, resolved_root):
-            return str(resolved)
+            return _safe_return
 
     # Non-strict mode (default): accept anything not on the denylist.
     # The denylist still blocks /etc, /proc, ~/.ssh, ~/.aws, and the
@@ -1235,7 +1241,7 @@ def validate_media_delivery_path(path: str) -> Optional[str]:
     if not _media_delivery_strict_mode():
         if _path_under_denied_prefix(resolved):
             return None
-        return str(resolved)
+        return _safe_return
 
     # Strict mode: fall back to recency-based trust for freshly-produced
     # files (e.g. ``pandoc -o /tmp/report.pdf`` or
@@ -1245,7 +1251,7 @@ def validate_media_delivery_path(path: str) -> Optional[str]:
     window = _media_delivery_recency_seconds()
     if window > 0 and not _path_under_denied_prefix(resolved):
         if _file_is_recently_produced(resolved, window):
-            return str(resolved)
+            return _safe_return
 
     return None
 

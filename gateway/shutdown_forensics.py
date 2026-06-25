@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -248,6 +249,16 @@ def spawn_async_diagnostic(
     except OSError:
         return None
 
+    # Build the command list.  ``timeout`` is a GNU coreutils tool not
+    # present on stock macOS (only available via ``brew install coreutils``
+    # as ``gtimeout``).  Prefer the timeout wrapper for safety; fall back
+    # to bare ``bash -c`` so the diagnostic still runs on macOS dev boxes.
+    _timeout_bin = shutil.which("timeout") or shutil.which("gtimeout")
+    if _timeout_bin:
+        _cmd = [_timeout_bin, f"{timeout_seconds:.0f}", "bash", "-c", script]
+    else:
+        _cmd = ["bash", "-c", script]
+
     try:
         # Detach from our process group so the subprocess survives even
         # if systemd kills our cgroup with KillMode=control-group (which
@@ -255,7 +266,7 @@ def spawn_async_diagnostic(
         # start_new_session, a SIGKILL on our cgroup takes the diag down
         # before it can flush.
         proc = subprocess.Popen(
-            ["timeout", f"{timeout_seconds:.0f}", "bash", "-c", script],
+            _cmd,
             stdout=fd,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
