@@ -111,6 +111,9 @@ class TestBuildRelaunchArgv:
 
     def test_falls_back_to_python_module(self, monkeypatch):
         monkeypatch.setattr(relaunch_mod, "resolve_hermes_bin", lambda: None)
+        # Isolate from pytest's own argv flags (e.g. -p no:cacheprovider) so
+        # build_relaunch_argv's default sys.argv[1:] scan stays deterministic.
+        monkeypatch.setattr(relaunch_mod.sys, "argv", [sys.executable])
         argv = relaunch_mod.build_relaunch_argv(["--resume", "abc"])
         assert argv == [sys.executable, "-m", "hermes_cli.main", "--resume", "abc"]
 
@@ -148,6 +151,9 @@ class TestRelaunch:
 
         monkeypatch.setattr(relaunch_mod.os, "execvp", fake_execvp)
         monkeypatch.setattr(relaunch_mod, "resolve_hermes_bin", lambda: "/usr/bin/hermes")
+        # Isolate from pytest's own argv flags so the inherited-flags scan
+        # produces a deterministic result (no -p no:cacheprovider leakage).
+        monkeypatch.setattr(relaunch_mod.sys, "argv", ["/usr/bin/hermes"])
 
         with pytest.raises(SystemExit):
             relaunch_mod.relaunch(["--resume", "abc"])
@@ -161,6 +167,9 @@ class TestRelaunch:
         sys.exit instead."""
         monkeypatch.setattr(relaunch_mod.sys, "platform", "win32")
         monkeypatch.setattr(relaunch_mod, "resolve_hermes_bin", lambda: r"C:\Users\test\hermes.exe")
+        # Isolate from pytest's own argv flags so the inherited-flags scan
+        # produces a deterministic result (no -p no:cacheprovider leakage).
+        monkeypatch.setattr(relaunch_mod.sys, "argv", [r"C:\Users\test\hermes.exe"])
 
         import subprocess as _subprocess
 
