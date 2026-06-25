@@ -84,6 +84,9 @@ def _is_alive_like_dispatcher(pid: int) -> bool:
     A zombie is treated as dead — the dispatcher's _pid_alive checks
     /proc/<pid>/status for State: Z. We replicate that here so a clean
     os._exit followed by zombie-state is correctly counted as dead.
+
+    On macOS, /proc is unavailable; instead we try os.waitpid with
+    WNOHANG — if it reaps the pid the process is truly dead.
     """
     if pid <= 0:
         return False
@@ -102,6 +105,21 @@ def _is_alive_like_dispatcher(pid: int) -> bool:
                             return False
                         break
         except (FileNotFoundError, PermissionError, OSError):
+            pass
+    elif sys.platform == "darwin":
+        # On macOS a process that called os._exit(0) stays in the
+        # process table as a zombie until the parent reaps it.
+        # os.kill(pid, 0) succeeds on zombies, so we need an extra
+        # check: try waitpid(WNOHANG). If it reaps the pid, the
+        # process has already exited — report it as dead.
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                return False  # zombie reaped — process is dead
+        except ChildProcessError:
+            # pid is not a direct child — fall through to True
+            pass
+        except (OSError, PermissionError):
             pass
     return True
 
