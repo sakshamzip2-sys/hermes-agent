@@ -93,6 +93,14 @@ _WATCHED_PREFIXES = (
     # registry singleton.
     "run_agent",
     "tools.file_tools",
+    # Same polluter (loop-dampening del+reimport of tools.*) drifts these:
+    #   tools.delegate_tool — subagent_stop hook fires with child_role 'leaf'
+    #     instead of the configured role-a/role-b (delegate role wiring drift).
+    #   tools.skills_tool   — the shared-skill-loader test patches SKILLS_DIR on
+    #     a stale module while agent.skill_commands calls the current one.
+    # All are single modules, not the tools.registry package singleton.
+    "tools.delegate_tool",
+    "tools.skills_tool",
 )
 
 
