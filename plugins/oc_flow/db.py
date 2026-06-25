@@ -215,6 +215,21 @@ def touch_run(run_id: str, *, agent_count: Optional[int] = None, phase_count: Op
         conn.commit()
 
 
+def set_run_name(run_id: str, name: str) -> bool:
+    """Rename a flow run (used by the Parallel Agents detail view). Returns
+    False when the run doesn't exist or the name is empty."""
+    name = (name or "").strip()[:160]
+    if not name:
+        return False
+    now = _now()
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE flow_runs SET name=?, updated_at=? WHERE id=?", (name, now, run_id)
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
 def get_run(run_id: str) -> Optional[Dict[str, Any]]:
     with connect() as conn:
         row = conn.execute("SELECT * FROM flow_runs WHERE id=?", (run_id,)).fetchone()

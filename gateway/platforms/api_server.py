@@ -4576,9 +4576,20 @@ class APIServerAdapter(BasePlatformAdapter):
             result = _flow_db.decode_result(run)
         except Exception as exc:  # noqa: BLE001
             errors["result"] = str(exc)
+        # Decode meta_json so the detail view can render a composed workflow's
+        # per-step "Tasks" (which prompt went to which agent) immediately, before
+        # the run finishes and a `result` is available.
+        meta = None
+        try:
+            from plugins.oc_flow import workflows as _flow_workflows
+
+            meta = _flow_workflows.decode_meta(run)
+        except Exception as exc:  # noqa: BLE001
+            errors["meta"] = str(exc)
         return {
             "object": "hermes.flow_detail",
             "run": run,
+            "meta": meta,
             "phases": phases,
             "agents": agents,
             "logs": logs,
@@ -4889,6 +4900,102 @@ class APIServerAdapter(BasePlatformAdapter):
         return web.json_response(
             {"object": "hermes.agent_launch", "session_id": session_id}
         )
+
+    async def _handle_workflow_launch(self, request: "web.Request") -> "web.Response":
+        """POST /api/parallel-agents/workflows
+
+        Body: ``{name?, mode: "sequential"|"parallel", cwd?, steps: [{agent_slug,
+        agent_name, prompt, system_prompt?, attachments?, model?}, ...]}``.
+
+        Compose a multi-agent workflow and launch it as a background dynamic-flow
+        run. Sequential steps chain (each step's output feeds the next); parallel
+        steps fan out. Returns the new flow's ``run_id`` so the cockpit can drill
+        straight into it."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        try:
+            data = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid JSON body"}, status=400)
+        try:
+            from plugins.oc_flow import workflows as _workflows
+        except Exception:  # noqa: BLE001
+            logger.exception("parallel-agents: workflow engine unavailable")
+            return web.json_response({"error": "workflow engine unavailable"}, status=500)
+        try:
+            launched = _workflows.launch_workflow(data)
+        except _workflows.WorkflowSpecError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception:  # noqa: BLE001
+            logger.exception("parallel-agents: workflow launch failed")
+            return web.json_response({"error": "internal error"}, status=500)
+        return web.json_response({"object": "hermes.workflow_launch", **launched})
+
+    async def _handle_flow_rename(self, request: "web.Request") -> "web.Response":
+        """PATCH /api/parallel-agents/flows/{flow_id}  {name}"""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        flow_id = request.match_info["flow_id"]
+        try:
+            data = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid JSON body"}, status=400)
+        name = (data.get("name") or "").strip() if isinstance(data, dict) else ""
+        if not name:
+            return web.json_response({"error": "name is required"}, status=400)
+        try:
+            from plugins.oc_flow import db as _flow_db
+
+            ok = _flow_db.set_run_name(flow_id, name)
+        except Exception:  # noqa: BLE001
+            logger.exception("parallel-agents: flow rename failed for %s", flow_id)
+            return web.json_response({"error": "internal error"}, status=500)
+        if not ok:
+            return web.json_response({"error": "flow not found"}, status=404)
+        return web.json_response(
+            {"object": "hermes.flow_rename", "id": flow_id, "name": name}
+        )
+
+    async def _handle_workflow_upload(self, request: "web.Request") -> "web.Response":
+        """POST /api/parallel-agents/uploads  {filename, data_url}
+
+        Stage a workflow-step attachment on the agent's filesystem and return its
+        path, which the composer then references in that step. Accepts a data-URL
+        or a bare base64 string."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        try:
+            data = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid JSON body"}, status=400)
+        if not isinstance(data, dict):
+            return web.json_response({"error": "body must be a JSON object"}, status=400)
+        filename = (data.get("filename") or "file").strip() or "file"
+        raw = data.get("data_url") or data.get("data_base64") or ""
+        if not raw:
+            return web.json_response({"error": "data_url is required"}, status=400)
+        import base64
+
+        try:
+            payload = str(raw)
+            if payload.startswith("data:") and "," in payload:
+                payload = payload.split(",", 1)[1]
+            blob = base64.b64decode(payload)
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid base64 data"}, status=400)
+        if len(blob) > 8_000_000:
+            return web.json_response({"error": "file too large (max 8MB)"}, status=413)
+        try:
+            from plugins.oc_flow import workflows as _workflows
+
+            info = _workflows.stage_upload(filename, blob)
+        except Exception:  # noqa: BLE001
+            logger.exception("parallel-agents: workflow upload failed")
+            return web.json_response({"error": "internal error"}, status=500)
+        return web.json_response({"object": "hermes.workflow_upload", **info})
 
     async def _handle_flow_stop(self, request: "web.Request") -> "web.Response":
         """POST /api/parallel-agents/flows/{flow_id}/stop"""
@@ -6323,6 +6430,11 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/api/parallel-agents", self._handle_parallel_agents)
             # Parallel-agents drill-down: per-entity detail, control, and chat bridge.
             self._app.router.add_get("/api/parallel-agents/flows/{flow_id}", self._handle_flow_detail)
+            # Multi-agent workflow composer: launch a composed sequential/parallel
+            # workflow, rename a run, and stage step attachments.
+            self._app.router.add_post("/api/parallel-agents/workflows", self._handle_workflow_launch)
+            self._app.router.add_patch("/api/parallel-agents/flows/{flow_id}", self._handle_flow_rename)
+            self._app.router.add_post("/api/parallel-agents/uploads", self._handle_workflow_upload)
             self._app.router.add_post("/api/parallel-agents/agents", self._handle_agent_launch)
             self._app.router.add_get("/api/parallel-agents/agents/{session_id}", self._handle_agent_detail)
             self._app.router.add_get("/api/parallel-agents/teams/{team_id}", self._handle_team_detail)
