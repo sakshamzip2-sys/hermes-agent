@@ -617,77 +617,99 @@ def _run_adapter_antipattern_scan() -> list[str]:
 
 
 def pytest_collection_finish(session):
-    """Restore the tools registry to the pre-collection baseline.
+    """Remove ``read_terminal`` and similar terminal-toolset extras added at
+    collection time that break the terminal-toolset subset check.
 
-    Some gateway test files import ``run_agent`` / ``model_tools`` at
-    MODULE LEVEL.  When pytest collects (imports) those files,
-    ``discover_builtin_tools()`` fires and registers tools like
-    ``read_terminal`` into the global ``tools.registry`` BEFORE any test
-    runs.
+    Problem: some gateway test files import ``run_agent`` at MODULE LEVEL.
+    When pytest collects (imports) those files, ``discover_builtin_tools()``
+    fires and registers every built-in tool — including ``read_terminal``
+    into the ``terminal`` toolset — BEFORE any test runs.
 
-    The per-file ``_gateway_cross_file_isolation_guard`` fixture takes its
-    snapshot at the START of each file's first test — but by that time the
-    registry already contains the collection-time tools.  The guard then
-    "correctly" keeps those tools in place for the whole run.
+    Impact: ``resolve_toolset("terminal")`` then returns
+    ``{terminal, process, read_terminal}``.  This is NOT a subset of
+    ``hermes-api-server``'s tools (which omit ``read_terminal``), so
+    ``_get_platform_tools({}, "api_server")``'s subset-inference drops
+    the ``terminal`` key entirely, causing
+    ``test_api_server_toolset::test_fresh_config_api_server_includes_terminal``
+    to fail.
 
-    Fix: after all collection is done (all test files imported), restore
-    the registry to the baseline taken in ``pytest_configure`` (when the
-    registry was still empty).  Each file's guard then snapshots/restores
-    from a clean state.
+    Fix: after all collection is done, surgically remove only those tools
+    that (a) were NOT in the pre-collection registry baseline and (b) belong
+    to a toolset that is ALSO represented by a statically-defined tool with
+    the SAME toolset name — i.e. tools that ``discover_builtin_tools()``
+    added to an existing toolset, expanding it beyond the static definition.
+
+    We do NOT remove the whole registry because test files like
+    ``test_task_checklist_tool.py`` deliberately import tool modules at
+    module level and rely on those tools being present at test time.
     """
-    global _REGISTRY_BASELINE_TOOLS, _REGISTRY_BASELINE_CHECKS, _REGISTRY_BASELINE_ALIASES
+    global _REGISTRY_BASELINE_TOOLS, _REGISTRY_BASELINE_CHECKS
     try:
         from tools.registry import registry as _reg, invalidate_check_fn_cache
 
-        if _REGISTRY_BASELINE_TOOLS is not None:
-            _current = _reg._tools
-            for _k in list(_current):
-                if _k not in _REGISTRY_BASELINE_TOOLS:
-                    try:
-                        del _current[_k]
-                    except Exception:
-                        pass
-            for _k, _v in _REGISTRY_BASELINE_TOOLS.items():
-                if _current.get(_k) is not _v:
-                    try:
-                        _current[_k] = _v
-                    except Exception:
-                        pass
+        if _REGISTRY_BASELINE_TOOLS is None:
+            return
 
-        if _REGISTRY_BASELINE_CHECKS is not None:
-            _current = _reg._toolset_checks
-            for _k in list(_current):
-                if _k not in _REGISTRY_BASELINE_CHECKS:
-                    try:
-                        del _current[_k]
-                    except Exception:
-                        pass
-            for _k, _v in _REGISTRY_BASELINE_CHECKS.items():
-                if _current.get(_k) is not _v:
-                    try:
-                        _current[_k] = _v
-                    except Exception:
-                        pass
+        _current = _reg._tools
 
-        if _REGISTRY_BASELINE_ALIASES is not None:
-            _current = _reg._toolset_aliases
-            for _k in list(_current):
-                if _k not in _REGISTRY_BASELINE_ALIASES:
-                    try:
-                        del _current[_k]
-                    except Exception:
-                        pass
-            for _k, _v in _REGISTRY_BASELINE_ALIASES.items():
-                if _current.get(_k) is not _v:
-                    try:
-                        _current[_k] = _v
-                    except Exception:
-                        pass
+        # Build the set of toolset names that are represented in the
+        # pre-collection baseline (these are "core" toolsets whose static
+        # entries existed before any collection-time imports ran).
+        _baseline_toolsets = {
+            _v.toolset for _v in _REGISTRY_BASELINE_TOOLS.values()
+        }
 
+        # Also collect toolsets that are defined in the static TOOLSETS dict
+        # in toolsets.py (the canonical "hermes-api-server" composite etc.).
         try:
-            invalidate_check_fn_cache()
+            from toolsets import TOOLSETS as _TOOLSETS
+            _static_toolsets = set(_TOOLSETS.keys())
         except Exception:
-            pass
+            _static_toolsets = set()
+
+        # Remove only tools that:
+        #   • were NOT in the pre-collection baseline (they were added by
+        #     discover_builtin_tools() during collection), AND
+        #   • belong to a toolset that ALREADY had at least one tool in the
+        #     static TOOLSETS definition (e.g. "terminal" has "terminal" and
+        #     "process" statically but "read_terminal" was injected at
+        #     collection time, making the set a non-subset of hermes-api-server).
+        #
+        # We leave alone tools in toolsets that are ONLY from discover_builtin_tools
+        # (e.g. "task_checklist" toolset is entirely from the dynamic scan) and
+        # tools that are in the pre-collection baseline.
+        _to_remove = []
+        for _k, _entry in _current.items():
+            if _k in _REGISTRY_BASELINE_TOOLS:
+                continue  # was in baseline — keep
+            _ts = _entry.toolset
+            # Only remove if the toolset is one that ALSO appears in the
+            # static toolsets.py TOOLSETS dict AND that toolset's static
+            # definition does NOT list this tool by name.
+            if _ts not in _static_toolsets:
+                continue  # purely dynamic toolset — keep (e.g. task_checklist)
+            # Check if the static toolset definition already enumerates this tool.
+            try:
+                _static_tools = set(_TOOLSETS.get(_ts, {}).get("tools", []))
+                if _k not in _static_tools:
+                    # This tool was injected into an existing static toolset
+                    # by discover_builtin_tools() — it expands the toolset
+                    # beyond the static definition and breaks subset checks.
+                    _to_remove.append(_k)
+            except Exception:
+                pass
+
+        for _k in _to_remove:
+            try:
+                del _current[_k]
+            except Exception:
+                pass
+
+        if _to_remove:
+            try:
+                invalidate_check_fn_cache()
+            except Exception:
+                pass
     except Exception:
         pass
 
