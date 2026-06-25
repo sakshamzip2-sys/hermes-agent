@@ -96,10 +96,58 @@ def _skill_is_offensive(rec: dict) -> bool:
     return any(hint in haystack for hint in _OFFENSIVE_SKILL_HINTS)
 
 
+def _external_skill_dirs(home: str) -> List[str]:
+    """Read ``skills.external_dirs`` from the active HERMES_HOME's config.yaml.
+
+    The router indexes these alongside the local skills dir so vendored packs
+    (mounted via external_dirs, not copied under skills/) are routable — without
+    this, a scoped profile's external skills are invisible to the router and its
+    offensive-intent confirmation gate could never fire on them. Best-effort and
+    dependency-light (route.py is a standalone edge artifact): a YAML parse if
+    available, else a tiny hand-rolled reader for the simple list form.
+    """
+    cfg = os.path.join(home, "config.yaml")
+    if not os.path.isfile(cfg):
+        return []
+    raw_dirs: List[str] = []
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(open(cfg, encoding="utf-8")) or {}
+        raw_dirs = ((data.get("skills") or {}).get("external_dirs") or [])
+        if not isinstance(raw_dirs, list):
+            raw_dirs = []
+    except Exception:
+        # Minimal fallback: scan the `external_dirs:` block for `- <path>` items.
+        try:
+            in_block = False
+            for line in open(cfg, encoding="utf-8"):
+                stripped = line.strip()
+                if stripped.startswith("external_dirs:"):
+                    in_block = True
+                    continue
+                if in_block:
+                    if stripped.startswith("- "):
+                        raw_dirs.append(stripped[2:].strip().strip("'\""))
+                    elif stripped and not stripped.startswith("#"):
+                        break
+        except Exception:
+            return []
+    out = []
+    for d in raw_dirs:
+        expanded = os.path.expanduser(os.path.expandvars(str(d)))
+        if os.path.isdir(expanded):
+            out.append(expanded)
+    return out
+
+
 def _index_dirs() -> List[Path]:
     dirs: List[str] = []
     home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
     dirs.append(os.path.join(home, "skills"))
+    # External skill dirs (skills.external_dirs) — vendored packs etc. — so the
+    # router sees the SAME catalog the agent does, not just the local tree.
+    dirs.extend(_external_skill_dirs(home))
     # Repo seed dir (when run from the repo) so routing works pre-install too.
     here = Path(__file__).resolve()
     for parent in here.parents:

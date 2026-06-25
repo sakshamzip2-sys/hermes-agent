@@ -204,3 +204,42 @@ def test_offensive_flag_marks_skill_even_without_category():
     ]
     r = route.route("recon the target network host", extra_index=idx, usage={})
     assert r["chosen"] == "custom-thing" and r["requires_confirmation"] is True, r
+
+
+def test_index_dirs_reads_external_dirs(tmp_path, monkeypatch):
+    """REAL path: the router must index skills.external_dirs so a scoped profile's
+    vendored offensive skills are routable and the gate can fire on them.
+
+    Without this the router only saw HERMES_HOME/skills + the repo seed dir, so
+    vendored packs were invisible and the offensive gate was dead on the real path.
+    """
+    import yaml
+
+    # A fake profile home: empty local skills dir + an external dir holding an
+    # offensive skill, wired via config.yaml skills.external_dirs.
+    home = tmp_path / "profile"
+    (home / "skills").mkdir(parents=True)
+    ext = tmp_path / "vendor" / "cybersecurity" / "exploiting-the-target"
+    ext.mkdir(parents=True)
+    (ext / "SKILL.md").write_text(
+        "---\nname: exploiting-the-target\n"
+        "description: exploit and pwn the target host to gain a foothold\n---\n# body\n",
+        encoding="utf-8",
+    )
+    (home / "config.yaml").write_text(
+        yaml.safe_dump({"skills": {"external_dirs": [str(tmp_path / "vendor")]}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    idx = route.load_index()
+    names = [s["name"] for s in idx]
+    assert "exploiting-the-target" in names, f"external skill not indexed: {names}"
+    # category is derived from the path -> cybersecurity -> offensive-capable
+    rec = next(s for s in idx if s["name"] == "exploiting-the-target")
+    assert route._skill_is_offensive(rec), rec
+
+    # End-to-end on the REAL load_index() path (no extra_index): the gate fires.
+    r = route.route("exploit and pwn the target host", usage={})
+    assert r["chosen"] == "exploiting-the-target", r
+    assert r["requires_confirmation"] is True, r

@@ -115,8 +115,10 @@ A 14-mindset adversarial hunt (workflow) produced an 18-item punch-list with 4
 blockers. ALL crushed:
 - [BLOCKER 1] Delegation: wired ~/.hermes/agent-profiles/security/ (config.yaml + SOUL)
   so a delegated/auto-routed security agent loads 817+54 (was 0).
-- [BLOCKER 2] Safety gate: approvals.mode=smart + 40 offensive-binary permissions.ask
-  rules + subagent_unrestricted_tools=false + deny reads of this host's own secrets,
+- [BLOCKER 2] Safety gate: approvals.mode=smart + a permissions.ask list covering the
+  core offensive binaries (nmap/sqlmap/metasploit/frida/hashcat/mimikatz/jadx/... — 34
+  rules in the repo template; live homes inherit extra host-mgmt rules from the global
+  config) + subagent_unrestricted_tools=false + deny reads of this host's own secrets,
   in BOTH security homes AND the repo template. Backs the SOUL promise.
 - [BLOCKER 3] scripts/install_profiles.sh now substitutes the <REPO> placeholder ->
   fresh install loads 2/2 packs (was 0/2). Test: tests/test_security_profile_install.py.
