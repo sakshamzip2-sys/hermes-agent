@@ -400,41 +400,60 @@ def backup_existing(path: Path, backup_root: Path) -> Optional[Path]:
 # memory entries, user profiles, SOUL.md, and workspace instructions
 # read as self-referential to the new agent identity.
 #
-# Case-preserving: ``OpenClaw`` → ``OpenComputer`` (prose), but lowercase matches
-# like ``openclaw`` → ``hermes`` (so filesystem paths like ``~/.openclaw``
-# become ``~/.hermes`` — the real OpenComputer home — not the broken ``~/.OpenComputer``).
+# Two cases:
+#  1. Mixed-case or ALL-CAPS matches (e.g. ``OpenClaw``, ``OPENCLAW``) →
+#     ``OpenComputer`` (prose brand name).
+#  2. All-lowercase matches (e.g. ``openclaw``) → ``oc`` (the v2 CLI alias),
+#     EXCEPT when the match is a filesystem path component (preceded by ``/`` or
+#     ``.``), where it rewrites to ``hermes`` so ``~/.openclaw/config.yaml``
+#     becomes ``~/.hermes/config.yaml`` (the real OpenComputer home), not the
+#     broken ``~/.oc/`` path.
 _REBRAND_PATTERNS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r'\bOpen[\s-]?Claw\b', re.IGNORECASE), 'OpenComputer'),
     (re.compile(r'\bClawdBot\b', re.IGNORECASE), 'OpenComputer'),
     (re.compile(r'\bMoltBot\b', re.IGNORECASE), 'OpenComputer'),
 ]
 
+# Filesystem path rewrites run BEFORE the brand patterns so that
+# ``~/.openclaw/`` → ``~/.hermes/`` takes priority over the prose ``oc`` fallback.
+_PATH_REBRAND_PATTERNS: List[Tuple[re.Pattern, str]] = [
+    # Matches ``openclaw`` when preceded by ``/`` or ``.`` (path separator).
+    (re.compile(r'(?<=[/.])(openclaw|clawdbot|moltbot)\b'), 'hermes'),
+]
 
-def _case_preserving_replacement(replacement: str):
-    """Return a re.sub replacement fn that lowercases the result when the
-    matched text was all-lowercase.
 
-    Keeps ``OpenClaw`` → ``OpenComputer`` but maps ``openclaw`` → ``hermes`` so a
-    filesystem path like ``~/.openclaw/config.yaml`` rewrites to
-    ``~/.hermes/config.yaml`` (the real OpenComputer home) instead of the broken
-    ``~/.OpenComputer/config.yaml``.
+def _case_preserving_replacement(replacement: str, lowercase_replacement: str):
+    """Return a re.sub replacement fn that uses *lowercase_replacement* when the
+    matched text was all-lowercase, otherwise *replacement*.
+
+    Keeps ``OpenClaw`` → ``OpenComputer`` (prose) but maps ``openclaw`` → ``oc``
+    (the v2 CLI alias) or ``hermes`` (for filesystem path components — handled
+    separately via _PATH_REBRAND_PATTERNS before this function is called).
     """
     def _sub(match: "re.Match[str]") -> str:
         matched = match.group(0)
         if matched and matched.islower():
-            return replacement.lower()
+            return lowercase_replacement
         return replacement
     return _sub
 
 
 def rebrand_text(text: str) -> str:
-    """Replace OpenClaw / ClawdBot / MoltBot brand names with OpenComputer.
+    """Replace OpenClaw / ClawdBot / MoltBot brand names with OpenComputer / oc.
 
-    Preserves case so filesystem-path matches (lowercase) don't become
-    capitalized directory names that don't exist.
+    Filesystem path components (``/.openclaw/``, ``.openclaw``) are rewritten to
+    ``hermes`` (the real OpenComputer home dir) rather than ``oc`` so that paths
+    like ``~/.openclaw/config.yaml`` become ``~/.hermes/config.yaml``.
+    Mixed-case prose (``OpenClaw``) → ``OpenComputer``.
+    All-lowercase prose (``openclaw``) → ``oc`` (the v2 CLI alias).
     """
+    # Pass 1: filesystem paths first so ``/.openclaw/`` → ``/.hermes/`` before
+    # the prose patterns turn any remaining ``openclaw`` into ``oc``.
+    for pattern, replacement in _PATH_REBRAND_PATTERNS:
+        text = pattern.sub(replacement, text)
+    # Pass 2: prose brand names (mixed-case → OpenComputer, lowercase → oc).
     for pattern, replacement in _REBRAND_PATTERNS:
-        text = pattern.sub(_case_preserving_replacement(replacement), text)
+        text = pattern.sub(_case_preserving_replacement(replacement, 'oc'), text)
     return text
 
 

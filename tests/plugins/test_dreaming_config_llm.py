@@ -16,7 +16,11 @@ def _run(coro):
 
 def test_config_defaults_match_v1():
     cfg = load_dreaming_config({})
-    assert cfg.enabled is True
+    # enabled=False is the deliberate consent-gated safety invariant added in
+    # fix(plugins): make dreaming default-OFF (73279f90).  The plugin LOADS by
+    # default but the dream cycle must NOT run until the user opts in via
+    # "dreaming.enabled: true" in config.yaml.  Do NOT flip this to True.
+    assert cfg.enabled is False
     assert cfg.engine.score_threshold == 0.65
     assert cfg.engine.min_recall_count == 2
     assert cfg.engine.diversity_threshold == 0.8
