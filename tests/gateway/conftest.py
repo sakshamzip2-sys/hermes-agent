@@ -39,6 +39,27 @@ from unittest.mock import MagicMock
 
 import pytest
 
+# ---------------------------------------------------------------------------
+# Global registry baseline — snapshotted in pytest_configure (before any test
+# file is imported) and restored in pytest_collection_finish (after all test
+# files have been imported/collected).
+#
+# Problem: test files that import run_agent / model_tools at MODULE LEVEL (not
+# inside a fixture) trigger discover_builtin_tools() DURING pytest collection,
+# registering tools like ``read_terminal`` into the global registry before any
+# test runs.  When _gateway_cross_file_isolation_guard takes its per-file
+# snapshot, the registry is already polluted — the snapshot captures the
+# polluted state and the guard "correctly" restores to it, leaving the leak.
+#
+# Fix: take a clean baseline BEFORE collection (registry is empty at
+# pytest_configure time), then AFTER collection restore the registry to that
+# baseline.  Each test file's module-scoped guard then snapshots/restores
+# starting from a clean state.
+# ---------------------------------------------------------------------------
+_REGISTRY_BASELINE_TOOLS: "dict | None" = None
+_REGISTRY_BASELINE_CHECKS: "dict | None" = None
+_REGISTRY_BASELINE_ALIASES: "dict | None" = None
+
 
 # ---------------------------------------------------------------------------
 # Cross-file isolation guard (file-scoped autouse)
@@ -595,6 +616,82 @@ def _run_adapter_antipattern_scan() -> list[str]:
     return violations
 
 
+def pytest_collection_finish(session):
+    """Restore the tools registry to the pre-collection baseline.
+
+    Some gateway test files import ``run_agent`` / ``model_tools`` at
+    MODULE LEVEL.  When pytest collects (imports) those files,
+    ``discover_builtin_tools()`` fires and registers tools like
+    ``read_terminal`` into the global ``tools.registry`` BEFORE any test
+    runs.
+
+    The per-file ``_gateway_cross_file_isolation_guard`` fixture takes its
+    snapshot at the START of each file's first test — but by that time the
+    registry already contains the collection-time tools.  The guard then
+    "correctly" keeps those tools in place for the whole run.
+
+    Fix: after all collection is done (all test files imported), restore
+    the registry to the baseline taken in ``pytest_configure`` (when the
+    registry was still empty).  Each file's guard then snapshots/restores
+    from a clean state.
+    """
+    global _REGISTRY_BASELINE_TOOLS, _REGISTRY_BASELINE_CHECKS, _REGISTRY_BASELINE_ALIASES
+    try:
+        from tools.registry import registry as _reg, invalidate_check_fn_cache
+
+        if _REGISTRY_BASELINE_TOOLS is not None:
+            _current = _reg._tools
+            for _k in list(_current):
+                if _k not in _REGISTRY_BASELINE_TOOLS:
+                    try:
+                        del _current[_k]
+                    except Exception:
+                        pass
+            for _k, _v in _REGISTRY_BASELINE_TOOLS.items():
+                if _current.get(_k) is not _v:
+                    try:
+                        _current[_k] = _v
+                    except Exception:
+                        pass
+
+        if _REGISTRY_BASELINE_CHECKS is not None:
+            _current = _reg._toolset_checks
+            for _k in list(_current):
+                if _k not in _REGISTRY_BASELINE_CHECKS:
+                    try:
+                        del _current[_k]
+                    except Exception:
+                        pass
+            for _k, _v in _REGISTRY_BASELINE_CHECKS.items():
+                if _current.get(_k) is not _v:
+                    try:
+                        _current[_k] = _v
+                    except Exception:
+                        pass
+
+        if _REGISTRY_BASELINE_ALIASES is not None:
+            _current = _reg._toolset_aliases
+            for _k in list(_current):
+                if _k not in _REGISTRY_BASELINE_ALIASES:
+                    try:
+                        del _current[_k]
+                    except Exception:
+                        pass
+            for _k, _v in _REGISTRY_BASELINE_ALIASES.items():
+                if _current.get(_k) is not _v:
+                    try:
+                        _current[_k] = _v
+                    except Exception:
+                        pass
+
+        try:
+            invalidate_check_fn_cache()
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def pytest_configure(config):
     """Reject plugin-adapter tests that use the sys.path anti-pattern.
 
@@ -618,6 +715,18 @@ def pytest_configure(config):
        subprocesses acquire a lock; only the first performs the scan;
        the rest wait and read the cached result.
     """
+    # Snapshot the tools registry state before any test file is collected
+    # (imported).  Used by pytest_collection_finish to restore the registry
+    # after collection-time imports have polluted it.
+    global _REGISTRY_BASELINE_TOOLS, _REGISTRY_BASELINE_CHECKS, _REGISTRY_BASELINE_ALIASES
+    try:
+        from tools.registry import registry as _reg
+        _REGISTRY_BASELINE_TOOLS = dict(_reg._tools)
+        _REGISTRY_BASELINE_CHECKS = dict(_reg._toolset_checks)
+        _REGISTRY_BASELINE_ALIASES = dict(_reg._toolset_aliases)
+    except Exception:
+        pass
+
     # Only run on the xdist controller (or in non-xdist runs). Skip on
     # worker subprocesses so we don't scan the filesystem N times.
     if hasattr(config, "workerinput"):
