@@ -438,7 +438,7 @@ class ChatCompletionsTransport(ProviderTransport):
                 else:
                     _eff = str(_rc.get("effort") or "").strip().lower()
                     if _eff not in {"low", "medium", "high", "xhigh", "max"}:
-                        _eff = "high"
+                        _eff = "medium"
                     extra_body["reasoning"] = {"enabled": True, "effort": _eff}
 
         if provider_name == "gemini":
