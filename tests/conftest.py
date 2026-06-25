@@ -21,6 +21,7 @@ test runner at ``scripts/run_tests.sh``.
 
 import asyncio
 import os
+import socket
 import sys
 from pathlib import Path
 
@@ -30,6 +31,18 @@ import pytest
 PROJECT_ROOT = Path(__file__).parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+# Capture the genuine (un-patched) ``socket.getaddrinfo`` at conftest import
+# time, before any test triggers ``apply_ipv4_preference(force=True)`` (which
+# replaces it with an IPv4-preferring wrapper as a side effect of plugin
+# discovery). The per-test hermetic fixture restores this whenever it detects
+# the patched wrapper, so every test starts from a clean resolver. If conftest
+# itself somehow loads after the patch (defensive), the wrapper's closed-over
+# original is unreachable — but in practice conftest imports first.
+if not getattr(socket.getaddrinfo, "_hermes_ipv4_patched", False):
+    _REAL_GETADDRINFO = socket.getaddrinfo
+else:  # pragma: no cover — conftest normally imports before any patch
+    _REAL_GETADDRINFO = None
 
 
 # ── Per-file process isolation ──────────────────────────────────────────────
@@ -393,6 +406,27 @@ def _hermetic_environment(tmp_path, monkeypatch):
     # the generic credential-shaped env-var filter above.
     monkeypatch.delenv("GMI_API_KEY", raising=False)
     monkeypatch.delenv("GMI_BASE_URL", raising=False)
+
+    # 6. Restore socket.getaddrinfo to the real (un-patched) resolver.
+    #    ``apply_ipv4_preference(force=True)`` (hermes_constants) monkey-patches
+    #    ``socket.getaddrinfo`` in-place and is invoked as a *side effect* of
+    #    plugin discovery (``hermes_cli.plugins.discover_plugins`` →
+    #    ``model_tools`` import). Once any test file triggers that import path,
+    #    ``socket.getaddrinfo`` stays the IPv4-preferring wrapper for the rest
+    #    of the process, so a later ``tests/test_ipv4_preference.py`` test that
+    #    asserts ``getaddrinfo is not original`` reads the already-patched
+    #    function as its baseline and fails. Restore the genuine resolver here
+    #    (identified by the absence of the ``_hermes_ipv4_patched`` marker) so
+    #    every test starts from a clean, unpatched ``socket.getaddrinfo``.
+    try:
+        import socket as _socket
+        if (
+            _REAL_GETADDRINFO is not None
+            and getattr(_socket.getaddrinfo, "_hermes_ipv4_patched", False)
+        ):
+            monkeypatch.setattr(_socket, "getaddrinfo", _REAL_GETADDRINFO)
+    except Exception:
+        pass
 
 
 # Backward-compat alias — old tests reference this fixture name. Keep it
