@@ -1,0 +1,29 @@
+# Nous-approved MCP catalog entry.
+# Presence in this directory = approval. Merged via PR review.
+#
+# Schema version 1.
+manifest_version: 1
+
+name: swiggy-food
+description: Browse restaurants and order food on Swiggy from OpenComputer (remote MCP over Streamable HTTP).
+source: https://mcp.swiggy.com
+
+# Swiggy ships a remote MCP server over HTTP. OpenComputer's MCP client connects
+# directly — nothing to install locally. The per-account bearer token is sent as
+# an Authorization header (the value resolves from $SWIGGY_FOOD_TOKEN at runtime).
+transport:
+  type: http
+  url: https://mcp.swiggy.com/food
+  headers:
+    Authorization: "Bearer ${SWIGGY_FOOD_TOKEN}"
+
+auth:
+  type: api_key
+  env:
+    - name: SWIGGY_FOOD_TOKEN
+      prompt: "Swiggy Food MCP bearer token"
+
+post_install: |
+  Swiggy Food is now available (lazily, via tool_search). Ask the agent to
+  browse restaurants or place a food order. SWIGGY_FOOD_TOKEN is your
+  per-account Swiggy MCP bearer (manage it in your Swiggy account).
