@@ -128,6 +128,10 @@ class TestSupportsSystemdServicesWSL:
         monkeypatch.setattr(gateway, "is_termux", lambda: False)
         monkeypatch.setattr(gateway, "is_wsl", lambda: True)
         monkeypatch.setattr(gateway, "_wsl_systemd_operational", lambda: True)
+        # supports_systemd_services() calls shutil.which("systemctl") which
+        # returns None on macOS (no systemctl binary). Mock it so the test
+        # exercises the WSL-specific logic instead of short-circuiting.
+        monkeypatch.setattr(gateway.shutil, "which", lambda name: "/usr/bin/systemctl" if name == "systemctl" else None)
         assert gateway.supports_systemd_services() is True
 
     def test_wsl_without_systemd(self, monkeypatch):
@@ -136,6 +140,9 @@ class TestSupportsSystemdServicesWSL:
         monkeypatch.setattr(gateway, "is_termux", lambda: False)
         monkeypatch.setattr(gateway, "is_wsl", lambda: True)
         monkeypatch.setattr(gateway, "_wsl_systemd_operational", lambda: False)
+        # Mock shutil.which("systemctl") so the test exercises the WSL-specific
+        # code path (no systemd → False) rather than the "no binary" short-circuit.
+        monkeypatch.setattr(gateway.shutil, "which", lambda name: "/usr/bin/systemctl" if name == "systemctl" else None)
         assert gateway.supports_systemd_services() is False
 
     def test_native_linux(self, monkeypatch):
@@ -143,6 +150,9 @@ class TestSupportsSystemdServicesWSL:
         monkeypatch.setattr(gateway, "is_linux", lambda: True)
         monkeypatch.setattr(gateway, "is_termux", lambda: False)
         monkeypatch.setattr(gateway, "is_wsl", lambda: False)
+        # Mock shutil.which("systemctl") so the test exercises the native-Linux
+        # code path (→ True) rather than returning False for "no binary".
+        monkeypatch.setattr(gateway.shutil, "which", lambda name: "/usr/bin/systemctl" if name == "systemctl" else None)
         assert gateway.supports_systemd_services() is True
 
     def test_termux_still_excluded(self, monkeypatch):
