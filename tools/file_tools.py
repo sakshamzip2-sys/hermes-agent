@@ -367,9 +367,15 @@ def _is_blocked_device(filepath: str, base_dir: str | Path | None = None) -> boo
 
 # Paths that file tools should refuse to write to without going through the
 # terminal tool's approval system.  These match prefixes after os.path.realpath.
+# NOTE: "/private/var/" is intentionally NOT listed as a top-level prefix because
+# "/private/var/folders/" is the macOS per-user temporary-file area (equivalent to
+# /tmp) and should remain writable.  We protect the specific sensitive subdirs
+# instead: run, log, db, root, and protected-db.
 _SENSITIVE_PATH_PREFIXES = (
     "/etc/", "/boot/", "/usr/lib/systemd/",
-    "/private/etc/", "/private/var/",
+    "/private/etc/",
+    "/private/var/run/", "/private/var/log/", "/private/var/db/",
+    "/private/var/root/", "/private/var/protected/",
 )
 _SENSITIVE_EXACT_PATHS = {"/var/run/docker.sock", "/run/docker.sock"}
 

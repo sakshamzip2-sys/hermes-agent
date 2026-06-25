@@ -175,14 +175,42 @@ def _isolation_guard():
         pass
 
     # ---- (f) gateway.session_context ContextVars ------------------------
+    # Snapshot ALL known ContextVars so that tests calling set_session_vars /
+    # clear_session_vars (e.g. test_cron_approval_mode.py) don't leak "" into
+    # subsequent tests that rely on os.environ fallback.
+    # NOTE: _SESSION_PROFILE_DIR was removed from gateway.session_context; the
+    # import must not reference it or the whole block silently fails to capture.
     ctx_var_tokens = None
     try:
         from gateway.session_context import (
             _SESSION_PLATFORM, _SESSION_CHAT_ID, _SESSION_CHAT_NAME,
             _SESSION_THREAD_ID, _SESSION_USER_ID, _SESSION_USER_NAME,
             _SESSION_KEY, _SESSION_ID, _SESSION_MESSAGE_ID,
-            _SESSION_PROFILE_DIR,
         )
+        _ctx_extra = []
+        try:
+            from gateway.session_context import _SESSION_SOURCE
+            _ctx_extra.append((_SESSION_SOURCE, _SESSION_SOURCE.get()))
+        except Exception:
+            pass
+        try:
+            from gateway.session_context import _SESSION_ASYNC_DELIVERY
+            _ctx_extra.append((_SESSION_ASYNC_DELIVERY, _SESSION_ASYNC_DELIVERY.get()))
+        except Exception:
+            pass
+        try:
+            from gateway.session_context import (
+                _CRON_AUTO_DELIVER_PLATFORM,
+                _CRON_AUTO_DELIVER_CHAT_ID,
+                _CRON_AUTO_DELIVER_THREAD_ID,
+            )
+            _ctx_extra.extend([
+                (_CRON_AUTO_DELIVER_PLATFORM, _CRON_AUTO_DELIVER_PLATFORM.get()),
+                (_CRON_AUTO_DELIVER_CHAT_ID, _CRON_AUTO_DELIVER_CHAT_ID.get()),
+                (_CRON_AUTO_DELIVER_THREAD_ID, _CRON_AUTO_DELIVER_THREAD_ID.get()),
+            ])
+        except Exception:
+            pass
         ctx_var_tokens = [
             (_SESSION_PLATFORM, _SESSION_PLATFORM.get()),
             (_SESSION_CHAT_ID, _SESSION_CHAT_ID.get()),
@@ -193,8 +221,7 @@ def _isolation_guard():
             (_SESSION_KEY, _SESSION_KEY.get()),
             (_SESSION_ID, _SESSION_ID.get()),
             (_SESSION_MESSAGE_ID, _SESSION_MESSAGE_ID.get()),
-            (_SESSION_PROFILE_DIR, _SESSION_PROFILE_DIR.get()),
-        ]
+        ] + _ctx_extra
     except Exception:
         pass
 

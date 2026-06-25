@@ -80,52 +80,72 @@ class TestPulseSocketReachable:
         from tools.voice_mode import _pulse_socket_reachable
         assert _pulse_socket_reachable() is False
 
-    def test_stale_socket_file_not_reachable(self, monkeypatch, tmp_path):
-        """A socket file with no listener should not count as reachable."""
-        import socket as _socket
-        sock_path = tmp_path / "pulse" / "native"
-        sock_path.parent.mkdir(parents=True)
-        # Create + bind, then close so the path is a stale socket file.
-        s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-        s.bind(str(sock_path))
-        s.close()
-        monkeypatch.delenv("PULSE_SERVER", raising=False)
-        monkeypatch.delenv("PULSE_RUNTIME_PATH", raising=False)
-        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
-        from tools.voice_mode import _pulse_socket_reachable
-        assert _pulse_socket_reachable() is False
+    def test_stale_socket_file_not_reachable(self, monkeypatch):
+        """A socket file with no listener should not count as reachable.
 
-    def test_listening_socket_reachable_via_xdg_runtime(self, monkeypatch, tmp_path):
-        """A live PulseAudio-style socket under XDG_RUNTIME_DIR is reachable (#35622)."""
+        Uses a short temp dir under /tmp to stay within AF_UNIX path limit
+        (104 chars on macOS — pytest's tmp_path is too deep on macOS).
+        """
         import socket as _socket
-        sock_path = tmp_path / "pulse" / "native"
-        sock_path.parent.mkdir(parents=True)
-        server = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-        server.bind(str(sock_path))
-        server.listen(1)
-        try:
+        import tempfile
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="oc_pulse_") as td:
+            import os
+            pulse_dir = os.path.join(td, "pulse")
+            os.makedirs(pulse_dir)
+            sock_path = os.path.join(pulse_dir, "native")
+            # Create + bind, then close so the path is a stale socket file.
+            s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            s.bind(sock_path)
+            s.close()
             monkeypatch.delenv("PULSE_SERVER", raising=False)
             monkeypatch.delenv("PULSE_RUNTIME_PATH", raising=False)
-            monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+            monkeypatch.setenv("XDG_RUNTIME_DIR", td)
             from tools.voice_mode import _pulse_socket_reachable
-            assert _pulse_socket_reachable() is True
-        finally:
-            server.close()
+            assert _pulse_socket_reachable() is False
 
-    def test_listening_socket_reachable_via_pulse_server_env(self, monkeypatch, tmp_path):
+    def test_listening_socket_reachable_via_xdg_runtime(self, monkeypatch):
+        """A live PulseAudio-style socket under XDG_RUNTIME_DIR is reachable (#35622).
+
+        Uses a short temp dir under /tmp to stay within AF_UNIX path limit
+        (104 chars on macOS — pytest's tmp_path is too deep on macOS).
+        """
         import socket as _socket
-        sock_path = tmp_path / "native"
-        server = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
-        server.bind(str(sock_path))
-        server.listen(1)
-        try:
-            monkeypatch.delenv("PULSE_RUNTIME_PATH", raising=False)
-            monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-            monkeypatch.setenv("PULSE_SERVER", f"unix:{sock_path}")
-            from tools.voice_mode import _pulse_socket_reachable
-            assert _pulse_socket_reachable() is True
-        finally:
-            server.close()
+        import tempfile
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="oc_pulse_") as td:
+            import os
+            pulse_dir = os.path.join(td, "pulse")
+            os.makedirs(pulse_dir)
+            sock_path = os.path.join(pulse_dir, "native")
+            server = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            server.bind(sock_path)
+            server.listen(1)
+            try:
+                monkeypatch.delenv("PULSE_SERVER", raising=False)
+                monkeypatch.delenv("PULSE_RUNTIME_PATH", raising=False)
+                monkeypatch.setenv("XDG_RUNTIME_DIR", td)
+                from tools.voice_mode import _pulse_socket_reachable
+                assert _pulse_socket_reachable() is True
+            finally:
+                server.close()
+
+    def test_listening_socket_reachable_via_pulse_server_env(self, monkeypatch):
+        """Uses a short temp dir under /tmp to stay within AF_UNIX path limit."""
+        import socket as _socket
+        import tempfile
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="oc_pulse_") as td:
+            import os
+            sock_path = os.path.join(td, "native")
+            server = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            server.bind(sock_path)
+            server.listen(1)
+            try:
+                monkeypatch.delenv("PULSE_RUNTIME_PATH", raising=False)
+                monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+                monkeypatch.setenv("PULSE_SERVER", f"unix:{sock_path}")
+                from tools.voice_mode import _pulse_socket_reachable
+                assert _pulse_socket_reachable() is True
+            finally:
+                server.close()
 
 
 class TestDetectAudioEnvironment:

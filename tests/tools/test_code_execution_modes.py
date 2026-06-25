@@ -150,11 +150,23 @@ class TestResolveChildPython(unittest.TestCase):
                 self.assertEqual(result, str(fake_venv / "bin" / "python"))
 
     def test_project_with_broken_venv_falls_back(self):
-        """VIRTUAL_ENV set but bin/python missing → sys.executable."""
+        """VIRTUAL_ENV set but bin/python missing → sys.executable.
+
+        Both VIRTUAL_ENV (broken) and CONDA_PREFIX must be absent so
+        _resolve_child_python falls all the way through to sys.executable.
+        CONDA_PREFIX can be set in the outer conda environment on a dev machine,
+        which would cause the fallback to return the conda Python instead.
+        """
         import tempfile
         with tempfile.TemporaryDirectory() as td:
-            # No bin/python inside — broken venv
-            with patch.dict(os.environ, {"VIRTUAL_ENV": td}):
+            # Construct an env with the broken venv and no conda context.
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
+                             "CONDA_SHLVL", "CONDA_PYTHON_EXE")
+            }
+            clean_env["VIRTUAL_ENV"] = td
+            with patch.dict(os.environ, clean_env, clear=True):
                 _is_usable_python.cache_clear()
                 self.assertEqual(_resolve_child_python("project"), sys.executable)
 

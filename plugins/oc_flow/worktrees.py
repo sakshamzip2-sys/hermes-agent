@@ -132,7 +132,7 @@ def remove_worktree(wt_path: str, *, force: bool = False) -> bool:
         cmd = ["git", "worktree", "remove", wt_path]
         if force:
             cmd.append("--force")
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=repo)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=repo, stdin=subprocess.DEVNULL)
         return res.returncode == 0
     except Exception as exc:  # noqa: BLE001
         logger.debug("oc_flow worktree: remove failed: %s", exc)

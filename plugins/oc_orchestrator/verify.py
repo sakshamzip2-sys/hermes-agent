@@ -54,7 +54,7 @@ def snapshot_hashes(paths: List[str]) -> Dict[str, Optional[str]]:
 def default_runner(command: List[str], cwd: Optional[str] = None) -> tuple:
     """Run a test command; return (exit_code, combined_output). Production wraps
     this through the sandbox_resolver; tests inject a fake."""
-    proc = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+    proc = subprocess.run(command, cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
