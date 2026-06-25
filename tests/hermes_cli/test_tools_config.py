@@ -1207,9 +1207,26 @@ def test_get_platform_tools_recovers_non_configurable_toolsets_from_composite():
         "_test_platform": {"label": "Test", "default_toolset": "hermes-_test_platform"},
     }
 
+    # ``toolsets.get_toolset`` MERGES tools registered into the process-global
+    # ``tools.registry`` on top of the static TOOLSETS definition. That registry
+    # is populated at import time (e.g. ``read_terminal`` is registered into the
+    # ``terminal`` toolset when ``tools.read_terminal_tool`` is imported — which
+    # happens during pytest collection via test_gateway_restart_loop's module
+    # imports). Once present, ``resolve_toolset("terminal")`` returns
+    # {terminal, process, read_terminal}, no longer a subset of this test's
+    # artificial composite, so the ``terminal`` toolset is dropped from the
+    # recovery result and the assertion fails. The patch on ``toolsets.TOOLSETS``
+    # is meant to give this test a controlled toolset universe; neutralise the
+    # registry merge too so ``resolve_toolset`` reflects ONLY the patched
+    # definitions, making the test deterministic regardless of which other
+    # tools happen to be registered in the shared registry.
     with mock_patch("hermes_cli.tools_config.PLATFORMS", {**PLATFORMS, **test_platforms}):
         with mock_patch("toolsets.TOOLSETS", fake_toolsets):
-            enabled = _get_platform_tools({}, "_test_platform")
+            with mock_patch(
+                "tools.registry.registry.get_tool_names_for_toolset",
+                return_value=[],
+            ):
+                enabled = _get_platform_tools({}, "_test_platform")
 
     assert "_test_platform_tool" in enabled
     assert "web" in enabled
