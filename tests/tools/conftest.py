@@ -8,6 +8,7 @@ depend on the registry being populated should use it explicitly or via
 ``@pytest.mark.usefixtures("web_registry_populated")``.
 """
 
+import copy
 from unittest.mock import patch
 
 import pytest
@@ -67,3 +68,287 @@ def disable_lazy_stt_install():
     """
     with patch("tools.transcription_tools._try_lazy_install_stt", return_value=False):
         yield
+
+
+# ---------------------------------------------------------------------------
+# Cross-file isolation: autouse fixture that snapshots and restores known
+# process-global state that can leak between test FILES when they run in the
+# same process.  Covers:
+#
+#   (a) tools.delegate_tool._load_config — the real ~/.hermes/config.yaml has
+#       non-default delegation values (subagent_unrestricted_tools: true,
+#       max_spawn_depth: 2) that _load_config() returns via CLI_CONFIG or
+#       hermes_cli.config.load_config().  We mock _load_config to return {} so
+#       tests that expect defaults see defaults.  Tests that need specific values
+#       already mock it via @patch("tools.delegate_tool._load_config", ...) which
+#       takes precedence over this fixture's mock (test's @patch is the innermost
+#       context manager and always wins).
+#
+#   (b) hermes_cli.config caches — _LOAD_CONFIG_CACHE / _RAW_CONFIG_CACHE
+#       snapshot and restore to prevent warm-cache mismatches across tests.
+#
+#   (c) tools.file_tools._file_ops_cache — docker/workspace cwd entries from
+#       terminal-tool tests pollute _resolve_path() in subsequent file-tool tests.
+#
+#   (d) tools.terminal_tool._active_environments — same docker cwd leak as (c).
+#
+#   (e) tools.terminal_tool._sudo_password_cache — cached sudo passwords from
+#       one test bleed into test_cached_sudo_password_isolated_by_session_key.
+#
+#   (f) gateway.session_context ContextVars — test_cron_approval_mode.py calls
+#       clear_session_vars() which sets ContextVars to "" (not _UNSET), blocking
+#       os.environ fallback in get_session_env() for all later tests.
+#
+#   (g) tools.memory_tool._VERSIONING_ENABLED — module-level lazy singleton;
+#       reset to None so it re-evaluates from a clean state per test.
+#
+#   (h) tools.registry._check_fn_cache — TTL-cached check_fn results.
+#
+#   (i) tools.delegate_tool heartbeat constants — restored so timing-sensitive
+#       tests always see the canonical defaults.
+#
+# Note: TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE is handled by the root
+# tests/conftest.py which adds it to the monkeypatch.delenv list (as of the
+# same commit that added this comment).  No env-level restore is needed here.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _isolation_guard():
+    """Snapshot and restore all known process-global state between tests.
+
+    Designed to be defensive: every restore path is wrapped in try/except so
+    a missing module never causes a test to fail with an import error from the
+    fixture itself.
+    """
+    # ---- (a) Mock _load_config to return {} for delegation defaults -----
+    # Tests that need specific values already mock it via @patch(...) which
+    # takes precedence (the test's decorator is the innermost context manager).
+    _load_config_patcher = None
+    try:
+        _load_config_patcher = patch("tools.delegate_tool._load_config", return_value={})
+        _load_config_patcher.start()
+    except Exception:
+        _load_config_patcher = None
+
+    # ---- (b) hermes_cli.config caches -----------------------------------
+    config_cache_snapshot = None
+    raw_cache_snapshot = None
+    try:
+        import hermes_cli.config as _hc
+        with _hc._CONFIG_LOCK:
+            config_cache_snapshot = copy.copy(_hc._LOAD_CONFIG_CACHE)
+            raw_cache_snapshot = copy.copy(_hc._RAW_CONFIG_CACHE)
+    except Exception:
+        pass
+
+    # ---- (c) tools.file_tools._file_ops_cache ---------------------------
+    file_ops_snapshot = None
+    file_ops_lock_ref = None
+    try:
+        import tools.file_tools as _ft
+        file_ops_lock_ref = _ft._file_ops_lock
+        with file_ops_lock_ref:
+            file_ops_snapshot = dict(_ft._file_ops_cache)
+    except Exception:
+        pass
+
+    # ---- (d) tools.terminal_tool._active_environments -------------------
+    active_envs_snapshot = None
+    active_envs_lock_ref = None
+    try:
+        import tools.terminal_tool as _tt
+        active_envs_lock_ref = _tt._env_lock
+        with active_envs_lock_ref:
+            active_envs_snapshot = dict(_tt._active_environments)
+    except Exception:
+        pass
+
+    # ---- (e) tools.terminal_tool._sudo_password_cache -------------------
+    sudo_cache_snapshot = None
+    sudo_lock_ref = None
+    try:
+        import tools.terminal_tool as _tt2
+        sudo_lock_ref = _tt2._sudo_password_cache_lock
+        with sudo_lock_ref:
+            sudo_cache_snapshot = dict(_tt2._sudo_password_cache)
+    except Exception:
+        pass
+
+    # ---- (f) gateway.session_context ContextVars ------------------------
+    ctx_var_tokens = None
+    try:
+        from gateway.session_context import (
+            _SESSION_PLATFORM, _SESSION_CHAT_ID, _SESSION_CHAT_NAME,
+            _SESSION_THREAD_ID, _SESSION_USER_ID, _SESSION_USER_NAME,
+            _SESSION_KEY, _SESSION_ID, _SESSION_MESSAGE_ID,
+            _SESSION_PROFILE_DIR,
+        )
+        ctx_var_tokens = [
+            (_SESSION_PLATFORM, _SESSION_PLATFORM.get()),
+            (_SESSION_CHAT_ID, _SESSION_CHAT_ID.get()),
+            (_SESSION_CHAT_NAME, _SESSION_CHAT_NAME.get()),
+            (_SESSION_THREAD_ID, _SESSION_THREAD_ID.get()),
+            (_SESSION_USER_ID, _SESSION_USER_ID.get()),
+            (_SESSION_USER_NAME, _SESSION_USER_NAME.get()),
+            (_SESSION_KEY, _SESSION_KEY.get()),
+            (_SESSION_ID, _SESSION_ID.get()),
+            (_SESSION_MESSAGE_ID, _SESSION_MESSAGE_ID.get()),
+            (_SESSION_PROFILE_DIR, _SESSION_PROFILE_DIR.get()),
+        ]
+    except Exception:
+        pass
+
+    # ---- (g) tools.memory_tool: _VERSIONING_ENABLED + sys.modules + pkg attr ---
+    # test_memory_tool_import_fallback.py does:
+    #   del sys.modules["tools.memory_tool"]
+    #   importlib.import_module("tools.memory_tool")  # loads module_B
+    # This updates BOTH sys.modules["tools.memory_tool"] AND the `tools` package's
+    # `memory_tool` attribute.  monkeypatch only restores sys.modules, NOT the
+    # package attribute.  pytest's monkeypatch.setattr("tools.memory_tool.X", ...)
+    # resolves via getattr(tools_pkg, "memory_tool") — so it patches module_B,
+    # while save_to_disk / _path_for reference get_memory_dir from module_A.
+    # Our post-yield restores both so the next test patches the correct module.
+    versioning_enabled_snapshot = None
+    _mm_original_object = None
+    _tools_pkg_mm_attr = None  # the `tools` package's .memory_tool attribute
+    try:
+        import tools as _tools_pkg
+        import tools.memory_tool as _mm
+        _mm_original_object = _mm  # hold a reference to the actual module OBJECT
+        _tools_pkg_mm_attr = getattr(_tools_pkg, "memory_tool", None)
+        versioning_enabled_snapshot = _mm._VERSIONING_ENABLED
+    except Exception:
+        pass
+
+    # ---- (h) tools.registry._check_fn_cache ----------------------------
+    check_fn_cache_snapshot = None
+    try:
+        from tools.registry import _check_fn_cache, _check_fn_cache_lock
+        with _check_fn_cache_lock:
+            check_fn_cache_snapshot = dict(_check_fn_cache)
+    except Exception:
+        pass
+
+    # ---- (i) tools.delegate_tool heartbeat constants --------------------
+    heartbeat_constants_snapshot = {}
+    try:
+        import tools.delegate_tool as _dt
+        for _attr in (
+            "_HEARTBEAT_INTERVAL",
+            "_HEARTBEAT_STALE_CYCLES_IDLE",
+            "_HEARTBEAT_STALE_CYCLES_IN_TOOL",
+        ):
+            if hasattr(_dt, _attr):
+                heartbeat_constants_snapshot[_attr] = getattr(_dt, _attr)
+    except Exception:
+        pass
+
+    # ============================================================
+    yield
+    # ============================================================
+
+    # ---- Restore (a) _load_config mock ------------------------------
+    try:
+        if _load_config_patcher is not None:
+            _load_config_patcher.stop()
+    except Exception:
+        pass
+
+    # ---- Restore (b) hermes_cli.config caches -----------------------
+    try:
+        import hermes_cli.config as _hc2
+        if config_cache_snapshot is not None or raw_cache_snapshot is not None:
+            with _hc2._CONFIG_LOCK:
+                if config_cache_snapshot is not None:
+                    _hc2._LOAD_CONFIG_CACHE.clear()
+                    _hc2._LOAD_CONFIG_CACHE.update(config_cache_snapshot)
+                if raw_cache_snapshot is not None:
+                    _hc2._RAW_CONFIG_CACHE.clear()
+                    _hc2._RAW_CONFIG_CACHE.update(raw_cache_snapshot)
+    except Exception:
+        pass
+
+    # ---- Restore (c) tools.file_tools._file_ops_cache ---------------
+    try:
+        if file_ops_snapshot is not None and file_ops_lock_ref is not None:
+            import tools.file_tools as _ft2
+            with file_ops_lock_ref:
+                _ft2._file_ops_cache.clear()
+                _ft2._file_ops_cache.update(file_ops_snapshot)
+    except Exception:
+        pass
+
+    # ---- Restore (d) tools.terminal_tool._active_environments -------
+    try:
+        if active_envs_snapshot is not None and active_envs_lock_ref is not None:
+            import tools.terminal_tool as _tt3
+            with active_envs_lock_ref:
+                _tt3._active_environments.clear()
+                _tt3._active_environments.update(active_envs_snapshot)
+    except Exception:
+        pass
+
+    # ---- Restore (e) tools.terminal_tool._sudo_password_cache -------
+    try:
+        if sudo_cache_snapshot is not None and sudo_lock_ref is not None:
+            import tools.terminal_tool as _tt4
+            with sudo_lock_ref:
+                _tt4._sudo_password_cache.clear()
+                _tt4._sudo_password_cache.update(sudo_cache_snapshot)
+    except Exception:
+        pass
+
+    # ---- Restore (f) gateway.session_context ContextVars ------------
+    try:
+        if ctx_var_tokens is not None:
+            for _var, _val in ctx_var_tokens:
+                try:
+                    _var.set(_val)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # ---- Restore (g) tools.memory_tool._VERSIONING_ENABLED + sys.modules ----
+    # 1. Restore _VERSIONING_ENABLED on the ORIGINAL module object.
+    # 2. Put the original module back into sys.modules so the NEXT test's
+    #    monkeypatch.setattr("tools.memory_tool.get_memory_dir", ...) patches
+    #    the right module (the one MemoryStore methods were compiled against).
+    try:
+        import sys as _sys_mm2
+        import tools as _tools_pkg2
+        if _mm_original_object is not None:
+            _mm_original_object._VERSIONING_ENABLED = versioning_enabled_snapshot
+            # Restore sys.modules entry to the original module.
+            # monkeypatch (if it ran after us) will also restore it — harmless.
+            _sys_mm2.modules["tools.memory_tool"] = _mm_original_object
+            # CRITICAL: Also restore the `tools` package's `.memory_tool` attribute.
+            # importlib.import_module("tools.memory_tool") sets both sys.modules AND
+            # the package attribute; monkeypatch only restores sys.modules, so the
+            # package attr stays as module_B.  pytest's monkeypatch.setattr resolves
+            # via getattr(tools_pkg, "memory_tool"), so it would patch the wrong module.
+            if _tools_pkg_mm_attr is not None:
+                _tools_pkg2.memory_tool = _tools_pkg_mm_attr
+    except Exception:
+        pass
+
+    # ---- Restore (h) tools.registry._check_fn_cache ------------------
+    try:
+        from tools.registry import _check_fn_cache, _check_fn_cache_lock
+        if check_fn_cache_snapshot is not None:
+            with _check_fn_cache_lock:
+                _check_fn_cache.clear()
+                _check_fn_cache.update(check_fn_cache_snapshot)
+    except Exception:
+        pass
+
+    # ---- Restore (i) tools.delegate_tool heartbeat constants ---------
+    try:
+        import tools.delegate_tool as _dt2
+        for _attr, _val in heartbeat_constants_snapshot.items():
+            try:
+                setattr(_dt2, _attr, _val)
+            except Exception:
+                pass
+    except Exception:
+        pass
