@@ -135,15 +135,18 @@ def _restore_module_identity(snapshot: dict) -> None:
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(autouse=True)
-def _keychain_isolation(monkeypatch):
+def _keychain_isolation(request, monkeypatch):
     """Mock macOS Keychain read to return None by default.
 
-    Tests that specifically test the Keychain function
-    (test_anthropic_keychain.py) already mock ``subprocess.run`` inside the
-    call, so this outer mock is harmlessly overridden by the inner one.
-    Tests that only mock ``Path.home`` but NOT the Keychain would otherwise
-    see the developer's real Claude Code credential from the Keychain.
+    Skipped for ``test_anthropic_keychain.py`` because that file specifically
+    tests the Keychain read path (including priority ordering) and patches
+    ``subprocess.run`` at a lower level — our outer mock would shadow it.
+    All other tests that only mock ``Path.home`` but NOT the Keychain would
+    otherwise see the developer's real Claude Code credential from the Keychain.
     """
+    test_file = getattr(request.fspath, "basename", "")
+    if test_file == "test_anthropic_keychain.py":
+        return
     try:
         import agent.anthropic_adapter as _aa
         monkeypatch.setattr(
