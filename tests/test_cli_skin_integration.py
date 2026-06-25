@@ -99,7 +99,11 @@ class TestCompactBannerSkinIntegration:
              patch.dict(_build_compact_banner.__globals__, {"format_banner_version_label": lambda: "OpenComputer v0.1.0 (test)"}):
             banner = _build_compact_banner()
 
-        assert "NOUS OPENCOMPUTER" in banner
+        # The default skin renders the product branding in the banner title.
+        # (Post-rebrand the literal is "⚕ OpenComputer - AI Agent Framework";
+        # the old "NOUS HERMES" prefix was dropped, so a find-replaced
+        # "NOUS OPENCOMPUTER" string never actually appears.)
+        assert "OpenComputer" in banner
 
     def test_poseidon_compact_banner_uses_skin_branding_instead_of_nous_hermes(self):
         set_active_skin("poseidon")

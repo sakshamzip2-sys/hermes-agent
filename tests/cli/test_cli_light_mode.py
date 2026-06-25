@@ -107,7 +107,9 @@ class TestLightModeRemap:
         # Force the detect cache to True for this test.
         cli_mod._LIGHT_MODE_CACHE = True
         assert cli_mod._maybe_remap_for_light_mode("#FFF8DC") == "#1A1A1A"
-        assert cli_mod._maybe_remap_for_light_mode("#FFD700") == "#9A6B00"
+        # The pink-theme rebrand replaced the gold source key #FFD700 with the
+        # pink #FF5FAF (same #9A6B00 light-mode target); use the current key.
+        assert cli_mod._maybe_remap_for_light_mode("#FF5FAF") == "#9A6B00"
 
     def test_remap_case_insensitive(self, cli_mod, monkeypatch):
         cli_mod._LIGHT_MODE_CACHE = True
@@ -160,9 +162,11 @@ class TestSkinConfigHook:
         from hermes_cli.skin_engine import SkinConfig
 
         cli_mod._LIGHT_MODE_CACHE = True
+        # #FF5FAF is the current pink source key (replaced gold #FFD700 in the
+        # rebrand); both still light-remap to #9A6B00.
         skin = SkinConfig(
             name="test",
-            colors={"banner_text": "#FFF8DC", "response_border": "#FFD700"},
+            colors={"banner_text": "#FFF8DC", "response_border": "#FF5FAF"},
         )
         # The wrapper kicks in at get_color, not at construction time.
         assert skin.get_color("banner_text") == "#1A1A1A"
