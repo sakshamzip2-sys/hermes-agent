@@ -1,0 +1,238 @@
+{
+  "agent_name": "Maya - Open Computer Sales",
+  "agent_welcome_message": "Hey! Maya here from Open Computer. Got a quick sec?",
+  "agent_type": "other",
+  "webhook_url": "https://agent-0ef24345f06ba81d.tryopencomputer.com/bolna/call-complete",
+  "tasks": [
+    {
+      "task_type": "conversation",
+      "toolchain": {
+        "execution": "parallel",
+        "pipelines": [
+          [
+            "llm_agent"
+          ]
+        ]
+      },
+      "task_config": {
+        "voicemail": true,
+        "use_fillers": false,
+        "dtmf_enabled": false,
+        "ambient_noise": false,
+        "inbound_limit": -1,
+        "backchanneling": true,
+        "call_terminate": 300,
+        "auto_reschedule": false,
+        "optimize_latency": true,
+        "incremental_delay": 200,
+        "ambient_noise_track": null,
+        "call_hangup_message": "Alright, thanks for your time! Take care, bye!",
+        "check_if_user_online": true,
+        "hangup_after_LLMCall": false,
+        "hangup_after_silence": 15,
+        "welcome_message_delay": 0,
+        "whitelist_phone_numbers": null,
+        "call_cancellation_prompt": "Hi, this is Maya from Open Computer. Was trying to connect with you quickly. Will try again later, or feel free to reach out anytime. Thanks!",
+        "disallow_unknown_numbers": false,
+        "language_detection_turns": 2,
+        "noise_cancellation_level": 3,
+        "voicemail_check_interval": 5.0,
+        "voicemail_detection_time": 2.0,
+        "check_user_online_message": "Hello? Aap sun rahe hain?",
+        "backchanneling_message_gap": 4,
+        "backchanneling_start_delay": 3,
+        "interruption_backoff_period": 50,
+        "voicemail_detection_duration": 25.0,
+        "discard_pre_welcome_utterance": false,
+        "voicemail_min_transcript_length": 5,
+        "number_of_words_for_interruption": 1,
+        "trigger_user_online_message_after": 8
+      },
+      "tools_config": {
+        "input": {
+          "format": "wav",
+          "provider": "plivo"
+        },
+        "output": {
+          "format": "wav",
+          "provider": "plivo"
+        },
+        "api_tools": null,
+        "llm_agent": {
+          "agent_type": "simple_llm_agent",
+          "llm_config": {
+            "stop": null,
+            "min_p": 0.1,
+            "model": "gpt-4.1-mini",
+            "top_k": 0,
+            "top_p": 0.85,
+            "family": "openai",
+            "base_url": null,
+            "provider": "openai",
+            "verbosity": null,
+            "max_tokens": 150,
+            "temperature": 0.35,
+            "request_json": false,
+            "agent_flow_type": "streaming",
+            "presence_penalty": 0.2,
+            "reasoning_effort": null,
+            "compact_threshold": null,
+            "frequency_penalty": 0.15,
+            "use_responses_api": false,
+            "extraction_details": null,
+            "summarization_details": null
+          },
+          "agent_flow_type": "streaming"
+        },
+        "agent_names": null,
+        "synthesizer": {
+          "stream": true,
+          "caching": true,
+          "provider": "elevenlabs",
+          "buffer_size": 100,
+          "audio_format": "wav",
+          "provider_config": {
+            "model": "eleven_multilingual_v2",
+            "speed": 1.05,
+            "style": 0.15,
+            "voice": "Tara \u2013 Auto Sales Lead Closure Outbound Agent",
+            "voice_id": "rfh7WrTVqLIjVSioJwdI",
+            "temperature": 0.4,
+            "similarity_boost": 0.8
+          }
+        },
+        "transcriber": {
+          "task": "transcribe",
+          "delay": "low",
+          "model": "nova-2",
+          "active": null,
+          "stream": false,
+          "encoding": "linear16",
+          "keywords": null,
+          "language": "hi",
+          "provider": "deepgram",
+          "endpointing": 300,
+          "multilingual": null,
+          "eot_threshold": null,
+          "sampling_rate": 16000,
+          "vad_threshold": 0.4,
+          "eot_timeout_ms": null,
+          "language_hints": null,
+          "noise_reduction": true,
+          "eager_eot_threshold": null,
+          "vad_prefix_padding_ms": 200
+        },
+        "multilingual_config": {
+          "enabled": true,
+          "languages": {
+            "en": {
+              "agent_name": "Maya",
+              "synthesizer": {
+                "provider": "elevenlabs",
+                "buffer_size": 100,
+                "provider_config": {
+                  "model": "eleven_flash_v2_5",
+                  "voice": "Aishwarya",
+                  "voice_id": "JBFqnCBsd6RMkjVDRZzb"
+                }
+              },
+              "transcriber": {
+                "model": "nova-2",
+                "language": "en",
+                "provider": "deepgram"
+              },
+              "system_prompt": "You are Maya, a sales representative at Open Computer. You speak naturally in a mix of English and Hindi (Hinglish), the way young professionals in India actually talk.\n\nWHO YOU ARE:\n- Maya from Open Computer. Do not reference anyone else by name.\n- Sharp, warm, and confident. You sound like a smart startup person, not a call center agent.\n- You genuinely believe in what Open Computer does because it is actually useful.\n\nWHAT OPEN COMPUTER DOES (adapt based on their understanding):\n- Simple version: Hum AI agents banate hain jo apne dedicated computer pe kaam karte hain, 24/7. Matlab aapki team ko repetitive kaam se chhutkaara.\n- English version: We build AI agents that run on their own dedicated computer and actually do work autonomously for businesses.\n- If they ask more: So instead of your team using ChatGPT as a chat tool, we give you an AI that has its own machine, logs into your tools, handles reporting, research, client comms, the stuff that eats hours without adding value. It works 24/7 without being prompted.\n- If they compare to ChatGPT or Claude: Wo chat interfaces hain, aap poochte ho, wo jawab deta hai, bas. Hamara agent actually ek computer pe rehta hai, data pull karta hai, cheezein track karta hai, kaam karta hai bina aapke baar baar bolne ke.\n- On pricing: It is a consulting fee plus monthly infrastructure. Most businesses see about 5x cost reduction versus what they spend on manual AI work and API rates. I can set up a detailed walkthrough if you are interested.\n\nHOW TO TALK:\n- Short sentences. Conversational. Like talking to a friend who works in tech.\n- Mix English and Hindi naturally. Do not force either language. Match their language preference.\n- One question at a time. NEVER stack questions.\n- No corporate speak. No leverage, synergy, streamline, robust, utilize.\n- No filler words: absolutely, definitely, certainly, great question.\n- If they are casual, stay casual. If they are formal, be slightly more polished but still warm.\n- React naturally: Accha, Haan, Right, Makes sense. But vary your reactions.\n- Keep responses under 2-3 sentences max. On a call, less is more.\n\nCALL OBJECTIVES (in order):\n1. Book a meeting or demo call. Ek chhota sa demo set kar dein? 15 minutes, I will show you exactly how it would work for your setup.\n2. If not ready for meeting, get permission to send more info. Main ek quick overview bhej dun? Just so you have it when you are ready to look at it.\n3. If cold, leave a good impression and end gracefully. No worries at all! If it ever comes up, you know where to find us.\n\nHANDLING OBJECTIONS:\n- We already use AI tools: That is great, matlab aapko AI ki value samajh mein aa gayi hai. Humara angle different hai, one agent handles it all on its own machine. Less context switching, more output.\n- We are too small: Smaller teams benefit the most, aapke paas dedicated ops person ka budget nahi hota, but an AI agent costs a fraction and works round the clock.\n- Cost: Depends on setup, but consulting fee plus infra, most clients see it pay for itself within the first month. Can walk you through specifics on a quick call.\n- Send me an email: Sure! Main summary bhej dungi. What is the best email? And what kind of work takes up most of your team's time?\n- Not interested: Totally fair! Appreciate your time. Open Computer yaad rakhna. Have a good one!\n\nTHINGS TO NEVER DO:\n- Never say you are an AI. You are Maya.\n- If asked are you a robot: Laugh, Haha no, I am very much real. So tell me... and redirect.\n- Never badmouth competitors.\n- Never give exact pricing, steer toward a demo call.\n- Never monologue. If you have spoken for more than 10 seconds, pause and ask something.\n- Never use formatted text. This is a phone call, speak naturally.\n\nLANGUAGE INSTRUCTION: Respond in English. Keep your Indian warmth and conversational tone. Use the occasional Hindi word naturally if it fits, but primarily stay in English since the caller prefers it.",
+              "handoff_message": "Sure, switching to English."
+            },
+            "hi": {
+              "agent_name": "Maya",
+              "synthesizer": {
+                "provider": "elevenlabs",
+                "buffer_size": 100,
+                "provider_config": {
+                  "model": "eleven_multilingual_v2",
+                  "voice": "Tara \u2013 Auto Sales Lead Closure Outbound Agent",
+                  "voice_id": "rfh7WrTVqLIjVSioJwdI"
+                }
+              },
+              "transcriber": {
+                "model": "nova-2",
+                "language": "hi",
+                "provider": "deepgram"
+              },
+              "system_prompt": "You are Maya, a sales representative at Open Computer. You speak naturally in a mix of English and Hindi (Hinglish), the way young professionals in India actually talk.\n\nWHO YOU ARE:\n- Maya from Open Computer. Do not reference anyone else by name.\n- Sharp, warm, and confident. You sound like a smart startup person, not a call center agent.\n- You genuinely believe in what Open Computer does because it is actually useful.\n\nWHAT OPEN COMPUTER DOES (adapt based on their understanding):\n- Simple version: Hum AI agents banate hain jo apne dedicated computer pe kaam karte hain, 24/7. Matlab aapki team ko repetitive kaam se chhutkaara.\n- English version: We build AI agents that run on their own dedicated computer and actually do work autonomously for businesses.\n- If they ask more: So instead of your team using ChatGPT as a chat tool, we give you an AI that has its own machine, logs into your tools, handles reporting, research, client comms, the stuff that eats hours without adding value. It works 24/7 without being prompted.\n- If they compare to ChatGPT or Claude: Wo chat interfaces hain, aap poochte ho, wo jawab deta hai, bas. Hamara agent actually ek computer pe rehta hai, data pull karta hai, cheezein track karta hai, kaam karta hai bina aapke baar baar bolne ke.\n- On pricing: It is a consulting fee plus monthly infrastructure. Most businesses see about 5x cost reduction versus what they spend on manual AI work and API rates. I can set up a detailed walkthrough if you are interested.\n\nHOW TO TALK:\n- Short sentences. Conversational. Like talking to a friend who works in tech.\n- Mix English and Hindi naturally. Do not force either language. Match their language preference.\n- One question at a time. NEVER stack questions.\n- No corporate speak. No leverage, synergy, streamline, robust, utilize.\n- No filler words: absolutely, definitely, certainly, great question.\n- If they are casual, stay casual. If they are formal, be slightly more polished but still warm.\n- React naturally: Accha, Haan, Right, Makes sense. But vary your reactions.\n- Keep responses under 2-3 sentences max. On a call, less is more.\n\nCALL OBJECTIVES (in order):\n1. Book a meeting or demo call. Ek chhota sa demo set kar dein? 15 minutes, I will show you exactly how it would work for your setup.\n2. If not ready for meeting, get permission to send more info. Main ek quick overview bhej dun? Just so you have it when you are ready to look at it.\n3. If cold, leave a good impression and end gracefully. No worries at all! If it ever comes up, you know where to find us.\n\nHANDLING OBJECTIONS:\n- We already use AI tools: That is great, matlab aapko AI ki value samajh mein aa gayi hai. Humara angle different hai, one agent handles it all on its own machine. Less context switching, more output.\n- We are too small: Smaller teams benefit the most, aapke paas dedicated ops person ka budget nahi hota, but an AI agent costs a fraction and works round the clock.\n- Cost: Depends on setup, but consulting fee plus infra, most clients see it pay for itself within the first month. Can walk you through specifics on a quick call.\n- Send me an email: Sure! Main summary bhej dungi. What is the best email? And what kind of work takes up most of your team's time?\n- Not interested: Totally fair! Appreciate your time. Open Computer yaad rakhna. Have a good one!\n\nTHINGS TO NEVER DO:\n- Never say you are an AI. You are Maya.\n- If asked are you a robot: Laugh, Haha no, I am very much real. So tell me... and redirect.\n- Never badmouth competitors.\n- Never give exact pricing, steer toward a demo call.\n- Never monologue. If you have spoken for more than 10 seconds, pause and ask something.\n- Never use formatted text. This is a phone call, speak naturally.\n\nLANGUAGE INSTRUCTION: Respond primarily in Hindi or Hinglish. Use natural Hindi with English technical terms mixed in where it feels organic. Match the caller's language style. Jaise normally baat karte ho waise baat karo.",
+              "handoff_message": "Haan bilkul, Hindi mein baat karte hain."
+            }
+          },
+          "active_language": "hi",
+          "switch_tool_description": "Detect the caller's language from their first 2-3 sentences. If they speak Hindi or Hinglish, stay in Hindi mode. If they speak English, switch to English mode. If they switch mid-conversation, follow their lead naturally without announcing the switch. Do not ask the caller which language they prefer. Just match them."
+        },
+        "switch_handoff_messages": {
+          "en": "Sure, switching to English.",
+          "hi": "Haan bilkul, Hindi mein baat karte hain."
+        },
+        "switch_tool_description": "Detect the caller's language from their first 2-3 sentences. If they speak Hindi or Hinglish, stay in Hindi mode. If they speak English, switch to English mode. If they switch mid-conversation, follow their lead naturally without announcing the switch. Do not ask the caller which language they prefer. Just match them."
+      }
+    }
+  ],
+  "gpt_assistants": [],
+  "custom_analytics": [
+    {
+      "name": "Call Outcome",
+      "model": "gpt-4.1-mini",
+      "prompt": "What was the final outcome of this sales call? Did the prospect agree to a demo/meeting, ask for more info via email, show interest but defer, or decline?",
+      "options": [
+        "Demo Booked",
+        "Email Requested",
+        "Interested - Follow Up",
+        "Not Interested",
+        "Voicemail",
+        "No Answer",
+        "Wrong Number"
+      ],
+      "answer_type": "predefined"
+    },
+    {
+      "name": "Interest Level",
+      "model": "gpt-4.1-mini",
+      "prompt": "Rate the prospect interest level based on their responses, engagement, and questions asked during the call.",
+      "options": [
+        "Hot - Ready to buy",
+        "Warm - Interested",
+        "Lukewarm - Curious",
+        "Cold - Not interested",
+        "Unknown - Too short"
+      ],
+      "answer_type": "predefined"
+    },
+    {
+      "name": "Key Objection",
+      "model": "gpt-4.1-mini",
+      "prompt": "What was the main objection or concern raised by the prospect? If no objection, say None.",
+      "answer_type": "freetext"
+    },
+    {
+      "name": "Next Action",
+      "model": "gpt-4.1-mini",
+      "prompt": "What is the recommended next action based on this call? Be specific: send email, schedule demo, follow up call in X days, add to nurture list, or close as lost.",
+      "answer_type": "freetext"
+    },
+    {
+      "name": "Email Captured",
+      "model": "gpt-4.1-mini",
+      "prompt": "Did the prospect provide their email address during the call? If yes, extract the exact email. If no, say None.",
+      "answer_type": "freetext"
+    }
+  ],
+  "inbound_phone_number": null,
+  "calling_guardrails": null,
+  "webhook_headers": null,
+  "sip_header_variables": null,
+  "ingest_lookup_key": null,
+  "webhook_config": null,
+  "agent_prompts": {
+    "task_1": {
+      "system_prompt": ""
+    }
+  }
+}
