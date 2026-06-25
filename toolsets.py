@@ -98,7 +98,19 @@ TOOLSETS = {
         "tools": ["web_search", "web_extract"],
         "includes": []  # No other toolsets included
     },
-    
+
+    # Standalone configurable key for the always-on structured HTTP tool.
+    # http_request lives inside every ``hermes-*`` composite (it is in
+    # _HERMES_CORE_TOOLS) but, lacking a configurable key, the platform-toolset
+    # resolver's key round-trip silently dropped it from every gateway. This
+    # one-tool toolset lets the subset-inference path re-emit it so messaging
+    # gateways actually expose http_request again.
+    "http_request": {
+        "description": "Structured HTTP requests (SSRF-gated)",
+        "tools": ["http_request"],
+        "includes": []
+    },
+
     "search": {
         "description": "Web search only (no content extraction/scraping)",
         "tools": ["web_search"],
@@ -476,7 +488,37 @@ TOOLSETS = {
         "tools": _HERMES_CORE_TOOLS,
         "includes": []
     },
-    
+
+    "hermes-slack-safe": {
+        # Use this when the Slack bot is open to a whole workspace
+        # (SLACK_ALLOW_ALL_USERS=true). Knowledge/chat tools ONLY: it
+        # deliberately EXCLUDES every host-execution / local-state tool
+        # (terminal, process, execute_code, read_file, write_file, patch,
+        # search_files, cronjob, delegate_task, browser_* host automation,
+        # computer_use, http_request, skill_run/skill_manage, ha_*) so an
+        # arbitrary workspace member who can @mention the bot cannot run code,
+        # read/write local files, schedule jobs, or otherwise touch the host.
+        # To grant power tools on Slack, restrict access with SLACK_ALLOWED_USERS
+        # (drop SLACK_ALLOW_ALL_USERS) and switch this platform back to
+        # "hermes-slack".
+        "description": "Slack bot toolset (open workspace) - knowledge/chat only, NO host execution",
+        "tools": [
+            # Web research
+            "web_search", "web_extract",
+            # Vision + image generation
+            "vision_analyze", "image_generate",
+            # Read-only skill browsing (NOT skill_run / skill_manage)
+            "skills_list", "skill_view",
+            # Voice out
+            "text_to_speech",
+            # Per-session planning + the bot's own memory + history search
+            "todo", "memory", "session_search",
+            # Clarifying questions
+            "clarify",
+        ],
+        "includes": []
+    },
+
     "hermes-signal": {
         "description": "Signal bot toolset - encrypted messaging platform (full access)",
         "tools": _HERMES_CORE_TOOLS,

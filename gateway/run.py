@@ -8640,6 +8640,48 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 return self._telegram_topic_root_lobby_message()
             return None
 
+        # ── Spend-limit pre-dispatch gate ─────────────────────────────
+        # Checked AFTER auth so only authorized users burn against the budget.
+        # Fail-open: ANY exception inside this block is caught and ignored —
+        # a spend-tracker bug must NEVER block message handling.
+        # Blocking is only possible when spend_limits.enforce: true is set
+        # explicitly in config.yaml; default behavior is warn-only.
+        try:
+            _spend_cfg = _load_gateway_config()
+            from hermes_cli.config import cfg_get as _spend_cfg_get
+            if _spend_cfg_get(_spend_cfg, "spend_limits", "enabled", default=False):
+                from gateway.spend_tracker import check_limit as _check_spend_limit
+                _spend_status = _check_spend_limit(
+                    platform=source.platform.value if source.platform else "",
+                    channel_id=source.chat_id or "",
+                    config=_spend_cfg,
+                )
+                if _spend_status.level == "warn":
+                    logger.warning(
+                        "spend_tracker: %s (platform=%s channel=%s)",
+                        _spend_status.reason,
+                        source.platform.value if source.platform else "",
+                        source.chat_id or "",
+                    )
+                elif _spend_status.level == "blocked":
+                    # Only reachable when enforce: true in config.yaml
+                    logger.warning(
+                        "spend_tracker: BLOCKED turn (platform=%s channel=%s): %s",
+                        source.platform.value if source.platform else "",
+                        source.chat_id or "",
+                        _spend_status.reason,
+                    )
+                    _spend_adapter = self.adapters.get(source.platform)
+                    if _spend_adapter:
+                        await _spend_adapter.send(
+                            source.chat_id,
+                            "Monthly token budget for this channel has been reached. "
+                            "Please contact the bot administrator.",
+                        )
+                    return None
+        except Exception as _spend_gate_exc:
+            logger.debug("spend_tracker gate failed (non-fatal): %s", _spend_gate_exc)
+
         # ── Claim this session before any await ───────────────────────
         # Between here and _run_agent registering the real AIAgent, there
         # are numerous await points (hooks, vision enrichment, STT,
@@ -10020,7 +10062,53 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 **hook_ctx,
                 "response": (response or "")[:500],
             })
-            
+
+            # Append-only audit log — gated by audit.enabled in config.yaml.
+            # Fail-open: the record() call swallows all internal exceptions.
+            try:
+                _audit_cfg = _load_gateway_config()
+                from hermes_cli.config import cfg_get as _cfg_get
+                if cfg_get(_audit_cfg, "audit", "enabled", default=False):
+                    from gateway.audit_logger import record as _audit_record, _extract_tool_calls
+                    _audit_record(
+                        platform=hook_ctx.get("platform", ""),
+                        workspace_id="",
+                        channel_id=hook_ctx.get("chat_id", ""),
+                        user_id=hook_ctx.get("user_id", "") or "",
+                        user_name=getattr(source, "user_name", "") or "",
+                        session_id=hook_ctx.get("session_id", ""),
+                        profile_slug=_persona_slug or "",
+                        model=str(agent_result.get("model") or ""),
+                        prompt_tokens=int(agent_result.get("input_tokens") or 0),
+                        completion_tokens=int(agent_result.get("output_tokens") or 0),
+                        tool_calls=_extract_tool_calls(agent_result.get("messages") or []),
+                        duration_ms=int(_response_time * 1000),
+                        ok=not bool(agent_result.get("failed")),
+                        error=str(agent_result.get("error")) if agent_result.get("error") else None,
+                        config=_audit_cfg,
+                    )
+            except Exception as _audit_exc:
+                logger.debug("audit log write failed (non-fatal): %s", _audit_exc)
+
+            # Spend tracker — record token usage for rolling monthly counters.
+            # Gated by spend_limits.enabled; fail-open so tracking can never
+            # break message handling.  Runs next to audit for symmetry.
+            try:
+                _spend_rec_cfg = _load_gateway_config()
+                from hermes_cli.config import cfg_get as _spend_rec_cfg_get
+                if _spend_rec_cfg_get(_spend_rec_cfg, "spend_limits", "enabled", default=False):
+                    from gateway.spend_tracker import record as _spend_record
+                    _spend_record(
+                        platform=hook_ctx.get("platform", ""),
+                        channel_id=hook_ctx.get("chat_id", "") or "",
+                        prompt_tokens=int(agent_result.get("input_tokens") or 0),
+                        completion_tokens=int(agent_result.get("output_tokens") or 0),
+                        model=str(agent_result.get("model") or ""),
+                        config=_spend_rec_cfg,
+                    )
+            except Exception as _spend_rec_exc:
+                logger.debug("spend_tracker record failed (non-fatal): %s", _spend_rec_exc)
+
             # Check for pending process watchers (check_interval on background processes)
             try:
                 from tools.process_registry import process_registry
@@ -11472,6 +11560,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
             agent_cfg = user_config.get("agent") or {}
             disabled_toolsets = agent_cfg.get("disabled_toolsets") or None
+
+            # Channel Access Bundle compartment (same as the live message path):
+            # scope a background/cron turn's toolsets to the channel's bundle.
+            # Fail-open + never-empties.
+            try:
+                from gateway.bundle_resolver import effective_toolsets_for_channel
+                _bg_chan = getattr(source, "chat_id", "") or ""
+                _bg_scoped = effective_toolsets_for_channel(
+                    _bg_chan, enabled_toolsets, user_config
+                )
+                if _bg_scoped and set(_bg_scoped) != set(enabled_toolsets):
+                    enabled_toolsets = sorted(_bg_scoped)
+            except Exception:
+                pass
 
             pr = self._provider_routing
             max_iterations = _current_max_iterations()
@@ -14829,6 +14931,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
             except Exception as _oexc:  # pragma: no cover - never break a turn
                 logger.debug("persona overrides for %s failed: %s", persona_slug, _oexc)
+
+        # Channel Access Bundle: if this channel has a bundle declaring
+        # allowed_toolsets, intersect that per-channel allowlist with the
+        # platform/persona toolsets (the channel compartment). Fail-open and
+        # NEVER-EMPTIES: an empty or errored intersection leaves the toolsets
+        # unchanged, so a misconfigured bundle can never mute the agent.
+        try:
+            from gateway.bundle_resolver import effective_toolsets_for_channel
+            _bundle_chan = getattr(source, "chat_id", "") or ""
+            _scoped_ts = effective_toolsets_for_channel(
+                _bundle_chan, enabled_toolsets, user_config
+            )
+            if _scoped_ts and set(_scoped_ts) != set(enabled_toolsets):
+                enabled_toolsets = sorted(_scoped_ts)
+                logger.info(
+                    "channel %s: access-bundle scoped toolsets=%s",
+                    _bundle_chan, enabled_toolsets,
+                )
+        except Exception as _bexc:  # pragma: no cover - never break a turn
+            logger.debug("access-bundle toolset filter failed: %s", _bexc)
 
         display_config = user_config.get("display", {})
         if not isinstance(display_config, dict):

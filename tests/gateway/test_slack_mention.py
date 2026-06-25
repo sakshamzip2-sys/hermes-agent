@@ -4,10 +4,29 @@ Tests for Slack mention gating (require_mention / free_response_channels).
 Follows the same pattern as test_whatsapp_group_gating.py.
 """
 
+import os
 import sys
 from unittest.mock import MagicMock
 
+import pytest
+
 from gateway.config import Platform, PlatformConfig
+
+
+@pytest.fixture(autouse=True)
+def _restore_environ():
+    """``load_gateway_config()`` bridges YAML settings into ``os.environ`` via
+    direct writes (e.g. ``SLACK_REQUIRE_MENTION``) that monkeypatch does not
+    track. Without this, those writes leak into later test modules and flip
+    mention-gating defaults (the ordering-dependent failures in
+    test_slack_channel_session_scope.py). Snapshot and fully restore
+    ``os.environ`` around every test in this module."""
+    saved = dict(os.environ)
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
 
 
 # ---------------------------------------------------------------------------

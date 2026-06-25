@@ -1209,12 +1209,50 @@ class APIServerAdapter(BasePlatformAdapter):
                 from hermes_state import SessionDB
                 profile_dir = get_hermes_home() / "agent-profiles" / slug
                 profile_dir.mkdir(parents=True, exist_ok=True)
+                # Seed a minimal config.yaml carrying ONLY this profile's skill
+                # scope (from its bundled template) so per-profile skill curation
+                # applies to the gateway-driven agent. Idempotent + best-effort.
+                self._seed_agent_profile_skill_config(slug, profile_dir)
                 db = SessionDB(db_path=profile_dir / "state.db")
                 self._agent_profile_dbs[slug] = db
                 return db
             except Exception as e:
                 logger.warning("Failed to open agent-profile DB for %s: %s", slug, e)
                 return None
+
+    def _seed_agent_profile_skill_config(self, slug: str, profile_dir: "Any") -> None:
+        """Seed agent-profiles/<slug>/config.yaml with ONLY this profile's skill
+        scope, copied from its bundled profile_templates/<slug>/config.yaml.
+
+        Lets per-profile skill curation apply to gateway-driven gallery agents:
+        agent.skill_utils.resolve_profile_skill_scope reads this file via the
+        per-turn HERMES_SESSION_PROFILE_DIR. Writing only the ``skills`` key keeps
+        the change targeted (model/personalities stay resolved by the gateway).
+        Idempotent (never overwrites an existing config) and best-effort.
+        """
+        try:
+            import yaml
+            from pathlib import Path as _P
+
+            dest = profile_dir / "config.yaml"
+            if dest.exists():
+                return
+            repo_root = _P(__file__).resolve().parents[2]
+            template = repo_root / "profile_templates" / slug / "config.yaml"
+            if not template.is_file():
+                return
+            tcfg = yaml.safe_load(template.read_text(encoding="utf-8")) or {}
+            skills = tcfg.get("skills") if isinstance(tcfg, dict) else None
+            if not skills:
+                return
+            dest.write_text(
+                yaml.safe_dump({"skills": skills}, sort_keys=False),
+                encoding="utf-8",
+            )
+        except Exception as e:
+            logger.debug(
+                "Could not seed agent-profile skill config for %s: %s", slug, e
+            )
 
     def _agent_db_for_request(self, request: "web.Request"):
         """Return the profile SessionDB for the request's agent, or None.
@@ -3126,6 +3164,53 @@ class APIServerAdapter(BasePlatformAdapter):
         completed = bool(result.get("completed", True))
         err_msg = result.get("error")
 
+        # Append-only audit log for web-UI / API (non-streaming) turns, mirroring
+        # the messaging wire in run.py so AI actions on this surface are auditable
+        # too. Gated by audit.enabled; fail-open so auditing can never break the
+        # response.
+        try:
+            from gateway.run import _load_gateway_config as _audit_load_cfg, cfg_get as _audit_cfg_get
+            _audit_cfg = _audit_load_cfg()
+            if _audit_cfg_get(_audit_cfg, "audit", "enabled", default=False):
+                from gateway.audit_logger import record as _audit_record, _extract_tool_calls
+                _audit_record(
+                    platform="api_server",
+                    workspace_id="",
+                    channel_id=session_id or "",
+                    user_id="",
+                    user_name="",
+                    session_id=result.get("session_id", session_id) or "",
+                    profile_slug=agent_id_slug or "",
+                    model=model_name or model_override or "",
+                    prompt_tokens=int(usage.get("input_tokens") or 0),
+                    completion_tokens=int(usage.get("output_tokens") or 0),
+                    tool_calls=_extract_tool_calls(result.get("messages") or []),
+                    duration_ms=0,
+                    ok=not is_failed,
+                    error=err_msg if err_msg else None,
+                    config=_audit_cfg,
+                )
+        except Exception as _audit_exc:
+            logger.debug("api_server audit log write failed (non-fatal): %s", _audit_exc)
+
+        # Spend tracker — record token usage for rolling monthly counters.
+        # Mirrors the messaging seam in run.py; fail-open.
+        try:
+            from gateway.run import _load_gateway_config as _spend_api_load_cfg, cfg_get as _spend_api_cfg_get
+            _spend_api_cfg = _spend_api_load_cfg()
+            if _spend_api_cfg_get(_spend_api_cfg, "spend_limits", "enabled", default=False):
+                from gateway.spend_tracker import record as _spend_api_record
+                _spend_api_record(
+                    platform="api_server",
+                    channel_id=session_id or "",
+                    prompt_tokens=int(usage.get("input_tokens") or 0),
+                    completion_tokens=int(usage.get("output_tokens") or 0),
+                    model=model_name or model_override or "",
+                    config=_spend_api_cfg,
+                )
+        except Exception as _spend_api_exc:
+            logger.debug("api_server spend_tracker record failed (non-fatal): %s", _spend_api_exc)
+
         # Decide finish_reason. OpenAI uses "length" for truncation, "stop"
         # for normal completion, and downstream SDKs accept "error" / custom
         # codes. See issue #22496.
@@ -3341,6 +3426,7 @@ class APIServerAdapter(BasePlatformAdapter):
             #     nothing at all.
             usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             agent_error = None
+            result = None
             try:
                 result, agent_usage = await agent_task
                 usage = agent_usage or usage
@@ -3351,6 +3437,36 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception as exc:
                 agent_error = str(exc) or "The model request failed."
                 logger.warning("Agent task %s failed: %s", completion_id, exc)
+
+            # Audit + spend for STREAMING web-UI turns (mirrors the non-streaming
+            # wires). Fail-open: recording must never disrupt the SSE stream.
+            try:
+                from gateway.run import _load_gateway_config as _sse_load_cfg, cfg_get as _sse_cfg_get
+                _sse_cfg = _sse_load_cfg()
+                _sse_res = result if isinstance(result, dict) else {}
+                if _sse_cfg_get(_sse_cfg, "audit", "enabled", default=False):
+                    from gateway.audit_logger import record as _sse_audit, _extract_tool_calls
+                    _sse_audit(
+                        platform="api_server", workspace_id="",
+                        channel_id=session_id or "", user_id="", user_name="",
+                        session_id=_sse_res.get("session_id", session_id) or "",
+                        profile_slug="", model=model or "",
+                        prompt_tokens=int(usage.get("input_tokens") or 0),
+                        completion_tokens=int(usage.get("output_tokens") or 0),
+                        tool_calls=_extract_tool_calls(_sse_res.get("messages") or []),
+                        duration_ms=0, ok=not bool(agent_error),
+                        error=agent_error or None, config=_sse_cfg,
+                    )
+                if _sse_cfg_get(_sse_cfg, "spend_limits", "enabled", default=False):
+                    from gateway.spend_tracker import record as _sse_spend
+                    _sse_spend(
+                        platform="api_server", channel_id=session_id or "",
+                        prompt_tokens=int(usage.get("input_tokens") or 0),
+                        completion_tokens=int(usage.get("output_tokens") or 0),
+                        model=model or "", config=_sse_cfg,
+                    )
+            except Exception as _sse_aud_exc:
+                logger.debug("streaming audit/spend record failed (non-fatal): %s", _sse_aud_exc)
 
             if agent_error:
                 # Surface the failure: a visible content delta so the UI shows a
@@ -5688,6 +5804,14 @@ class APIServerAdapter(BasePlatformAdapter):
                     )
                 _profile_dir = get_hermes_home() / "agent-profiles" / agent_id_slug
                 _home_token = set_hermes_home_override(str(_profile_dir))
+                # Per-profile skill scoping reads THIS turn's profile config.yaml
+                # directly (independent of the home override, which also repoints
+                # the skills dir). See agent.skill_utils.resolve_profile_skill_scope.
+                try:
+                    from gateway.session_context import set_session_profile_dir
+                    set_session_profile_dir(str(_profile_dir))
+                except Exception:
+                    pass
             _notify_registered = False
             if approval_notify_callback is not None and _approval_skey:
                 try:

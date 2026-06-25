@@ -1260,29 +1260,50 @@ class SlackAdapter(BasePlatformAdapter):
             # Controlled via platform config: gateway.slack.reply_broadcast
             broadcast = self.config.extra.get("reply_broadcast", False)
 
+            # reply_to_mode controls per-chunk threading for multi-part replies
+            # (documented in slack.md): "all" threads every chunk; "first"
+            # anchors only the first chunk to the thread and posts continuation
+            # chunks to the channel directly; "off" is already handled in
+            # _resolve_thread_ts (thread_ts is None). Unset keeps the
+            # backward-compatible default of threading every chunk.
+            _reply_to_mode = str(self.config.extra.get("reply_to_mode") or "").strip().lower()
+
+            first_result = None
             for i, chunk in enumerate(chunks):
                 kwargs = {
                     "channel": chat_id,
                     "text": chunk,
                     "mrkdwn": True,
                 }
-                if thread_ts:
-                    kwargs["thread_ts"] = thread_ts
+                # In "first" mode, only chunk 0 is anchored to the thread.
+                _chunk_thread_ts = thread_ts
+                if thread_ts and _reply_to_mode == "first" and i > 0:
+                    _chunk_thread_ts = None
+                if _chunk_thread_ts:
+                    kwargs["thread_ts"] = _chunk_thread_ts
                     # Only broadcast the first chunk of the first reply
                     if broadcast and i == 0:
                         kwargs["reply_broadcast"] = True
 
                 last_result = await self._get_client(chat_id).chat_postMessage(**kwargs)
+                if i == 0:
+                    first_result = last_result
 
             # Clear Slack Assistant status as soon as the final message is posted.
             if thread_ts:
                 await self.stop_typing(chat_id)
 
-            # Track the sent message ts so we can auto-respond to thread
-            # replies without requiring @mention.
-            sent_ts = last_result.get("ts") if last_result else None
-            if sent_ts:
-                self._bot_message_ts.add(sent_ts)
+            # Track the bot's IN-THREAD reply ts so we auto-respond to thread
+            # replies without requiring @mention. Use the FIRST chunk's ts (the
+            # thread-anchored reply), NOT last_result: in reply_to_mode="first"
+            # the trailing chunks are top-level channel messages, and tracking
+            # one of those would make a thread reply under a continuation
+            # message look like a reply to the bot and wrongly auto-engage.
+            tracked_ts = (first_result.get("ts") if first_result else None) or (
+                last_result.get("ts") if last_result else None
+            )
+            if tracked_ts:
+                self._bot_message_ts.add(tracked_ts)
                 # Also register the thread root so replies-to-my-replies work
                 if thread_ts:
                     self._bot_message_ts.add(thread_ts)
@@ -1293,7 +1314,7 @@ class SlackAdapter(BasePlatformAdapter):
 
             return SendResult(
                 success=True,
-                message_id=sent_ts,
+                message_id=tracked_ts,
                 raw_response=last_result,
             )
 
@@ -1451,7 +1472,12 @@ class SlackAdapter(BasePlatformAdapter):
         # top-level message. reply_to is the incoming message's own id, so
         # when thread_id == reply_to the "thread" is synthetic and we reply
         # directly in the channel instead.
-        if not self.config.extra.get("reply_in_thread", True):
+        #
+        # reply_to_mode: "off" (documented in slack.md) disables threading the
+        # same way as reply_in_thread: false. Additive — only the explicit "off"
+        # value changes behavior; "first"/"all"/unset keep the default threading.
+        _reply_to_mode = str(self.config.extra.get("reply_to_mode") or "").strip().lower()
+        if not self.config.extra.get("reply_in_thread", True) or _reply_to_mode == "off":
             md = metadata or {}
             existing_thread = md.get("thread_id") or md.get("thread_ts")
             if existing_thread and reply_to and existing_thread == reply_to:
@@ -4286,6 +4312,21 @@ def _apply_yaml_config(yaml_cfg: dict, slack_cfg: dict) -> dict | None:
         os.environ["SLACK_FREE_RESPONSE_CHANNELS"] = str(frc)
     if "reactions" in slack_cfg and not os.getenv("SLACK_REACTIONS"):
         os.environ["SLACK_REACTIONS"] = str(slack_cfg["reactions"]).lower()
+    # home_channel from config.yaml -> SLACK_HOME_CHANNEL env, so the existing
+    # cron/proactive-delivery consumer (which reads the env var) honors a
+    # config.yaml value too. Env still takes precedence. Accepts a bare channel
+    # id string or a {id, name} dict.
+    _slack_home = slack_cfg.get("home_channel")
+    if _slack_home and not os.getenv("SLACK_HOME_CHANNEL"):
+        if isinstance(_slack_home, dict):
+            _hc_id = _slack_home.get("id") or _slack_home.get("channel")
+            _hc_name = _slack_home.get("name")
+            if _hc_id:
+                os.environ["SLACK_HOME_CHANNEL"] = str(_hc_id)
+            if _hc_name and not os.getenv("SLACK_HOME_CHANNEL_NAME"):
+                os.environ["SLACK_HOME_CHANNEL_NAME"] = str(_hc_name)
+        else:
+            os.environ["SLACK_HOME_CHANNEL"] = str(_slack_home)
     ac = slack_cfg.get("allowed_channels")
     if ac is not None and not os.getenv("SLACK_ALLOWED_CHANNELS"):
         if isinstance(ac, list):
