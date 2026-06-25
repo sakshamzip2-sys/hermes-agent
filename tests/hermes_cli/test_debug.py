@@ -1193,7 +1193,7 @@ class TestRunDebugSweepsOnInvocation:
 
         # Default subcommand still printed help
         out = capsys.readouterr().out
-        assert "Usage: hermes debug" in out
+        assert "Usage: oc debug" in out
 
 
 class TestRunDebugDelete:

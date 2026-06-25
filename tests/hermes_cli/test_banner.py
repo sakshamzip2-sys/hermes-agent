@@ -71,7 +71,12 @@ def test_build_welcome_banner_uses_normalized_toolset_names():
 
 
 def test_build_welcome_banner_title_is_hyperlinked_to_release():
-    """Panel title (version label) is wrapped in an OSC-8 hyperlink to the GitHub release."""
+    """Panel title renders version label without OSC-8 hyperlink.
+
+    The banner deliberately omits OSC-8 hyperlinks on the title text because
+    some terminals (e.g. those that recolor hyperlinked text to yellow) would
+    override the pink skin color.  The version label must still appear.
+    """
     import io
     from unittest.mock import patch as _patch
     import hermes_cli.banner as _banner
@@ -100,9 +105,8 @@ def test_build_welcome_banner_title_is_hyperlinked_to_release():
     raw = buf.getvalue()
     # The existing version label must still be present in the title
     assert "OpenComputer v" in raw, "Version label missing from title"
-    # OSC-8 hyperlink escape sequence present with the release URL
-    assert "\x1b]8;" in raw, "OSC-8 hyperlink not emitted"
-    assert "releases/tag/v2026.4.23" in raw, "Release URL missing from banner output"
+    # OSC-8 hyperlink is deliberately NOT emitted (consistent terminal colors)
+    assert "\x1b]8;" not in raw, "OSC-8 hyperlink must not be emitted (terminal color compat)"
 
 
 def test_build_welcome_banner_title_falls_back_when_no_tag():

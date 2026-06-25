@@ -37,6 +37,11 @@ def test_launcher_delegates_to_argparse_entrypoint(monkeypatch):
 
     monkeypatch.setattr(sys, "argv", [str(launcher_path), "gateway", "status"])
 
-    runpy.run_path(str(launcher_path), run_name="__main__")
+    # The launcher ends with ``raise SystemExit(main())`` — catch it so the test
+    # can verify that ``main()`` was actually called.
+    try:
+        runpy.run_path(str(launcher_path), run_name="__main__")
+    except SystemExit:
+        pass
 
     assert called == ["hermes_cli.main"]

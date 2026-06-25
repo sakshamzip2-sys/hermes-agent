@@ -243,7 +243,8 @@ def looks_like_gateway_command_line(command: str | None) -> bool:
         "hermes_cli.main" in joined
         or "hermes_cli/main.py" in joined
         or any(
-            t.rsplit("/", 1)[-1] in ("hermes", "hermes.exe", "oc", "oc.exe")
+            t.rsplit("/", 1)[-1] in ("hermes", "hermes.exe", "oc", "oc.exe",
+                                     "opencomputer", "opencomputer.exe")
             for t in tokens
         )
     )

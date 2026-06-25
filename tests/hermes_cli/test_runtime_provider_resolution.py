@@ -180,6 +180,12 @@ def test_resolve_runtime_provider_qwen_oauth(monkeypatch):
             "expires_at_ms": 1775640710946,
         },
     )
+    # Ensure the credential pool path is bypassed so we exercise the
+    # resolve_qwen_runtime_credentials path (not a real pool entry from disk).
+    class _EmptyPool:
+        def has_credentials(self):
+            return False
+    monkeypatch.setattr(rp, "load_pool", lambda provider: _EmptyPool())
 
     resolved = rp.resolve_runtime_provider(requested="qwen-oauth")
 
@@ -236,6 +242,12 @@ def test_qwen_oauth_auto_fallthrough_on_auth_failure(monkeypatch):
     )
     monkeypatch.setattr(rp, "_get_model_config", lambda: {})
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
+    # Ensure the pool path is bypassed so we test the AuthError fall-through,
+    # not a real pool entry from disk that would succeed silently.
+    class _EmptyPool:
+        def has_credentials(self):
+            return False
+    monkeypatch.setattr(rp, "load_pool", lambda provider: _EmptyPool())
 
     # Should NOT raise — falls through to OpenRouter
     resolved = rp.resolve_runtime_provider(requested="auto")

@@ -832,7 +832,7 @@ def run_debug(args):
         run_debug_delete(args)
     else:
         # Default: show help
-        print("Usage: hermes debug <command>")
+        print("Usage: oc debug <command>")
         print()
         print("Commands:")
         print("  share    Upload debug report to a paste service and print URL")

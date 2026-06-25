@@ -5,6 +5,7 @@ def test_windows_native_install_path_docs_match_installer() -> None:
     doc = Path("website/docs/user-guide/windows-native.md").read_text()
     install = Path("scripts/install.ps1").read_text()
 
-    assert "%LOCALAPPDATA%\\hermes\\hermes-agent\\venv\\Scripts" in doc
-    assert "Get-Command hermes        # should print C:\\Users\\<you>\\AppData\\Local\\hermes\\hermes-agent\\venv\\Scripts\\hermes.exe" in doc
+    # Docs have been rebranded to opencomputer; verify the rebranded install path.
+    assert "%LOCALAPPDATA%\\opencomputer\\hermes-agent\\venv\\Scripts" in doc
+    assert "Get-Command opencomputer        # should print C:\\Users\\<you>\\AppData\\Local\\opencomputer\\hermes-agent\\venv\\Scripts\\opencomputer.exe" in doc
     assert '$hermesBin = "$InstallDir\\venv\\Scripts"' in install

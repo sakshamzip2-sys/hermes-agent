@@ -364,8 +364,8 @@ class TestBackup:
             root_agent = [n for n in names if n.startswith("hermes-agent/")]
             assert root_agent == [], f"root hermes-agent leaked: {root_agent}"
             # Nested skill hermes-agent must be included
-            assert "skills/autonomous-ai-agents/opencomputer-agent/SKILL.md" in names
-            assert "skills/autonomous-ai-agents/opencomputer-agent/sub/item.txt" in names
+            assert "skills/autonomous-ai-agents/hermes-agent/SKILL.md" in names
+            assert "skills/autonomous-ai-agents/hermes-agent/sub/item.txt" in names
 
     def test_excludes_pycache(self, tmp_path, monkeypatch):
         """Backup does NOT include __pycache__ dirs."""
@@ -1242,6 +1242,12 @@ class TestProfileRestoration:
         # Mock the wrapper dir to be inside tmp_path
         wrapper_dir = tmp_path / ".local" / "bin"
         wrapper_dir.mkdir(parents=True)
+
+        # Ensure check_alias_collision always returns None (no conflict) so
+        # system-installed binaries with the same name (e.g. a real 'coder'
+        # binary on the test runner) don't cause the alias to be skipped.
+        import hermes_cli.profiles as _profiles_mod
+        monkeypatch.setattr(_profiles_mod, "check_alias_collision", lambda _name: None)
 
         zip_path = tmp_path / "backup.zip"
         self._make_backup_zip(zip_path, {
