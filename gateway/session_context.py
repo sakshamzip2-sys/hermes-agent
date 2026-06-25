@@ -89,6 +89,14 @@ _CRON_AUTO_DELIVER_PLATFORM: ContextVar = ContextVar("HERMES_CRON_AUTO_DELIVER_P
 _CRON_AUTO_DELIVER_CHAT_ID: ContextVar = ContextVar("HERMES_CRON_AUTO_DELIVER_CHAT_ID", default=_UNSET)
 _CRON_AUTO_DELIVER_THREAD_ID: ContextVar = ContextVar("HERMES_CRON_AUTO_DELIVER_THREAD_ID", default=_UNSET)
 
+# Per-turn agent profile directory.  When the gateway dispatches a turn under a
+# specialized agent profile (e.g. a gallery agent with its own SOUL.md and
+# config.yaml), this is set to that profile's directory path.
+# ``agent.skill_utils._active_profile_config()`` reads it via
+# ``get_session_env("HERMES_SESSION_PROFILE_DIR")`` to scope the agent's
+# curated skill set without touching the process-global HERMES_HOME.
+_SESSION_PROFILE_DIR: ContextVar = ContextVar("HERMES_SESSION_PROFILE_DIR", default=_UNSET)
+
 _VAR_MAP = {
     "HERMES_SESSION_PLATFORM": _SESSION_PLATFORM,
     "HERMES_SESSION_SOURCE": _SESSION_SOURCE,
@@ -103,6 +111,7 @@ _VAR_MAP = {
     "HERMES_CRON_AUTO_DELIVER_PLATFORM": _CRON_AUTO_DELIVER_PLATFORM,
     "HERMES_CRON_AUTO_DELIVER_CHAT_ID": _CRON_AUTO_DELIVER_CHAT_ID,
     "HERMES_CRON_AUTO_DELIVER_THREAD_ID": _CRON_AUTO_DELIVER_THREAD_ID,
+    "HERMES_SESSION_PROFILE_DIR": _SESSION_PROFILE_DIR,
 }
 
 
@@ -201,12 +210,37 @@ def clear_session_vars(tokens: list) -> None:
     # behavior (CLI / unaware paths), not be mistaken for an opted-out
     # stateless adapter.
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
+    # Reset the per-turn profile dir to _UNSET so the next turn starts clean.
+    _SESSION_PROFILE_DIR.set(_UNSET)
     try:
         from agent.runtime_cwd import clear_session_cwd
 
         clear_session_cwd()
     except Exception:
         pass
+
+
+def set_session_profile_dir(path: str) -> None:
+    """Pin the per-turn agent profile directory in this asyncio task's context.
+
+    Used by the gateway when dispatching a turn under a specialized agent
+    profile (e.g. a gallery agent). ``agent.skill_utils._active_profile_config``
+    reads it via ``get_session_env("HERMES_SESSION_PROFILE_DIR")`` to scope
+    curated skills without mutating the process-global HERMES_HOME.
+
+    Call ``clear_session_vars`` (or reset the contextvar directly) when the
+    turn ends to avoid leaking the directory into the next turn.
+    """
+    _SESSION_PROFILE_DIR.set(path)
+
+
+def get_session_profile_dir() -> str:
+    """Return the per-turn agent profile directory, or ``""`` if unset."""
+    value = _SESSION_PROFILE_DIR.get()
+    if value is _UNSET:
+        import os
+        return os.getenv("HERMES_SESSION_PROFILE_DIR", "")
+    return value
 
 
 def get_session_env(name: str, default: str = "") -> str:
