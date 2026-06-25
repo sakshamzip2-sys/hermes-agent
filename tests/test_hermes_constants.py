@@ -319,7 +319,11 @@ class TestParseReasoningEffort:
 
     @pytest.mark.parametrize(
         "value",
-        ["bogus", "very-high", "max", "0", "off", "true", "default"],
+        # NOTE: "max" is intentionally NOT listed here — it was promoted to a
+        # valid level (see VALID_REASONING_EFFORTS and test_each_valid_level,
+        # which asserts max → {"enabled": True, "effort": "max"}). Keeping it
+        # in this "unknown" set contradicted that same-file test.
+        ["bogus", "very-high", "0", "off", "true", "default"],
     )
     def test_unknown_levels_return_none(self, value):
         """Unrecognized strings fall back to the caller default (None)."""
