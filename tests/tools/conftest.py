@@ -270,6 +270,37 @@ def _isolation_guard():
     except Exception:
         pass
 
+    # ---- (j) tools.sandbox_resolver._auto_choice -----------------------
+    # ``resolve_terminal_backend("auto")`` probes Docker once and caches the
+    # result in this module-level global.  When Docker is running locally,
+    # the cached value is "docker", so ANY subsequent test that calls
+    # _get_file_ops() (without TERMINAL_ENV set) gets a DockerEnvironment
+    # and writes land INSIDE the container — the host-side path never exists.
+    # The hermetic conftest.py already deletes TERMINAL_ENV before each test
+    # (to prevent developer env leaking in), but the cached probe persists.
+    # We snapshot the value before the test and restore it after so the probe
+    # result is per-test, not per-process.
+    _sandbox_auto_choice_snapshot = None
+    try:
+        import tools.sandbox_resolver as _sr
+        _sandbox_auto_choice_snapshot = _sr._auto_choice
+    except Exception:
+        pass
+
+    # ---- (k) TERMINAL_ENV env var default --------------------------------
+    # When TERMINAL_ENV is absent (cleared by hermetic conftest), the code
+    # defaults to "auto" which probes Docker.  Tests that write to the host
+    # filesystem (file_tools, cross_profile_guard, etc.) expect a local
+    # shell environment, not Docker.  We set TERMINAL_ENV=local here so all
+    # tests in tests/tools/ default to the local (host) backend unless they
+    # explicitly override it via monkeypatch.setenv("TERMINAL_ENV", ...).
+    # The hermetic conftest removes the var first; this sets it immediately
+    # after, before the test body executes.
+    import os as _os_iso
+    _terminal_env_before = _os_iso.environ.get("TERMINAL_ENV", _SENTINEL := object())
+    if not _os_iso.environ.get("TERMINAL_ENV"):
+        _os_iso.environ["TERMINAL_ENV"] = "local"
+
     # ============================================================
     yield
     # ============================================================
@@ -377,5 +408,23 @@ def _isolation_guard():
                 setattr(_dt2, _attr, _val)
             except Exception:
                 pass
+    except Exception:
+        pass
+
+    # ---- Restore (j) tools.sandbox_resolver._auto_choice ------------
+    try:
+        import tools.sandbox_resolver as _sr2
+        _sr2._auto_choice = _sandbox_auto_choice_snapshot
+    except Exception:
+        pass
+
+    # ---- Restore (k) TERMINAL_ENV env var ---------------------------
+    try:
+        import os as _os_iso2
+        if _terminal_env_before is _SENTINEL:
+            # It was absent before — remove it again.
+            _os_iso2.environ.pop("TERMINAL_ENV", None)
+        else:
+            _os_iso2.environ["TERMINAL_ENV"] = _terminal_env_before
     except Exception:
         pass

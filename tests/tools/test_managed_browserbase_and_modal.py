@@ -184,6 +184,10 @@ def _install_fake_tools_package():
     sys.modules["tools.environments.base"] = types.SimpleNamespace(
         BaseEnvironment=_DummyEnvironment,
         _ThreadedProcessHandle=_DummyEnvironment,
+        # _file_mtime_key was added to base.py after this test was written; the stub
+        # must include it so file_sync.py (imported by e2b.py → terminal_tool) can
+        # resolve the name during _load_tool_module's exec_module phase.
+        _file_mtime_key=lambda host_path: None,
     )
     sys.modules["tools.environments.local"] = types.SimpleNamespace(LocalEnvironment=_DummyEnvironment)
     sys.modules["tools.environments.singularity"] = types.SimpleNamespace(
