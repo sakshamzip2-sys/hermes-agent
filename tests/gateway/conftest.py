@@ -32,11 +32,190 @@ incident.
 """
 
 import ast
+import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
+
+# ---------------------------------------------------------------------------
+# Cross-file isolation guard (file-scoped autouse)
+# ---------------------------------------------------------------------------
+#
+# When the whole tests/gateway/ directory is collected into one pytest run
+# (alphabetical order, no per-file subprocess isolation), several files leak
+# process-global state that breaks *later* files which pass in isolation:
+#
+#   Leak A — tools.registry pollution (the ``read_terminal`` leak):
+#       Constructing a real ``AIAgent`` (e.g. test_agent_cache.py) imports
+#       ``run_agent`` → ``model_tools`` → ``discover_builtin_tools()`` which
+#       imports EVERY tool module, including ``tools/read_terminal_tool.py``.
+#       That registers a ``read_terminal`` tool into the ``terminal`` toolset
+#       of the GLOBAL ``tools.registry``.  ``get_toolset('terminal')`` then
+#       merges registry tools, so ``resolve_toolset('terminal')`` becomes
+#       ``{terminal, process, read_terminal}`` — no longer a subset of the
+#       ``hermes-api-server`` composite (which lacks ``read_terminal``).  The
+#       subset-inference in ``_get_platform_tools`` then drops ``terminal``
+#       from the api_server default, failing test_api_server_toolset.py.
+#       Fix: snapshot the registry's tool dict at file start and restore it at
+#       file end so the per-file view of the registry is stable.
+#
+#   Leak B — telegram mock identity drift (the ParseMode leak):
+#       test_dm_topics.py installs its OWN telegram mock that overwrites
+#       ``sys.modules['telegram.constants']`` with a *separate* module whose
+#       ``ParseMode.MARKDOWN_V2`` is the plain string ``"MarkdownV2"`` (not a
+#       MagicMock), AND deletes ``plugins.platforms.telegram.adapter`` from
+#       sys.modules to force a reimport bound against the string-valued mock.
+#       Later telegram tests assert ``"MARKDOWN_V2" in repr(parse_mode)``,
+#       which holds for the conftest MagicMock (repr contains the attribute
+#       name) but NOT for the bare string ``"MarkdownV2"``.  Fix: snapshot the
+#       telegram/discord mock identities + the telegram adapter module at file
+#       start and restore them at file end.
+#
+# Modeled on tests/tools/conftest.py ``_isolation_guard`` and
+# tests/hermes_cli/conftest.py ``_cross_file_isolation_guard``.  Every block
+# is wrapped in try/except so the fixture can never itself fail a test.
+# Scope is "module" (per FILE): intra-file state sharing is intentionally
+# preserved; only cross-FILE leaks are neutralised.
+
+# sys.modules keys whose identity we snapshot/restore so a test that
+# del+reimports them (or overwrites the mock) can't leave a stale object
+# bound for the next file.
+_WATCHED_MODULE_KEYS = (
+    "telegram",
+    "telegram.ext",
+    "telegram.constants",
+    "telegram.request",
+    "telegram.error",
+    "discord",
+    "discord.ext",
+    "discord.ext.commands",
+    "plugins.platforms.telegram.adapter",
+    "plugins.platforms.discord.adapter",
+)
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _gateway_cross_file_isolation_guard():
+    """Snapshot and restore process-global state at FILE boundaries.
+
+    Neutralises the cross-file leaks documented above.  ``scope="module"``
+    means the snapshot is taken ONCE per test file and restored ONCE at the
+    end of that file.
+    """
+    # --- Snapshot (A) tools.registry tool dict ----------------------------
+    registry_snapshot = None
+    registry_ref = None
+    try:
+        from tools.registry import registry as _registry
+        registry_ref = _registry
+        # registry._tools is the canonical name → entry mapping.
+        registry_snapshot = dict(_registry._tools)
+    except Exception:
+        registry_snapshot = None
+
+    # --- Snapshot (B) watched sys.modules identities ----------------------
+    module_snapshot: dict[str, object] = {}
+    try:
+        for _key in _WATCHED_MODULE_KEYS:
+            if _key in sys.modules:
+                module_snapshot[_key] = sys.modules[_key]
+    except Exception:
+        module_snapshot = {}
+
+    # --- Snapshot os.environ + cwd (belt-and-suspenders) ------------------
+    try:
+        env_snapshot = dict(os.environ)
+    except Exception:
+        env_snapshot = {}
+    try:
+        cwd_snapshot = os.getcwd()
+    except Exception:
+        cwd_snapshot = None
+
+    yield  # ← all tests in this file run here
+
+    # ══ TEARDOWN (once per file) ══════════════════════════════════════════
+
+    # --- Restore (A) tools.registry --------------------------------------
+    # Remove tools added during this file (e.g. read_terminal) and re-add any
+    # that were dropped, so the next file sees the same registry view.
+    try:
+        if registry_snapshot is not None and registry_ref is not None:
+            current = registry_ref._tools
+            # Drop keys added during the file.
+            for _k in list(current.keys()):
+                if _k not in registry_snapshot:
+                    try:
+                        del current[_k]
+                    except Exception:
+                        pass
+            # Restore keys whose identity changed or that were removed.
+            for _k, _v in registry_snapshot.items():
+                if current.get(_k) is not _v:
+                    try:
+                        current[_k] = _v
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    # --- Restore (B) watched sys.modules identities ----------------------
+    # 1. Restore originals whose identity changed (overwrite/reimport).
+    # 2. Remove keys that did NOT exist before this file ran (a fresh mock a
+    #    test injected) so they can't bind the next file to a stale object.
+    try:
+        for _key in _WATCHED_MODULE_KEYS:
+            original = module_snapshot.get(_key)
+            current = sys.modules.get(_key)
+            if original is not None:
+                if current is not original:
+                    sys.modules[_key] = original
+                    # Restore parent-package attribute too (e.g.
+                    # ``telegram.constants`` ↔ ``sys.modules['telegram'].constants``).
+                    if "." in _key:
+                        parent_name, attr = _key.rsplit(".", 1)
+                        parent = sys.modules.get(parent_name)
+                        if parent is not None:
+                            try:
+                                setattr(parent, attr, original)
+                            except Exception:
+                                pass
+            else:
+                # Key was absent before this file; a test added it. Drop it.
+                if current is not None:
+                    try:
+                        del sys.modules[_key]
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    # --- Restore os.environ ----------------------------------------------
+    try:
+        for _k in list(os.environ.keys()):
+            if _k not in env_snapshot:
+                try:
+                    del os.environ[_k]
+                except Exception:
+                    pass
+        for _k, _v in env_snapshot.items():
+            if os.environ.get(_k) != _v:
+                try:
+                    os.environ[_k] = _v
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # --- Restore cwd ------------------------------------------------------
+    try:
+        if cwd_snapshot is not None and os.getcwd() != cwd_snapshot:
+            os.chdir(cwd_snapshot)
+    except Exception:
+        pass
 
 
 def _ensure_telegram_mock() -> None:
@@ -226,6 +405,57 @@ def _ensure_discord_mock() -> None:
 # Run at collection time — before any test file's module-level imports.
 _ensure_telegram_mock()
 _ensure_discord_mock()
+
+
+def pytest_collectstart(collector):
+    """Re-establish the canonical telegram/discord mocks before each module
+    is collected (imported).
+
+    Cross-file leak (collection time): ``test_dm_topics.py`` installs its OWN
+    telegram mock that overwrites ``sys.modules['telegram.constants']`` with a
+    *string-valued* ``ParseMode`` and deletes
+    ``plugins.platforms.telegram.adapter`` to force a reimport bound against
+    that string mock — all at MODULE IMPORT (collection) time.  Because
+    collection is alphabetical, every telegram test file collected AFTER
+    ``test_dm_topics`` (e.g. ``test_telegram_model_picker``) then does its
+    module-level ``from ...adapter import TelegramAdapter`` against the
+    string-valued adapter module.  Those later tests assert
+    ``"MARKDOWN_V2" in repr(parse_mode)`` — true for the conftest MagicMock
+    mock (repr embeds the attribute name) but FALSE for the bare string
+    ``"MarkdownV2"``.
+
+    A module-scoped autouse fixture cannot fix this: the damage is done at
+    IMPORT time, before any fixture runs.  ``pytest_collectstart`` fires for a
+    Module collector BEFORE the module body executes, so re-asserting the
+    canonical mock here (and dropping the polluted adapter so the next file's
+    import re-binds against the canonical telegram mock) restores a clean
+    baseline for every file.
+
+    Defensive: only acts on pytest Module collectors and never raises.
+    """
+    try:
+        # Only re-establish for file (Module) collectors — Session/Package
+        # collectors don't import test bodies.
+        if type(collector).__name__ != "Module":
+            return
+        # Re-assert the canonical telegram/discord mocks (idempotent: each
+        # short-circuits if the real library is installed).
+        _ensure_telegram_mock()
+        _ensure_discord_mock()
+        # If a prior file left a telegram adapter bound against a string-valued
+        # ParseMode mock (test_dm_topics's separate constants module), drop it
+        # so this file's import re-binds against the canonical conftest mock.
+        adapter_mod = sys.modules.get("plugins.platforms.telegram.adapter")
+        if adapter_mod is not None:
+            parse_mode = getattr(adapter_mod, "ParseMode", None)
+            mv2 = getattr(parse_mode, "MARKDOWN_V2", None)
+            # The canonical conftest mock yields a MagicMock for MARKDOWN_V2
+            # (repr contains "MARKDOWN_V2"); the polluted one yields the plain
+            # string "MarkdownV2".  Drop only when polluted.
+            if isinstance(mv2, str):
+                del sys.modules["plugins.platforms.telegram.adapter"]
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
