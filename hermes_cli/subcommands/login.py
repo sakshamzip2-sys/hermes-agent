@@ -31,7 +31,10 @@ def build_login_parser(subparsers, *, cmd_login: Callable) -> None:
     """
     login_parser = subparsers.add_parser(
         "login",
-        help="Authenticate with an inference provider",
+        # Intentionally NO ``help=`` kwarg: argparse omits subcommand rows from
+        # the top-level usage block when ``help`` is absent, so the deprecated
+        # ``login`` subcommand doesn't pollute ``oc --help``.  Using
+        # ``help=argparse.SUPPRESS`` would emit a ``==SUPPRESS==`` row on 3.12+.
         description=(
             "Deprecated. Use `oc auth` to manage credentials, "
             "`oc model` to select a provider, or `oc setup` for full setup."

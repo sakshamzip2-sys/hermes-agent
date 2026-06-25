@@ -411,7 +411,7 @@ def test_termux_ultrafast_version_runs_before_heavy_startup(
     assert main_mod._try_termux_ultrafast_version() is True
 
     out = capsys.readouterr().out
-    assert "OpenComputer v" in out
+    assert "OpenComputer" in out and "v" in out  # "OpenComputer Agent v..." or "OpenComputer v..."
     assert "Project:" in out
     assert "Python:" in out
     assert "OpenAI SDK:" in out

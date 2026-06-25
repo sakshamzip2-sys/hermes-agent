@@ -1358,9 +1358,9 @@ def _print_tui_exit_summary(
 
     print()
     print("Resume this session with:")
-    print(f"  hermes --tui --resume {target}")
+    print(f"  oc --tui --resume {target}")
     if title:
-        print(f'  hermes --tui -c "{title}"')
+        print(f'  oc --tui -c "{title}"')
     print()
     print(f"Session:        {target}")
     if title:
@@ -6984,6 +6984,10 @@ def _hermes_exe_shims(scripts_dir: Path) -> list[Path]:
     return [
         scripts_dir / "hermes.exe",
         scripts_dir / "hermes-gateway.exe",
+        # Rebranded entrypoint names (OpenComputer / oc)
+        scripts_dir / "oc.exe",
+        scripts_dir / "opencomputer.exe",
+        scripts_dir / "oc-gateway.exe",
     ]
 
 
