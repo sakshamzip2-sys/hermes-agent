@@ -60,7 +60,12 @@ def test_write_file_rejection_does_not_mutate_existing_file(tmp_path):
     assert target.read_text(encoding="utf-8") == "before\n"
 
 
-def test_write_file_approval_mutates_and_request_includes_diff(tmp_path):
+def test_write_file_approval_mutates_and_request_includes_diff(tmp_path, monkeypatch):
+    # Force local execution — these tests verify ACP approval logic, not
+    # sandbox execution.  sandbox_resolver.py may have already cached "docker"
+    # (Docker is running on this machine), which would route the write into a
+    # container instead of the host tmp_path the assertions read back.
+    monkeypatch.setenv("TERMINAL_ENV", "local")
     target = tmp_path / "sample.txt"
     target.write_text("before\n", encoding="utf-8")
     proposals = []
@@ -89,7 +94,9 @@ def test_write_file_approval_mutates_and_request_includes_diff(tmp_path):
     assert proposal.new_text == "after\n"
 
 
-def test_write_file_new_file_request_has_empty_old_text(tmp_path):
+def test_write_file_new_file_request_has_empty_old_text(tmp_path, monkeypatch):
+    # Force local execution — sandbox_resolver may have cached "docker".
+    monkeypatch.setenv("TERMINAL_ENV", "local")
     target = tmp_path / "new.txt"
     proposals = []
 
@@ -155,7 +162,9 @@ def test_patch_replace_rejection_does_not_mutate(tmp_path):
     assert target.read_text(encoding="utf-8") == "alpha\nbeta\n"
 
 
-def test_patch_replace_approval_request_includes_full_file_diff(tmp_path):
+def test_patch_replace_approval_request_includes_full_file_diff(tmp_path, monkeypatch):
+    # Force local execution — sandbox_resolver may have cached "docker".
+    monkeypatch.setenv("TERMINAL_ENV", "local")
     target = tmp_path / "sample.txt"
     target.write_text("alpha\nbeta\n", encoding="utf-8")
     proposals = []

@@ -7,7 +7,10 @@ from plugins.self_evolution.feed_up import build_signal_page, feed_up
 
 def test_signal_page_renders_frontmatter_and_bands() -> None:
     slug, md = build_signal_page([("sess-A", 0.9), ("sess-B", 0.4), ("sess-C", 0.5)])
-    assert slug == "agent-self-evolution-signal"
+    # Slug is namespaced as "notes/<name>" so GBrain materialises and lists the
+    # page; bare slugs are accepted by put_page but never persist (fix commit
+    # 3248babe: "namespace the ENRICH signal slug so it persists in GBrain").
+    assert slug == "notes/agent-self-evolution-signal"
     assert md.startswith("---\n")
     assert "sess-A" in md and "0.900" in md and "(good)" in md
     assert "(poor)" in md   # 0.4
@@ -34,7 +37,7 @@ def test_feed_up_calls_put_page() -> None:
     assert out["ok"] is True and out["fed"] == 2
     assert captured["method"] == "tools/call"
     assert captured["tool"] == "put_page"
-    assert captured["slug"] == "agent-self-evolution-signal"
+    assert captured["slug"] == "notes/agent-self-evolution-signal"
     assert "s1" in captured["content"]
 
 

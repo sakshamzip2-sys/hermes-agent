@@ -116,6 +116,13 @@ async def run_dream_cycle(
 
     from .outcome_link import adjusted_score_threshold
 
+    # When force=True we bypass the top-level enabled check (manual/test run).
+    # The engine's DreamingPipeline.run_once() also checks config.enabled, so we
+    # must propagate the force override into the engine config — otherwise
+    # force=True is silently ignored at the pipeline level and nothing promotes.
+    if force and not cfg.engine.enabled:
+        cfg = _dc.replace(cfg, engine=_dc.replace(cfg.engine, enabled=True))
+
     tuned = adjusted_score_threshold(cfg.engine.score_threshold)
     if tuned != cfg.engine.score_threshold:
         cfg = _dc.replace(cfg, engine=_dc.replace(cfg.engine, score_threshold=tuned))

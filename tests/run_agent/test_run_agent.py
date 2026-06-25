@@ -1217,11 +1217,16 @@ class TestToolUseEnforcementConfig:
         prompt = agent._build_system_prompt()
         assert TOOL_USE_ENFORCEMENT_GUIDANCE in prompt
 
-    def test_auto_skips_for_claude(self):
+    def test_auto_injects_for_claude(self):
+        # Claude/Opus/Sonnet/Haiku/Fable are in TOOL_USE_ENFORCEMENT_MODELS
+        # (prompt_builder.py, comment: "it is the default family here and exhibits
+        # the same 'answer current facts from memory instead of web_search' failure
+        # mode").  This test was previously named test_auto_skips_for_claude and
+        # asserted the OPPOSITE — that was stale before the deliberate inclusion.
         from agent.prompt_builder import TOOL_USE_ENFORCEMENT_GUIDANCE
         agent = self._make_agent(model="anthropic/claude-sonnet-4", tool_use_enforcement="auto")
         prompt = agent._build_system_prompt()
-        assert TOOL_USE_ENFORCEMENT_GUIDANCE not in prompt
+        assert TOOL_USE_ENFORCEMENT_GUIDANCE in prompt
 
     def test_auto_injects_for_grok(self):
         """xAI Grok / xai-oauth models hit the same enforcement path as GPT."""
@@ -1262,14 +1267,17 @@ class TestToolUseEnforcementConfig:
         prompt = agent._build_system_prompt()
         assert OPENAI_MODEL_EXECUTION_GUIDANCE in prompt
 
-    def test_auto_does_not_inject_execution_guidance_for_claude(self):
-        """Sanity: execution guidance stays off for non-targeted families."""
+    def test_auto_injects_execution_guidance_for_claude(self):
+        # OPENAI_MODEL_EXECUTION_GUIDANCE is also applied to Claude family
+        # (system_prompt.py: "Applied to GPT/Codex/Grok AND Claude — Claude is the
+        # default family here and answers fresh facts from memory without it").
+        # The old name test_auto_does_not_inject… was stale before that change.
         from agent.prompt_builder import OPENAI_MODEL_EXECUTION_GUIDANCE
         agent = self._make_agent(
             model="anthropic/claude-sonnet-4", tool_use_enforcement="auto"
         )
         prompt = agent._build_system_prompt()
-        assert OPENAI_MODEL_EXECUTION_GUIDANCE not in prompt
+        assert OPENAI_MODEL_EXECUTION_GUIDANCE in prompt
 
     def test_true_forces_for_all_models(self):
         from agent.prompt_builder import TOOL_USE_ENFORCEMENT_GUIDANCE
@@ -1481,6 +1489,11 @@ class TestEnvironmentProbeIntegration:
         """When the probe finds something off, the line lands in the prompt."""
         from tools import env_probe
         env_probe._reset_cache_for_tests()
+        # Force local backend: sandbox_resolver.py may have cached "docker" and
+        # written it back to os.environ["TERMINAL_ENV"].  env_probe bails out
+        # silently when TERMINAL_ENV is a remote backend (docker/modal/ssh) because
+        # the host Python state is irrelevant when tools run in a container.
+        monkeypatch.setenv("TERMINAL_ENV", "local")
         monkeypatch.setattr(env_probe, "_python_version_of",
                             lambda b: {"python3": "3.11.15"}.get(b))
         monkeypatch.setattr(env_probe, "_has_pip_module", lambda b: False)
