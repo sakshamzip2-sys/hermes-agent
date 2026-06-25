@@ -6273,6 +6273,15 @@ def test_browser_manage_connect_default_local_reports_launch_hint(monkeypatch):
                 "hermes_cli.browser_connect.get_chrome_debug_candidates",
                 return_value=[],
             ),
+            # On macOS, manual_chrome_debug_command has a Darwin-specific
+            # fallback (``open -a "Google Chrome" ...``) even when no
+            # Chrome executable is in PATH.  Stub it to None here so the
+            # test correctly exercises the "no browser found" message path
+            # on all platforms.
+            patch(
+                "hermes_cli.browser_connect.manual_chrome_debug_command",
+                return_value=None,
+            ),
         ):
             resp = server.handle_request(
                 {
