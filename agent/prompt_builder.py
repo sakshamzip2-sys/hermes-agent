@@ -1409,6 +1409,38 @@ def build_skills_system_prompt(
     skills_dir = get_skills_dir()
     external_dirs = get_all_skills_dirs()[1:]  # skip local (index 0)
 
+    # Per-profile skill scope (default-off: None ⇒ surface all skills). Each
+    # profile home curates its own skill set in config.yaml, the same way it owns
+    # its SOUL and memory; load_config() is HERMES_HOME-aware so this resolves the
+    # ACTIVE profile's scope. Resolved once and folded into the cache key below so
+    # the multi-profile gateway never serves one profile's filtered index to
+    # another.
+    from agent.skill_utils import (
+        resolve_profile_skill_scope,
+        skill_in_profile_scope,
+    )
+
+    profile_scope = resolve_profile_skill_scope()
+    # A scoped profile whose (override-pointed) local skills dir is empty — e.g. a
+    # gallery agent running under the per-turn home override, whose
+    # agent-profiles/<slug>/skills is empty — still needs its scoped subset of the
+    # SHARED bundled skills. Fall back to the canonical bundled skills dir in that
+    # case so the scoped index is non-empty. Unscoped profiles (default-off,
+    # profile_scope is None) are untouched, so existing behavior is byte-identical.
+    if profile_scope is not None:
+        try:
+            from hermes_constants import get_default_hermes_root
+
+            canonical = get_default_hermes_root() / "skills"
+            if (
+                canonical.is_dir()
+                and canonical.resolve() != skills_dir.resolve()
+                and not any(iter_skill_index_files(skills_dir, "SKILL.md"))
+            ):
+                skills_dir = canonical
+        except Exception:
+            pass
+
     if not skills_dir.exists() and not external_dirs:
         return ""
 
@@ -1430,6 +1462,7 @@ def build_skills_system_prompt(
         _platform_hint,
         tuple(sorted(disabled)),
         tuple(sorted(compact_categories or ())),
+        tuple(sorted(profile_scope)) if profile_scope else (),
     )
     with _SKILLS_PROMPT_CACHE_LOCK:
         cached = _SKILLS_PROMPT_CACHE.get(cache_key)
@@ -1453,6 +1486,10 @@ def build_skills_system_prompt(
             frontmatter_name = entry.get("frontmatter_name") or skill_name
             platforms = entry.get("platforms") or []
             if not skill_matches_platform({"platforms": platforms}):
+                continue
+            if not skill_in_profile_scope(
+                profile_scope, category, skill_name, frontmatter_name
+            ):
                 continue
             if frontmatter_name in disabled or skill_name in disabled:
                 continue
@@ -1479,6 +1516,10 @@ def build_skills_system_prompt(
             if not is_compatible:
                 continue
             skill_name = entry["skill_name"]
+            if not skill_in_profile_scope(
+                profile_scope, entry["category"], skill_name, entry["frontmatter_name"]
+            ):
+                continue
             if entry["frontmatter_name"] in disabled or skill_name in disabled:
                 continue
             if not _skill_should_show(
@@ -1532,6 +1573,10 @@ def build_skills_system_prompt(
                 entry = _build_snapshot_entry(skill_file, ext_dir, frontmatter, desc)
                 skill_name = entry["skill_name"]
                 frontmatter_name = entry["frontmatter_name"]
+                if not skill_in_profile_scope(
+                    profile_scope, entry["category"], skill_name, frontmatter_name
+                ):
+                    continue
                 if frontmatter_name in seen_skill_names:
                     continue
                 if frontmatter_name in disabled or skill_name in disabled:
@@ -1639,6 +1684,26 @@ def build_skills_system_prompt(
             "Only proceed without loading a skill if genuinely none are relevant to the task."
             + hidden_note
         )
+
+    # ── Impression telemetry (cache-miss path only) ───────────────────
+    # Record every skill SURFACED in this index in ONE batched write. This only
+    # runs on a real (re)build — cache hits returned far above — so it is at most
+    # once per (skills_dir, tools, scope) change, not per request. Best-effort:
+    # never let telemetry failure affect the prompt. The denominator this creates
+    # (offered vs viewed) is what makes weak-description / dead-skill analytics
+    # possible.
+    if skills_by_category:
+        try:
+            from tools.skill_usage import record_offered
+
+            offered = {
+                name
+                for cat_skills in skills_by_category.values()
+                for name, _desc in cat_skills
+            }
+            record_offered(offered)
+        except Exception:
+            logger.debug("record_offered failed", exc_info=True)
 
     # ── Store in LRU cache ────────────────────────────────────────────
     with _SKILLS_PROMPT_CACHE_LOCK:

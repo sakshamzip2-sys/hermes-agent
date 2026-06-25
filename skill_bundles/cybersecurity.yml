@@ -1,0 +1,39 @@
+# Skill bundle: cybersecurity
+#
+# The full defensive + offensive security skill set, vendored from two pinned
+# third-party packs and surfaced through skills.external_dirs (see
+# vendor/anthropic-cybersecurity-skills and vendor/reverse-skill). A profile
+# opts in from its own config.yaml:
+#
+#   skills:
+#     bundles: [cybersecurity]
+#
+# Each token below matches a skill's category directory, its directory name, or
+# its frontmatter `name` (see agent/skill_utils.resolve_profile_skill_scope).
+# Bundles keep the per-profile scope DRY: edit the set here once instead of in
+# every profile's config. User overrides live at ~/.hermes/skill_bundles/cybersecurity.yml.
+#
+# NOTE: a bundle only SCOPES which skills a scoped profile sees; it does not
+# enable discovery. Discovery is the skills.external_dirs entries pointing at the
+# two vendored packs. Remove those entries (or this bundle from a profile) to
+# turn the set off. Unscoped/default-off profiles already see every skill.
+name: cybersecurity
+description: Defensive and offensive security skills — DFIR, threat intel, malware analysis, cloud/web/pentest, reverse engineering, and CTF (mapped to MITRE ATT&CK / NIST CSF / D3FEND).
+
+# Whole skill categories (top-level dirs, derived from folder depth) granted to
+# this bundle. Both vendored packs land under one category each:
+#   cybersecurity        -> vendor/anthropic-cybersecurity-skills (817 skills, pinned v1.3.0)
+#   reverse-engineering  -> vendor/reverse-skill                  (54 skills, pinned v2.0.0)
+categories:
+  - cybersecurity
+  - reverse-engineering
+
+# Individual cross-cutting skills granted regardless of their category dir.
+# The third-party security scanner stays in scope so a security profile can
+# vet skills it is about to run; compose-skills keeps in-task composition.
+skills:
+  - skill-security-scan
+  - compose-skills
+  # L2 retrieval over the large security catalog: pull a top-K shortlist instead of
+  # carrying ~870 descriptions in context (see skills/skill-search/).
+  - skill-search

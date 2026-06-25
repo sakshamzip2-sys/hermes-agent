@@ -255,6 +255,12 @@ class TestBuildSessionContextPrompt:
         assert "cannot search" in prompt.lower()
         assert "pin" in prompt.lower()
         assert "current message's slack block/attachment payload" in prompt.lower()
+        # Orchestration guidance: routing + when not to defer + the commands.
+        low = prompt.lower()
+        assert "specialist" in low
+        assert "/agent" in prompt
+        assert "@oc" in low or "@opencomputer" in low
+        assert "do not over-defer" in low or "generalist" in low
 
     def test_discord_prompt_with_channel_topic(self):
         """Channel topic should appear in the session context prompt."""

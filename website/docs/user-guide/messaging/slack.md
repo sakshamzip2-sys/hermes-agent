@@ -376,11 +376,18 @@ slack:
   # must @mention the bot before OpenComputer will respond.
   strict_mention: false
 
-  # Custom mention patterns that trigger the bot
-  # (in addition to the default @mention detection)
+  # Text triggers that activate the bot in a channel, in addition to the
+  # native <@bot> Slack mention. Two forms are supported per entry:
+  #   - an "@"-prefixed tag ("@oc", "@OpenComputer") — matched as an address tag
+  #     (word boundary; never fires inside an email or a longer word), and
+  #     stripped from the prompt the agent sees.
+  #   - a free-text phrase ("hey opencomputer") — matched case-insensitively as a
+  #     substring and left in place.
+  # Defaults to ["@oc", "@opencomputer"] so users can simply tag the bot.
+  # Set to [] to disable text triggers (the native <@bot> mention still works).
   mention_patterns:
-    - "hey opencomputer"
-    - "opencomputer,"
+    - "@oc"
+    - "@OpenComputer"
 
   # Text prepended to every outgoing message
   reply_prefix: ""
@@ -393,6 +400,42 @@ Set this to `true` in busy workspaces where Slack's default "the bot remembers t
 :::info
 Slack supports both patterns: `@mention` required to start a conversation by default, but you can opt specific channels out via `SLACK_FREE_RESPONSE_CHANNELS` (comma-separated channel IDs) or `slack.free_response_channels` in `config.yaml`. Once the bot has an active session in a thread, subsequent thread replies do not require a mention. In DMs the bot always responds without needing a mention.
 :::
+
+### Automatic routing to specialist agents
+
+OpenComputer ships a roster of specialist *profile* agents (finance, legal, deep-research, coder, knowledge-work, and more), each with its own SOUL, skills, model, and isolated memory. With **automatic routing**, the gateway reads each new conversation's opening message and decides whether a specialist should handle it — or whether the powerful default OpenComputer agent should answer directly.
+
+```yaml
+personas:
+  auto_route:
+    enabled: true            # master switch (default: OFF)
+    platforms: [slack]       # restrict to these platforms (omit/empty = all)
+    confidence: 0.6          # minimum confidence (0..1) before routing to a specialist
+    sticky: true             # once routed, keep the conversation on that agent
+    announce: true           # have the specialist briefly identify itself
+    timeout: 8               # seconds to wait for the classifier (2..30) before
+                             # falling open to the default agent
+```
+
+How it works:
+
+- **Bias to the generalist.** OpenComputer is a strong generalist. A request is routed to a specialist only when it clearly falls in that specialist's domain with confidence at or above the threshold. General, quick, ambiguous, cross-domain, and conversational messages are answered directly — this is the "know when *not* to route" behavior.
+- **Cheap and fail-open.** Trivial messages (greetings, acknowledgements) never call the model. Otherwise one small auxiliary classification call (via your configured model provider) decides. Any error, timeout, or unclear result falls open to the default agent, so routing can never break or block a reply.
+- **Sticky by default.** When a conversation is routed, the gateway records a binding, so follow-ups continue with the chosen specialist and the classifier runs at most once per conversation. Each new Slack thread is a fresh routing decision. A user can type `/agent off` to return to the generalist at any time.
+- **Per-user in shared channels.** An automatic routing decision is scoped to the user who triggered it, so in a multi-person channel one user being routed to a specialist never changes another user's agent. (The manual `/agent` command remains chat-wide by design: it is a deliberate pin.)
+- **Manual override always wins.** An explicit `/agent <name>` binding or an operator `personas.defaults` entry takes precedence over automatic routing.
+
+:::tip
+Automatic routing is **off by default**. Enable it deliberately (it adds one auxiliary model call per new conversation). The example above turns it on for Slack only.
+:::
+
+### Identity & access model
+
+This `@oc` / `@OpenComputer` tag-to-activate flow is the self-hosted analog of Anthropic's hosted [Claude Tag](https://www.anthropic.com/news/introducing-claude-tag): tag the agent in a channel, it works the task, and one agent serves everyone in the channel. OpenComputer follows the same [agent identity and access](https://claude.com/blog/agent-identity-access-model) principles:
+
+- **The agent acts as itself, never as the user.** OpenComputer replies through its own Slack app identity (`chat_postMessage` as the bot), so a shared channel is never a side door into a member's private account or DMs.
+- **Access is the channel's compartment, not the asker's.** What the bot can reach in a channel is governed by that channel's configuration — `allowed_channels`, `channel_prompts`, channel skill bindings, and the enabled toolsets — not by the individual member's personal permissions. Gate *who* may invoke the bot with `SLACK_ALLOWED_USERS` / `GATEWAY_ALLOWED_USERS`; that gate runs **before** routing, so automatic routing can never escalate privilege.
+- **Two independent axes.** *Access* is channel-scoped (the compartment). *Routing* (which specialist persona answers) is scoped per user for automatic decisions — so each member's prompt reaches the right specialist — while the manual `/agent` pin is deliberately channel-wide. Specialist memory stays isolated per profile, so context from one specialist never leaks into another.
 
 ### Channel allowlist (`allowed_channels`)
 

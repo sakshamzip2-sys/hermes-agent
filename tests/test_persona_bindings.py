@@ -25,10 +25,11 @@ class _FakeSource:
     platform: _FakePlatform
     chat_id: str
     thread_id: Optional[str] = None
+    user_id: Optional[str] = None
 
 
-def _src(platform="telegram", chat_id="100", thread_id=None):
-    return _FakeSource(_FakePlatform(platform), chat_id, thread_id)
+def _src(platform="telegram", chat_id="100", thread_id=None, user_id=None):
+    return _FakeSource(_FakePlatform(platform), chat_id, thread_id, user_id)
 
 
 @pytest.fixture(autouse=True)
@@ -103,6 +104,57 @@ def test_binding_key_thread_scoped():
 def test_binding_key_none_when_incomplete():
     assert pb.binding_key(None) is None
     assert pb.binding_key(_FakeSource(_FakePlatform("telegram"), "")) is None
+
+
+def test_binding_key_user_scope_includes_user_id():
+    s = _src("slack", "C1", user_id="U_alice")
+    assert pb.binding_key(s, scope="chat") == "slack:C1"
+    assert pb.binding_key(s, scope="user") == "slack:C1:uU_alice"
+
+
+def test_binding_key_user_scope_falls_back_to_chat_without_user_id():
+    s = _src("slack", "C1")  # no user_id
+    assert pb.binding_key(s, scope="user") == "slack:C1"
+
+
+def test_binding_key_user_scope_with_thread():
+    s = _src("slack", "C1", thread_id="t9", user_id="U_bob")
+    assert pb.binding_key(s, scope="user") == "slack:C1:uU_bob:tt9"
+
+
+# ---------------------------------------------------------------------------
+# per-user isolation (the security fix for shared channels)
+# ---------------------------------------------------------------------------
+
+def test_user_scoped_binding_does_not_leak_across_users():
+    alice = _src("slack", "C-shared", user_id="U_alice")
+    bob = _src("slack", "C-shared", user_id="U_bob")
+    assert pb.set_bound_slug(alice, "finance", scope="user") is True
+    # Alice resolves to finance; Bob (same channel) does NOT inherit it.
+    assert pb.get_bound_slug(alice) == "finance"
+    assert pb.get_bound_slug(bob) is None
+
+
+def test_chat_wide_binding_applies_to_all_users_but_user_binding_wins():
+    alice = _src("slack", "C2", user_id="U_alice")
+    bob = _src("slack", "C2", user_id="U_bob")
+    # A chat-wide (manual /agent) binding applies to everyone.
+    pb.set_bound_slug(alice, "legal", scope="chat")
+    assert pb.get_bound_slug(alice) == "legal"
+    assert pb.get_bound_slug(bob) == "legal"
+    # Alice's own user-scoped binding takes precedence for her.
+    pb.set_bound_slug(alice, "finance", scope="user")
+    assert pb.get_bound_slug(alice) == "finance"
+    assert pb.get_bound_slug(bob) == "legal"
+
+
+def test_clear_removes_both_user_and_chat_bindings():
+    alice = _src("slack", "C3", user_id="U_alice")
+    pb.set_bound_slug(alice, "legal", scope="chat")
+    pb.set_bound_slug(alice, "finance", scope="user")
+    prev = pb.clear_bound_slug(alice)
+    assert prev in ("finance", "legal")
+    assert pb.get_bound_slug(alice) is None  # both gone
 
 
 # ---------------------------------------------------------------------------

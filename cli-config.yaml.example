@@ -605,6 +605,16 @@ skills:
   # external_dirs:
   #   - ~/.agents/skills
   #   - /home/shared/team-skills
+  #
+  # Vendored third-party skill packs use the same mechanism (one line per pack,
+  # no sync/index step — enumeration is a live filesystem walk; each pack nests its
+  # skills under a category dir for a single scope token). For a LARGE or sensitive
+  # pack, mount it in a DEDICATED PROFILE's config instead of here, so the default
+  # agent stays lean. The vendored cybersecurity + reverse-engineering packs do
+  # exactly this — they are mounted in ~/.hermes/profiles/security/config.yaml
+  # (see profile_templates/security/ and skill_bundles/cybersecurity.yml), NOT here:
+  #   - <repo>/vendor/anthropic-cybersecurity-skills   # 817 skills, pinned v1.3.0 -> category: cybersecurity
+  #   - <repo>/vendor/reverse-skill                     # 54 skills,  pinned v2.0.0 -> category: reverse-engineering
 
 # =============================================================================
 # Agent Behavior

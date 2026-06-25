@@ -221,6 +221,41 @@ def _collect_prerequisite_values(
     )
 
 
+def _collect_required_commands(frontmatter: Dict[str, Any]) -> List[str]:
+    """Resolve the external CLI binaries a skill needs to actually run.
+
+    Sources (unioned, order-preserving, de-duplicated):
+      * ``requires_binaries`` — the preferred top-level frontmatter field, a list
+        of command names (e.g. ``[volatility3, frida]``).
+      * ``prerequisites.commands`` — the legacy field already parsed by
+        ``_collect_prerequisite_values`` but previously discarded by ``skill_view``.
+
+    Returns the de-duplicated list of command names. Presence is checked at
+    view time so a skill that needs ``volatility3`` reports it as missing in its
+    readiness rather than failing mid-run.
+    """
+    commands: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(values) -> None:
+        for cmd in _normalize_prerequisite_values(values):
+            if cmd not in seen:
+                seen.add(cmd)
+                commands.append(cmd)
+
+    _add(frontmatter.get("requires_binaries"))
+    _, legacy_commands = _collect_prerequisite_values(frontmatter)
+    _add(legacy_commands)
+    return commands
+
+
+def _missing_required_commands(commands: List[str]) -> List[str]:
+    """Return the subset of *commands* not found on PATH (via ``shutil.which``)."""
+    import shutil
+
+    return [cmd for cmd in commands if shutil.which(cmd) is None]
+
+
 def _normalize_setup_metadata(frontmatter: Dict[str, Any]) -> Dict[str, Any]:
     setup = frontmatter.get("setup")
     if not isinstance(setup, dict):
@@ -1387,6 +1422,12 @@ def skill_view(
         required_env_vars = _get_required_environment_variables(
             frontmatter, legacy_env_vars
         )
+        # External CLI binaries the skill needs (requires_binaries + legacy
+        # prerequisites.commands). A missing binary marks the skill setup_needed
+        # so e.g. a volatility3 forensics skill reports it up front in skill_view
+        # rather than failing mid-run.
+        required_commands = _collect_required_commands(frontmatter)
+        missing_required_commands = _missing_required_commands(required_commands)
         backend = _get_terminal_backend_name()
         env_snapshot = load_env()
         missing_required_env_vars = [
@@ -1406,7 +1447,9 @@ def skill_view(
             capture_result,
             env_snapshot=env_snapshot,
         )
-        setup_needed = bool(remaining_missing_required_envs)
+        setup_needed = bool(remaining_missing_required_envs) or bool(
+            missing_required_commands
+        )
 
         # Register available skill env vars so they pass through to sandboxed
         # execution environments (execute_code, terminal).  Only vars that are
@@ -1478,10 +1521,10 @@ def skill_view(
             if linked_files
             else None,
             "required_environment_variables": required_env_vars,
-            "required_commands": [],
+            "required_commands": required_commands,
             "missing_required_environment_variables": remaining_missing_required_envs,
             "missing_credential_files": missing_cred_files,
-            "missing_required_commands": [],
+            "missing_required_commands": missing_required_commands,
             "setup_needed": setup_needed,
             "setup_skipped": capture_result["setup_skipped"],
             "readiness_status": SkillReadinessStatus.SETUP_NEEDED.value

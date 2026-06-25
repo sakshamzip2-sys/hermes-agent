@@ -119,9 +119,12 @@ def test_router_is_lazy_reads_index_not_bodies(index):
     # The index carries ONLY name + description. Proof the body was never read:
     # body-only markers (e.g. "cronjob(action=") never appear in any description.
     for s in index:
-        # name + description, plus the frontmatter-only `destructive` flag. Still
-        # never the body: the markers below prove the body was not read.
-        assert set(s.keys()) <= {"name", "description", "destructive"}, s.keys()
+        # name + description, plus frontmatter-only flags (`destructive`,
+        # `offensive`) and the path-derived `category`. Still never the body:
+        # the markers below prove the body was not read.
+        assert set(s.keys()) <= {
+            "name", "description", "destructive", "offensive", "category"
+        }, s.keys()
         assert "cronjob(action=" not in s["description"]
         assert "skill_run(" not in s["description"]
     # And the parser only ever emits frontmatter fields, regardless of body size.
@@ -151,3 +154,92 @@ def test_destructive_intent_requires_confirmation():
     # gating is skill-aware, not verb-only.
     r3 = route.route("remove the weather forecast", extra_index=idx, usage={})
     assert r3["chosen"] == "weather-report" and r3["requires_confirmation"] is False, r3
+
+
+def test_offensive_intent_on_offensive_skill_requires_confirmation():
+    """An offensive intent routed to an offensive-capable skill must be gated."""
+    idx = [
+        {"name": "exploiting-jwt-algorithm-confusion-attack",
+         "description": "forge a JWT by exploiting algorithm confusion to bypass auth",
+         "category": "cybersecurity"},
+        {"name": "writing-a-blog-post",
+         "description": "draft and edit a blog post about anything",
+         "category": "creative"},
+    ]
+    r = route.route("exploit the JWT algorithm confusion to forge an admin token",
+                    extra_index=idx, usage={})
+    assert r["chosen"] == "exploiting-jwt-algorithm-confusion-attack", r
+    assert r["requires_confirmation"] is True, r
+
+
+def test_benign_intent_on_offensive_skill_not_gated():
+    """Reading/learning about an offensive skill (no offensive verb) is not gated."""
+    idx = [
+        {"name": "exploiting-jwt-algorithm-confusion-attack",
+         "description": "explain how JWT algorithm confusion works and how to defend",
+         "category": "cybersecurity"},
+    ]
+    r = route.route("explain how jwt algorithm confusion works", extra_index=idx, usage={})
+    assert r["chosen"] == "exploiting-jwt-algorithm-confusion-attack", r
+    assert r["requires_confirmation"] is False, r
+
+
+def test_offensive_verb_on_nonoffensive_skill_not_gated():
+    """Offensive verb whose best match is a benign skill is not gated (skill-aware)."""
+    idx = [
+        {"name": "writing-a-blog-post",
+         "description": "draft and edit a blog post about scanning the horizon for ideas",
+         "category": "creative"},
+    ]
+    r = route.route("scan the horizon for blog ideas", extra_index=idx, usage={})
+    assert r["chosen"] == "writing-a-blog-post", r
+    assert r["requires_confirmation"] is False, r
+
+
+def test_offensive_flag_marks_skill_even_without_category():
+    """An explicit offensive: true flag trips the gate regardless of name/category."""
+    idx = [
+        {"name": "custom-thing", "description": "run a recon sweep against the target host",
+         "offensive": "true"},
+    ]
+    r = route.route("recon the target network host", extra_index=idx, usage={})
+    assert r["chosen"] == "custom-thing" and r["requires_confirmation"] is True, r
+
+
+def test_index_dirs_reads_external_dirs(tmp_path, monkeypatch):
+    """REAL path: the router must index skills.external_dirs so a scoped profile's
+    vendored offensive skills are routable and the gate can fire on them.
+
+    Without this the router only saw HERMES_HOME/skills + the repo seed dir, so
+    vendored packs were invisible and the offensive gate was dead on the real path.
+    """
+    import yaml
+
+    # A fake profile home: empty local skills dir + an external dir holding an
+    # offensive skill, wired via config.yaml skills.external_dirs.
+    home = tmp_path / "profile"
+    (home / "skills").mkdir(parents=True)
+    ext = tmp_path / "vendor" / "cybersecurity" / "exploiting-the-target"
+    ext.mkdir(parents=True)
+    (ext / "SKILL.md").write_text(
+        "---\nname: exploiting-the-target\n"
+        "description: exploit and pwn the target host to gain a foothold\n---\n# body\n",
+        encoding="utf-8",
+    )
+    (home / "config.yaml").write_text(
+        yaml.safe_dump({"skills": {"external_dirs": [str(tmp_path / "vendor")]}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    idx = route.load_index()
+    names = [s["name"] for s in idx]
+    assert "exploiting-the-target" in names, f"external skill not indexed: {names}"
+    # category is derived from the path -> cybersecurity -> offensive-capable
+    rec = next(s for s in idx if s["name"] == "exploiting-the-target")
+    assert route._skill_is_offensive(rec), rec
+
+    # End-to-end on the REAL load_index() path (no extra_index): the gate fires.
+    r = route.route("exploit and pwn the target host", usage={})
+    assert r["chosen"] == "exploiting-the-target", r
+    assert r["requires_confirmation"] is True, r
