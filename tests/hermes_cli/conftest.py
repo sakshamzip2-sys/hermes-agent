@@ -258,6 +258,36 @@ def _cross_file_isolation_guard():
     except Exception:
         auth_registry_snapshot = None
 
+    # ── snapshot tools.registry contents (process-global tool registry) ───
+    # Leak class 5 — runtime tool registrations leak across files:
+    #   ``tools.registry.registry`` is a process-global singleton.  Core
+    #   tools register at IMPORT time (so they appear in every file's
+    #   snapshot and persist), but some tests trigger RUNTIME registration
+    #   of additional tools — e.g. test_plugins.py calls
+    #   ``PluginManager().discover_and_load()`` which registers ``read_terminal``
+    #   (and others) into the ``terminal`` toolset.  Because the registry is
+    #   intentionally never module-reloaded (it must stay populated), those
+    #   runtime additions leak forward.  A later file that resolves a built-in
+    #   toolset then gets a SUPERSET of tools: e.g.
+    #   ``resolve_toolset("terminal")`` becomes {terminal, process,
+    #   read_terminal} instead of {terminal, process}, so
+    #   test_tools_config.py's recovery-subset assertions fail.
+    #   Snapshot the registry's three mutable dicts here and restore them at
+    #   the file boundary (clear leaked additions, re-apply originals).
+    #   Import-time core tools survive because they are present at snapshot.
+    tools_registry_snapshot: dict | None = None
+    try:
+        from tools.registry import registry as _tool_registry  # noqa: PLC0415
+
+        with _tool_registry._lock:
+            tools_registry_snapshot = {
+                "tools": dict(_tool_registry._tools),
+                "checks": dict(_tool_registry._toolset_checks),
+                "aliases": dict(_tool_registry._toolset_aliases),
+            }
+    except Exception:
+        tools_registry_snapshot = None
+
     yield  # ← all tests in this file run here
 
     # ══ TEARDOWN (once per file) ══════════════════════════════════════════
@@ -388,5 +418,24 @@ def _cross_file_isolation_guard():
             if isinstance(_reg, dict):
                 _reg.clear()
                 _reg.update(auth_registry_snapshot)
+        except Exception:
+            pass
+
+    # 7. Restore tools.registry contents to file-start membership (remove
+    #    runtime tool registrations leaked by this file, e.g. read_terminal
+    #    pulled in by test_plugins' discover_and_load). Bump the generation
+    #    counter so any generation-keyed memoization re-resolves.
+    if tools_registry_snapshot is not None:
+        try:
+            from tools.registry import registry as _tool_registry  # noqa: PLC0415
+
+            with _tool_registry._lock:
+                _tool_registry._tools.clear()
+                _tool_registry._tools.update(tools_registry_snapshot["tools"])
+                _tool_registry._toolset_checks.clear()
+                _tool_registry._toolset_checks.update(tools_registry_snapshot["checks"])
+                _tool_registry._toolset_aliases.clear()
+                _tool_registry._toolset_aliases.update(tools_registry_snapshot["aliases"])
+                _tool_registry._generation += 1
         except Exception:
             pass
