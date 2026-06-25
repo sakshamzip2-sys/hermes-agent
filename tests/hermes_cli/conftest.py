@@ -217,6 +217,47 @@ def _cross_file_isolation_guard():
     except Exception:
         cwd_snapshot = None
 
+    # ── snapshot web_server.app.state (FastAPI app state singleton) ───────
+    # Leak class 3 — process-global app.state attributes:
+    #   ``web_server.app`` is a module-level FastAPI singleton; its
+    #   ``app.state`` carries ``bound_host`` / ``bound_port`` / ``auth_required``
+    #   read by the DNS-rebinding host_header_middleware and the auth gate.
+    #   Dashboard test files set these (e.g. bound_host="127.0.0.1") and
+    #   restore to the *previous* value — but the previous value is whatever
+    #   the prior file left, so a stale ``bound_host`` makes a TestClient
+    #   request to a different Host get a 400, and a stale ``auth_required``
+    #   flips the gate.  Snapshot the whole ``app.state.__dict__`` and restore
+    #   it verbatim at the file boundary.
+    app_state_snapshot: dict | None = None
+    try:
+        import hermes_cli.web_server as _ws_mod  # noqa: PLC0415
+
+        _state = getattr(getattr(_ws_mod, "app", None), "state", None)
+        _state_dict = getattr(_state, "_state", None)
+        if isinstance(_state_dict, dict):
+            app_state_snapshot = dict(_state_dict)
+    except Exception:
+        app_state_snapshot = None
+
+    # ── snapshot dashboard-auth provider registry (module-level dict) ─────
+    # Leak class 4 — module-level singleton registry:
+    #   ``hermes_cli.dashboard_auth.registry._providers`` is a process-global
+    #   dict.  Tests register/clear providers but don't always restore the
+    #   original membership; a leaked registration then collides
+    #   ("already registered") or a leaked clear empties the registry so the
+    #   ``/api/auth/providers`` route fails closed (503 → KeyError 'providers')
+    #   while the test believes it registered a provider on a *different*
+    #   registry object (sys.modules identity drift).  Snapshot the dict
+    #   contents and restore them verbatim.
+    auth_registry_snapshot: dict | None = None
+    try:
+        import hermes_cli.dashboard_auth.registry as _reg_mod  # noqa: PLC0415
+
+        if isinstance(getattr(_reg_mod, "_providers", None), dict):
+            auth_registry_snapshot = dict(_reg_mod._providers)
+    except Exception:
+        auth_registry_snapshot = None
+
     yield  # ← all tests in this file run here
 
     # ══ TEARDOWN (once per file) ══════════════════════════════════════════
@@ -319,3 +360,33 @@ def _cross_file_isolation_guard():
             os.chdir(cwd_snapshot)
     except Exception:
         pass
+
+    # 5. Restore web_server.app.state (process-global FastAPI app state).
+    #    Done AFTER sys.modules identity restore so we mutate the canonical
+    #    app object the next file will import.  Restore the underlying
+    #    ``Starlette.state._state`` dict in place: clear leaked keys, re-apply
+    #    the snapshot values.
+    if app_state_snapshot is not None:
+        try:
+            import hermes_cli.web_server as _ws_mod  # noqa: PLC0415
+
+            _state = getattr(getattr(_ws_mod, "app", None), "state", None)
+            _state_dict = getattr(_state, "_state", None)
+            if isinstance(_state_dict, dict):
+                _state_dict.clear()
+                _state_dict.update(app_state_snapshot)
+        except Exception:
+            pass
+
+    # 6. Restore the dashboard-auth provider registry to its file-start
+    #    membership (clear leaked registrations, re-apply originals).
+    if auth_registry_snapshot is not None:
+        try:
+            import hermes_cli.dashboard_auth.registry as _reg_mod  # noqa: PLC0415
+
+            _reg = getattr(_reg_mod, "_providers", None)
+            if isinstance(_reg, dict):
+                _reg.clear()
+                _reg.update(auth_registry_snapshot)
+        except Exception:
+            pass
