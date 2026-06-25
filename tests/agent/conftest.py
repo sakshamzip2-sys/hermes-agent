@@ -79,6 +79,20 @@ _WATCHED_PREFIXES = (
     "gateway",
     "plugins",
     "tools.sandbox_resolver",
+    # The e2e loop-dampening test deletes + reimports run_agent and tools.* to
+    # force a fresh import. agent.* is already restored at file boundary, but
+    # run_agent and tools.file_tools were NOT — leaving them as the reimported
+    # objects while agent.* is the original creates a module-identity mismatch:
+    # tools.file_tools.get_read_block_error stays bound to a stale agent.file_safety
+    # (→ credential read-block uses the real home, "File not found" instead of the
+    # "credential store" denial), and run_agent's delegate/hook wiring drifts
+    # (subagent stop-hook roles come back as 'leaf'). Restoring these two at the
+    # file boundary (via the same identity+parent-attr restore as agent.*) keeps
+    # the whole graph consistent. NOTE: these are single modules, not the
+    # tools.registry package, so restoring them does not disturb the persistent
+    # registry singleton.
+    "run_agent",
+    "tools.file_tools",
 )
 
 
