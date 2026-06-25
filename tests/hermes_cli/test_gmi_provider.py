@@ -118,6 +118,17 @@ class TestGmiModelCatalog:
             },
         )
         monkeypatch.setattr("hermes_cli.models.fetch_api_models", lambda api_key, base_url: None)
+        # provider_model_ids("gmi") has TWO live-fetch paths: the explicit gmi
+        # branch (uses hermes_cli.models.fetch_api_models, mocked above) AND the
+        # generic profile branch which calls ProviderProfile.fetch_models — a
+        # real urllib call to the GMI /models endpoint. Without mocking the
+        # latter the test depends on network reachability (it only passes in a
+        # no-network sandbox where the call fails fast). Mock it to None so the
+        # "live returns nothing → static fallback" scenario is deterministic.
+        monkeypatch.setattr(
+            "providers.base.ProviderProfile.fetch_models",
+            lambda self, **kwargs: None,
+        )
 
         assert provider_model_ids("gmi") == list(_PROVIDER_MODELS["gmi"])
 
