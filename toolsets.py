@@ -450,6 +450,8 @@ TOOLSETS = {
             "cronjob",
             # Home Assistant smart home control (gated on HASS_TOKEN via check_fn)
             "ha_list_entities", "ha_get_state", "ha_list_services", "ha_call_service",
+            # Computer use — background desktop control (gated on cua-driver via check_fn)
+            "computer_use",
 
         ],
         "includes": []

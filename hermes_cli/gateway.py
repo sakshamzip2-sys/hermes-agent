@@ -2403,6 +2403,15 @@ def _build_service_path_dirs(project_root: Path | None = None) -> list[str]:
     if _is_dir(hermes_nm):
         candidates.append(str(hermes_nm))
 
+    # User-installed binaries (e.g. cua-driver from `oc computer-use install`,
+    # CLI shims) live in ~/.local/bin and $HERMES_HOME/bin; include them so
+    # check_fn-gated tools like computer_use resolve under the launchd/systemd
+    # daemon, whose PATH is otherwise minimal.
+    for _extra in (Path.home() / ".local" / "bin", hermes_home / "bin"):
+        _ed = str(_extra)
+        if _is_dir(_extra) and _ed not in candidates:
+            candidates.append(_ed)
+
     return candidates
 
 
