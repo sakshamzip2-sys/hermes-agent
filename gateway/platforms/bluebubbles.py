@@ -49,8 +49,9 @@ MAX_TEXT_LENGTH = 4000
 # group mention gating without custom aliases, use conservative OpenComputer wake
 # words so `require_mention: true` is a one-line enablement path.
 DEFAULT_MENTION_PATTERNS = [
-    r"(?<![\w@])@?hermes\s+agent\b[,:\-]?",
-    r"(?<![\w@])@?hermes\b[,:\-]?",
+    r"(?<![\w@])@?opencomputer\s+agent\b[,:\-]?",
+    r"(?<![\w@])@?opencomputer\b[,:\-]?",
+    r"(?<![\w@])@?oc\b[,:\-]?",
 ]
 
 # Tapback reaction codes (BlueBubbles associatedMessageType values)

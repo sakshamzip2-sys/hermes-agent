@@ -3865,6 +3865,9 @@ class MatrixAdapter(BasePlatformAdapter):
         if formatted_body and self._user_id:
             if f"matrix.to/#/{self._user_id}" in formatted_body:
                 return True
+        for _alias in ("opencomputer", "oc"):
+            if re.search(r"\b" + _alias + r"\b", body, re.IGNORECASE):
+                return True
         return False
 
     def _strip_mention(self, body: str) -> str:

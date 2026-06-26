@@ -7076,15 +7076,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if self._restart_requested and self._restart_via_service:
                 self._launch_systemd_restart_shortcut()
                 # systemd units use Restart=always, so a planned restart should
-                # exit cleanly and still be relaunched.  Using TEMPFAIL here
-                # makes systemd treat the operator-requested restart as a
-                # failure and can trip stepped restart backoff.  launchd's
-                # KeepAlive.SuccessfulExit=false needs a non-zero exit to
-                # relaunch, so keep the old code on macOS.
+                # exit cleanly (0) and still be relaunched by the service manager.
+                # Using TEMPFAIL (75) here makes systemd treat the
+                # operator-requested restart as a failure and can trip stepped
+                # restart backoff.  launchd's KeepAlive.SuccessfulExit=false
+                # needs a non-zero exit to relaunch — launchd never sets
+                # INVOCATION_ID, so the check below naturally routes darwin to
+                # GATEWAY_SERVICE_RESTART_EXIT_CODE without a platform test.
                 self._exit_code = (
-                    GATEWAY_SERVICE_RESTART_EXIT_CODE
-                    if sys.platform == "darwin" or not os.environ.get("INVOCATION_ID")
-                    else 0
+                    0
+                    if os.environ.get("INVOCATION_ID")
+                    else GATEWAY_SERVICE_RESTART_EXIT_CODE
                 )
                 self._exit_reason = self._exit_reason or "Gateway restart requested"
 
@@ -8852,7 +8854,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # Echo each successful transcript back to the user immediately,
                 # before the agent loop runs. Lets the user verify STT quality
                 # in real-time and see the raw whisper output verbatim.
-                if _successful_transcripts and self._echo_voice_transcript:
+                if _successful_transcripts and getattr(self, '_echo_voice_transcript', True):
                     _echo_adapter = self.adapters.get(source.platform)
                     _echo_meta = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
                     if _echo_adapter:

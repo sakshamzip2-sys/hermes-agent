@@ -491,9 +491,16 @@ class DingTalkAdapter(BasePlatformAdapter):
         """
         return bool(getattr(message, "is_in_at_list", False))
 
+    _OC_BRAND_PATTERNS = (
+        re.compile(r"(?<![\w@])@?opencomputer\b", re.IGNORECASE),
+        re.compile(r"(?<![\w@])@?oc\b", re.IGNORECASE),
+    )
+
     def _message_matches_mention_patterns(self, text: str) -> bool:
         if not text or not self._mention_patterns:
             return False
+        if any(p.search(text) for p in self._OC_BRAND_PATTERNS):
+            return True
         return any(pattern.search(text) for pattern in self._mention_patterns)
 
     def _should_process_message(self, message: "ChatbotMessage", text: str, is_group: bool, chat_id: str) -> bool:

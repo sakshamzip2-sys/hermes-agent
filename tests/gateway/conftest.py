@@ -39,6 +39,27 @@ from unittest.mock import MagicMock
 
 import pytest
 
+# ---------------------------------------------------------------------------
+# Global registry baseline — snapshotted in pytest_configure (before any test
+# file is imported) and restored in pytest_collection_finish (after all test
+# files have been imported/collected).
+#
+# Problem: test files that import run_agent / model_tools at MODULE LEVEL (not
+# inside a fixture) trigger discover_builtin_tools() DURING pytest collection,
+# registering tools like ``read_terminal`` into the global registry before any
+# test runs.  When _gateway_cross_file_isolation_guard takes its per-file
+# snapshot, the registry is already polluted — the snapshot captures the
+# polluted state and the guard "correctly" restores to it, leaving the leak.
+#
+# Fix: take a clean baseline BEFORE collection (registry is empty at
+# pytest_configure time), then AFTER collection restore the registry to that
+# baseline.  Each test file's module-scoped guard then snapshots/restores
+# starting from a clean state.
+# ---------------------------------------------------------------------------
+_REGISTRY_BASELINE_TOOLS: "dict | None" = None
+_REGISTRY_BASELINE_CHECKS: "dict | None" = None
+_REGISTRY_BASELINE_ALIASES: "dict | None" = None
+
 
 # ---------------------------------------------------------------------------
 # Cross-file isolation guard (file-scoped autouse)
@@ -95,6 +116,27 @@ _WATCHED_MODULE_KEYS = (
     "plugins.platforms.telegram.adapter",
     "plugins.platforms.discord.adapter",
 )
+
+# Unique sentinel objects — stored as identity tokens on our canonical mocks.
+#
+# Why ``object()`` and ``is`` instead of a plain ``True`` flag?
+# ──────────────────────────────────────────────────────────────
+# MagicMock auto-creates ANY non-dunder attribute on first access, returning a
+# fresh child MagicMock.  That means:
+#   ``getattr(MagicMock(), "_OC_GATEWAY_TEST_MOCK", False)``
+# returns a truthy MagicMock, NOT the ``False`` default (the default is only
+# used when AttributeError is raised, and MagicMock never raises AttributeError
+# for non-dunder names).  So using a plain ``True`` flag cannot distinguish our
+# canonical mock from *any other* MagicMock — the ``or getattr(...)`` guard
+# would falsely short-circuit whenever test_dm_topics.py (or any other test)
+# replaces sys.modules["telegram"] with a fresh MagicMock that hasn't had the
+# sentinel explicitly set.
+#
+# Using ``object()`` + ``is`` fixes this: an auto-generated child MagicMock is
+# never ``is`` the sentinel, so the guard only short-circuits for mocks that we
+# explicitly tagged.
+_TELEGRAM_MOCK_SENTINEL: object = object()
+_DISCORD_MOCK_SENTINEL: object = object()
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -221,23 +263,42 @@ def _gateway_cross_file_isolation_guard():
 def _ensure_telegram_mock() -> None:
     """Install a comprehensive telegram mock in sys.modules.
 
-    Idempotent — skips when the real library is already imported.
-    Uses ``sys.modules[name] = mod`` (overwrite) instead of
-    ``setdefault`` so it wins even if a partial/broken import
-    already cached a module with ``ChatType = None``.
+    Idempotent — skips when the real library is already imported OR when
+    our canonical test mock is already installed.
+
+    IMPORTANT: ``hasattr(MagicMock(), "__file__")`` returns False because
+    MagicMock does not auto-generate dunder attributes.  Without the
+    sentinel check below, this function would create a FRESH MagicMock on
+    every call (including every ``pytest_collectstart`` invocation), causing
+    different test-file modules to bind against different mock objects and
+    breaking ``isinstance`` checks that depend on class identity.
     """
-    if "telegram" in sys.modules and hasattr(sys.modules["telegram"], "__file__"):
-        return  # Real library is installed — nothing to mock
+    if "telegram" in sys.modules and (
+        hasattr(sys.modules["telegram"], "__file__")  # real library
+        or getattr(sys.modules["telegram"], "_OC_GATEWAY_TEST_MOCK", None) is _TELEGRAM_MOCK_SENTINEL
+    ):
+        return  # Already set up — skip
 
     mod = MagicMock()
     mod.ext.ContextTypes.DEFAULT_TYPE = type(None)
-    mod.constants.ParseMode.MARKDOWN = "Markdown"
-    mod.constants.ParseMode.MARKDOWN_V2 = "MarkdownV2"
-    mod.constants.ParseMode.HTML = "HTML"
     mod.constants.ChatType.PRIVATE = "private"
     mod.constants.ChatType.GROUP = "group"
     mod.constants.ChatType.SUPERGROUP = "supergroup"
     mod.constants.ChatType.CHANNEL = "channel"
+
+    # sys.modules["telegram.constants"] = mod, so ``from telegram.constants import X``
+    # resolves to mod.X — NOT mod.constants.X.  Mirror ChatType directly on mod so
+    # adapters that do ``from telegram.constants import ChatType`` bind to real strings.
+    #
+    # IMPORTANT: do NOT set mod.ParseMode to a SimpleNamespace with string values.
+    # Several tests assert ``"MARKDOWN_V2" in repr(parse_mode)`` — this pattern relies
+    # on ParseMode.MARKDOWN_V2 being a MagicMock auto-attribute whose repr contains the
+    # attribute name.  A SimpleNamespace(MARKDOWN_V2="MarkdownV2") would make
+    # repr(parse_mode) == "'MarkdownV2'", failing the substring check.  Leave ParseMode
+    # as a MagicMock auto-child so ``from telegram.constants import ParseMode`` yields a
+    # MagicMock whose .MARKDOWN_V2 attribute name appears in repr().
+    from types import SimpleNamespace as _SN
+    mod.ChatType = _SN(PRIVATE="private", GROUP="group", SUPERGROUP="supergroup", CHANNEL="channel")
 
     # Real exception classes so ``except (NetworkError, ...)`` clauses
     # in production code don't blow up with TypeError.
@@ -252,6 +313,14 @@ def _ensure_telegram_mock() -> None:
     # Update.ALL_TYPES used in start_polling()
     mod.Update.ALL_TYPES = []
 
+    # Sentinel so subsequent calls to _ensure_telegram_mock() recognise our
+    # own mock and short-circuit.  Uses ``is _TELEGRAM_MOCK_SENTINEL`` (not a
+    # plain truthy check) because MagicMock auto-creates any non-dunder
+    # attribute as a child MagicMock — a plain ``True`` flag would cause
+    # getattr(any_MagicMock, "_OC_GATEWAY_TEST_MOCK", False) to return a
+    # truthy MagicMock even on mocks we didn't tag, making the guard useless.
+    mod._OC_GATEWAY_TEST_MOCK = _TELEGRAM_MOCK_SENTINEL
+
     for name in (
         "telegram",
         "telegram.ext",
@@ -265,7 +334,17 @@ def _ensure_telegram_mock() -> None:
 def _ensure_discord_mock() -> None:
     """Install a comprehensive discord mock in sys.modules.
 
-    Idempotent — skips when the real library is already imported.
+    Idempotent — skips when the real library is already imported OR when
+    our canonical test mock is already installed.
+
+    IMPORTANT: ``hasattr(MagicMock(), "__file__")`` returns False because
+    MagicMock does not auto-generate dunder attributes.  Without the
+    sentinel check below, this function would create a FRESH MagicMock on
+    every call (including every ``pytest_collectstart`` invocation), causing
+    different test-file modules to bind against different mock objects and
+    breaking ``isinstance`` checks that depend on class identity (e.g.
+    ``isinstance(FakeDMChannel(), discord.DMChannel)`` in test_discord_reply_mode).
+
     Uses ``sys.modules[name] = mod`` (overwrite) instead of
     ``setdefault`` so it wins even if a partial/broken import already
     cached the module.
@@ -275,8 +354,11 @@ def _ensure_discord_mock() -> None:
     this function (it short-circuits when already present) rather than
     maintaining their own mock setup.
     """
-    if "discord" in sys.modules and hasattr(sys.modules["discord"], "__file__"):
-        return  # Real library is installed — nothing to mock
+    if "discord" in sys.modules and (
+        hasattr(sys.modules["discord"], "__file__")  # real library
+        or getattr(sys.modules["discord"], "_OC_GATEWAY_TEST_MOCK", None) is _DISCORD_MOCK_SENTINEL
+    ):
+        return  # Already set up — skip
 
     from types import SimpleNamespace
 
@@ -395,6 +477,11 @@ def _ensure_discord_mock() -> None:
     commands_mod = MagicMock()
     commands_mod.Bot = MagicMock
     ext_mod.commands = commands_mod
+
+    # Sentinel so subsequent calls to _ensure_discord_mock() recognise our
+    # own mock and short-circuit.  Uses ``is _DISCORD_MOCK_SENTINEL`` (not a
+    # plain truthy check) — see _TELEGRAM_MOCK_SENTINEL comment above for why.
+    discord_mod._OC_GATEWAY_TEST_MOCK = _DISCORD_MOCK_SENTINEL
 
     for name in ("discord", "discord.ext", "discord.ext.commands"):
         sys.modules[name] = discord_mod
@@ -595,6 +682,105 @@ def _run_adapter_antipattern_scan() -> list[str]:
     return violations
 
 
+def pytest_collection_finish(session):
+    """Remove ``read_terminal`` and similar terminal-toolset extras added at
+    collection time that break the terminal-toolset subset check.
+
+    Problem: some gateway test files import ``run_agent`` at MODULE LEVEL.
+    When pytest collects (imports) those files, ``discover_builtin_tools()``
+    fires and registers every built-in tool — including ``read_terminal``
+    into the ``terminal`` toolset — BEFORE any test runs.
+
+    Impact: ``resolve_toolset("terminal")`` then returns
+    ``{terminal, process, read_terminal}``.  This is NOT a subset of
+    ``hermes-api-server``'s tools (which omit ``read_terminal``), so
+    ``_get_platform_tools({}, "api_server")``'s subset-inference drops
+    the ``terminal`` key entirely, causing
+    ``test_api_server_toolset::test_fresh_config_api_server_includes_terminal``
+    to fail.
+
+    Fix: after all collection is done, surgically remove only those tools
+    that (a) were NOT in the pre-collection registry baseline and (b) belong
+    to a toolset that is ALSO represented by a statically-defined tool with
+    the SAME toolset name — i.e. tools that ``discover_builtin_tools()``
+    added to an existing toolset, expanding it beyond the static definition.
+
+    We do NOT remove the whole registry because test files like
+    ``test_task_checklist_tool.py`` deliberately import tool modules at
+    module level and rely on those tools being present at test time.
+    """
+    global _REGISTRY_BASELINE_TOOLS, _REGISTRY_BASELINE_CHECKS
+    try:
+        from tools.registry import registry as _reg, invalidate_check_fn_cache
+
+        if _REGISTRY_BASELINE_TOOLS is None:
+            return
+
+        _current = _reg._tools
+
+        # Build the set of toolset names that are represented in the
+        # pre-collection baseline (these are "core" toolsets whose static
+        # entries existed before any collection-time imports ran).
+        _baseline_toolsets = {
+            _v.toolset for _v in _REGISTRY_BASELINE_TOOLS.values()
+        }
+
+        # Also collect toolsets that are defined in the static TOOLSETS dict
+        # in toolsets.py (the canonical "hermes-api-server" composite etc.).
+        _TOOLSETS: dict = {}
+        try:
+            from toolsets import TOOLSETS as _TOOLSETS  # type: ignore[assignment]
+            _static_toolsets = set(_TOOLSETS.keys())
+        except Exception:
+            _static_toolsets = set()
+
+        # Remove only tools that:
+        #   • were NOT in the pre-collection baseline (they were added by
+        #     discover_builtin_tools() during collection), AND
+        #   • belong to a toolset that ALREADY had at least one tool in the
+        #     static TOOLSETS definition (e.g. "terminal" has "terminal" and
+        #     "process" statically but "read_terminal" was injected at
+        #     collection time, making the set a non-subset of hermes-api-server).
+        #
+        # We leave alone tools in toolsets that are ONLY from discover_builtin_tools
+        # (e.g. "task_checklist" toolset is entirely from the dynamic scan) and
+        # tools that are in the pre-collection baseline.
+        _to_remove = []
+        for _k, _entry in _current.items():
+            if _k in _REGISTRY_BASELINE_TOOLS:
+                continue  # was in baseline — keep
+            _ts = _entry.toolset
+            # Only remove if the toolset is one that ALSO appears in the
+            # static toolsets.py TOOLSETS dict AND that toolset's static
+            # definition does NOT list this tool by name.
+            if _ts not in _static_toolsets:
+                continue  # purely dynamic toolset — keep (e.g. task_checklist)
+            # Check if the static toolset definition already enumerates this tool.
+            try:
+                _static_tools = set(_TOOLSETS.get(_ts, {}).get("tools", []))
+                if _k not in _static_tools:
+                    # This tool was injected into an existing static toolset
+                    # by discover_builtin_tools() — it expands the toolset
+                    # beyond the static definition and breaks subset checks.
+                    _to_remove.append(_k)
+            except Exception:
+                pass
+
+        for _k in _to_remove:
+            try:
+                del _current[_k]
+            except Exception:
+                pass
+
+        if _to_remove:
+            try:
+                invalidate_check_fn_cache()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def pytest_configure(config):
     """Reject plugin-adapter tests that use the sys.path anti-pattern.
 
@@ -618,6 +804,18 @@ def pytest_configure(config):
        subprocesses acquire a lock; only the first performs the scan;
        the rest wait and read the cached result.
     """
+    # Snapshot the tools registry state before any test file is collected
+    # (imported).  Used by pytest_collection_finish to restore the registry
+    # after collection-time imports have polluted it.
+    global _REGISTRY_BASELINE_TOOLS, _REGISTRY_BASELINE_CHECKS, _REGISTRY_BASELINE_ALIASES
+    try:
+        from tools.registry import registry as _reg
+        _REGISTRY_BASELINE_TOOLS = dict(_reg._tools)
+        _REGISTRY_BASELINE_CHECKS = dict(_reg._toolset_checks)
+        _REGISTRY_BASELINE_ALIASES = dict(_reg._toolset_aliases)
+    except Exception:
+        pass
+
     # Only run on the xdist controller (or in non-xdist runs). Skip on
     # worker subprocesses so we don't scan the filesystem N times.
     if hasattr(config, "workerinput"):

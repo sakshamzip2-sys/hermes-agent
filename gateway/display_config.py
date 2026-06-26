@@ -129,7 +129,7 @@ _PLATFORM_DEFAULTS: dict[str, dict[str, Any]] = {
 
     # Tier 3 — no edit support, progress messages are permanent
     "signal":          _TIER_LOW,
-    "whatsapp":        {**_TIER_MEDIUM, "tool_progress": "off"},  # Baileys bridge supports /edit
+    "whatsapp":        {**_TIER_MEDIUM},  # Baileys bridge supports /edit → TIER_MEDIUM defaults apply
     # WhatsApp Cloud API: Meta added message editing in 2023 but the
     # OpenComputer Cloud adapter doesn't implement edit_message yet, so we
     # stay on TIER_LOW (tool_progress off) to avoid spamming each
