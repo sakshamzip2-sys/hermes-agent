@@ -117,6 +117,27 @@ _WATCHED_MODULE_KEYS = (
     "plugins.platforms.discord.adapter",
 )
 
+# Unique sentinel objects — stored as identity tokens on our canonical mocks.
+#
+# Why ``object()`` and ``is`` instead of a plain ``True`` flag?
+# ──────────────────────────────────────────────────────────────
+# MagicMock auto-creates ANY non-dunder attribute on first access, returning a
+# fresh child MagicMock.  That means:
+#   ``getattr(MagicMock(), "_OC_GATEWAY_TEST_MOCK", False)``
+# returns a truthy MagicMock, NOT the ``False`` default (the default is only
+# used when AttributeError is raised, and MagicMock never raises AttributeError
+# for non-dunder names).  So using a plain ``True`` flag cannot distinguish our
+# canonical mock from *any other* MagicMock — the ``or getattr(...)`` guard
+# would falsely short-circuit whenever test_dm_topics.py (or any other test)
+# replaces sys.modules["telegram"] with a fresh MagicMock that hasn't had the
+# sentinel explicitly set.
+#
+# Using ``object()`` + ``is`` fixes this: an auto-generated child MagicMock is
+# never ``is`` the sentinel, so the guard only short-circuits for mocks that we
+# explicitly tagged.
+_TELEGRAM_MOCK_SENTINEL: object = object()
+_DISCORD_MOCK_SENTINEL: object = object()
+
 
 @pytest.fixture(autouse=True, scope="module")
 def _gateway_cross_file_isolation_guard():
@@ -254,27 +275,30 @@ def _ensure_telegram_mock() -> None:
     """
     if "telegram" in sys.modules and (
         hasattr(sys.modules["telegram"], "__file__")  # real library
-        or getattr(sys.modules["telegram"], "_OC_GATEWAY_TEST_MOCK", False)  # our mock
+        or getattr(sys.modules["telegram"], "_OC_GATEWAY_TEST_MOCK", None) is _TELEGRAM_MOCK_SENTINEL
     ):
         return  # Already set up — skip
 
     mod = MagicMock()
     mod.ext.ContextTypes.DEFAULT_TYPE = type(None)
-    mod.constants.ParseMode.MARKDOWN = "Markdown"
-    mod.constants.ParseMode.MARKDOWN_V2 = "MarkdownV2"
-    mod.constants.ParseMode.HTML = "HTML"
     mod.constants.ChatType.PRIVATE = "private"
     mod.constants.ChatType.GROUP = "group"
     mod.constants.ChatType.SUPERGROUP = "supergroup"
     mod.constants.ChatType.CHANNEL = "channel"
 
-    # sys.modules["telegram.constants"] = mod, so `from telegram.constants import X`
-    # resolves to mod.X — NOT mod.constants.X.  Mirror the values directly on mod so
-    # adapters that do `from telegram.constants import ChatType` at module-import time
-    # bind to real strings, not bare MagicMock auto-children.
+    # sys.modules["telegram.constants"] = mod, so ``from telegram.constants import X``
+    # resolves to mod.X — NOT mod.constants.X.  Mirror ChatType directly on mod so
+    # adapters that do ``from telegram.constants import ChatType`` bind to real strings.
+    #
+    # IMPORTANT: do NOT set mod.ParseMode to a SimpleNamespace with string values.
+    # Several tests assert ``"MARKDOWN_V2" in repr(parse_mode)`` — this pattern relies
+    # on ParseMode.MARKDOWN_V2 being a MagicMock auto-attribute whose repr contains the
+    # attribute name.  A SimpleNamespace(MARKDOWN_V2="MarkdownV2") would make
+    # repr(parse_mode) == "'MarkdownV2'", failing the substring check.  Leave ParseMode
+    # as a MagicMock auto-child so ``from telegram.constants import ParseMode`` yields a
+    # MagicMock whose .MARKDOWN_V2 attribute name appears in repr().
     from types import SimpleNamespace as _SN
     mod.ChatType = _SN(PRIVATE="private", GROUP="group", SUPERGROUP="supergroup", CHANNEL="channel")
-    mod.ParseMode = _SN(MARKDOWN="Markdown", MARKDOWN_V2="MarkdownV2", HTML="HTML")
 
     # Real exception classes so ``except (NetworkError, ...)`` clauses
     # in production code don't blow up with TypeError.
@@ -290,9 +314,12 @@ def _ensure_telegram_mock() -> None:
     mod.Update.ALL_TYPES = []
 
     # Sentinel so subsequent calls to _ensure_telegram_mock() recognise our
-    # own mock and short-circuit (hasattr(MagicMock(), "__file__") == False,
-    # so the "__file__" guard alone is not enough).
-    mod._OC_GATEWAY_TEST_MOCK = True
+    # own mock and short-circuit.  Uses ``is _TELEGRAM_MOCK_SENTINEL`` (not a
+    # plain truthy check) because MagicMock auto-creates any non-dunder
+    # attribute as a child MagicMock — a plain ``True`` flag would cause
+    # getattr(any_MagicMock, "_OC_GATEWAY_TEST_MOCK", False) to return a
+    # truthy MagicMock even on mocks we didn't tag, making the guard useless.
+    mod._OC_GATEWAY_TEST_MOCK = _TELEGRAM_MOCK_SENTINEL
 
     for name in (
         "telegram",
@@ -329,7 +356,7 @@ def _ensure_discord_mock() -> None:
     """
     if "discord" in sys.modules and (
         hasattr(sys.modules["discord"], "__file__")  # real library
-        or getattr(sys.modules["discord"], "_OC_GATEWAY_TEST_MOCK", False)  # our mock
+        or getattr(sys.modules["discord"], "_OC_GATEWAY_TEST_MOCK", None) is _DISCORD_MOCK_SENTINEL
     ):
         return  # Already set up — skip
 
@@ -452,9 +479,9 @@ def _ensure_discord_mock() -> None:
     ext_mod.commands = commands_mod
 
     # Sentinel so subsequent calls to _ensure_discord_mock() recognise our
-    # own mock and short-circuit (hasattr(MagicMock(), "__file__") == False,
-    # so the "__file__" guard alone is not enough).
-    discord_mod._OC_GATEWAY_TEST_MOCK = True
+    # own mock and short-circuit.  Uses ``is _DISCORD_MOCK_SENTINEL`` (not a
+    # plain truthy check) — see _TELEGRAM_MOCK_SENTINEL comment above for why.
+    discord_mod._OC_GATEWAY_TEST_MOCK = _DISCORD_MOCK_SENTINEL
 
     for name in ("discord", "discord.ext", "discord.ext.commands"):
         sys.modules[name] = discord_mod
@@ -700,8 +727,9 @@ def pytest_collection_finish(session):
 
         # Also collect toolsets that are defined in the static TOOLSETS dict
         # in toolsets.py (the canonical "hermes-api-server" composite etc.).
+        _TOOLSETS: dict = {}
         try:
-            from toolsets import TOOLSETS as _TOOLSETS
+            from toolsets import TOOLSETS as _TOOLSETS  # type: ignore[assignment]
             _static_toolsets = set(_TOOLSETS.keys())
         except Exception:
             _static_toolsets = set()
