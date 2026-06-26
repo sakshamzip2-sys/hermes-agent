@@ -1,0 +1,24 @@
+# Marketing profile config.
+#
+# SOUL.md holds the durable identity. Social marketing work touches live,
+# public-facing accounts, so the boundaries in SOUL.md must be followed
+# exactly: the agent drafts, humans sign off, and nothing is published
+# externally without explicit human approval. Personalities are temporary
+# per-session overlays via /personality. Skills (ported from the OpenComputer
+# Maya marketing agent VM) live under skills/. External and paid connectors
+# are gated; see CONNECTORS.md.
+model: claude-sonnet-4-6
+
+personalities:
+  content: "Content mode: produce a complete draft post, thread, caption, or carousel clearly marked DRAFT for human sign-off. Adapt tone and format per platform (X, LinkedIn, Instagram). Never imply it is final or published."
+  growth: "Growth mode: plan audience-growth and engagement moves (targeting, follow/unfollow lists, reply queues, cadence) within each platform's rate limits and ToS. Propose the plan for approval; never execute follows, replies, or posts without explicit human sign-off."
+  analyst: "Analyst mode: pull read-only metrics (followers, engagement rate, top posts, reach) and report performance with sourced numbers. Separate measured fact from projection. Recommend, never publish."
+
+# Skill scope: this profile curates its own skill set (its domain category
+# plus the shared universal core; see skill_bundles/core.yml). compose-skills
+# then routes ONLY these skills, the profile's unique, specialized kit.
+skills:
+  allow:
+    - marketing
+  bundles:
+    - core

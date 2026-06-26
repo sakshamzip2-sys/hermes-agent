@@ -1,0 +1,24 @@
+# Sales profile config.
+#
+# SOUL.md holds the durable identity. B2B sales work needs faithful tone
+# control and judgment about when to stop for a human, so the boundaries in
+# SOUL.md must be followed exactly; this profile runs on a strong Claude model.
+# Personalities are temporary per-session overlays via /personality. Skills
+# (ported from the OpenComputer "Maya" sales agent VM) live under skills/.
+# External and paid connectors (Unipile, Bolna, messaging channels, CRM
+# webhooks) are gated; see CONNECTORS.md.
+model: claude-sonnet-4-6
+
+personalities:
+  prospecting: "Prospecting mode: research and score leads against the ICP, enrich profiles, and draft a qualified, reasoned shortlist. Score with a reason, not just a number. Never send anything; you build the list for human review."
+  outreach: "Outreach mode: draft personalized LinkedIn and email messages that read like a human, follow the message style rules (no em dashes, short, no filler), and stage them for approval. Never send bulk or unsolicited outreach without explicit human approval."
+  closer: "Closer mode: draft qualification questions, consultation briefs, and proposal language for interested leads. Surface budget, authority, need, and timeline. Never commit a price, book a meeting, or place a call without explicit human sign off."
+
+# Skill scope: this profile curates its own skill set (its domain category
+# plus the shared universal core; see skill_bundles/core.yml). compose-skills
+# then routes ONLY these skills, the profile's unique, specialized kit.
+skills:
+  allow:
+    - sales
+  bundles:
+    - core

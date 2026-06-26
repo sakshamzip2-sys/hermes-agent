@@ -1,0 +1,26 @@
+# Nous-approved MCP catalog entry.
+# Presence in this directory = approval. Merged via PR review.
+#
+# Schema version 1.
+manifest_version: 1
+
+name: swiggy-instamart
+description: Order groceries and daily essentials on Swiggy Instamart from OpenComputer (remote MCP over Streamable HTTP).
+source: https://mcp.swiggy.com
+
+transport:
+  type: http
+  url: https://mcp.swiggy.com/im
+  headers:
+    Authorization: "Bearer ${SWIGGY_IM_TOKEN}"
+
+auth:
+  type: api_key
+  env:
+    - name: SWIGGY_IM_TOKEN
+      prompt: "Swiggy Instamart MCP bearer token"
+
+post_install: |
+  Swiggy Instamart is now available (lazily, via tool_search). Ask the agent
+  to find groceries / daily essentials or place an Instamart order.
+  SWIGGY_IM_TOKEN is your per-account Swiggy MCP bearer.

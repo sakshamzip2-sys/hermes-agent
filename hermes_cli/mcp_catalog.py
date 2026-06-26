@@ -81,13 +81,17 @@ class TransportSpec:
 
 @dataclass
 class InstallSpec:
-    """Optional bootstrap step (git clone + dep install).
+    """Optional bootstrap step (git clone or local bundled copy + dep install).
 
-    Omit for one-shot launchable servers (npx, uvx).
+    Omit for one-shot launchable servers (npx, uvx). Two shapes:
+      type: git   — clone ``url`` at ``ref`` into the install dir.
+      type: local — copy the bundled ``path`` (a dir shipped next to the
+                    manifest in optional-mcps/<name>/) into the install dir.
     """
-    type: str  # "git"
-    url: str
-    ref: str  # commit/tag/branch — pinned, never floats
+    type: str  # "git" | "local"
+    url: str = ""  # git only
+    ref: str = ""  # git only — commit/tag/branch, pinned, never floats
+    path: str = ""  # local only — dir relative to the manifest, bundled in-repo
     bootstrap: List[str] = field(default_factory=list)
 
 
@@ -233,19 +237,33 @@ def _parse_manifest(path: Path) -> CatalogEntry:
         if not isinstance(install_raw, dict):
             raise CatalogError(f"{path}: 'install' must be a mapping")
         i_type = install_raw.get("type")
-        if i_type != "git":
-            raise CatalogError(f"{path}: install.type must be 'git' (got {i_type!r})")
-        url = install_raw.get("url") or ""
-        ref = install_raw.get("ref") or ""
-        if not url or not ref:
-            raise CatalogError(f"{path}: install.url and install.ref are required")
+        if i_type not in ("git", "local"):
+            raise CatalogError(
+                f"{path}: install.type must be 'git' or 'local' (got {i_type!r})"
+            )
         bootstrap = install_raw.get("bootstrap") or []
         if not isinstance(bootstrap, list):
             raise CatalogError(f"{path}: install.bootstrap must be a list")
+        url = install_raw.get("url") or ""
+        ref = install_raw.get("ref") or ""
+        local_path = install_raw.get("path") or ""
+        if i_type == "git":
+            if not url or not ref:
+                raise CatalogError(f"{path}: install.url and install.ref are required")
+        else:  # local
+            if not local_path:
+                raise CatalogError(f"{path}: install.path is required for type 'local'")
+            bundled = (path.parent / local_path).resolve()
+            # Must stay inside the manifest's own directory (no path escape) and exist.
+            if not str(bundled).startswith(str(path.parent.resolve())):
+                raise CatalogError(f"{path}: install.path must stay within the manifest dir")
+            if not bundled.is_dir():
+                raise CatalogError(f"{path}: install.path {local_path!r} not found")
         install = InstallSpec(
             type=i_type,
             url=url,
             ref=ref,
+            path=local_path,
             bootstrap=[str(c) for c in bootstrap],
         )
 
@@ -416,6 +434,31 @@ def _do_git_install(entry: CatalogEntry) -> Path:
         proc = subprocess.run([git, "-C", str(dest), "checkout", install.ref])
         if proc.returncode != 0:
             raise CatalogError(f"git checkout {install.ref} failed")
+
+    if install.bootstrap:
+        _run_bootstrap(dest, install.bootstrap)
+
+    return dest
+
+
+def _do_local_install(entry: CatalogEntry) -> Path:
+    """Copy the entry's bundled ``path`` dir (shipped next to the manifest in
+    optional-mcps/<name>/) into ``~/.hermes/mcp-installs/<name>`` and run
+    bootstrap commands. Returns the install directory. No network, no git."""
+    assert entry.install is not None and entry.install.type == "local"
+    install = entry.install
+    src = (entry.manifest_path.parent / install.path).resolve()
+    if not src.is_dir():
+        raise CatalogError(f"bundled server source not found: {src}")
+    dest = _install_root() / entry.name
+
+    if dest.exists():
+        # Fresh copy each install — the shipped manifest is the source of truth.
+        print(color(f"  Removing existing install at {dest}", Colors.DIM))
+        shutil.rmtree(dest)
+
+    print(color(f"  Copying bundled server {src.name} → {dest}", Colors.CYAN))
+    shutil.copytree(src, dest)
 
     if install.bootstrap:
         _run_bootstrap(dest, install.bootstrap)
@@ -693,7 +736,10 @@ def install_entry(entry: CatalogEntry, *, enable: bool = True) -> None:
 
     install_dir: Optional[Path] = None
     if entry.install is not None:
-        install_dir = _do_git_install(entry)
+        if entry.install.type == "local":
+            install_dir = _do_local_install(entry)
+        else:
+            install_dir = _do_git_install(entry)
 
     # Auth
     if entry.auth.type == "api_key":

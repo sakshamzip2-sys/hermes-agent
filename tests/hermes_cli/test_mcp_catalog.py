@@ -787,6 +787,75 @@ class TestToolsConfigIncludeMode:
         assert "exclude" not in srv, srv
 
 
+class TestLocalInstall:
+    """install.type: local — a server source bundled next to the manifest
+    (optional-mcps/<name>/<path>/) is copied into the install dir, then
+    bootstrap runs. No git, no network. Used by bolna-voice."""
+
+    def _local_manifest(self, **install_over):
+        install = {"type": "local", "path": "server", "bootstrap": []}
+        install.update(install_over)
+        return _basic_manifest(
+            install=install,
+            transport={
+                "type": "stdio",
+                "command": "${INSTALL_DIR}/.venv/bin/python",
+                "args": ["${INSTALL_DIR}/run_stdio.py"],
+            },
+        )
+
+    def test_local_manifest_parses(self, catalog_dir):
+        entry_dir = catalog_dir / "demo"
+        entry_dir.mkdir(exist_ok=True)
+        (entry_dir / "server").mkdir()
+        (entry_dir / "server" / "run_stdio.py").write_text("print('hi')\n")
+        _write_manifest(catalog_dir, "demo", self._local_manifest())
+
+        from hermes_cli.mcp_catalog import get_entry
+        entry = get_entry("demo")
+        assert entry is not None
+        assert entry.install is not None
+        assert entry.install.type == "local"
+        assert entry.install.path == "server"
+
+    def test_local_install_copies_bundle_and_runs_bootstrap(self, catalog_dir, monkeypatch):
+        entry_dir = catalog_dir / "demo"
+        entry_dir.mkdir(exist_ok=True)
+        (entry_dir / "server").mkdir()
+        (entry_dir / "server" / "run_stdio.py").write_text("print('hi')\n")
+        _write_manifest(
+            catalog_dir, "demo",
+            self._local_manifest(bootstrap=["echo bootstrapped"]),
+        )
+
+        import hermes_cli.mcp_catalog as mc
+        ran = []
+        monkeypatch.setattr(
+            mc, "_run_bootstrap", lambda cwd, cmds: ran.append((str(cwd), list(cmds)))
+        )
+        from hermes_cli.mcp_catalog import get_entry, _do_local_install
+        dest = _do_local_install(get_entry("demo"))
+        # The bundled server file landed in the install dir...
+        assert (dest / "run_stdio.py").exists()
+        # ...and bootstrap ran inside it.
+        assert ran and ran[0][1] == ["echo bootstrapped"]
+
+    def test_local_missing_path_is_rejected(self, catalog_dir):
+        # _parse_manifest raises; list_catalog/get_entry then silently skip it.
+        from hermes_cli.mcp_catalog import CatalogError, _parse_manifest, get_entry
+        path = _write_manifest(catalog_dir, "demo", self._local_manifest(path=""))
+        with pytest.raises(CatalogError):
+            _parse_manifest(path)
+        assert get_entry("demo") is None  # malformed entry is dropped from the catalog
+
+    def test_local_path_escape_is_rejected(self, catalog_dir):
+        from hermes_cli.mcp_catalog import CatalogError, _parse_manifest, get_entry
+        path = _write_manifest(catalog_dir, "demo", self._local_manifest(path="../../etc"))
+        with pytest.raises(CatalogError):
+            _parse_manifest(path)
+        assert get_entry("demo") is None
+
+
 class TestShippedCatalog:
     def test_all_shipped_manifests_parse(self, monkeypatch):
         """Every manifest in optional-mcps/ must parse cleanly.

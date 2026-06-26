@@ -1,0 +1,55 @@
+# Nous-approved MCP catalog entry.
+# Presence in this directory = approval. Merged via PR review.
+#
+# Schema version 1.
+manifest_version: 1
+
+name: bolna-voice
+description: Drive Bolna voice-AI agents from OpenComputer to place outbound voice AI sales calls (create/list/update/execute agents; local stdio bridge, no public port).
+source: https://platform.bolna.ai
+
+# How to launch the server once installed. The keys here map 1:1 to the
+# `mcp_servers.<name>` block written into ~/.hermes/config.yaml by the
+# existing `_save_mcp_server()` helper in hermes_cli/mcp_config.py.
+#
+# This is a LOCAL stdio FastMCP server: the catalog ships the server source
+# alongside this manifest (./server/), and ${INSTALL_DIR} is substituted at
+# install time with the path the server was installed into. The bootstrap
+# below creates a local venv and installs the server's own dependencies.
+transport:
+  type: stdio
+  command: "${INSTALL_DIR}/.venv/bin/python"
+  args:
+    - "${INSTALL_DIR}/run_stdio.py"
+
+# Local install: the server source lives in ./server next to this manifest.
+# The catalog copies it into ${INSTALL_DIR}, then runs bootstrap to build a
+# self-contained venv (FastMCP + httpx, per the server's pyproject.toml).
+install:
+  type: local
+  path: server
+  bootstrap:
+    - "python3 -m venv .venv"
+    - ".venv/bin/pip install ."
+
+# Authentication. Bolna authenticates with a single bearer API key, read from
+# the BOLNA_API_KEY env var at runtime (written to ~/.hermes/.env). Never commit
+# a literal key — the user supplies it at install time.
+auth:
+  type: api_key
+  env:
+    - name: BOLNA_API_KEY
+      prompt: "Bolna AI API key"
+      required: true
+      secret: true
+
+post_install: |
+  Bolna Voice AI is now available. Generate your API key on the Bolna
+  platform (https://platform.bolna.ai) — it is stored as BOLNA_API_KEY in
+  ~/.hermes/.env and sent as a bearer token to api.bolna.ai.
+
+  The exposed tools create, list, update, and execute Bolna voice agents.
+  Executing an agent places a REAL outbound phone call and may incur charges
+  on your Bolna account — use it deliberately.
+
+  Start a new OpenComputer session to load the Bolna voice tools.
