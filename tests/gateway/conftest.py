@@ -242,13 +242,21 @@ def _gateway_cross_file_isolation_guard():
 def _ensure_telegram_mock() -> None:
     """Install a comprehensive telegram mock in sys.modules.
 
-    Idempotent — skips when the real library is already imported.
-    Uses ``sys.modules[name] = mod`` (overwrite) instead of
-    ``setdefault`` so it wins even if a partial/broken import
-    already cached a module with ``ChatType = None``.
+    Idempotent — skips when the real library is already imported OR when
+    our canonical test mock is already installed.
+
+    IMPORTANT: ``hasattr(MagicMock(), "__file__")`` returns False because
+    MagicMock does not auto-generate dunder attributes.  Without the
+    sentinel check below, this function would create a FRESH MagicMock on
+    every call (including every ``pytest_collectstart`` invocation), causing
+    different test-file modules to bind against different mock objects and
+    breaking ``isinstance`` checks that depend on class identity.
     """
-    if "telegram" in sys.modules and hasattr(sys.modules["telegram"], "__file__"):
-        return  # Real library is installed — nothing to mock
+    if "telegram" in sys.modules and (
+        hasattr(sys.modules["telegram"], "__file__")  # real library
+        or getattr(sys.modules["telegram"], "_OC_GATEWAY_TEST_MOCK", False)  # our mock
+    ):
+        return  # Already set up — skip
 
     mod = MagicMock()
     mod.ext.ContextTypes.DEFAULT_TYPE = type(None)
@@ -259,6 +267,14 @@ def _ensure_telegram_mock() -> None:
     mod.constants.ChatType.GROUP = "group"
     mod.constants.ChatType.SUPERGROUP = "supergroup"
     mod.constants.ChatType.CHANNEL = "channel"
+
+    # sys.modules["telegram.constants"] = mod, so `from telegram.constants import X`
+    # resolves to mod.X — NOT mod.constants.X.  Mirror the values directly on mod so
+    # adapters that do `from telegram.constants import ChatType` at module-import time
+    # bind to real strings, not bare MagicMock auto-children.
+    from types import SimpleNamespace as _SN
+    mod.ChatType = _SN(PRIVATE="private", GROUP="group", SUPERGROUP="supergroup", CHANNEL="channel")
+    mod.ParseMode = _SN(MARKDOWN="Markdown", MARKDOWN_V2="MarkdownV2", HTML="HTML")
 
     # Real exception classes so ``except (NetworkError, ...)`` clauses
     # in production code don't blow up with TypeError.
@@ -273,6 +289,11 @@ def _ensure_telegram_mock() -> None:
     # Update.ALL_TYPES used in start_polling()
     mod.Update.ALL_TYPES = []
 
+    # Sentinel so subsequent calls to _ensure_telegram_mock() recognise our
+    # own mock and short-circuit (hasattr(MagicMock(), "__file__") == False,
+    # so the "__file__" guard alone is not enough).
+    mod._OC_GATEWAY_TEST_MOCK = True
+
     for name in (
         "telegram",
         "telegram.ext",
@@ -286,7 +307,17 @@ def _ensure_telegram_mock() -> None:
 def _ensure_discord_mock() -> None:
     """Install a comprehensive discord mock in sys.modules.
 
-    Idempotent — skips when the real library is already imported.
+    Idempotent — skips when the real library is already imported OR when
+    our canonical test mock is already installed.
+
+    IMPORTANT: ``hasattr(MagicMock(), "__file__")`` returns False because
+    MagicMock does not auto-generate dunder attributes.  Without the
+    sentinel check below, this function would create a FRESH MagicMock on
+    every call (including every ``pytest_collectstart`` invocation), causing
+    different test-file modules to bind against different mock objects and
+    breaking ``isinstance`` checks that depend on class identity (e.g.
+    ``isinstance(FakeDMChannel(), discord.DMChannel)`` in test_discord_reply_mode).
+
     Uses ``sys.modules[name] = mod`` (overwrite) instead of
     ``setdefault`` so it wins even if a partial/broken import already
     cached the module.
@@ -296,8 +327,11 @@ def _ensure_discord_mock() -> None:
     this function (it short-circuits when already present) rather than
     maintaining their own mock setup.
     """
-    if "discord" in sys.modules and hasattr(sys.modules["discord"], "__file__"):
-        return  # Real library is installed — nothing to mock
+    if "discord" in sys.modules and (
+        hasattr(sys.modules["discord"], "__file__")  # real library
+        or getattr(sys.modules["discord"], "_OC_GATEWAY_TEST_MOCK", False)  # our mock
+    ):
+        return  # Already set up — skip
 
     from types import SimpleNamespace
 
@@ -416,6 +450,11 @@ def _ensure_discord_mock() -> None:
     commands_mod = MagicMock()
     commands_mod.Bot = MagicMock
     ext_mod.commands = commands_mod
+
+    # Sentinel so subsequent calls to _ensure_discord_mock() recognise our
+    # own mock and short-circuit (hasattr(MagicMock(), "__file__") == False,
+    # so the "__file__" guard alone is not enough).
+    discord_mod._OC_GATEWAY_TEST_MOCK = True
 
     for name in ("discord", "discord.ext", "discord.ext.commands"):
         sys.modules[name] = discord_mod
