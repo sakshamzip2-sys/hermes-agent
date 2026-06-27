@@ -394,6 +394,14 @@ Configure the key via `API_SERVER_KEY` env var. If you need a browser to call Op
 The API server gives full access to hermes-agent's toolset, **including terminal commands**. `API_SERVER_KEY` is **required for every deployment**, including the default loopback bind on `127.0.0.1`. Keep `API_SERVER_CORS_ORIGINS` narrow to control browser access when you explicitly allow browser callers.
 :::
 
+### Multi-user access and OAuth
+
+The agent endpoint is a **single-tenant, Bearer-gated backend** by design. It does not embed an OAuth issuer or a websocket auth path, and that is intentional, not a gap:
+
+- **Multi-user OAuth belongs one layer up, on the platform plane.** A front end (for example the OpenComputer dashboard with Supabase login) authenticates the user and then talks to a per-tenant agent where `API_SERVER_KEY` equals that tenant's dashboard token. Putting a JWKS issuer or org SSO inside the agent would violate the narrow-waist rule (core stays small; capability lives at the edges).
+- **Self-hosting org OAuth?** Front the agent with a reverse proxy that validates OAuth (for example `oauth2-proxy` or Cloudflare Access) and forwards the static `API_SERVER_KEY` Bearer. No agent change is required.
+- **Streaming is SSE, not websockets, on purpose.** The only stream is one-directional (input is a `POST`), so Server-Sent Events on `/v1/runs/{id}/events` is the deliberate, sufficient transport.
+
 ## Configuration
 
 ### Environment Variables

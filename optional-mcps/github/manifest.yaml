@@ -1,0 +1,45 @@
+# Nous-approved MCP catalog entry.
+# Presence in this directory = approval. Merged via PR review.
+manifest_version: 1
+
+name: github
+description: Find, create, and update GitHub issues and pull requests, plus repos, commits, and Actions runs.
+source: https://github.com/github/github-mcp-server
+
+# GitHub ships an official REMOTE MCP server with native OAuth 2.1 over
+# Streamable HTTP. OpenComputer's MCP client + mcp_oauth_manager handle
+# discovery, PKCE, token exchange, and refresh, so there is nothing to install
+# or run locally (no PAT in a config file).
+transport:
+  type: http
+  url: https://api.githubcopilot.com/mcp/
+
+auth:
+  type: oauth
+  # No `provider:` - native MCP OAuth (case 1), like Linear. The MCP client
+  # triggers the browser flow on the first connect.
+
+# GitHub's MCP server exposes a large tool surface across many toolsets. We
+# curate `default_enabled` to the side-effecting "connectors that ACT" tools
+# plus the minimal reads they depend on, so the install checklist starts lean
+# and on-mission (open a PR, update a ticket) rather than pre-checking dozens
+# of read tools. Users can enable more at install time.
+tools:
+  default_enabled:
+    - create_pull_request
+    - update_pull_request
+    - merge_pull_request
+    - get_pull_request
+    - list_pull_requests
+    - create_issue
+    - update_issue
+    - add_issue_comment
+    - get_issue
+    - list_issues
+
+post_install: |
+  On first connection, OpenComputer will open a browser to authenticate with GitHub.
+  After auth, restart your OpenComputer session so the GitHub tools are loaded.
+
+  You can re-run the tool checklist any time with:
+    opencomputer mcp configure github

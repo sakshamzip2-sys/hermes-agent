@@ -1,0 +1,12 @@
+name: oc_peers
+version: 1.0.0
+description: "Minimal, opt-in peer delegation. Lets one OpenComputer hand a subtask to a named remote OpenComputer over that peer's EXISTING api_server (POST /v1/chat/completions), using a bearer token read from a named env var. Peers live in config.yaml under federation.peers; nothing is registered until at least one peer is configured. No new protocol, registry server, or federated mesh: it reuses the existing /v1 HTTP surface. The delegate_remote tool is service-gated and ABSENT when zero peers are configured, so the core narrow-waist is untouched when unused."
+author: "OpenComputer v2"
+kind: standalone
+platforms:
+  - linux
+  - macos
+  - windows
+provides_tools:
+  - delegate_remote
+provides_hooks: []

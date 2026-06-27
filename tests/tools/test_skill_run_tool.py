@@ -117,19 +117,36 @@ def test_v1_tools_list_is_not_forwarded_as_toolsets(monkeypatch):
     assert captured["toolsets"] is None
 
 
-def test_fork_surfaces_model_override_as_note(monkeypatch):
+def test_fork_applies_model_override(monkeypatch):
     captured = {}
     import tools.delegate_tool as dt
     monkeypatch.setattr(
         dt, "delegate_task",
-        lambda goal=None, **kw: captured.update(goal=goal) or "{}",
+        lambda goal=None, **kw: captured.update(goal=goal, model=kw.get("model")) or "{}",
     )
     monkeypatch.setattr(
         srt, "_resolve_skill",
         lambda name: ({"name": "m", "context": "fork", "model": "grok-4"}, "BODY"),
     )
     json.loads(srt.skill_run("m", parent_agent="PA"))
-    assert "grok-4" in captured["goal"]  # documented, not silently dropped
+    assert captured["model"] == "grok-4"  # frontmatter model applied to the subagent
+    assert "not supported by delegate_task" not in (captured["goal"] or "")  # false note gone
+
+
+def test_inline_skill_ignores_model(monkeypatch):
+    called = {"delegate": False}
+    import tools.delegate_tool as dt
+    monkeypatch.setattr(
+        dt, "delegate_task",
+        lambda goal=None, **kw: called.update(delegate=True) or "{}",
+    )
+    monkeypatch.setattr(
+        srt, "_resolve_skill",
+        lambda name: ({"name": "i", "context": "inline", "model": "opus"}, "INLINE BODY"),
+    )
+    out = json.loads(srt.skill_run("i", parent_agent="PA"))
+    assert out["success"] is True and out["context"] == "inline"
+    assert called["delegate"] is False  # inline has no subagent to retarget
 
 
 def test_qualified_plugin_name_rejected():

@@ -992,6 +992,45 @@ delegation:
   # provider: "openrouter"                    # Override provider for subagents (empty = inherit parent)
   #                                           # Resolves full credentials (base_url, api_key) automatically.
   #                                           # Supported: openrouter, nous, zai, kimi-coding, minimax
+  # subagent_worktree_isolation: false        # When true, each delegate_task sub-agent runs in its own git
+  #                                           # worktree (branch hermes/subagent-<id>) so concurrent sub-agents
+  #                                           # editing the same repo cannot clobber each other. Default false.
+  #                                           # Clean worktrees are auto-removed; dirty ones are kept for merge.
+
+# =============================================================================
+# Spend limits (hard USD budget brakes for autonomous loops)
+# =============================================================================
+# Money-denominated caps that HALT the agent loop (goal / cron / CLI) the moment
+# a window is exceeded. This is the "brakes before horsepower" safety that the
+# token-based iteration budget alone does not give you. ALL OFF by default
+# (unset = unbounded = exact prior behavior). Day and month spend persist in
+# spend.db so they survive process restarts and cron fires. Set any subset.
+# spend_limits:
+#   session_max_usd: 2.0                       # halt once this agent run's estimated cost crosses the cap
+#   daily_max_usd: 10.0                        # halt once today's total crosses the cap
+#   monthly_max_usd: 200.0                     # halt once this month's total crosses the cap
+
+# =============================================================================
+# Goals (the /goal persistent-objective loop)
+# =============================================================================
+# goals:
+#   max_turns: 20                              # auto-pause after this many continuation turns (default: 20)
+#   require_approval: false                    # when true, the loop does NOT auto-continue after a "continue"
+#                                              # verdict: it pauses every turn and waits for an explicit
+#                                              # /goal approve (a mandatory human-read gate). Default false.
+
+# =============================================================================
+# Federation (opt-in oc_peers plugin: delegate to a remote OpenComputer)
+# =============================================================================
+# Requires enabling the plugin first: plugins.enabled: [oc_peers]. Manage peers
+# with `oc peers add|list|ping|remove`. Each peer points at a remote agent's
+# api_server; the bearer token is read from the NAMED env var, never stored here.
+# federation:
+#   peers:
+#     - name: research-box
+#       base_url: http://10.0.0.5:8642
+#       token_env: PEER_RESEARCH_BOX_TOKEN
+#       capabilities: [research, scraping]
 
 # =============================================================================
 # Honcho Integration (Cross-Session User Modeling)

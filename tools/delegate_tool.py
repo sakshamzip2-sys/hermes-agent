@@ -232,6 +232,19 @@ def _get_subagent_sandbox_mode() -> str:
     return _DEFAULT_SUBAGENT_SANDBOX
 
 
+def _get_subagent_worktree_isolation() -> bool:
+    """Return whether ``delegation.subagent_worktree_isolation`` is enabled.
+
+    Default ``False`` — unset/false is exact current behavior (all children
+    share the parent's checkout). When true, each delegated child runs in its
+    own throwaway git worktree so concurrent sub-agents editing the same repo
+    can't clobber one another. Read via the same ``_load_config()`` path as the
+    rest of ``delegate_task`` (config.yaml only; no env override for this knob).
+    """
+    cfg = _load_config()
+    return is_truthy_value(cfg.get("subagent_worktree_isolation", False), default=False)
+
+
 def _resolve_isolatable_backend() -> Optional[str]:
     """Resolve the active terminal backend to a concrete *isolatable* backend.
 
@@ -289,6 +302,79 @@ def _maybe_isolate_child_sandbox(subagent_id: str, goal: Optional[str] = None) -
     register_task_env_overrides(subagent_id, {"env_type": backend})
     logger.info("subagent %s isolated in its own %s sandbox", subagent_id, backend)
     return True
+
+
+def _maybe_worktree_isolate_child(subagent_id: str, parent_agent) -> Optional[Dict[str, str]]:
+    """Give a delegated child its OWN git worktree when worktree isolation is on.
+
+    Gated by ``delegation.subagent_worktree_isolation`` (default False). When
+    enabled, resolve the parent's local workspace, create a throwaway worktree
+    off it, and register a ``cwd`` override for the child via the SAME per-task
+    seam :func:`_maybe_isolate_child_sandbox` uses
+    (:func:`terminal_tool.register_task_env_overrides`). A ``cwd``-only override
+    is not an isolation key, so it does not spin up a separate container — it
+    just steers the child's terminal/file ops into the worktree path.
+
+    Returns the worktree handle (stashed on the child for cleanup) or ``None``
+    when isolation is off, the parent isn't inside a git repo, or worktree
+    creation fails. Best-effort: any failure degrades to shared behavior and
+    never breaks delegation.
+    """
+    if not _get_subagent_worktree_isolation():
+        return None
+    try:
+        cwd = _resolve_workspace_hint(parent_agent)
+        if not cwd:
+            logger.debug(
+                "subagent %s worktree isolation skipped: no local workspace hint",
+                subagent_id,
+            )
+            return None
+        from tools.subagent_worktree import create_worktree
+
+        handle = create_worktree(cwd)
+        if not handle:
+            return None
+        from tools.terminal_tool import register_task_env_overrides
+
+        register_task_env_overrides(subagent_id, {"cwd": handle["path"]})
+        logger.info(
+            "subagent %s isolated in its own git worktree %s",
+            subagent_id,
+            handle["path"],
+        )
+        return handle
+    except Exception as exc:  # noqa: BLE001 — isolation is best-effort
+        logger.debug("subagent %s worktree isolation failed: %s", subagent_id, exc)
+        return None
+
+
+def _cleanup_child_worktree(child) -> None:
+    """Tear down a per-subagent git worktree created for worktree isolation.
+
+    Removes the throwaway checkout only when the child left NO changes (a
+    worktree with changes is kept and its path logged by
+    :func:`subagent_worktree.cleanup_if_unchanged` so the work can be merged),
+    then clears the child's ``cwd`` override. No-op when the child had no
+    worktree. Best-effort — never breaks delegation cleanup.
+    """
+    handle = getattr(child, "_subagent_worktree", None)
+    if not handle:
+        return
+    try:
+        from tools.subagent_worktree import cleanup_if_unchanged
+
+        cleanup_if_unchanged(handle)
+    except Exception:  # noqa: BLE001
+        logger.debug("subagent worktree cleanup failed", exc_info=True)
+    try:
+        from tools.terminal_tool import clear_task_env_overrides
+
+        sid = getattr(child, "_subagent_id", None)
+        if sid:
+            clear_task_env_overrides(sid)
+    except Exception:  # noqa: BLE001
+        logger.debug("subagent worktree override clear failed", exc_info=True)
 
 
 def interrupt_subagent(subagent_id: str) -> bool:
@@ -1194,6 +1280,13 @@ def _build_child_agent(
     # children sharing the parent container — is unchanged unless warranted.
     _maybe_isolate_child_sandbox(subagent_id, goal=goal)
 
+    # Optionally give this child its OWN git worktree so two concurrent
+    # sub-agents editing the same repo can't clobber each other. Gated by
+    # delegation.subagent_worktree_isolation (default off → no-op, exact
+    # current behavior). The handle is stashed on the child below and torn
+    # down in _run_single_child's finally via _cleanup_child_worktree.
+    _subagent_worktree = _maybe_worktree_isolate_child(subagent_id, parent_agent)
+
     delegation_cfg = _load_config()
 
     # When no explicit toolsets given, inherit from parent's enabled toolsets
@@ -1426,6 +1519,10 @@ def _build_child_agent(
     child._subagent_id = subagent_id
     child._parent_subagent_id = parent_subagent_id
     child._subagent_goal = goal
+    # Stash any per-child git worktree handle so _run_single_child's finally
+    # can tear it down (cleanup_if_unchanged). None when worktree isolation
+    # is off — the default — so cleanup is a no-op and behavior is unchanged.
+    child._subagent_worktree = _subagent_worktree
     child._parent_turn_id = getattr(parent_agent, "_current_turn_id", "") or ""
     # Stable sidebar marker: delegate subagent sessions must stay out of
     # session pickers even when a parent delete orphans them (parent_session_id
@@ -2231,6 +2328,11 @@ def _run_single_child(
                 child.close()
         except Exception:
             logger.debug("Failed to close child agent after delegation")
+
+        # Tear down a per-child git worktree (delegation.subagent_worktree_isolation)
+        # after the child's terminal env is closed so no process still holds the
+        # checkout. No-op when worktree isolation is off (the default).
+        _cleanup_child_worktree(child)
 
 
 def _recover_tasks_from_json_string(
