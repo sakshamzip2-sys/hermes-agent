@@ -395,6 +395,48 @@ def test_outputs_stay_aligned_with_step_order(flow_db, tmp_path):
     assert [s["edge"] for s in outcome.result["steps"]] == [None, "parallel", "sequential"]
 
 
+def test_parallel_siblings_each_get_own_prompt(flow_db, tmp_path):
+    """Guards the parallel `_make` closure: each sibling must carry its OWN task,
+    not a late-bound copy of the last step's prompt."""
+    spec = workflows.validate_spec(
+        {
+            "steps": [
+                {"agent_name": "A", "prompt": "TASK_A"},
+                {"agent_name": "B", "prompt": "TASK_B", "edge": "parallel"},
+                {"agent_name": "C", "prompt": "TASK_C", "edge": "parallel"},
+            ]
+        }
+    )
+    seen: List[AgentSpec] = []
+    outcome = _run_runner(tmp_path, spec, seen)
+    assert outcome.status == "completed", outcome.error
+    prompts = _by_label(seen)
+    assert "TASK_A" in prompts["A"]
+    assert "TASK_B" in prompts["B"] and "TASK_C" not in prompts["B"]
+    assert "TASK_C" in prompts["C"] and "TASK_B" not in prompts["C"]
+
+
+def test_three_way_parallel_combines_into_sequential(flow_db, tmp_path):
+    """A 3-agent parallel group's combined output feeds the next sequential step."""
+    spec = workflows.validate_spec(
+        {
+            "steps": [
+                {"agent_name": "A", "prompt": "a"},
+                {"agent_name": "B", "prompt": "b", "edge": "parallel"},
+                {"agent_name": "C", "prompt": "c", "edge": "parallel"},
+                {"agent_name": "D", "prompt": "d", "edge": "sequential"},
+            ]
+        }
+    )
+    seen: List[AgentSpec] = []
+    outcome = _run_runner(tmp_path, spec, seen)
+    assert outcome.status == "completed", outcome.error
+    assert outcome.result["groups"] == [[0, 1, 2], [3]]
+    prompts = _by_label(seen)
+    for upstream in ("A", "B", "C"):
+        assert f"OUTPUT_OF[{upstream}]" in prompts["D"]
+
+
 def test_legacy_global_parallel_still_one_group(flow_db, tmp_path):
     """An old spec (only top-level mode, no per-step edge) keeps working."""
     spec = workflows.validate_spec(
