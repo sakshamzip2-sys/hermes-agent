@@ -1290,6 +1290,63 @@ class APIServerAdapter(BasePlatformAdapter):
         slug = self._parse_oc_agent_id({"oc_agent_id": raw})
         return self._get_agent_profile_db(slug) if slug else None
 
+    def _locate_session(self, session_id: str):
+        """Find which store actually owns ``session_id`` regardless of any
+        per-request agent header/slug.
+
+        Specialized-agent ("gallery") chats persist ONLY in
+        ``agent-profiles/<slug>/state.db``; the shared ``state.db`` often has no
+        row for them. When the frontend fails to attach the agent slug to a
+        request (e.g. gateway-streamed ``api-*`` ids that never made it into the
+        session->persona map), the header-based lookup hits the wrong db and the
+        session 404s — which the UI shows as "Chat not found" and then forks a
+        new chat. Scanning the profile dbs makes resolution deterministic.
+
+        Profile dbs are scanned FIRST because an agent chat's messages live
+        there even when a metadata stub also exists in the shared db. Returns
+        ``(slug, db)``: ``slug`` is the profile slug (None for the shared/base
+        db) and ``db`` the owning SessionDB, or ``(None, None)`` if not found.
+        Positive results are cached (a session's home never changes).
+        """
+        cache = getattr(self, "_session_home_cache", None)
+        if cache is None:
+            cache = {}
+            self._session_home_cache = cache
+        hit = cache.get(session_id)
+        if hit is not None:
+            slug = hit or None
+            db = self._get_agent_profile_db(slug) if slug else self._ensure_session_db()
+            if db is not None:
+                return slug, db
+        try:
+            from hermes_constants import get_hermes_home
+            base = get_hermes_home() / "agent-profiles"
+            if base.is_dir():
+                for d in sorted(base.iterdir()):
+                    if not (d / "state.db").is_file():
+                        continue
+                    db = self._get_agent_profile_db(d.name)
+                    try:
+                        if db is not None and db.get_session(session_id) is not None:
+                            if len(cache) > 5000:
+                                cache.clear()
+                            cache[session_id] = d.name
+                            return d.name, db
+                    except Exception:
+                        continue
+        except Exception as e:
+            logger.debug("agent-profile scan failed for %s: %s", session_id, e)
+        shared = self._ensure_session_db()
+        try:
+            if shared is not None and shared.get_session(session_id) is not None:
+                if len(cache) > 5000:
+                    cache.clear()
+                cache[session_id] = ""  # sentinel: shared/base db
+                return None, shared
+        except Exception:
+            pass
+        return None, None
+
     # ------------------------------------------------------------------
     # Agent creation helper
     # ------------------------------------------------------------------
@@ -1996,6 +2053,14 @@ class APIServerAdapter(BasePlatformAdapter):
             session = agent_db.get_session(session_id)
             if session is not None:
                 return web.json_response({"object": "hermes.session", "session": self._session_response(session)})
+        # Header missing/wrong: locate the session's real home db (shared or any
+        # agent profile) so a specialized-agent chat never spuriously 404s as
+        # "Chat not found" (the 200->404 flip). See _locate_session.
+        _home_slug, home_db = self._locate_session(session_id)
+        if home_db is not None:
+            session = home_db.get_session(session_id)
+            if session is not None:
+                return web.json_response({"object": "hermes.session", "session": self._session_response(session)})
         session, err = self._get_existing_session_or_404(session_id)
         if err:
             return err
@@ -2083,7 +2148,15 @@ class APIServerAdapter(BasePlatformAdapter):
         session_id = request.match_info["session_id"]
         # Route to the agent's profile db when the request is agent-scoped, so a
         # resumed agent chat returns the messages persisted by its turns.
-        db = self._agent_db_for_request(request) or self._ensure_session_db()
+        db = self._agent_db_for_request(request)
+        if db is None or db.get_session(session_id) is None:
+            # No/wrong agent header: locate the session's real home db so a
+            # specialized-agent chat's messages load instead of 404ing.
+            _home_slug, home_db = self._locate_session(session_id)
+            if home_db is not None:
+                db = home_db
+        if db is None:
+            db = self._ensure_session_db()
         _, err = self._get_existing_session_or_404(session_id, db)
         if err:
             return err
@@ -2571,7 +2644,8 @@ class APIServerAdapter(BasePlatformAdapter):
         if key_err is not None:
             return key_err
         session_id = request.match_info["session_id"]
-        _, err = self._get_existing_session_or_404(session_id)
+        _stream_slug, _stream_db = self._locate_session(session_id)
+        _, err = self._get_existing_session_or_404(session_id, _stream_db)
         if err:
             return err
         body, err = await self._read_json_body(request)
@@ -2615,7 +2689,8 @@ class APIServerAdapter(BasePlatformAdapter):
         if key_err is not None:
             return key_err
         session_id = request.match_info["session_id"]
-        _, err = self._get_existing_session_or_404(session_id)
+        _stream_slug, _stream_db = self._locate_session(session_id)
+        _, err = self._get_existing_session_or_404(session_id, _stream_db)
         if err:
             return err
         body, err = await self._read_json_body(request)
@@ -2866,6 +2941,11 @@ class APIServerAdapter(BasePlatformAdapter):
             request.headers.get("X-OpenComputer-Session-Id", "").strip()
             or (_body_sid.strip() if isinstance(_body_sid, str) else "")
         )
+        # Slug resolved during session continuation: when the client omits
+        # oc_agent_id but the session actually lives in an agent profile, we
+        # discover it (below) and reuse it for agent_id_slug so the turn runs as
+        # — and persists to — the correct profile instead of forking a new chat.
+        _resolved_agent_slug: Optional[str] = None
         if provided_session_id:
             if not self._api_key:
                 logger.warning(
@@ -2892,8 +2972,18 @@ class APIServerAdapter(BasePlatformAdapter):
                     status=400,
                 )
             session_id = provided_session_id
+            _agent_slug = self._parse_oc_agent_id(body)
+            if not _agent_slug:
+                # Client didn't attach the agent slug (e.g. a gateway-streamed
+                # api-* id absent from the persona map). Discover the session's
+                # real home so this turn loads the right history AND persists
+                # back to the same chat instead of forking a new one in the
+                # shared db ("the message disappears into a new chat").
+                _home_slug, _ = self._locate_session(session_id)
+                if _home_slug:
+                    _agent_slug = _home_slug
+            _resolved_agent_slug = _agent_slug
             try:
-                _agent_slug = self._parse_oc_agent_id(body)
                 db = (
                     self._get_agent_profile_db(_agent_slug)
                     if _agent_slug
@@ -2922,7 +3012,10 @@ class APIServerAdapter(BasePlatformAdapter):
         model_override, reasoning_config_override = self._parse_oc_overrides(body)
         # Per-agent profile: a frontend "agent" runs against its own state.db +
         # memory dir (agent-profiles/{slug}). None => default/main chat agent.
-        agent_id_slug = self._parse_oc_agent_id(body)
+        # Prefer the slug resolved during session continuation (possibly
+        # discovered from the session's home profile when the client omitted it)
+        # so the turn runs as — and persists to — the correct agent profile.
+        agent_id_slug = _resolved_agent_slug if _resolved_agent_slug is not None else self._parse_oc_agent_id(body)
         # Agent opted to overwrite (not extend) the base system prompt: use the
         # ephemeral system prompt as the entire system prompt for this turn.
         replace_system_prompt = bool(body.get("oc_replace_system_prompt"))
