@@ -11,8 +11,8 @@ one script executes it. The spec arrives via the flow ``args`` global as either:
 Spec shape (see ``plugins/oc_flow/workflows.py`` for the builder/validator)::
 
     {
-      "name": "Deep Research -> Finance",
-      "mode": "sequential" | "parallel",
+      "name": "Deep Research -> Finance + Legal",
+      "mode": "sequential" | "parallel",     # DEFAULT edge mode (back-compat)
       "cwd": "/optional/working/dir",
       "steps": [
         {
@@ -21,17 +21,29 @@ Spec shape (see ``plugins/oc_flow/workflows.py`` for the builder/validator)::
           "prompt": "what the user typed for this step",
           "system_prompt": "the persona/SOUL guidance (baked into the prompt)",
           "attachments": ["/abs/path/a.pdf", ...],
-          "model": null
+          "model": null,
+          "edge": "sequential" | "parallel"   # how THIS step connects to the
+                                              # previous one. Ignored on step 0.
         },
         ...
       ]
     }
 
-Execution model:
-* **sequential** — run steps in order; each step's composed prompt carries the
-  previous step's output as context (this is the "agent 1 feeds agent 2" chain).
-* **parallel** — fan all steps out concurrently via the engine's ``parallel()``;
-  a failed step resolves to ``None`` instead of killing the run.
+Execution model — **per-edge** mode (each step after the first owns the mode of
+the edge that connects it to the previous step):
+
+* A run of consecutive ``parallel`` edges forms a **group** whose agents all run
+  concurrently (via the engine's ``parallel()``) and all receive the same input.
+* A ``sequential`` edge **ends** the current group and starts a new one. The new
+  group runs only after the previous group finishes, and every agent in it
+  receives the previous group's combined output as context.
+
+So ``DR --seq--> Finance --par--> Legal`` runs Deep Research first, then Finance
+and Legal together (in parallel), both fed Deep Research's output. The legacy
+single-mode behaviour is just the degenerate case: all-``sequential`` edges give
+a pure chain (one agent per group), all-``parallel`` edges give one fan-out
+group. A step with no ``edge`` falls back to the top-level ``mode`` (so old specs
+that only set ``mode`` still work).
 
 Each step runs as a real v2 subagent (the engine's ``agent()`` helper). The
 persona is applied by prepending its system prompt to the task — model-agnostic,
@@ -134,10 +146,67 @@ def _step_label(step: Dict[str, Any], index: int) -> str:
     )
 
 
+def _edge_of(step: Dict[str, Any], default_mode: str) -> str:
+    """Resolve a step's incoming-edge mode, falling back to the run default.
+
+    The composer resolves this server-side, but old specs (and direct API
+    callers) may only set the top-level ``mode`` — so we fall back to it for any
+    step that doesn't carry a valid ``edge``.
+    """
+    edge = str(step.get("edge") or "").strip().lower()
+    return edge if edge in ("sequential", "parallel") else default_mode
+
+
+def _build_groups(
+    steps: List[Dict[str, Any]], default_mode: str
+) -> List[List[int]]:
+    """Partition step indices into groups by their per-edge mode.
+
+    Step 0 always opens the first group. Each later step joins the current group
+    when its incoming edge is ``parallel``, or opens a new group when it is
+    ``sequential``. The result is an ordered list of groups, each a list of
+    original step indices; within a group the agents run concurrently, and groups
+    run in order with the prior group's output feeding the next.
+    """
+    groups: List[List[int]] = []
+    for i in range(len(steps)):
+        if i == 0:
+            groups.append([0])
+            continue
+        if _edge_of(steps[i], default_mode) == "parallel":
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    return groups
+
+
+def _combine_group_outputs(
+    steps: List[Dict[str, Any]], indices: List[int], outputs: List[Any]
+) -> Any:
+    """Combine a group's per-agent outputs into the context for the next group.
+
+    A single-agent group passes its output through verbatim (so the classic
+    "agent 1 feeds agent 2" chain hands the raw text downstream). A multi-agent
+    group passes a labeled concatenation so the next group can tell which
+    upstream agent produced what.
+    """
+    if len(indices) == 1:
+        return outputs[indices[0]]
+    sections: List[str] = []
+    for idx in indices:
+        text = _as_text(outputs[idx]).strip()
+        if not text:
+            continue
+        sections.append(f"[{_step_label(steps[idx], idx)}]\n{text}")
+    return "\n\n".join(sections) if sections else None
+
+
 def _run() -> Dict[str, Any]:
     spec = _load_spec(args)  # noqa: F821 — injected
     steps: List[Dict[str, Any]] = list(spec.get("steps") or [])
-    mode = str(spec.get("mode") or "sequential").strip().lower()
+    default_mode = str(spec.get("mode") or "sequential").strip().lower()
+    if default_mode not in ("sequential", "parallel"):
+        default_mode = "sequential"
     cwd: Optional[str] = spec.get("cwd") or None
 
     if not steps:
@@ -145,45 +214,59 @@ def _run() -> Dict[str, Any]:
 
     model_of = lambda s: (s.get("model") or None)  # noqa: E731
 
-    outputs: List[Any] = []
-    if mode == "parallel":
-        phase(f"Parallel run ({len(steps)} agents)")  # noqa: F821
+    groups = _build_groups(steps, default_mode)
+    # Output slot per original step index, so the result stays aligned with the
+    # steps the UI shows (outputs[i] is step i's output regardless of grouping).
+    outputs: List[Any] = [None] * len(steps)
+    prior: Any = None  # combined output of the previous group
 
-        def _make(step: Dict[str, Any], index: int):
-            label = _step_label(step, index)
-            prompt = _compose_prompt(step, None)
-            return lambda: agent(  # noqa: F821
-                prompt,
-                label=label,
-                phase=f"Parallel run ({len(steps)} agents)",
-                model=model_of(step),
-                cwd=cwd,
-            )
-
-        outputs = parallel([_make(s, i) for i, s in enumerate(steps)])  # noqa: F821
-    else:
-        prior: Any = None
-        for i, step in enumerate(steps):
-            label = _step_label(step, i)
-            title = f"Step {i + 1} — {label}"
+    for gi, indices in enumerate(groups):
+        if len(indices) == 1:
+            idx = indices[0]
+            step = steps[idx]
+            label = _step_label(step, idx)
+            title = f"Step {gi + 1} — {label}"
             phase(title)  # noqa: F821
-            out = agent(  # noqa: F821
+            outputs[idx] = agent(  # noqa: F821
                 _compose_prompt(step, prior),
                 label=label,
                 phase=title,
                 model=model_of(step),
                 cwd=cwd,
             )
-            outputs.append(out)
-            prior = out
+        else:
+            title = f"Step {gi + 1} — Parallel ({len(indices)} agents)"
+            phase(title)  # noqa: F821
+
+            def _make(idx: int):
+                step = steps[idx]
+                # Compose eagerly so every agent in the group sees the SAME prior
+                # (this group's input), captured before the fan-out runs.
+                prompt = _compose_prompt(step, prior)
+                label = _step_label(step, idx)
+                return lambda: agent(  # noqa: F821
+                    prompt,
+                    label=label,
+                    phase=title,
+                    model=model_of(step),
+                    cwd=cwd,
+                )
+
+            group_outputs = parallel([_make(idx) for idx in indices])  # noqa: F821
+            for slot, idx in enumerate(indices):
+                outputs[idx] = group_outputs[slot]
+
+        prior = _combine_group_outputs(steps, indices, outputs)
 
     return {
-        "mode": mode,
+        "mode": default_mode,
+        "groups": groups,
         "steps": [
             {
                 "agent": _step_label(s, i),
                 "slug": s.get("agent_slug"),
                 "prompt": s.get("prompt"),
+                "edge": None if i == 0 else _edge_of(s, default_mode),
             }
             for i, s in enumerate(steps)
         ],
