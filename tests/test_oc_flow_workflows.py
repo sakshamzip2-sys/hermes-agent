@@ -177,6 +177,247 @@ def test_sequential_threads_output_into_next_step(flow_db, tmp_path):
     assert phases[0]["title"].startswith("Step 1 — Deep Research")
 
 
+def test_validate_spec_resolves_per_step_edges():
+    spec = workflows.validate_spec(
+        {
+            "mode": "sequential",
+            "steps": [
+                {"agent_name": "A", "prompt": "a"},
+                {"agent_name": "B", "prompt": "b", "edge": "sequential"},
+                {"agent_name": "C", "prompt": "c", "edge": "parallel"},
+            ],
+        }
+    )
+    # First step never has an incoming edge.
+    assert spec["steps"][0]["edge"] is None
+    assert spec["steps"][1]["edge"] == "sequential"
+    assert spec["steps"][2]["edge"] == "parallel"
+
+
+def test_validate_spec_edge_falls_back_to_global_mode():
+    # A later step with no edge inherits the run-level mode (old single-mode spec).
+    spec = workflows.validate_spec(
+        {
+            "mode": "parallel",
+            "steps": [
+                {"agent_name": "A", "prompt": "a"},
+                {"agent_name": "B", "prompt": "b"},
+            ],
+        }
+    )
+    assert spec["steps"][0]["edge"] is None
+    assert spec["steps"][1]["edge"] == "parallel"
+
+
+def test_validate_spec_ignores_edge_on_first_step():
+    spec = workflows.validate_spec(
+        {"steps": [{"agent_name": "A", "prompt": "a", "edge": "parallel"}]}
+    )
+    assert spec["steps"][0]["edge"] is None
+
+
+def test_validate_spec_rejects_bad_edge():
+    with pytest.raises(workflows.WorkflowSpecError) as ei:
+        workflows.validate_spec(
+            {
+                "steps": [
+                    {"agent_name": "A", "prompt": "a"},
+                    {"agent_name": "B", "prompt": "b", "edge": "diagonal"},
+                ]
+            }
+        )
+    assert "edge must be" in str(ei.value)
+
+
+def test_validate_spec_mixed_default_name():
+    spec = workflows.validate_spec(
+        {
+            "mode": "sequential",
+            "steps": [
+                {"agent_name": "Deep Research", "prompt": "a"},
+                {"agent_name": "Finance Agent", "prompt": "b", "edge": "sequential"},
+                {"agent_name": "Legal Agent", "prompt": "c", "edge": "parallel"},
+            ],
+        }
+    )
+    assert spec["name"] == "Deep Research → Finance Agent + Legal Agent"
+
+
+def test_description_reports_mixed():
+    spec = workflows.validate_spec(
+        {
+            "steps": [
+                {"agent_name": "A", "prompt": "a"},
+                {"agent_name": "B", "prompt": "b", "edge": "sequential"},
+                {"agent_name": "C", "prompt": "c", "edge": "parallel"},
+            ]
+        }
+    )
+    assert workflows._description(spec) == "Mixed workflow · 3 agents"
+
+
+def test_lean_meta_carries_per_step_edge():
+    spec = workflows.validate_spec(
+        {
+            "steps": [
+                {"agent_name": "A", "prompt": "a"},
+                {"agent_name": "B", "prompt": "b", "edge": "parallel"},
+            ]
+        }
+    )
+    meta = workflows._lean_meta(spec)
+    steps = meta["workflow"]["steps"]
+    assert steps[0]["edge"] is None
+    assert steps[1]["edge"] == "parallel"
+
+
+def _by_label(seen: List[AgentSpec]) -> dict:
+    """Map each recorded agent's label to its composed prompt (order-independent)."""
+    return {s.label: s.prompt for s in seen}
+
+
+def test_mixed_seq_then_parallel_user_scenario(flow_db, tmp_path):
+    """The exact case the user described:
+
+    Deep Research --sequential--> Finance --parallel--> Legal.
+    Finance and Legal both run AFTER Deep Research, in parallel with each other,
+    and both receive Deep Research's output (and NOT each other's).
+    """
+    spec = workflows.validate_spec(
+        {
+            "mode": "sequential",
+            "steps": [
+                {"agent_name": "Deep Research", "prompt": "research", "system_prompt": "DR"},
+                {"agent_name": "Finance Agent", "prompt": "model", "edge": "sequential"},
+                {"agent_name": "Legal Agent", "prompt": "review", "edge": "parallel"},
+            ],
+        }
+    )
+    seen: List[AgentSpec] = []
+    outcome = _run_runner(tmp_path, spec, seen)
+    assert outcome.status == "completed", outcome.error
+    assert len(seen) == 3
+
+    prompts = _by_label(seen)
+    # Deep Research is the head of the chain — no prior output handed in.
+    assert "OUTPUT_OF[" not in prompts["Deep Research"]
+    # Finance and Legal both receive Deep Research's output...
+    assert "OUTPUT_OF[Deep Research]" in prompts["Finance Agent"]
+    assert "OUTPUT_OF[Deep Research]" in prompts["Legal Agent"]
+    # ...but NOT each other's (they are parallel siblings in the same group).
+    assert "OUTPUT_OF[Legal Agent]" not in prompts["Finance Agent"]
+    assert "OUTPUT_OF[Finance Agent]" not in prompts["Legal Agent"]
+
+    # Two groups → two phases: a single-agent step then a 2-agent parallel group.
+    phases = db.list_phases(outcome.run_id)
+    titles = [p["title"] for p in phases]
+    assert len(phases) == 2
+    assert titles[0].startswith("Step 1 — Deep Research")
+    assert "Parallel (2 agents)" in titles[1]
+
+
+def test_mixed_parallel_then_sequential_combines_group_output(flow_db, tmp_path):
+    """A --parallel--> B --sequential--> C.
+
+    A and B fan out together (a 2-agent group); C runs after and receives BOTH
+    A's and B's outputs combined.
+    """
+    spec = workflows.validate_spec(
+        {
+            "mode": "sequential",
+            "steps": [
+                {"agent_name": "A", "prompt": "a"},
+                {"agent_name": "B", "prompt": "b", "edge": "parallel"},
+                {"agent_name": "C", "prompt": "c", "edge": "sequential"},
+            ],
+        }
+    )
+    seen: List[AgentSpec] = []
+    outcome = _run_runner(tmp_path, spec, seen)
+    assert outcome.status == "completed", outcome.error
+    assert len(seen) == 3
+
+    prompts = _by_label(seen)
+    # The fan-out group gets no prior context.
+    assert "OUTPUT_OF[" not in prompts["A"]
+    assert "OUTPUT_OF[" not in prompts["B"]
+    # C receives the combined output of the whole previous group.
+    assert "OUTPUT_OF[A]" in prompts["C"]
+    assert "OUTPUT_OF[B]" in prompts["C"]
+
+
+def test_per_step_edge_overrides_global_mode(flow_db, tmp_path):
+    """Global mode=parallel, but a step's edge=sequential splits the group."""
+    spec = workflows.validate_spec(
+        {
+            "mode": "parallel",
+            "steps": [
+                {"agent_name": "A", "prompt": "a"},
+                {"agent_name": "B", "prompt": "b"},  # edge inherits parallel
+                {"agent_name": "C", "prompt": "c", "edge": "sequential"},
+            ],
+        }
+    )
+    seen: List[AgentSpec] = []
+    outcome = _run_runner(tmp_path, spec, seen)
+    assert outcome.status == "completed", outcome.error
+
+    prompts = _by_label(seen)
+    # A and B are one parallel group (no threading between them).
+    assert "OUTPUT_OF[" not in prompts["A"]
+    assert "OUTPUT_OF[" not in prompts["B"]
+    # C is split off by its sequential edge and receives A+B's combined output.
+    assert "OUTPUT_OF[A]" in prompts["C"]
+    assert "OUTPUT_OF[B]" in prompts["C"]
+
+
+def test_outputs_stay_aligned_with_step_order(flow_db, tmp_path):
+    """The result's outputs[] must be indexed by step order regardless of grouping."""
+    spec = workflows.validate_spec(
+        {
+            "mode": "sequential",
+            "steps": [
+                {"agent_name": "A", "prompt": "a"},
+                {"agent_name": "B", "prompt": "b", "edge": "parallel"},
+                {"agent_name": "C", "prompt": "c", "edge": "sequential"},
+            ],
+        }
+    )
+    outcome = _run_runner(tmp_path, spec, [])
+    assert outcome.status == "completed", outcome.error
+    outputs = outcome.result["outputs"]
+    assert outputs == [
+        "OUTPUT_OF[A]",
+        "OUTPUT_OF[B]",
+        "OUTPUT_OF[C]",
+    ]
+    # The result echoes each step's resolved edge for the UI.
+    assert [s["edge"] for s in outcome.result["steps"]] == [None, "parallel", "sequential"]
+
+
+def test_legacy_global_parallel_still_one_group(flow_db, tmp_path):
+    """An old spec (only top-level mode, no per-step edge) keeps working."""
+    spec = workflows.validate_spec(
+        {
+            "mode": "parallel",
+            "steps": [
+                {"agent_name": "A", "prompt": "a"},
+                {"agent_name": "B", "prompt": "b"},
+                {"agent_name": "C", "prompt": "c"},
+            ],
+        }
+    )
+    seen: List[AgentSpec] = []
+    outcome = _run_runner(tmp_path, spec, seen)
+    assert outcome.status == "completed", outcome.error
+    # All three fan out together — one group, no output threading at all.
+    for s in seen:
+        assert "OUTPUT_OF[" not in s.prompt
+    phases = db.list_phases(outcome.run_id)
+    assert len(phases) == 1
+    assert "Parallel (3 agents)" in phases[0]["title"]
+
+
 def test_parallel_does_not_thread_output(flow_db, tmp_path):
     spec = workflows.validate_spec(
         {

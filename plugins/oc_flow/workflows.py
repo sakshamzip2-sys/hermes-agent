@@ -139,6 +139,10 @@ def validate_spec(payload: Any) -> Dict[str, Any]:
             if _clean_str(a, limit=4096)
         ][:20]
         model = _clean_str(raw.get("model"), limit=120) or None
+        # Per-edge mode: how this step connects to the previous one. The first
+        # step has no incoming edge. Any later step without a valid edge inherits
+        # the run-level ``mode`` (keeps old single-mode specs working).
+        edge = _resolve_edge(raw.get("edge"), i, mode)
         steps.append(
             {
                 "agent_slug": slug,
@@ -147,6 +151,7 @@ def validate_spec(payload: Any) -> Dict[str, Any]:
                 "system_prompt": system_prompt,
                 "attachments": attachments,
                 "model": model,
+                "edge": edge,
             }
         )
 
@@ -154,17 +159,61 @@ def validate_spec(payload: Any) -> Dict[str, Any]:
     return {"name": name, "mode": mode, "cwd": cwd, "steps": steps}
 
 
+def _resolve_edge(raw_edge: Any, index: int, default_mode: str) -> Optional[str]:
+    """Validate + resolve one step's incoming-edge mode.
+
+    Returns ``None`` for the first step (no incoming edge). For later steps, a
+    provided edge must be 'sequential' or 'parallel'; an absent/blank edge falls
+    back to the run-level default mode.
+    """
+    if index == 0:
+        return None
+    edge = str(raw_edge or "").strip().lower()
+    if not edge:
+        return default_mode
+    if edge not in ("sequential", "parallel"):
+        raise WorkflowSpecError(
+            f"step {index + 1} edge must be 'sequential' or 'parallel'"
+        )
+    return edge
+
+
+def _edges(steps: List[Dict[str, Any]], default_mode: str) -> List[str]:
+    """The resolved incoming-edge mode for each step after the first."""
+    return [
+        s.get("edge") or default_mode
+        for s in steps[1:]
+    ]
+
+
 def _default_name(steps: List[Dict[str, Any]], mode: str) -> str:
     labels = [s.get("agent_name") or s.get("agent_slug") or "Agent" for s in steps]
-    joiner = " → " if mode == "sequential" else " + "  # arrow vs plus
-    name = joiner.join(labels)
+    if not labels:
+        return "Workflow"
+    # Join each label with the symbol of the edge that precedes it: arrow for a
+    # sequential hand-off, plus for a parallel fan-out — so a mixed workflow
+    # reads "Deep Research → Finance + Legal".
+    parts = [labels[0]]
+    for i in range(1, len(labels)):
+        edge = steps[i].get("edge") or mode
+        parts.append(" → " if edge == "sequential" else " + ")
+        parts.append(labels[i])
+    name = "".join(parts)
     return name[:160] if name else "Workflow"
 
 
 def _description(spec: Dict[str, Any]) -> str:
     n = len(spec["steps"])
     word = "agent" if n == 1 else "agents"
-    kind = "Sequential" if spec["mode"] == "sequential" else "Parallel"
+    edges = _edges(spec["steps"], spec["mode"])
+    if not edges:
+        kind = "Single-agent"
+    elif all(e == "sequential" for e in edges):
+        kind = "Sequential"
+    elif all(e == "parallel" for e in edges):
+        kind = "Parallel"
+    else:
+        kind = "Mixed"
     return f"{kind} workflow · {n} {word}"
 
 
@@ -180,6 +229,9 @@ def _lean_meta(spec: Dict[str, Any]) -> Dict[str, Any]:
                     "agent_name": s["agent_name"],
                     "prompt": s["prompt"],
                     "attachments": s.get("attachments") or [],
+                    # Per-edge mode (None on the first step) so the detail pane
+                    # can show the real structure, not just one global mode.
+                    "edge": s.get("edge"),
                 }
                 for s in spec["steps"]
             ],

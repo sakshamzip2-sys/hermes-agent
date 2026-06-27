@@ -34,6 +34,12 @@ _GLOBAL_DEFAULTS: dict[str, Any] = {
     "tool_progress": "all",
     "tool_progress_grouping": "accumulate",  # "accumulate" = edit one bubble; "separate" = one msg per tool
     "show_reasoning": False,
+    # How a reasoning/thinking summary is rendered when show_reasoning is on.
+    #   "code"      -> 💭 **Reasoning:** + fenced code block (legacy default)
+    #   "blockquote"-> each line prefixed with "> "
+    #   "subtext"   -> each line prefixed with "-# " (Discord small grey subtext)
+    # Discord defaults to "subtext"; everywhere else defaults to "code".
+    "reasoning_style": "code",
     "tool_preview_length": 0,
     "streaming": None,  # None = follow top-level streaming config
     # Gateway-only assistant/status chatter controls. These default on for
@@ -112,8 +118,11 @@ _PLATFORM_DEFAULTS: dict[str, dict[str, Any]] = {
         "busy_ack_detail": False,
     },
     # Discord: hide tool-call progress by default. Tool breadcrumbs are noise on
-    # a chat channel; the final answer is what users want there.
-    "discord":     {**_TIER_HIGH, "tool_progress": "off"},
+    # a chat channel; the final answer is what users want there. Discord also has
+    # a native "subtext" primitive (-# small grey text) that reads as metadata
+    # rather than content, so reasoning summaries default to it here instead of
+    # the fenced code block used elsewhere.
+    "discord":     {**_TIER_HIGH, "tool_progress": "off", "reasoning_style": "subtext"},
 
     # Tier 2 — edit support, often customer/workspace channels
     # Messaging channels hide tool-call progress by default — tool breadcrumbs
@@ -248,6 +257,9 @@ def _normalise(setting: str, value: Any) -> Any:
     if setting == "tool_progress_grouping":
         val = str(value).lower()
         return val if val in ("accumulate", "separate") else "accumulate"
+    if setting == "reasoning_style":
+        val = str(value).lower()
+        return val if val in ("code", "blockquote", "subtext") else "code"
     if setting == "tool_preview_length":
         try:
             return int(value)
