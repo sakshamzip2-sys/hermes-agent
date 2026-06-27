@@ -587,6 +587,31 @@ def _openai_error(message: str, err_type: str = "invalid_request_error", param: 
 _TOOL_RESULT_STREAM_LIMIT = 100_000
 
 
+# Categories dedicated to a specific agent profile's skill pack. These are
+# partitioned to their profiles and must NOT appear in the main agent's slash
+# menu. (The security profile's vendored skills are isolated via
+# skills.external_dirs and never reach this listing.)
+PROFILE_PARTITIONED_SKILL_CATEGORIES = frozenset({
+    "finance", "legal", "knowledge-work", "sales", "marketing",
+})
+
+
+def filter_skills_for_scope(skills: List[Dict[str, Any]], scope: str) -> List[Dict[str, Any]]:
+    """Apply the optional ``scope`` filter to a ``/v1/skills`` listing.
+
+    ``scope == "core"`` drops every skill whose category belongs to a
+    profile-partitioned pack, leaving only the core / main-agent skills that
+    belong in the WebUI prompt-bar slash menu. Any other scope (including ""
+    or "all") returns the list unchanged.
+    """
+    if scope == "core":
+        return [
+            s for s in skills
+            if (s.get("category") or "") not in PROFILE_PARTITIONED_SKILL_CATEGORIES
+        ]
+    return skills
+
+
 def _tool_result_to_text(result: Any, *, limit: int = _TOOL_RESULT_STREAM_LIMIT) -> str:
     """Normalize a tool's return value into a string for the SSE timeline.
 
@@ -1660,14 +1685,25 @@ class APIServerAdapter(BasePlatformAdapter):
         Returns the same skill metadata (name, description, category) the
         skills hub uses internally. Disabled skills are excluded so the
         listing matches what the agent actually loads.
+
+        Query params:
+          scope=core  — return ONLY the core/main-agent skills, excluding the
+                        profile-partitioned skill packs (finance, legal,
+                        knowledge-work, sales, marketing). Used by the WebUI
+                        prompt-bar slash menu so it lists the official
+                        OpenComputer skills, not every profile's pack.
+          (no scope)  — return all loaded skills (unchanged default behaviour).
         """
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
 
+        scope = (request.query.get("scope") or "").strip().lower()
+
         try:
             from tools.skills_tool import _find_all_skills, _sort_skills
             skills = _sort_skills(_find_all_skills(skip_disabled=False))
+            skills = filter_skills_for_scope(skills, scope)
         except Exception:
             logger.exception("GET /v1/skills failed")
             return web.json_response(
@@ -1678,6 +1714,7 @@ class APIServerAdapter(BasePlatformAdapter):
         return web.json_response({
             "object": "list",
             "data": skills,
+            "scope": scope or "all",
         })
 
     async def _handle_skills_usage(self, request: "web.Request") -> "web.Response":
