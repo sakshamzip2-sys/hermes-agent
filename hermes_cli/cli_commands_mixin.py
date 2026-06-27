@@ -1938,7 +1938,7 @@ class CLICommandsMixin:
             print()
 
     def _handle_goal_command(self, cmd: str) -> None:
-        """Dispatch /goal subcommands: set / draft / show / status / pause / resume / clear."""
+        """Dispatch /goal subcommands: set / draft / show / status / pause / resume / approve / clear."""
         from cli import _DIM, _RST, _cprint
         parts = (cmd or "").strip().split(None, 1)
         arg = parts[1].strip() if len(parts) > 1 else ""
@@ -1992,6 +1992,21 @@ class CLICommandsMixin:
                     f"  {_DIM}Send any message (or press Enter on an empty prompt "
                     f"is a no-op; type 'continue' to kick it off).{_RST}"
                 )
+            return
+
+        # /goal approve — release exactly one more turn when the loop is paused
+        # by the require_approval human-read gate. Does not reset the budget.
+        if lower == "approve":
+            prompt = mgr.approve()
+            if prompt is None:
+                _cprint(
+                    f"  {_DIM}Nothing awaiting approval "
+                    f"(use /goal resume for a budget pause).{_RST}"
+                )
+            else:
+                if hasattr(self, "_pending_input"):
+                    self._pending_input.put(prompt)
+                _cprint("  ▶ Approved. Continuing toward goal.")
             return
 
         if lower in {"clear", "stop", "done"}:

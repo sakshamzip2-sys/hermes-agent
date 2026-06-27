@@ -26,6 +26,16 @@ Config keys (all under ``spend_limits:`` in ``~/.hermes/config.yaml``)::
       # enforce: true            → BLOCK turns when a hard cap is exceeded
       enforce: false
 
+      # ── Hard USD budget caps (Loop-Engineering money brake) ──
+      # Independent of the token machinery above AND of ``enforce``: when
+      # ANY of these is set (> 0) the agent loop HALTS the moment the
+      # running session / day / month USD spend reaches the cap.  Cost is
+      # the accurate ``agent.usage_pricing.estimate_usage_cost`` figure.
+      # Unset / 0 (the default) = unbounded = exact current behavior.
+      session_max_usd: 5.00       # halt one agent run at $5
+      daily_max_usd:   20.00      # halt once today's spend reaches $20
+      monthly_max_usd: 200.00     # halt once this month's spend reaches $200
+
 Usage
 -----
 The two primary call sites are:
@@ -148,6 +158,18 @@ CREATE TABLE IF NOT EXISTS monthly_spend (
     UNIQUE (month_key, platform, channel_id)
 );
 CREATE INDEX IF NOT EXISTS idx_monthly_spend_month ON monthly_spend (month_key);
+
+-- Global USD ledger for the hard money brake (session/day/month caps).
+-- Keyed by date so day + month windows survive process restarts / cron
+-- fires.  Distinct from monthly_spend (which is per-channel and token-
+-- denominated); this is a process-agnostic running USD total.
+CREATE TABLE IF NOT EXISTS usd_ledger (
+    period_kind TEXT NOT NULL,   -- 'day' | 'month'
+    period_key  TEXT NOT NULL,   -- YYYY-MM-DD (day) or YYYY-MM (month)
+    spent_usd   REAL NOT NULL DEFAULT 0.0,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (period_kind, period_key)
+);
 """
 
 _ORG_CHANNEL_SENTINEL = "__org__"
@@ -171,6 +193,10 @@ def _get_connection(db_path: Path) -> sqlite3.Connection:
 
 def _current_month_key() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+def _current_day_key() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
 def _upsert_row(
@@ -455,3 +481,212 @@ def monthly_totals(
     except Exception as exc:
         logger.debug("spend_tracker.monthly_totals failed (non-fatal): %s", exc)
         return []
+
+
+# ---------------------------------------------------------------------------
+# Hard USD budget caps — the Loop-Engineering "money brake"
+# ---------------------------------------------------------------------------
+# A token turn-cap already exists (agent.iteration_budget).  These three USD
+# caps are the orthogonal *money* brake: when set, the agent loop HALTS the
+# instant the running session / day / month dollar spend reaches a cap.  They
+# are independent of ``spend_limits.enabled`` and of ``enforce`` — setting a
+# cap > 0 is what activates it; leaving all three unset is exact prior
+# behavior (unbounded).
+
+_USD_CAP_KEYS = ("session_max_usd", "daily_max_usd", "monthly_max_usd")
+
+
+def _extract_usd_caps(config: Any) -> Dict[str, float]:
+    """Resolve the three hard USD caps from *config*.
+
+    Accepts either a full config dict (caps nested under ``spend_limits``) or
+    an already-flat caps dict (the form stashed on ``agent._usd_caps``).  Only
+    caps strictly greater than zero are returned, so an empty dict means
+    "unbounded" / feature off.  NEVER raises.
+    """
+    if not config:
+        return {}
+
+    raw_section: Dict[str, Any] = {}
+    if isinstance(config, dict):
+        sl = config.get("spend_limits")
+        if isinstance(sl, dict):
+            raw_section.update(sl)
+        # A flat caps dict (the agent stash) takes precedence.
+        for key in _USD_CAP_KEYS:
+            if key in config:
+                raw_section[key] = config[key]
+    else:
+        try:
+            from hermes_cli.config import cfg_get
+            for key in _USD_CAP_KEYS:
+                raw_section[key] = cfg_get(config, "spend_limits", key, default=None)
+        except Exception:
+            return {}
+
+    caps: Dict[str, float] = {}
+    for key in _USD_CAP_KEYS:
+        raw = raw_section.get(key)
+        if raw is None:
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if val > 0:
+            caps[key] = val
+    return caps
+
+
+def read_usd_caps(config: Optional[Dict[str, Any]] = None) -> Dict[str, float]:
+    """Return the configured hard USD caps; empty dict = unbounded.
+
+    Loads ``~/.hermes/config.yaml`` when *config* is None so callers (e.g.
+    ``agent.agent_init``) can stash the caps once without threading a config
+    object through.  NEVER raises.
+    """
+    try:
+        if config is None:
+            from hermes_cli.config import read_raw_config
+            config = read_raw_config()
+    except Exception:
+        config = None
+    return _extract_usd_caps(config)
+
+
+@dataclass
+class UsdCapStatus:
+    """Result of :func:`usd_cap_status` when a hard USD cap is reached."""
+    exceeded: bool = False
+    window: str = ""          # "session" | "day" | "month"
+    cap_usd: float = 0.0
+    spent_usd: float = 0.0
+    reason: str = ""
+
+
+def usd_cap_status(
+    config: Any,
+    *,
+    session_cost_usd: float = 0.0,
+    day_usd: float = 0.0,
+    month_usd: float = 0.0,
+) -> Optional[UsdCapStatus]:
+    """Pure check: has any configured hard USD cap been reached?
+
+    Returns a :class:`UsdCapStatus` describing the first exceeded window
+    (checked session → day → month), or ``None`` when no cap is configured
+    or none has been reached.  A cap counts as reached when spend ``>=`` cap,
+    so an exactly-at-cap turn halts the loop *before* it overspends further.
+    NEVER raises.
+    """
+    try:
+        caps = _extract_usd_caps(config)
+        if not caps:
+            return None
+        checks = (
+            ("session", caps.get("session_max_usd", 0.0), float(session_cost_usd or 0.0)),
+            ("day", caps.get("daily_max_usd", 0.0), float(day_usd or 0.0)),
+            ("month", caps.get("monthly_max_usd", 0.0), float(month_usd or 0.0)),
+        )
+        for window, cap, spent in checks:
+            if cap > 0 and spent >= cap:
+                return UsdCapStatus(
+                    exceeded=True,
+                    window=window,
+                    cap_usd=cap,
+                    spent_usd=spent,
+                    reason=(
+                        f"Hard {window} USD budget cap reached "
+                        f"(${spent:.4f} / ${cap:.2f}); halting the agent loop"
+                    ),
+                )
+        return None
+    except Exception as exc:
+        logger.debug("spend_tracker.usd_cap_status failed (non-fatal): %s", exc)
+        return None
+
+
+def _upsert_usd(
+    conn: sqlite3.Connection,
+    period_kind: str,
+    period_key: str,
+    cost_usd: float,
+    now_iso: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO usd_ledger (period_kind, period_key, spent_usd, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (period_kind, period_key) DO UPDATE SET
+            spent_usd  = spent_usd + excluded.spent_usd,
+            updated_at = excluded.updated_at
+        """,
+        (period_kind, period_key, cost_usd, now_iso),
+    )
+
+
+def _fetch_usd(conn: sqlite3.Connection, period_kind: str, period_key: str) -> float:
+    row = conn.execute(
+        "SELECT spent_usd FROM usd_ledger WHERE period_kind=? AND period_key=?",
+        (period_kind, period_key),
+    ).fetchone()
+    return float(row[0]) if row else 0.0
+
+
+def record_usd(
+    cost_usd: float,
+    config: Optional[Dict[str, Any]] = None,
+) -> Tuple[float, float]:
+    """Persist a USD increment into the day + month ledgers.
+
+    Returns the new running ``(day_usd, month_usd)`` totals so the caller can
+    keep an in-memory mirror without a second read.  Is a cheap no-op that
+    returns ``(0.0, 0.0)`` when no hard USD cap is configured, so unconfigured
+    deployments never touch the ledger.  NEVER raises.
+    """
+    try:
+        if not _extract_usd_caps(config):
+            return (0.0, 0.0)
+
+        db_path = _resolve_db_path(config)
+        conn = _get_connection(db_path)
+        day_key = _current_day_key()
+        month_key = _current_month_key()
+
+        cost = float(cost_usd or 0.0)
+        with conn:
+            if cost > 0:
+                now_iso = datetime.now(timezone.utc).isoformat()
+                _upsert_usd(conn, "day", day_key, cost, now_iso)
+                _upsert_usd(conn, "month", month_key, cost, now_iso)
+            day_usd = _fetch_usd(conn, "day", day_key)
+            month_usd = _fetch_usd(conn, "month", month_key)
+        return (day_usd, month_usd)
+    except Exception as exc:
+        logger.debug("spend_tracker.record_usd failed (non-fatal): %s", exc)
+        return (0.0, 0.0)
+
+
+def usd_window_totals(
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    day_key: Optional[str] = None,
+    month_key: Optional[str] = None,
+) -> Dict[str, float]:
+    """Return the running ``{day_usd, month_usd}`` totals from the ledger.
+
+    Defaults to the current day + month.  Returns zeros on any error
+    (fail-open) so a ledger hiccup can never wedge the loop.
+    """
+    try:
+        db_path = _resolve_db_path(config)
+        conn = _get_connection(db_path)
+        dk = day_key or _current_day_key()
+        mk = month_key or _current_month_key()
+        return {
+            "day_usd": _fetch_usd(conn, "day", dk),
+            "month_usd": _fetch_usd(conn, "month", mk),
+        }
+    except Exception as exc:
+        logger.debug("spend_tracker.usd_window_totals failed (non-fatal): %s", exc)
+        return {"day_usd": 0.0, "month_usd": 0.0}

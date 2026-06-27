@@ -601,6 +601,21 @@ def run_conversation(
             should_review_memory=_should_review_memory,
         )
 
+    # ── Hard USD budget caps (Loop-Engineering money brake) ──
+    # When any session/day/month USD cap is configured, load the persisted
+    # day + month spend once up front so a restarted process or a fresh cron
+    # fire sees prior spend and can halt immediately instead of overspending.
+    # Empty caps (the default) = no-op = exact prior behavior.
+    _usd_caps = getattr(agent, "_usd_caps", None) or {}
+    if _usd_caps:
+        try:
+            from gateway import spend_tracker as _usd_spend_tracker
+            _usd_totals = _usd_spend_tracker.usd_window_totals(config=_usd_caps)
+            agent._usd_day_spent = float(_usd_totals.get("day_usd", 0.0))
+            agent._usd_month_spent = float(_usd_totals.get("month_usd", 0.0))
+        except Exception:
+            pass
+
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
         # Reset per-turn checkpoint dedup so each iteration can take one snapshot
         agent._checkpoint_mgr.new_turn()
@@ -627,6 +642,27 @@ def run_conversation(
             if not agent.quiet_mode:
                 agent._safe_print(f"\n⚠️  Iteration budget exhausted ({agent.iteration_budget.used}/{agent.iteration_budget.max_total} iterations used)")
             break
+
+        # Hard USD budget cap (Loop-Engineering money brake). Runs on EVERY
+        # path (CLI / gateway / cron) so an autonomous loop halts mid-flight
+        # the moment a configured session / day / month dollar cap is reached.
+        # This is the single point that can actually stop a money-burning loop.
+        if _usd_caps:
+            try:
+                from gateway.spend_tracker import usd_cap_status as _usd_cap_status
+                _usd_status = _usd_cap_status(
+                    _usd_caps,
+                    session_cost_usd=agent.session_estimated_cost_usd,
+                    day_usd=getattr(agent, "_usd_day_spent", 0.0),
+                    month_usd=getattr(agent, "_usd_month_spent", 0.0),
+                )
+            except Exception:
+                _usd_status = None
+            if _usd_status is not None and _usd_status.exceeded:
+                _turn_exit_reason = "usd_budget_exhausted"
+                if not agent.quiet_mode:
+                    agent._safe_print(f"\n⚠️  {_usd_status.reason}")
+                break
 
         # Fire step_callback for gateway hooks (agent:step event)
         if agent.step_callback is not None:
@@ -1918,6 +1954,19 @@ def run_conversation(
                     )
                     if cost_result.amount_usd is not None:
                         agent.session_estimated_cost_usd += float(cost_result.amount_usd)
+                        # Persist this turn's spend into the day + month USD
+                        # ledger so the hard USD cap brake survives process
+                        # restarts / cron fires. No-op when no USD cap is set.
+                        if _usd_caps:
+                            try:
+                                from gateway.spend_tracker import record_usd as _record_usd
+                                _day_usd, _month_usd = _record_usd(
+                                    float(cost_result.amount_usd), config=_usd_caps
+                                )
+                                agent._usd_day_spent = _day_usd
+                                agent._usd_month_spent = _month_usd
+                            except Exception:
+                                pass
                     agent.session_cost_status = cost_result.status
                     agent.session_cost_source = cost_result.source
 

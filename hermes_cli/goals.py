@@ -1091,9 +1091,28 @@ class GoalManager:
       feed back into ``run_conversation``.
     """
 
-    def __init__(self, session_id: str, *, default_max_turns: int = DEFAULT_MAX_TURNS):
+    def __init__(
+        self,
+        session_id: str,
+        *,
+        default_max_turns: int = DEFAULT_MAX_TURNS,
+        require_approval: Optional[bool] = None,
+    ):
         self.session_id = session_id
         self.default_max_turns = int(default_max_turns or DEFAULT_MAX_TURNS)
+        # Mandatory human-read gate. When None (the usual path), read the
+        # global default from config so every construction site inherits it
+        # without needing to thread the flag through.
+        if require_approval is None:
+            try:
+                from hermes_cli.config import load_config
+
+                require_approval = bool(
+                    load_config().get("goals", {}).get("require_approval", False)
+                )
+            except Exception:
+                require_approval = False
+        self.require_approval = bool(require_approval)
         self._state: Optional[GoalState] = load_goal(session_id)
 
     # --- introspection ------------------------------------------------
@@ -1197,6 +1216,23 @@ class GoalManager:
             self._state.turns_used = 0
         save_goal(self.session_id, self._state)
         return self._state
+
+    def approve(self) -> Optional[str]:
+        """Release one more turn on a goal paused for human approval.
+
+        Returns the continuation prompt for the caller to enqueue, or None
+        when nothing is awaiting approval: no goal, not paused, or the pause
+        is a budget exhaustion (use /goal resume, which resets the budget).
+        Unlike resume(), approval does NOT reset the turn budget, so the cap
+        still bounds the run.
+        """
+        s = self._state
+        if s is None or s.status != "paused":
+            return None
+        if s.turns_used >= s.max_turns:
+            return None
+        self.resume(reset_budget=False)
+        return self.next_continuation_prompt()
 
     def clear(self) -> None:
         if self._state is None:
@@ -1539,6 +1575,25 @@ class GoalManager:
                 "message": (
                     f"⏸ Goal paused — {state.turns_used}/{state.max_turns} turns used. "
                     "Use /goal resume to keep going, or /goal clear to stop."
+                ),
+            }
+
+        if self.require_approval:
+            # Mandatory human-read gate: pause instead of auto-continuing and
+            # wait for an explicit /goal approve. The judge still ran, so the
+            # verdict is "continue"; the loop simply does not advance itself.
+            state.status = "paused"
+            state.paused_reason = "awaiting approval"
+            save_goal(self.session_id, state)
+            return {
+                "status": "paused",
+                "should_continue": False,
+                "continuation_prompt": None,
+                "verdict": "continue",
+                "reason": reason,
+                "message": (
+                    f"⏸ Goal turn {state.turns_used}/{state.max_turns} complete. "
+                    "Run /goal approve to continue, or /goal clear to stop."
                 ),
             }
 

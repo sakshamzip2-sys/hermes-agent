@@ -15,9 +15,10 @@ subagent instead of inline. ``skill_run`` adds exactly that:
   - ``context: inline`` (default) → return the skill body for the parent agent
     to follow directly (same outcome as ``skill_view``).
 
-Known limitation vs v1: v2's ``delegate_task`` has no per-call model override,
-so a skill's ``model:`` frontmatter is surfaced as a note rather than applied.
-Supporting it faithfully would require a ``model`` parameter on ``delegate_task``.
+A skill's ``model:`` frontmatter is honoured on the fork path: it is resolved
+(short aliases against the parent's provider, kept model-agnostic) and passed to
+``delegate_task(model=...)`` so the subagent runs on the requested model. The
+inline path has no subagent to retarget, so ``model:`` is a no-op there.
 """
 
 from __future__ import annotations
@@ -35,6 +36,31 @@ from tools.skills_tool import (
     skill_matches_environment,
     skill_matches_platform,
 )
+
+
+def _resolve_skill_model(frontmatter: Dict[str, Any], parent_agent: Any) -> Optional[str]:
+    """Resolve a skill's ``model:`` frontmatter to a concrete model id.
+
+    Best-effort and model-agnostic: resolve short aliases (e.g. ``haiku``)
+    against the parent agent's provider so the override stays OC-router safe,
+    falling back to the raw string when resolution is unavailable. Returns
+    ``None`` when the skill declares no model (the subagent keeps the default).
+    """
+    raw = frontmatter.get("model")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    raw = raw.strip()
+    provider = getattr(parent_agent, "provider", None)
+    if provider:
+        try:
+            from hermes_cli.model_switch import resolve_alias
+
+            resolved = resolve_alias(raw, provider)
+            if resolved:
+                return resolved[1]
+        except Exception:  # noqa: BLE001 - resolution is best-effort
+            pass
+    return raw
 
 
 SKILL_RUN_SCHEMA = {
@@ -244,19 +270,16 @@ def _skill_run_impl(
     ]
     if context and context.strip():
         goal_parts += ["", "Additional context from the caller:", context.strip()]
-    if frontmatter.get("model"):
-        goal_parts += [
-            "",
-            (
-                f"[Note: this skill requests model '{frontmatter.get('model')}', but "
-                "the subagent runs on the default model — per-call model override is "
-                "not supported by delegate_task.]"
-            ),
-        ]
     goal = "\n".join(goal_parts)
+    skill_model = _resolve_skill_model(frontmatter, parent_agent)
 
     try:
-        result = delegate_task(goal=goal, toolsets=toolsets, parent_agent=parent_agent)
+        result = delegate_task(
+            goal=goal,
+            toolsets=toolsets,
+            model=skill_model,
+            parent_agent=parent_agent,
+        )
     except Exception as e:  # noqa: BLE001
         return json.dumps(
             {"success": False, "error": f"fork failed: {type(e).__name__}: {e}"},

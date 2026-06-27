@@ -144,7 +144,7 @@ class InstagramAdapter(BasePlatformAdapter, UnipileWebhookMixin):
 
     # ── Connect / Disconnect ─────────────────────────────────────────────
 
-    async def connect(self) -> bool:
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not check_requirements():
             self._set_fatal_error("deps_missing", "aiohttp and httpx required", retryable=False)
             return False

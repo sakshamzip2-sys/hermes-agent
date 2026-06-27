@@ -430,8 +430,10 @@ TOOLSETS = {
         "tools": [
             # Web
             "web_search", "web_extract",
+            # Structured HTTP (SSRF-gated; in _HERMES_CORE_TOOLS)
+            "http_request",
             # Terminal + process management
-            "terminal", "process",
+            "terminal", "process", "read_terminal",
             # File manipulation
             "read_file", "write_file", "patch", "search_files",
             # Vision + image generation

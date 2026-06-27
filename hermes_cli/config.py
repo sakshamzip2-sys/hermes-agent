@@ -2104,6 +2104,10 @@ DEFAULT_CONFIG = {
         # negatives (goal actually done but judge says continue) and
         # unbounded model spend on fuzzy / unachievable goals.
         "max_turns": 20,
+        # When true, the goal loop does NOT auto-continue after a "continue"
+        # verdict: it pauses every turn and waits for an explicit /goal approve
+        # (a mandatory human-read gate). Off by default = current auto-advance.
+        "require_approval": False,
     },
 
     # Mixture of Agents — named presets used by /moa. A preset is an execution

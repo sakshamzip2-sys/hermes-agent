@@ -365,6 +365,47 @@ class TestGoalManager:
         assert d["verdict"] == "inactive"
         assert d["should_continue"] is False
 
+    def test_require_approval_gates_continue(self, hermes_home):
+        """With require_approval, a 'continue' verdict pauses for /goal approve
+        instead of auto-advancing; approve() then releases exactly one turn."""
+        from hermes_cli import goals
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id="eval-sid-appr", default_max_turns=5,
+                          require_approval=True)
+        mgr.set("a gated goal")
+
+        with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None)):
+            decision = mgr.evaluate_after_turn("did a step")
+
+        assert decision["verdict"] == "continue"          # judge still ran
+        assert decision["should_continue"] is False         # but the loop does not advance
+        assert mgr.state.status == "paused"
+        assert "approval" in (mgr.state.paused_reason or "").lower()
+        assert mgr.state.turns_used == 1
+
+        prompt = mgr.approve()                              # release one turn
+        assert prompt is not None and "a gated goal" in prompt
+        assert mgr.state.status == "active"
+        assert mgr.state.turns_used == 1                    # budget NOT reset
+        assert mgr.approve() is None                        # nothing left awaiting
+
+    def test_require_approval_default_off_auto_continues(self, hermes_home):
+        """Default (flag off) keeps the existing auto-advance behavior."""
+        from hermes_cli import goals
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id="eval-sid-noappr", default_max_turns=5,
+                          require_approval=False)
+        mgr.set("an ungated goal")
+
+        with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None)):
+            decision = mgr.evaluate_after_turn("did a step")
+
+        assert decision["should_continue"] is True
+        assert mgr.state.status == "active"
+        assert mgr.approve() is None                        # not paused, nothing to approve
+
         mgr.set("a goal")
         mgr.pause()
         d2 = mgr.evaluate_after_turn("anything")

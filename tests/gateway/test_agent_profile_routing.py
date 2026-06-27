@@ -191,9 +191,16 @@ async def test_messages_routed_to_profile_db(adapter, hermes_home):
         d1 = await r1.json()
         assert any(m.get("content") == "profile-only message" for m in d1["data"])
 
-        # WITHOUT header → shared db → session isn't there → 404 (isolation).
+        # WITHOUT header → the handler now LOCATES the session's home profile db
+        # (_locate_session) so a gateway-streamed id, whose agent slug the
+        # frontend cannot supply (it never enters the session->persona map),
+        # still returns its messages instead of 404ing ("Chat not found"). The
+        # real isolation boundary is _check_auth + one-VM-per-customer, not the
+        # header; the LIST endpoint still scopes the sidebar by header.
         r2 = await cli.get(f"/api/sessions/{sid}/messages")
-        assert r2.status == 404
+        assert r2.status == 200
+        d2 = await r2.json()
+        assert any(m.get("content") == "profile-only message" for m in d2["data"])
 
 
 @pytest.mark.asyncio
@@ -220,9 +227,13 @@ async def test_get_session_routed_to_profile_db(adapter, hermes_home):
         assert r1.status == 200
         assert (await r1.json())["session"]["id"] == sid
 
-        # WITHOUT header → shared db → not there → 404 (isolation preserved).
+        # WITHOUT header → the handler now LOCATES the session's home profile db
+        # so a direct open of a gateway-streamed agent chat resolves instead of
+        # 404ing as "Chat not found". (Cross-customer isolation = _check_auth +
+        # one-VM-per-customer, unchanged; only this within-tenant lookup widened.)
         r2 = await cli.get(f"/api/sessions/{sid}")
-        assert r2.status == 404
+        assert r2.status == 200
+        assert (await r2.json())["session"]["id"] == sid
 
 
 @pytest.mark.asyncio
@@ -243,6 +254,63 @@ async def test_get_session_falls_back_to_shared_db(adapter, hermes_home):
         )
         assert r.status == 200
         assert (await r.json())["session"]["id"] == sid
+
+
+@pytest.mark.asyncio
+async def test_no_header_resolves_session_to_home_profile(adapter, hermes_home):
+    """Direct GET + messages WITHOUT the agent header resolve a profile-only
+    session's home db — the fix for disappearing chats / "Chat not found".
+
+    The frontend cannot attach the agent slug for gateway-streamed ``api-*`` ids
+    (they never enter its session->persona map), so the server resolves the home
+    db itself. Within one customer's single-tenant VM this exposes nothing new;
+    the real boundary is _check_auth.
+    """
+    forge = adapter._get_agent_profile_db("forge")
+    sid = "api_homeless_open"
+    forge.create_session(sid, "api_server")
+    forge.append_message(sid, role="user", content="forge-only msg")
+
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        r = await cli.get(f"/api/sessions/{sid}")
+        assert r.status == 200
+        assert (await r.json())["session"]["id"] == sid
+        rm = await cli.get(f"/api/sessions/{sid}/messages")
+        assert rm.status == 200
+        assert any(
+            m.get("content") == "forge-only msg" for m in (await rm.json())["data"]
+        )
+
+
+def test_locate_session_returns_home_and_is_deterministic(adapter, hermes_home):
+    """_locate_session finds a session's owning db (profiles scanned BEFORE the
+    shared db, so resolution is deterministic) and returns (slug, db); a None
+    slug means the shared/base db."""
+    shared = adapter._session_db
+    atlas = adapter._get_agent_profile_db("atlas")
+
+    # profile-only session -> (slug, profile_db)
+    atlas.create_session("loc_profile", "api_server")
+    slug, db = adapter._locate_session("loc_profile")
+    assert slug == "atlas"
+    assert db is atlas
+
+    # shared-only session -> (None, shared_db)
+    shared.create_session("loc_shared", "api_server")
+    slug, db = adapter._locate_session("loc_shared")
+    assert slug is None
+    assert db is shared
+
+    # nowhere -> (None, None)
+    assert adapter._locate_session("loc_missing") == (None, None)
+
+    # ambiguous (same id in both dbs): profiles win -> deterministic.
+    shared.create_session("loc_both", "api_server")
+    atlas.create_session("loc_both", "api_server")
+    slug, db = adapter._locate_session("loc_both")
+    assert slug == "atlas"
+    assert db is atlas
 
 
 # ---------------------------------------------------------------------------

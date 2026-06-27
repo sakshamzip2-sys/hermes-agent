@@ -157,7 +157,7 @@ class LinkedInAdapter(BasePlatformAdapter):
 
     # ------------------------------------------------------------------ connect / disconnect
 
-    async def connect(self) -> bool:
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not check_requirements():
             self._set_fatal_error(
                 "linkedin_deps_missing",

@@ -294,6 +294,14 @@ def init_agent(
     # Shared iteration budget — parent creates, children inherit.
     # Consumed by every LLM turn across parent + all subagents.
     agent.iteration_budget = iteration_budget or IterationBudget(max_iterations)
+    # Hard USD budget caps (Loop-Engineering money brake). Read once here so
+    # every turn (CLI / gateway / cron) consults the same caps. Empty dict =
+    # unbounded = exact prior behavior when no spend_limits USD cap is set.
+    try:
+        from gateway.spend_tracker import read_usd_caps as _read_usd_caps
+        agent._usd_caps = _read_usd_caps()
+    except Exception:
+        agent._usd_caps = {}
     agent.tool_delay = tool_delay
     agent.save_trajectories = save_trajectories
     agent.verbose_logging = verbose_logging
@@ -1746,6 +1754,11 @@ def init_agent(
     agent.session_estimated_cost_usd = 0.0
     agent.session_cost_status = "unknown"
     agent.session_cost_source = "none"
+    # In-memory mirror of the persisted day/month USD ledger, refreshed at the
+    # top of each turn loop. Lets the hard USD cap brake see prior spend (cron
+    # fires / process restarts) without a DB read on every iteration.
+    agent._usd_day_spent = 0.0
+    agent._usd_month_spent = 0.0
     
     # ── Ollama num_ctx injection ──
     # Ollama defaults to 2048 context regardless of the model's capabilities.

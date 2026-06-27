@@ -989,6 +989,12 @@ Key config knobs (under `delegation:` in `config.yaml`):
 `orchestrator_enabled`, `subagent_auto_approve`, `inherit_mcp_toolsets`,
 `max_iterations`.
 
+`delegation.subagent_worktree_isolation` (default false): when true, each
+delegated child runs in its own throwaway git worktree
+(`hermes/subagent-<id>` branch) so two concurrent sub-agents editing the same
+repo can't clobber each other; an unchanged worktree is removed on completion
+and one with changes is kept for merging.
+
 Durability rule: background `delegate_task` is detached from the current
 turn but still process-local. For work that must survive process restart, use
 `cronjob` or `terminal(background=True, notify_on_complete=True)` instead.
