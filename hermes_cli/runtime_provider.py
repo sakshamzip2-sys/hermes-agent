@@ -203,18 +203,59 @@ def _get_model_config() -> Dict[str, Any]:
         # Accept "model" as alias for "default" (users intuitively write model.model)
         if not cfg.get("default") and cfg.get("model"):
             cfg["default"] = cfg["model"]
-        default = (cfg.get("default") or "").strip()
-        base_url = (cfg.get("base_url") or "").strip()
-        is_local = "localhost" in base_url or "127.0.0.1" in base_url
-        is_fallback = not default
-        if is_local and is_fallback and base_url:
-            detected = _auto_detect_local_model(base_url)
-            if detected:
-                cfg["default"] = detected
-        return cfg
-    if isinstance(model_cfg, str) and model_cfg.strip():
-        return {"default": model_cfg.strip()}
-    return {}
+    elif isinstance(model_cfg, str) and model_cfg.strip():
+        cfg = {"default": model_cfg.strip()}
+    else:
+        cfg = {}
+
+    # Under a per-profile HERMES_HOME override (a specialized/gallery agent turn),
+    # the profile's own config.yaml often carries only a model name + skill scope
+    # and omits provider/base_url/api_key. Without those, provider resolution
+    # falls through to the "auto" default (OpenRouter) and 401s before falling
+    # back. Inherit the missing connection fields from the BASE config so a
+    # profile turn routes to the configured provider (e.g. the OC custom router).
+    # Secret-safe: reads the base config on the host; never copies keys into
+    # per-profile files. Runs ONLY under an active profile override and fills ONLY
+    # missing fields, so the base agent and fully-specified profiles are
+    # unaffected (byte-identical behavior).
+    try:
+        from hermes_constants import (
+            get_hermes_home_override,
+            _get_platform_default_hermes_home,
+        )
+
+        if get_hermes_home_override() and not (cfg.get("provider") and cfg.get("base_url")):
+            import os as _os
+            from pathlib import Path as _Path
+
+            import yaml as _yaml
+
+            base_home = (
+                _os.environ.get("HERMES_HOME", "").strip()
+                or str(_get_platform_default_hermes_home())
+            )
+            base_path = _Path(base_home) / "config.yaml"
+            if base_path.is_file():
+                base_model = (
+                    _yaml.safe_load(base_path.read_text(encoding="utf-8")) or {}
+                ).get("model")
+                if isinstance(base_model, dict):
+                    for _k in ("provider", "base_url", "api_key", "api_mode", "context_length"):
+                        if not cfg.get(_k) and base_model.get(_k):
+                            cfg[_k] = base_model[_k]
+                    if not cfg.get("default") and base_model.get("default"):
+                        cfg["default"] = base_model["default"]
+    except Exception as exc:
+        logger.debug("profile model inherit from base config failed: %s", exc)
+
+    default = (cfg.get("default") or "").strip()
+    base_url = (cfg.get("base_url") or "").strip()
+    is_local = "localhost" in base_url or "127.0.0.1" in base_url
+    if is_local and not default and base_url:
+        detected = _auto_detect_local_model(base_url)
+        if detected:
+            cfg["default"] = detected
+    return cfg
 
 
 def _provider_supports_explicit_api_mode(provider: Optional[str], configured_provider: Optional[str] = None) -> bool:
