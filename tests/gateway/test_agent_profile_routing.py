@@ -74,6 +74,7 @@ def _create_session_app(adapter: APIServerAdapter) -> web.Application:
     app = web.Application()
     app.router.add_get("/api/sessions/{session_id}", adapter._handle_get_session)
     app.router.add_delete("/api/sessions/{session_id}", adapter._handle_delete_session)
+    app.router.add_patch("/api/sessions/{session_id}", adapter._handle_patch_session)
     app.router.add_get(
         "/api/sessions/{session_id}/messages", adapter._handle_session_messages
     )
@@ -311,6 +312,37 @@ def test_locate_session_returns_home_and_is_deterministic(adapter, hermes_home):
     slug, db = adapter._locate_session("loc_both")
     assert slug == "atlas"
     assert db is atlas
+
+
+@pytest.mark.asyncio
+async def test_rename_and_delete_profile_only_session_without_header(adapter, hermes_home):
+    """PATCH (rename) and DELETE of a profile-only session resolve the home db
+    even WITHOUT the agent header.
+
+    Regression: the BFF's rename PATCH /api/sessions/{id} hit the shared db and
+    404'd for a specialized-agent chat (its row lives only in the profile db),
+    so the UI rename silently failed to persist. PATCH/DELETE now use the same
+    _locate_session routing as the read handlers.
+    """
+    atlas = adapter._get_agent_profile_db("atlas")
+    sid = "api_rename_target"
+    atlas.create_session(sid, "api_server")
+    assert adapter._session_db.get_session(sid) is None  # profile-only
+
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        # Rename WITHOUT the agent header -> resolves the atlas db, 200, persists.
+        r = await cli.patch(f"/api/sessions/{sid}", json={"title": "Renamed In Profile"})
+        assert r.status == 200
+        assert atlas.get_session(sid)["title"] == "Renamed In Profile"
+        # The shared db must NOT have gained a row from the rename.
+        assert adapter._session_db.get_session(sid) is None
+
+        # Delete WITHOUT the agent header -> resolves + removes from the atlas db.
+        rd = await cli.delete(f"/api/sessions/{sid}")
+        assert rd.status == 200
+        assert (await rd.json())["deleted"] is True
+        assert atlas.get_session(sid) is None
 
 
 # ---------------------------------------------------------------------------

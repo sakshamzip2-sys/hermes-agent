@@ -2072,7 +2072,18 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
         session_id = request.match_info["session_id"]
-        session, err = self._get_existing_session_or_404(session_id)
+        # Route to the session's home db (agent profile or shared) so renaming /
+        # ending a specialized-agent chat updates the right profile db instead of
+        # 404ing — a profile-only chat has no row in the shared db. Mirrors the
+        # read handlers' _locate_session fallback (header-independent).
+        db = self._agent_db_for_request(request)
+        if db is None or db.get_session(session_id) is None:
+            _slug, home_db = self._locate_session(session_id)
+            if home_db is not None:
+                db = home_db
+        if db is None:
+            db = self._ensure_session_db()
+        session, err = self._get_existing_session_or_404(session_id, db)
         if err:
             return err
         body, err = await self._read_json_body(request)
@@ -2083,7 +2094,6 @@ class APIServerAdapter(BasePlatformAdapter):
         if unknown:
             return web.json_response(_openai_error(f"Unsupported session fields: {', '.join(unknown)}", code="unsupported_session_field"), status=400)
 
-        db = self._ensure_session_db()
         if "title" in body:
             try:
                 db.set_session_title(session_id, "" if body["title"] is None else str(body["title"]))
@@ -2109,11 +2119,14 @@ class APIServerAdapter(BasePlatformAdapter):
 
         shared_db = self._ensure_session_db()
         agent_db = self._agent_db_for_request(request)
-        # Distinct db objects to act on (agent_db may be None or, defensively,
-        # the same object as shared_db — dedupe by identity).
-        targets = [shared_db]
-        if agent_db is not None and agent_db is not shared_db:
-            targets.append(agent_db)
+        # Also locate the session's true home db so a profile-only chat is
+        # deletable even when the client omits the agent header (header-
+        # independent, like the read/patch handlers). Dedupe by identity.
+        _slug, home_db = self._locate_session(session_id)
+        targets = []
+        for d in (shared_db, agent_db, home_db):
+            if d is not None and not any(d is t for t in targets):
+                targets.append(d)
 
         # 404 only if the session exists in NONE of the candidate dbs.
         existed = False
