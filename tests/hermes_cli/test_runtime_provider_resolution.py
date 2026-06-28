@@ -2905,3 +2905,57 @@ def test_resolve_runtime_provider_bedrock_nonclaude_target_model_uses_converse(m
     assert resolved["provider"] == "bedrock"
     assert resolved["api_mode"] == "bedrock_converse"
     assert resolved.get("bedrock_anthropic") is not True
+
+
+def test_get_model_config_profile_inherits_base_connection(monkeypatch, tmp_path):
+    """A profile turn whose config carries only a model name inherits
+    provider/base_url/api_key from the BASE config, so it routes to the
+    configured provider instead of the OpenRouter 'auto' default (the
+    'specialized agent hits OpenRouter 401' fix)."""
+    import hermes_constants as hc
+
+    base_home = tmp_path / "base"
+    base_home.mkdir()
+    (base_home / "config.yaml").write_text(
+        "model:\n"
+        "  default: claude-sonnet-4-6\n"
+        "  provider: custom\n"
+        "  base_url: https://router.tryopencomputer.com/v1\n"
+        "  api_key: sk-base-key\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(base_home))
+    # profile config = skills-only / bare model name (no provider/base_url)
+    monkeypatch.setattr(rp, "load_config", lambda: {"model": "claude-sonnet-4-6"})
+    token = hc.set_hermes_home_override(str(tmp_path / "agent-profiles" / "finance"))
+    try:
+        cfg = rp._get_model_config()
+    finally:
+        hc.reset_hermes_home_override(token)
+    assert cfg["provider"] == "custom"
+    assert cfg["base_url"] == "https://router.tryopencomputer.com/v1"
+    assert cfg["api_key"] == "sk-base-key"
+    assert cfg["default"] == "claude-sonnet-4-6"
+
+
+def test_get_model_config_no_override_does_not_inherit(monkeypatch, tmp_path):
+    """Base agent (no profile override) is unaffected: no inheritance."""
+    import hermes_constants as hc
+
+    base_home = tmp_path / "base"
+    base_home.mkdir()
+    (base_home / "config.yaml").write_text(
+        "model:\n"
+        "  provider: custom\n"
+        "  base_url: https://router.tryopencomputer.com/v1\n"
+        "  api_key: sk-base-key\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(base_home))
+    monkeypatch.setattr(rp, "load_config", lambda: {"model": {"default": "claude-sonnet-4-6"}})
+    assert hc.get_hermes_home_override() is None
+    cfg = rp._get_model_config()
+    assert cfg.get("provider") is None
+    assert cfg.get("base_url") is None
+    assert cfg.get("api_key") is None
+    assert cfg["default"] == "claude-sonnet-4-6"
