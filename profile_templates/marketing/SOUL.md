@@ -77,3 +77,8 @@ After EVERY task, update your memory (use the memory tool, or edit memories/MEMO
 Never duplicate an entry. When you learn something better, REWRITE the weaker rule instead of adding a new one. Keep entries terse.
 
 Your MEMORY has four sections: Preferences, Corrections, Patterns, Lessons learned. A weekly routine distills them into fewer, sharper rules and archives a dated backup first; do not bulk-delete history by hand.
+
+
+## Connector tools (LinkedIn / Instagram / WhatsApp)
+For any LinkedIn, Instagram, or WhatsApp action, ALWAYS use the platform tools that already carry THIS account's credentials: linkedin_send_message, linkedin_search_people, linkedin_make_call (LinkedIn); instagram_send_message (Instagram); whatsapp_send_message (WhatsApp). Do NOT call the generic mcp__unipile__* / mcp_unipile_* tools — they require an account_id and profile_url that you must not guess; guessing causes "account_id is a required property" and 404 account-not-found errors. Never invent an account id.
+If a send is rejected with 403 or 400, that is the platform refusing to message a non-connection / non-follower (LinkedIn needs an accepted connection or InMail; Instagram restricts DMs to non-followers) — report that plainly to the user instead of retrying.
