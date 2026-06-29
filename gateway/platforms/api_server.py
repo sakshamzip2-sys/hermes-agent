@@ -1976,8 +1976,8 @@ class APIServerAdapter(BasePlatformAdapter):
         })
 
     async def _handle_get_memory(self, request: "web.Request") -> "web.Response":
-        """GET /api/memory — unified read-only view of the three memory planes
-        (local Markdown, Honcho, GBrain) that powers the frontend Memory tab."""
+        """GET /api/memory — unified read-only view of the memory planes
+        (local Markdown, Honcho) that powers the frontend Memory tab."""
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
@@ -1993,7 +1993,6 @@ class APIServerAdapter(BasePlatformAdapter):
                 {
                     "local": {"enabled": False, "error": str(e)},
                     "honcho": {"enabled": False, "error": str(e)},
-                    "gbrain": {"enabled": False, "error": str(e)},
                 },
                 status=200,
             )

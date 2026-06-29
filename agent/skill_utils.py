@@ -493,10 +493,25 @@ def skill_in_profile_scope(
 ) -> bool:
     """Return True when no scope is configured (``scope`` is falsy) or when any
     of ``names`` (a skill's category, directory name, or frontmatter name) is in
-    the allowed token set."""
+    the allowed token set.
+
+    Categories can be NESTED (e.g. ``legal/litigation-legal`` or
+    ``knowledge-work/data/skills``). A scope token grants the whole nested pack:
+    the token ``legal`` matches the category ``legal/litigation-legal`` (and
+    deeper), so a profile that allows its vertical gets that vertical's entire
+    skill tree regardless of how the pack is sub-foldered. The ``"/"`` boundary
+    keeps it precise (``legal`` never matches ``legaltech``)."""
     if not scope:
         return True
-    return any(bool(n) and n in scope for n in names)
+    for n in names:
+        if not n:
+            continue
+        if n in scope:
+            return True
+        for token in scope:
+            if n.startswith(token + "/"):
+                return True
+    return False
 
 
 # ── Disabled skills ───────────────────────────────────────────────────────
