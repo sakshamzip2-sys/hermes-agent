@@ -42,15 +42,21 @@ def session_db(tmp_path):
 
 @pytest.fixture
 def hermes_home(tmp_path, monkeypatch):
-    """Point get_hermes_home() at the temp dir so agent-profiles land there.
+    """Point the home resolvers at the temp dir so agent-profiles land there.
 
-    _get_agent_profile_db imports get_hermes_home from hermes_constants at call
-    time, so patching the module attribute is deterministic regardless of the
+    _get_agent_profile_db now anchors the agent-profile dir to
+    get_default_hermes_root() (so a per-turn HERMES_HOME override cannot nest it
+    under <root>/profiles/<slug>); _locate_session still scans via
+    get_hermes_home(). Both import their resolver from hermes_constants at call
+    time, so patching the module attributes is deterministic regardless of the
     aiohttp handler's task context (a ContextVar override would be racy here).
+    With no override active the two resolve identically, so pinning both to the
+    same temp dir mirrors production.
     """
     import hermes_constants
 
     monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path)
     return tmp_path
 
 

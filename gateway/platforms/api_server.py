@@ -1230,13 +1230,25 @@ class APIServerAdapter(BasePlatformAdapter):
             if cached is not None:
                 return cached
             try:
-                from hermes_constants import get_hermes_home
+                from hermes_constants import get_default_hermes_root
                 from hermes_state import SessionDB
-                profile_dir = get_hermes_home() / "agent-profiles" / slug
+                # Resolve from the ROOT home, never the per-turn HERMES_HOME
+                # override. A membrane-bound profile (e.g. security) runs its chat
+                # turn inside _profile_runtime_scope, which repoints
+                # get_hermes_home() to <root>/profiles/<slug>; using it here would
+                # nest the db + seeded config to
+                # <root>/profiles/<slug>/agent-profiles/<slug>, a dir the per-turn
+                # skill scope (derived from the root) never reads. Anchoring to
+                # get_default_hermes_root() (which ignores the override) keeps the
+                # db, the seeded membrane, and the skill scope all on
+                # <root>/agent-profiles/<slug>. No-op for non-membrane profiles
+                # (no override active, so the two resolve identically).
+                profile_dir = get_default_hermes_root() / "agent-profiles" / slug
                 profile_dir.mkdir(parents=True, exist_ok=True)
                 # Seed a minimal config.yaml carrying ONLY this profile's skill
-                # scope (from its bundled template) so per-profile skill curation
-                # applies to the gateway-driven agent. Idempotent + best-effort.
+                # scope (preferring its LIVE runtime profile membrane, else the
+                # bundled template) so per-profile skill curation applies to the
+                # gateway-driven agent. Idempotent + best-effort.
                 self._seed_agent_profile_skill_config(slug, profile_dir)
                 db = SessionDB(db_path=profile_dir / "state.db")
                 self._agent_profile_dbs[slug] = db
@@ -1247,27 +1259,67 @@ class APIServerAdapter(BasePlatformAdapter):
 
     def _seed_agent_profile_skill_config(self, slug: str, profile_dir: "Any") -> None:
         """Seed agent-profiles/<slug>/config.yaml with ONLY this profile's skill
-        scope, copied from its bundled profile_templates/<slug>/config.yaml.
+        scope, so per-profile skill curation reaches gateway-driven gallery
+        agents (agent.skill_utils._active_profile_config reads this file via the
+        per-turn HERMES_SESSION_PROFILE_DIR).
 
-        Lets per-profile skill curation apply to gateway-driven gallery agents:
-        agent.skill_utils.resolve_profile_skill_scope reads this file via the
-        per-turn HERMES_SESSION_PROFILE_DIR. Writing only the ``skills`` key keeps
-        the change targeted (model/personalities stay resolved by the gateway).
-        Idempotent (never overwrites an existing config) and best-effort.
+        Resolution order (first hit wins):
+          1. The LIVE runtime profile membrane at
+             ``<root>/profiles/<slug>/config.yaml`` -- what
+             ``hermes profile create`` writes (e.g. the 817-skill ``security``
+             membrane). Its ``external_dirs`` are already ABSOLUTE, so they work
+             verbatim under the agent-profile home.
+          2. The bundled template ``profile_templates/<slug>/config.yaml`` with
+             the ``<REPO>`` placeholder substituted to the resolved repo root.
+
+        Why (1) matters: the old seed read ONLY the template via
+        ``Path(__file__).parents[2]`` -- which on a packaged (site-packages)
+        install does NOT contain ``profile_templates/`` (silent no-op, so the
+        membrane was never applied on the chat-completions path), and even when
+        the template was found it left ``<REPO>`` unsubstituted so
+        ``external_dirs`` pointed at a nonexistent ``<REPO>/vendor/...``. Reading
+        the live profile fixes both and makes the membrane load deterministically.
+
+        Writing only the ``skills`` key keeps the change targeted
+        (model/personalities stay resolved by the gateway). Idempotent (never
+        overwrites an existing config) and best-effort.
         """
         try:
             import yaml
             from pathlib import Path as _P
+            from hermes_constants import get_default_hermes_root
 
             dest = profile_dir / "config.yaml"
             if dest.exists():
                 return
-            repo_root = _P(__file__).resolve().parents[2]
-            template = repo_root / "profile_templates" / slug / "config.yaml"
-            if not template.is_file():
-                return
-            tcfg = yaml.safe_load(template.read_text(encoding="utf-8")) or {}
-            skills = tcfg.get("skills") if isinstance(tcfg, dict) else None
+
+            skills = None
+
+            # 1) Live runtime profile membrane (absolute external_dirs already).
+            try:
+                live = get_default_hermes_root() / "profiles" / slug / "config.yaml"
+                if live.is_file():
+                    lcfg = yaml.safe_load(live.read_text(encoding="utf-8")) or {}
+                    cand = lcfg.get("skills") if isinstance(lcfg, dict) else None
+                    if cand:
+                        skills = cand
+            except Exception:
+                skills = None
+
+            # 2) Bundled template fallback (substitute the <REPO> placeholder so
+            #    external_dirs become absolute paths that resolve at runtime).
+            if not skills:
+                repo_root = _P(__file__).resolve().parents[2]
+                template = repo_root / "profile_templates" / slug / "config.yaml"
+                if template.is_file():
+                    raw = template.read_text(encoding="utf-8").replace(
+                        "<REPO>", str(repo_root)
+                    )
+                    tcfg = yaml.safe_load(raw) or {}
+                    cand = tcfg.get("skills") if isinstance(tcfg, dict) else None
+                    if cand:
+                        skills = cand
+
             if not skills:
                 return
             dest.write_text(
@@ -5973,7 +6025,7 @@ class APIServerAdapter(BasePlatformAdapter):
             _profile_db = None
             if agent_id_slug:
                 from hermes_constants import (
-                    get_hermes_home,
+                    get_default_hermes_root,
                     set_hermes_home_override,
                 )
                 _profile_db = self._get_agent_profile_db(agent_id_slug)
@@ -5985,7 +6037,16 @@ class APIServerAdapter(BasePlatformAdapter):
                     raise RuntimeError(
                         f"agent-profile db unavailable for {agent_id_slug!r}"
                     )
-                _profile_dir = get_hermes_home() / "agent-profiles" / agent_id_slug
+                # Anchor to the ROOT home, not the per-turn HERMES_HOME override.
+                # For a membrane-bound profile (e.g. security) the outer
+                # _profile_runtime_scope has already repointed get_hermes_home()
+                # to <root>/profiles/<slug>, so get_hermes_home() here would nest
+                # to <root>/profiles/<slug>/agent-profiles/<slug> (no config.yaml,
+                # so the skill membrane never loads). get_default_hermes_root()
+                # ignores that override and yields <root>/agent-profiles/<slug>,
+                # matching where _get_agent_profile_db seeds the membrane. No-op
+                # for non-membrane profiles (no override active).
+                _profile_dir = get_default_hermes_root() / "agent-profiles" / agent_id_slug
                 _home_token = set_hermes_home_override(str(_profile_dir))
                 # Per-profile skill scoping reads THIS turn's profile config.yaml
                 # directly (independent of the home override, which also repoints
