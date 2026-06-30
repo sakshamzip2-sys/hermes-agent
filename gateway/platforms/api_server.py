@@ -5874,7 +5874,48 @@ class APIServerAdapter(BasePlatformAdapter):
             async_delivery=False,
         )
 
-    async def _run_agent(
+    def _maybe_profile_home(self, slug):
+        """Home Path for a profile that binds its FULL skill membrane on the API
+        chat path (selected via ``oc_agent_id`` / ``X-OpenComputer-Agent-Id``),
+        or ``None``.
+
+        Scoped tight to an opt-in allow-list (currently ``security``) so the
+        default agent and every other persona card are byte-for-byte unaffected.
+        The returned home feeds ``_profile_runtime_scope``, which redirects
+        ``get_hermes_home()`` to the profile so its ``config.yaml`` (skills.allow,
+        external_dirs, bundles), ``skills/``, ``SOUL.md`` and ``.env`` credentials
+        all apply for the turn.
+        """
+        # Profiles that bind their full skill membrane on the API chat path.
+        _bound = {"security"}
+        if not slug or not isinstance(slug, str) or slug not in _bound:
+            return None
+        try:
+            from hermes_constants import get_hermes_home
+
+            home = get_hermes_home() / "profiles" / slug
+            return home if (home / "config.yaml").exists() else None
+        except Exception:
+            return None
+
+    async def _run_agent(self, *args, **kwargs):
+        """Profile-skill-binding wrapper around :meth:`_run_agent_impl`.
+
+        When the request targets a skill-bound profile (via ``oc_agent_id``), run
+        the whole turn inside that profile's runtime scope so its skills, SOUL,
+        config and credentials apply. Otherwise the call is forwarded unchanged.
+        Both the streaming and non-streaming chat paths funnel through here, so
+        wrapping this one method covers both.
+        """
+        _ph = self._maybe_profile_home(kwargs.get("agent_id_slug"))
+        if _ph is not None:
+            from gateway.run import _profile_runtime_scope
+
+            with _profile_runtime_scope(_ph):
+                return await self._run_agent_impl(*args, **kwargs)
+        return await self._run_agent_impl(*args, **kwargs)
+
+    async def _run_agent_impl(
         self,
         user_message: str,
         conversation_history: List[Dict[str, str]],
