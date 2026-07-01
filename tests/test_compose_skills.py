@@ -191,6 +191,36 @@ def test_skill_view_tool_enforces_profile_scope(monkeypatch):
     assert "curated skill set" not in (plugin.get("error") or "")
 
 
+def test_skills_guidance_auto_invokes_compose_skills():
+    """The meta-skill must not only EXIST in scope — the system-prompt guidance
+    must proactively tell every agent to reach for it on a task the user describes
+    but doesn't name. Without this, compose-skills is present but never auto-invoked.
+    """
+    from agent.prompt_builder import SKILLS_GUIDANCE
+
+    low = SKILLS_GUIDANCE.lower()
+    assert "compose-skills" in low, "guidance must name the compose-skills meta-skill"
+    # It must frame it as the way to pick the right skill for a described task.
+    assert "best match" in low or "single best" in low, (
+        "guidance must tell the agent to run the best-matching skill, not just mention it"
+    )
+
+
+def test_shipped_soul_templates_nudge_compose_skills():
+    """Every shipped profile's identity (SOUL.md) must point the agent at
+    compose-skills, so the auto-invoke behaviour is reinforced at the profile
+    layer and deploys to the VMs as a file (no gateway restart)."""
+    templates = REPO / "profile_templates"
+    if not templates.is_dir():
+        return  # templates not shipped in this checkout
+    missing = []
+    for d in sorted(templates.iterdir()):
+        soul = d / "SOUL.md"
+        if soul.is_file() and "compose-skills" not in soul.read_text(encoding="utf-8").lower():
+            missing.append(d.name)
+    assert not missing, f"SOUL templates missing the compose-skills nudge: {missing}"
+
+
 def test_future_profile_gets_composer_for_free():
     """Future-proofing: ANY new profile that declares a scope automatically gets
     compose-skills, even if its scope never lists it — no per-profile wiring.

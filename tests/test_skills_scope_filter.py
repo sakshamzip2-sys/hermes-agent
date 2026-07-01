@@ -47,3 +47,34 @@ def test_profile_categories_are_the_six_canonical_packs():
     assert PROFILE_PARTITIONED_SKILL_CATEGORIES == frozenset(
         {"finance", "legal", "knowledge-work", "sales", "marketing"}
     )
+
+
+def test_agent_scoped_listing_uses_that_profiles_scope(tmp_path):
+    """The per-profile slash menu contract: GET /v1/skills with an
+    ``X-OpenComputer-Agent-Id`` header lists ONLY that profile's curated set.
+
+    The handler pins the profile dir (session_context) so
+    ``resolve_profile_skill_scope`` — which ``_find_all_skills`` filters by —
+    resolves the selected profile's scope: its own vertical pack, the shared
+    core, and the always-in-scope composer, but never another profile's pack.
+    This test drives that resolver path directly (no aiohttp needed).
+    """
+    from gateway.session_context import _SESSION_PROFILE_DIR
+    from agent.skill_utils import resolve_profile_skill_scope
+
+    prof = tmp_path / "agent-profiles" / "finance"
+    prof.mkdir(parents=True)
+    (prof / "config.yaml").write_text(
+        "skills:\n  allow:\n    - finance\n  bundles:\n    - core\n"
+    )
+
+    tok = _SESSION_PROFILE_DIR.set(str(prof))
+    try:
+        scope = resolve_profile_skill_scope()
+    finally:
+        _SESSION_PROFILE_DIR.reset(tok)
+
+    assert scope is not None, "an agent-scoped listing must resolve a profile scope"
+    assert "finance" in scope, "profile lists its OWN vertical pack"
+    assert "compose-skills" in scope, "the meta-skill is always reachable"
+    assert "legal" not in scope, "never leaks another profile's pack"
