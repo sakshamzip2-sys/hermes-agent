@@ -652,7 +652,7 @@ def test_oneshot_fails_closed_on_empty_final_response(monkeypatch, capsys):
     _stub_plugin_discovery(monkeypatch)
     import hermes_cli.oneshot as oneshot_mod
 
-    monkeypatch.setattr(oneshot_mod, "_run_agent", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(oneshot_mod, "_run_agent", lambda *_args, **_kwargs: ("", {}))
 
     assert oneshot_mod.run_oneshot("hello") == 1
     captured = capsys.readouterr()
@@ -664,7 +664,11 @@ def test_oneshot_prints_nonempty_final_response(monkeypatch, capsys):
     _stub_plugin_discovery(monkeypatch)
     import hermes_cli.oneshot as oneshot_mod
 
-    monkeypatch.setattr(oneshot_mod, "_run_agent", lambda *_args, **_kwargs: "done")
+    monkeypatch.setattr(
+        oneshot_mod,
+        "_run_agent",
+        lambda *_args, **_kwargs: {"final_response": "done", "failed": False},
+    )
 
     assert oneshot_mod.run_oneshot("hello") == 0
     captured = capsys.readouterr()
@@ -686,6 +690,31 @@ def test_oneshot_fails_closed_on_agent_exception(monkeypatch, capsys):
     assert captured.out == ""
     assert "agent failed" in captured.err
     assert "not a TTY" in captured.err
+
+
+def test_oneshot_exit_code_when_failed_without_response(monkeypatch):
+    from hermes_cli.oneshot import run_oneshot
+
+    monkeypatch.setattr(
+        "hermes_cli.oneshot._run_agent",
+        lambda *_a, **_k: {"final_response": "", "failed": True, "partial": False},
+    )
+    assert run_oneshot("hi") == 2
+
+
+def test_oneshot_exit_code_zero_when_failed_with_error_text(monkeypatch, capsys):
+    from hermes_cli.oneshot import run_oneshot
+
+    monkeypatch.setattr(
+        "hermes_cli.oneshot._run_agent",
+        lambda *_a, **_k: {
+            "final_response": "API call failed after 3 retries: HTTP 404: model not found",
+            "failed": True,
+            "partial": False,
+        },
+    )
+    assert run_oneshot("hi") == 0
+    assert "HTTP 404" in capsys.readouterr().out
 
 
 def test_oneshot_reraises_keyboard_interrupt(monkeypatch):
@@ -817,9 +846,9 @@ def test_oneshot_wires_session_db_for_recall(monkeypatch):
             self.tool_gen_callback = object()
             self.session_id = "sess-recall"
 
-        def run_conversation(self, prompt, system_message=None, **_kw):
+        def run_conversation(self, prompt, system_message=None, **_kwargs):
             captured["prompt"] = prompt
-            return {"final_response": "ok", "failed": False}
+            return {"final_response": "ok", "failed": False, "partial": False}
 
     class FakeSessionDB:
         def __new__(cls):
@@ -864,7 +893,8 @@ def test_oneshot_wires_session_db_for_recall(monkeypatch):
     )
 
     result = _run_agent("recall this")
-    assert result["final_response"] == "ok"
+    assert result.get("final_response") == "ok"
+    assert not result.get("failed")
     assert captured["session_db"] is sentinel_db
     assert captured["enabled_toolsets"] == ["session_search"]
     assert captured["prompt"] == "recall this"
