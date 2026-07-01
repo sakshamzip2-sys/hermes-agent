@@ -28,7 +28,7 @@ def hooks_command(args) -> None:
     sub = getattr(args, "hooks_action", None)
 
     if not sub:
-        print("Usage: hermes hooks {list|test|revoke|doctor}")
+        print("Usage: oc hooks {list|test|revoke|doctor}")
         print("Run 'oc hooks --help' for details.")
         return
 
@@ -138,6 +138,15 @@ _DEFAULT_PAYLOADS = {
         "session_id": "test-session",
         "model": "gpt-4",
         "platform": "cli",
+    },
+    "pre_verify": {
+        "session_id": "test-session",
+        "platform": "cli",
+        "model": "gpt-4",
+        "coding": True,
+        "attempt": 0,
+        "final_response": "All done — the change is applied.",
+        "changed_paths": ["src/app.tsx"],
     },
     "on_session_start": {"session_id": "test-session"},
     "on_session_end": {"session_id": "test-session"},

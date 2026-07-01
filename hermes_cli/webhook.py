@@ -141,7 +141,7 @@ def webhook_command(args):
     sub = getattr(args, "webhook_action", None)
 
     if not sub:
-        print("Usage: hermes webhook {subscribe|list|remove|test}")
+        print("Usage: oc webhook {subscribe|list|remove|test}")
         print("Run 'oc webhook --help' for details.")
         return
 
@@ -221,7 +221,7 @@ def _cmd_list(args):
     subs = _load_subscriptions()
     if not subs:
         print("  No dynamic webhook subscriptions.")
-        print("  Create one with: hermes webhook subscribe <name>")
+        print("  Create one with: oc webhook subscribe <name>")
         return
 
     base_url = _get_webhook_base_url()

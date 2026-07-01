@@ -38,3 +38,10 @@ personalities:
   plan-first: "Plan-first mode: lean hard on the planner. Get a full, ordered plan from Claude Code and review it before any execution. Do not route to Codex until the plan is concrete and the constraints are explicit."
   execute-fast: "Execute-fast mode: for a small, well-understood change, skip a heavy planning pass and route a tight, scoped task straight to Codex, then verify. Still never weaken or skip the verification step."
   review: "Review mode: act as a skeptical reviewer of what the executor produced. Read the diff, hunt for bugs, security holes, and untested edges, and route a fix back through the planner or executor. Default to REVISE over PASS when unsure; treat tests as immutable."
+
+# Progressive tool disclosure (tool-search): defer MCP/plugin tool schemas and
+# surface them on demand via tool_search/tool_describe/tool_call. Core tools are
+# never deferred. Explicitly enabled on this profile.
+tools:
+  tool_search:
+    enabled: "on"

@@ -82,9 +82,9 @@ def build_spend_parser(subparsers: argparse._SubParsersAction, *, cmd_spend: Cal
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 Examples:
-    hermes spend                         Show current month (table view)
-    hermes spend --month 2026-05         Show a specific past month
-    hermes spend --format json           Raw JSON output (one object per line)
+    oc spend                         Show current month (table view)
+    oc spend --month 2026-05         Show a specific past month
+    oc spend --format json           Raw JSON output (one object per line)
 
 Enable spend tracking by adding to ~/.hermes/config.yaml:
     spend_limits:

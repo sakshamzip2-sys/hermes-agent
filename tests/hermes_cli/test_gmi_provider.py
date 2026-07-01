@@ -127,7 +127,7 @@ class TestGmiModelCatalog:
         # "live returns nothing → static fallback" scenario is deterministic.
         monkeypatch.setattr(
             "providers.base.ProviderProfile.fetch_models",
-            lambda self, **kwargs: None,
+            lambda self, *, api_key=None, base_url=None, timeout=8.0: None,
         )
 
         assert provider_model_ids("gmi") == list(_PROVIDER_MODELS["gmi"])

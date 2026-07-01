@@ -33,15 +33,15 @@ def build_audit_parser(subparsers: argparse._SubParsersAction, *, cmd_audit: Cal
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 Examples:
-    hermes audit                          Show last 50 audit records (table)
-    hermes audit --since 1h               Records from the last hour
-    hermes audit --since 30m              Records from the last 30 minutes
-    hermes audit --since 2026-06-24       Records since a specific date
-    hermes audit --platform telegram      Filter by platform name
-    hermes audit --channel -1001234       Filter by channel_id substring
-    hermes audit --user alice             Filter by user_id or user_name
-    hermes audit --limit 200              Show up to 200 records
-    hermes audit --format json            Raw JSON output (one object per line)
+    oc audit                          Show last 50 audit records (table)
+    oc audit --since 1h               Records from the last hour
+    oc audit --since 30m              Records from the last 30 minutes
+    oc audit --since 2026-06-24       Records since a specific date
+    oc audit --platform telegram      Filter by platform name
+    oc audit --channel -1001234       Filter by channel_id substring
+    oc audit --user alice             Filter by user_id or user_name
+    oc audit --limit 200              Show up to 200 records
+    oc audit --format json            Raw JSON output (one object per line)
 
 Enable audit logging by adding to ~/.hermes/config.yaml:
     audit:

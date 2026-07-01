@@ -24,9 +24,9 @@ def build_bundles_parser(subparsers: argparse._SubParsersAction, *, cmd_bundles:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 Examples:
-    hermes channel-bundles                     List all configured bundles (table)
-    hermes channel-bundles --channel C0ENG01   Show the resolved bundle for a channel
-    hermes channel-bundles --format json       Raw JSON output  (alias: cab)
+    oc channel-bundles                     List all configured bundles (table)
+    oc channel-bundles --channel C0ENG01   Show the resolved bundle for a channel
+    oc channel-bundles --format json       Raw JSON output  (alias: cab)
 
 Configure in ~/.hermes/config.yaml:
     channel_access_bundles:

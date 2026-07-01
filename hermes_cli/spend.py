@@ -136,7 +136,7 @@ def _show_empty_hint(config: Any, enabled: bool) -> None:
             "~/.hermes/config.yaml:\n\n"
             "    spend_limits:\n"
             "      enabled: true\n\n"
-            "Then restart the gateway and run `hermes spend` after some interactions."
+            "Then restart the gateway and run `oc spend` after some interactions."
         )
     else:
         print("No spend data found for this month yet.")

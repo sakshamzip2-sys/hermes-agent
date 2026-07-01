@@ -295,17 +295,28 @@ def run_oneshot(
         return 1 if failed else 0
 
     # Text mode (original behaviour) — only the final response to stdout.
-    if empty:
+    if not empty:
+        real_stdout.write(response)
+        if not response.endswith("\n"):
+            real_stdout.write("\n")
+        real_stdout.flush()
+        return 0
+
+    # Empty final response is a failure — a clean exit with no output would look
+    # like success to an automation wrapper.  Distinguish an explicitly
+    # failed/partial run (exit 2) from a silently empty one (exit 1), matching
+    # upstream's exit-code contract.
+    if result.get("failed") or result.get("partial"):
         real_stderr.write(
-            "oc -z: no final response was produced; treating the run as failed.\n"
+            "oc -z: run failed or was left partial with no output.\n"
         )
         real_stderr.flush()
-        return 1
-    real_stdout.write(response)
-    if not response.endswith("\n"):
-        real_stdout.write("\n")
-    real_stdout.flush()
-    return 0
+        return 2
+    real_stderr.write(
+        "oc -z: no final response was produced; treating the run as failed.\n"
+    )
+    real_stderr.flush()
+    return 1
 
 
 def _emit_json(stream: Any, payload: dict) -> None:
