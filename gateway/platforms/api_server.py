@@ -2058,7 +2058,13 @@ class APIServerAdapter(BasePlatformAdapter):
         if err:
             return err
 
-        db = self._ensure_session_db()
+        # Route the new session row to the requesting agent's own profile db when
+        # an X-OpenComputer-Agent-Id header is present, so a specialized agent's
+        # chats are born in ITS Recents (agent-profiles/<slug>/state.db) instead
+        # of the main shared db. Mirrors _handle_list_sessions / _handle_get_session
+        # so create/list/get/chat all agree on where an agent chat lives (fixes
+        # "specialized agent chats show up under the main agent's Recents").
+        db = self._agent_db_for_request(request) or self._ensure_session_db()
         if db is None:
             return web.json_response(_openai_error("Session database unavailable", code="session_db_unavailable"), status=503)
 
