@@ -800,7 +800,7 @@ def cmd_mcp_reauth(args):
 
     if not name:
         _error("Specify a server name, or use --all to re-auth every OAuth server.")
-        _info("Usage: hermes mcp reauth <name>   |   hermes mcp reauth --all")
+        _info("Usage: oc mcp reauth <name>   |   oc mcp reauth --all")
         return
     if name not in servers:
         _error(f"Server '{name}' not found in config.")

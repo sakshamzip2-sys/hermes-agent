@@ -836,7 +836,7 @@ def run_debug_share(args):
     print(f"\n⏱  Pastes will auto-delete in {hours} hours.")
 
     # Manual delete fallback
-    print(f"To delete now:  hermes debug delete <url>")
+    print(f"To delete now:  oc debug delete <url>")
 
     print(f"\nShare these links with the OpenComputer team for support.")
 
@@ -890,8 +890,8 @@ def _run_debug_share_nous(*, log_lines: int, redact: bool) -> None:
             f"\nNous upload failed: {exc}\n"
             "\nThe Nous diagnostics service may be unavailable or not yet "
             "provisioned.\n"
-            "Run `hermes debug share --local` to print the report instead, "
-            "or `hermes debug share` to upload to a public paste service.\n",
+            "Run `oc debug share --local` to print the report instead, "
+            "or `oc debug share` to upload to a public paste service.\n",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -919,7 +919,7 @@ def run_debug_delete(args):
     """Delete one or more paste URLs uploaded by /debug."""
     urls = getattr(args, "urls", [])
     if not urls:
-        print("Usage: hermes debug delete <url> [<url> ...]")
+        print("Usage: oc debug delete <url> [<url> ...]")
         print("  Deletes paste.rs pastes uploaded by 'oc debug share'.")
         return
 

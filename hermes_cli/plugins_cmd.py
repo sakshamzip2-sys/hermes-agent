@@ -895,7 +895,7 @@ def _resolve_tool_override_grant(
     else:
         console.print(
             f"[dim]{key} may not override built-in tools. Re-run "
-            f"`hermes plugins enable {key} --allow-tool-override` to grant "
+            f"`oc plugins enable {key} --allow-tool-override` to grant "
             "this later.[/dim]"
         )
 

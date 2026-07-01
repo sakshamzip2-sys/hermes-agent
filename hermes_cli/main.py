@@ -1711,7 +1711,7 @@ def _ensure_tui_workspace(tui_dir: Path) -> None:
         "Recovery:\n"
         "  1. From the Hermes checkout, run `git restore -- ui-tui`\n"
         "  2. Run `npm install --silent --no-fund --no-audit --progress=false`\n"
-        "  3. Retry `hermes --tui`\n"
+        "  3. Retry `oc --tui`\n"
         "If the checkout is still inconsistent, run `oc update --force`.",
         file=sys.stderr,
     )
@@ -5612,7 +5612,7 @@ def cmd_gui(args: argparse.Namespace):
         npm = find_node_executable("npm")
         if not npm:
             print("Desktop GUI requires Node.js/npm, but npm was not found on PATH.")
-            print("Install Node.js, then run:  hermes gui")
+            print("Install Node.js, then run:  oc gui")
             sys.exit(1)
     else:
         npm = None
@@ -5732,7 +5732,7 @@ def cmd_gui(args: argparse.Namespace):
                     print("  If this says \"Access is denied\" on OpenComputer.exe, close any")
                     print("  running OpenComputer desktop window and retry.")
                 print("  If the log shows Electron download retries, rebuild via a mirror:")
-                print("    ELECTRON_MIRROR=<mirror-base-url> hermes desktop --force-build")
+                print("    ELECTRON_MIRROR=<mirror-base-url> oc desktop --force-build")
                 sys.exit(build_result.returncode or 1)
             packaged_executable = _desktop_packaged_executable(desktop_dir)
             if not source_mode:
@@ -5941,8 +5941,8 @@ def _print_curator_first_run_notice() -> None:
         f"~{days}d after installation; only agent-created skills are in "
         f"scope and nothing is ever auto-deleted (archive is recoverable)."
     )
-    print("  Preview now:  hermes curator run --dry-run")
-    print("  Pause it:     hermes curator pause")
+    print("  Preview now:  oc curator run --dry-run")
+    print("  Pause it:     oc curator pause")
     print(
         "  Docs:         https://hermes-agent.nousresearch.com/docs/user-guide/features/curator"
     )
@@ -6003,7 +6003,7 @@ def _print_curator_recent_run_notice() -> None:
         print(f"  {line}")
     print(
         "  (This message shows once per curator run. "
-        "View anytime: hermes curator status)"
+        "View anytime: oc curator status)"
     )
 
     # Stamp shown so we don't repeat on the next update.
@@ -7765,7 +7765,7 @@ def _verify_console_scripts_installed(
     except subprocess.CalledProcessError as e:
         logger.warning("console script verification: repair install failed: %s", e)
         print(
-            "  ⚠ Entry point repair failed; try `hermes update --force` after "
+            "  ⚠ Entry point repair failed; try `oc update --force` after "
             "closing other hermes processes."
         )
         return

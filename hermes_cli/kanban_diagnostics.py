@@ -585,7 +585,7 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
         if task_id:
             actions.append(DiagnosticAction(
                 kind="cli_hint",
-                label=f"Check logs: hermes kanban log {task_id}",
+                label=f"Check logs: oc kanban log {task_id}",
                 payload={"command": f"oc kanban log {task_id}"},
                 suggested=True,
             ))
@@ -687,7 +687,7 @@ def _rule_repeated_crashes(task, events, runs, now, cfg) -> list[Diagnostic]:
     if task_id:
         actions.append(DiagnosticAction(
             kind="cli_hint",
-            label=f"Check logs: hermes kanban log {task_id}",
+            label=f"Check logs: oc kanban log {task_id}",
             payload={"command": f"oc kanban log {task_id}"},
             suggested=True,
         ))
@@ -825,7 +825,7 @@ def _rule_block_unblock_cycling(task, events, runs, now, cfg) -> list[Diagnostic
     if task_id:
         actions.append(DiagnosticAction(
             kind="cli_hint",
-            label=f"Check block reasons: hermes kanban events {task_id}",
+            label=f"Check block reasons: oc kanban events {task_id}",
             payload={"command": f"oc kanban events {task_id}"},
             suggested=True,
         ))

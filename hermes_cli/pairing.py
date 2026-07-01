@@ -24,7 +24,7 @@ def pairing_command(args):
     elif action == "clear-pending":
         _cmd_clear_pending(store)
     else:
-        print("Usage: hermes pairing {list|approve|revoke|clear-pending}")
+        print("Usage: oc pairing {list|approve|revoke|clear-pending}")
         print("Run 'oc pairing --help' for details.")
 
 

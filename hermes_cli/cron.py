@@ -100,9 +100,9 @@ def _warn_if_gateway_not_running() -> None:
         return
 
     print(color("  ⚠  Gateway is not running — jobs won't fire automatically.", Colors.YELLOW))
-    print(color("     Start it with: hermes gateway install", Colors.DIM))
-    print(color("                    sudo hermes gateway install --system  # Linux servers", Colors.DIM))
-    print(color("     Check status:  hermes cron status", Colors.DIM))
+    print(color("     Start it with: oc gateway install", Colors.DIM))
+    print(color("                    sudo oc gateway install --system  # Linux servers", Colors.DIM))
+    print(color("     Check status:  oc cron status", Colors.DIM))
 
 
 def cron_list(show_all: bool = False):

@@ -28,7 +28,7 @@ def hooks_command(args) -> None:
     sub = getattr(args, "hooks_action", None)
 
     if not sub:
-        print("Usage: hermes hooks {list|test|revoke|doctor}")
+        print("Usage: oc hooks {list|test|revoke|doctor}")
         print("Run 'oc hooks --help' for details.")
         return
 

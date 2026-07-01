@@ -127,7 +127,7 @@ def _show_empty_hint(config: Any) -> None:
             "~/.hermes/config.yaml:\n\n"
             "    audit:\n"
             "      enabled: true\n\n"
-            "Then restart the gateway and run `hermes audit` after some interactions."
+            "Then restart the gateway and run `oc audit` after some interactions."
         )
     else:
         from gateway.audit_logger import _default_log_path
