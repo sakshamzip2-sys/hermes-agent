@@ -1,4 +1,4 @@
-import { type ConnectionState, type GatewayEvent, resolveGatewayWsUrl } from '@hermes/shared'
+import { type ConnectionState, type GatewayEvent, resolveGatewayWsUrl } from '@opencomputer/shared'
 import { atom } from 'nanostores'
 
 import { HermesGateway } from '@/hermes'

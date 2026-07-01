@@ -2142,6 +2142,8 @@ export const zhHant = defineLocale({
       other: '其他（輸入您的答案）',
       placeholder: '輸入您的答案…',
       skip: '略過',
+      back: '返回',
+      send: '傳送',
       continueLabel: '繼續'
     },
     tool: {

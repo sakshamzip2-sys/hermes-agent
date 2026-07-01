@@ -1746,6 +1746,8 @@ export interface Translations {
       other: string
       placeholder: string
       skip: string
+      back: string
+      send: string
       continueLabel: string
     }
     tool: {

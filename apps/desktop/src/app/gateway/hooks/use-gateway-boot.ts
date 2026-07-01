@@ -1,4 +1,4 @@
-import { isGatewayReauthRequired, resolveGatewayWsUrl } from '@hermes/shared'
+import { isGatewayReauthRequired, resolveGatewayWsUrl } from '@opencomputer/shared'
 import { useEffect, useRef } from 'react'
 
 import type { HermesConnection } from '@/global'

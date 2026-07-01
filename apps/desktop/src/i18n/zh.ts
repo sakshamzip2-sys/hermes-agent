@@ -2268,6 +2268,8 @@ export const zh: Translations = {
       other: '其他 (输入你的答案)',
       placeholder: '输入你的答案…',
       skip: '跳过',
+      back: '返回',
+      send: '发送',
       continueLabel: '继续'
     },
     tool: {

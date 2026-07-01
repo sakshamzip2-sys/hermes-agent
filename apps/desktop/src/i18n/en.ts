@@ -2102,6 +2102,8 @@ export const en: Translations = {
       other: 'Other (type your answer)',
       placeholder: 'Type your answer…',
       skip: 'Skip',
+      back: 'Back',
+      send: 'Send',
       continueLabel: 'Continue'
     },
     tool: {

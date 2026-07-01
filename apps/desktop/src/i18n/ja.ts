@@ -2208,6 +2208,8 @@ export const ja = defineLocale({
       other: 'その他（回答を入力）',
       placeholder: '回答を入力…',
       skip: 'スキップ',
+      back: '戻る',
+      send: '送信',
       continueLabel: '続行'
     },
     tool: {
