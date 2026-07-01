@@ -1408,6 +1408,34 @@ class APIServerAdapter(BasePlatformAdapter):
             pass
         return None, None
 
+    def _effective_agent_slug(
+        self, session_id: Optional[str], agent_id_slug: Optional[str]
+    ) -> Optional[str]:
+        """Resolve the profile slug a WRITE should persist under.
+
+        Reads route via ``_locate_session`` (profile dbs scanned first), but
+        several write handlers (``/v1/runs``, ``/v1/responses``,
+        ``/api/sessions/{id}/chat[/stream]``) historically dropped the slug and
+        persisted turns into the shared main ``state.db`` — so the same id
+        accumulated rows in TWO dbs (split-brain) while history was read only
+        from the profile db (reads look in the profile, writes went to main).
+        Threading every write through here makes the WRITE land where the READ
+        looks.
+
+        An explicit ``agent_id_slug`` (client ``oc_agent_id``) always wins and
+        is returned verbatim. Only a MISSING slug is filled, by adopting the
+        session's existing home. No-op for ids that live only in the shared db
+        or nowhere (returns the incoming ``agent_id_slug``, i.e. ``None``), so
+        genuine main-agent chats are unaffected.
+        """
+        if agent_id_slug or not session_id:
+            return agent_id_slug
+        try:
+            home_slug, _ = self._locate_session(session_id)
+        except Exception:
+            return agent_id_slug
+        return home_slug or agent_id_slug
+
     # ------------------------------------------------------------------
     # Agent creation helper
     # ------------------------------------------------------------------
@@ -2121,7 +2149,11 @@ class APIServerAdapter(BasePlatformAdapter):
             return web.json_response(_openai_error("Invalid session ID", code="invalid_session_id"), status=400)
         if len(session_id) > self._MAX_SESSION_HEADER_LEN:
             return web.json_response(_openai_error("Session ID too long", code="invalid_session_id"), status=400)
-        if db.get_session(session_id):
+        # Reject an id that already lives in ANY store — this profile, another
+        # profile, or the shared db — so create never mints a second row for an
+        # existing session (a create-path split-brain). _locate_session scans
+        # the profile dbs first, then the shared db.
+        if self._locate_session(session_id)[1] is not None:
             return web.json_response(_openai_error(f"Session already exists: {session_id}", code="session_exists"), status=409)
 
         model = body.get("model") or self._model_name
@@ -2711,13 +2743,18 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
         source_id = request.match_info["session_id"]
-        source, err = self._get_existing_session_or_404(source_id)
+        # Fork must land in the SAME store as its parent: resolve the source's
+        # home db (profile dbs win) so a branched profile chat is not written
+        # into the shared main state.db while its parent lives in a profile db
+        # (a fork-path split-brain).
+        _src_slug, _src_db = self._locate_session(source_id)
+        source, err = self._get_existing_session_or_404(source_id, _src_db)
         if err:
             return err
         body, err = await self._read_json_body(request)
         if err:
             return err
-        db = self._ensure_session_db()
+        db = _src_db or self._ensure_session_db()
         fork_id = str(body.get("id") or body.get("session_id") or f"api_{int(time.time())}_{uuid.uuid4().hex[:8]}").strip()
         if not fork_id or re.search(r'[\r\n\x00]', fork_id):
             return web.json_response(_openai_error("Invalid session ID", code="invalid_session_id"), status=400)
@@ -6097,6 +6134,14 @@ class APIServerAdapter(BasePlatformAdapter):
         """
         loop = asyncio.get_running_loop()
         _approval_skey = gateway_session_key or session_id or ""
+
+        # Split-brain guard: persist this turn where the session already lives.
+        # Read handlers resolve a session's home via _locate_session (profile
+        # dbs win); if the caller didn't pin a slug, adopt that home so the
+        # WRITE lands in the same db the READ uses instead of forking a
+        # duplicate row into the shared main state.db. Only fills a MISSING
+        # slug; an explicit oc_agent_id is never overridden.
+        agent_id_slug = self._effective_agent_slug(session_id, agent_id_slug)
 
         def _run():
             from gateway.session_context import clear_session_vars

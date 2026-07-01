@@ -320,6 +320,97 @@ def test_locate_session_returns_home_and_is_deterministic(adapter, hermes_home):
     assert db is atlas
 
 
+def test_effective_agent_slug_routes_writes_to_session_home(adapter, hermes_home):
+    """WRITE routing follows the session's home so writes land where reads look.
+
+    Regression (split-brain): write handlers that dropped the slug persisted
+    turns into the shared main state.db while history was read from the profile
+    db, so the same id accumulated rows in two dbs. _effective_agent_slug fills
+    a MISSING slug from _locate_session; an explicit slug always wins; ids that
+    live only in the shared db (or nowhere) stay on main.
+    """
+    shared = adapter._session_db
+    sales = adapter._get_agent_profile_db("sales")
+
+    # Session lives ONLY in the sales profile db (a specialized-agent chat).
+    sales.create_session("api-splitfix", "api_server")
+
+    # No slug pinned -> adopt the session's real home (sales), NOT main.
+    assert adapter._effective_agent_slug("api-splitfix", None) == "sales"
+
+    # Explicit slug always wins (never overridden), even if it disagrees.
+    assert adapter._effective_agent_slug("api-splitfix", "security") == "security"
+
+    # Session only in the shared/main db -> stays on main (None).
+    shared.create_session("api-mainonly", "api_server")
+    assert adapter._effective_agent_slug("api-mainonly", None) is None
+
+    # Unknown id / no session id -> unchanged (None), so a genuine new main
+    # chat is never dragged into some other profile.
+    assert adapter._effective_agent_slug("api-nowhere", None) is None
+    assert adapter._effective_agent_slug(None, None) is None
+    assert adapter._effective_agent_slug("", "sales") == "sales"
+
+
+@pytest.mark.asyncio
+async def test_create_session_routes_to_profile_db_with_header(adapter, hermes_home):
+    """POST /api/sessions honors X-OpenComputer-Agent-Id so the metadata row is
+    created in the agent's profile db (where its turns persist), not the shared
+    main db — otherwise metadata and messages split across dbs."""
+    shared = adapter._session_db
+    sales = adapter._get_agent_profile_db("sales")
+    app = web.Application()
+    app.router.add_post("/api/sessions", adapter._handle_create_session)
+
+    async with TestClient(TestServer(app)) as cli:
+        r = await cli.post(
+            "/api/sessions",
+            json={"id": "api-createprof"},
+            headers={"X-OpenComputer-Agent-Id": "sales"},
+        )
+        assert r.status == 201
+    assert sales.get_session("api-createprof") is not None
+    assert shared.get_session("api-createprof") is None  # NOT minted in main
+
+    # No header -> shared main db (unchanged behavior).
+    async with TestClient(TestServer(app)) as cli:
+        r = await cli.post("/api/sessions", json={"id": "api-createmain"})
+        assert r.status == 201
+    assert shared.get_session("api-createmain") is not None
+    assert sales.get_session("api-createmain") is None
+
+    # Cross-store guard: an id already living in the shared db cannot be
+    # re-created under a profile (that would mint a split-brain duplicate).
+    shared.create_session("api-existsinmain", "api_server")
+    async with TestClient(TestServer(app)) as cli:
+        r = await cli.post(
+            "/api/sessions",
+            json={"id": "api-existsinmain"},
+            headers={"X-OpenComputer-Agent-Id": "sales"},
+        )
+        assert r.status == 409
+    assert sales.get_session("api-existsinmain") is None  # not duplicated
+
+
+@pytest.mark.asyncio
+async def test_fork_lands_in_parent_home_db(adapter, hermes_home):
+    """Forking a profile-owned chat creates the fork in the SAME profile db as
+    its parent (resolved via _locate_session), not the shared main db."""
+    sales = adapter._get_agent_profile_db("sales")
+    sales.create_session("api-forksrc", "api_server")
+    sales.append_message("api-forksrc", role="user", content="parent msg")
+
+    app = web.Application()
+    app.router.add_post("/api/sessions/{session_id}/fork", adapter._handle_fork_session)
+    async with TestClient(TestServer(app)) as cli:
+        r = await cli.post("/api/sessions/api-forksrc/fork", json={"id": "api-forkchild"})
+        assert r.status == 201
+    # Fork + its carried-forward transcript live in the parent's profile db.
+    assert sales.get_session("api-forkchild") is not None
+    assert adapter._session_db.get_session("api-forkchild") is None  # NOT main
+    assert len(sales.get_messages("api-forkchild")) == 1
+
+
 @pytest.mark.asyncio
 async def test_rename_and_delete_profile_only_session_without_header(adapter, hermes_home):
     """PATCH (rename) and DELETE of a profile-only session resolve the home db
