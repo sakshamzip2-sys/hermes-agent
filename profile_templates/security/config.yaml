@@ -93,3 +93,10 @@ permissions:
     - Bash(*hcxdumptool*)
     - Bash(*apktool*)
     - Bash(*jadx*)
+
+# Progressive tool disclosure (tool-search): defer MCP/plugin tool schemas and
+# surface them on demand via tool_search/tool_describe/tool_call. Core tools are
+# never deferred. Explicitly enabled on this profile.
+tools:
+  tool_search:
+    enabled: "on"
