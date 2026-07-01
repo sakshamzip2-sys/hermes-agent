@@ -47,6 +47,11 @@ dependencies = [
   "python-dotenv==1.2.2",
   "fire==0.7.1",
   "httpx[socks]==0.28.1",
+  # aiohttp is a runtime requirement of the gateway's api_server adapter (binds
+  # :8642) and the messaging platform adapters, not just an optional extra. It
+  # was previously only in the messaging/slack/... extras, so a core install
+  # left it out and the api_server failed to start ("aiohttp not installed").
+  "aiohttp==3.13.4",  # CVE-2026-34513/34518/34519/34520/34525 patched at 3.13.4
   "rich==14.3.3",
   "tenacity==9.1.4",
   "pyyaml==6.0.3",
