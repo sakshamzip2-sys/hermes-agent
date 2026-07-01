@@ -78,3 +78,56 @@ def test_agent_scoped_listing_uses_that_profiles_scope(tmp_path):
     assert "finance" in scope, "profile lists its OWN vertical pack"
     assert "compose-skills" in scope, "the meta-skill is always reachable"
     assert "legal" not in scope, "never leaks another profile's pack"
+
+
+def test_get_external_skills_dirs_merges_active_profile(tmp_path):
+    """Regression: a profile-scoped listing must surface skills from the pinned
+    profile's own ``skills.external_dirs`` (e.g. the security cybersecurity pack)
+    WITHOUT a HERMES_HOME override.
+
+    An earlier attempt used a HERMES_HOME override to make external_dirs resolve;
+    that also repointed get_skills_dir() to the profile's empty ``skills/`` and
+    stripped the shared ``core`` bundle from every non-external-dir profile's menu
+    (finance 148 -> 67, security 899 -> 818). The fix merges the pinned profile's
+    external_dirs in get_external_skills_dirs() instead, leaving get_skills_dir()
+    global. Pins: (a) the pinned profile's ext dir IS returned, (b) get_skills_dir()
+    is NOT moved, (c) a profile with no external_dirs is unaffected.
+    """
+    import agent.skill_utils as su
+    from gateway.session_context import _SESSION_PROFILE_DIR
+    from hermes_constants import get_skills_dir
+
+    ext = tmp_path / "vendor" / "cyber-pack"
+    ext.mkdir(parents=True)
+    prof = tmp_path / "agent-profiles" / "security"
+    prof.mkdir(parents=True)
+    (prof / "config.yaml").write_text(
+        f"skills:\n  allow:\n    - cybersecurity\n  external_dirs:\n    - {ext}\n"
+    )
+    prof_no_ext = tmp_path / "agent-profiles" / "finance"
+    prof_no_ext.mkdir(parents=True)
+    (prof_no_ext / "config.yaml").write_text(
+        "skills:\n  allow:\n    - finance\n  bundles:\n    - core\n"
+    )
+
+    skills_dir_before = get_skills_dir().resolve()
+
+    su._external_dirs_cache_clear()
+    tok = _SESSION_PROFILE_DIR.set(str(prof))
+    try:
+        dirs = [p.resolve() for p in su.get_external_skills_dirs()]
+    finally:
+        _SESSION_PROFILE_DIR.reset(tok)
+    assert ext.resolve() in dirs, "pinned profile's external_dirs must be surfaced"
+
+    assert get_skills_dir().resolve() == skills_dir_before, (
+        "the fix must NOT move the global skills dir (that strips core)"
+    )
+
+    su._external_dirs_cache_clear()
+    tok2 = _SESSION_PROFILE_DIR.set(str(prof_no_ext))
+    try:
+        dirs2 = [p.resolve() for p in su.get_external_skills_dirs()]
+    finally:
+        _SESSION_PROFILE_DIR.reset(tok2)
+    assert ext.resolve() not in dirs2, "a different profile must not inherit the ext dir"

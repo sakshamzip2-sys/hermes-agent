@@ -623,8 +623,8 @@ def _external_dirs_cache_clear() -> None:
     _raw_config_cache_clear()
 
 
-def get_external_skills_dirs() -> List[Path]:
-    """Read ``skills.external_dirs`` from config.yaml and return validated paths.
+def _config_external_skills_dirs() -> List[Path]:
+    """Read ``skills.external_dirs`` from the active config.yaml (``get_config_path()``).
 
     Each entry is expanded (``~`` and ``${VAR}``) and resolved to an absolute
     path.  Only directories that actually exist are returned.  Duplicates and
@@ -703,6 +703,80 @@ def get_external_skills_dirs() -> List[Path]:
 
     if cache_key is not None:
         _EXTERNAL_DIRS_CACHE[cache_key] = list(result)
+    return result
+
+
+def _session_profile_external_skills_dirs() -> List[Path]:
+    """External skill dirs declared by the ACTIVE gateway agent-profile.
+
+    A profile-scoped listing pins the profile dir via ``gateway.session_context``
+    (the same signal ``resolve_profile_skill_scope`` reads). A profile can admit
+    skills from its own ``skills.external_dirs`` (e.g. the security profile's
+    vendored cybersecurity pack). Merged in ``get_external_skills_dirs`` so those
+    skills surface WITHOUT repointing ``get_skills_dir()`` (a HERMES_HOME override
+    would move the local skills dir to the profile's own empty ``skills/`` and strip
+    the shared ``core`` bundle from the menu). Read directly (uncached, tiny) and
+    only when a session profile dir is active, so the hot CLI/cron path is untouched.
+    """
+    try:
+        from gateway.session_context import get_session_env
+
+        prof_dir = get_session_env("HERMES_SESSION_PROFILE_DIR", "")
+    except Exception:
+        prof_dir = ""
+    if not prof_dir:
+        return []
+    cfg = Path(prof_dir) / "config.yaml"
+    try:
+        import yaml
+
+        if not cfg.is_file():
+            return []
+        if cfg.resolve() == get_config_path().resolve():
+            return []
+        data = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return []
+    skills_cfg = data.get("skills") if isinstance(data, dict) else None
+    if not isinstance(skills_cfg, dict):
+        return []
+    raw_dirs = skills_cfg.get("external_dirs")
+    if not raw_dirs:
+        return []
+    if isinstance(raw_dirs, str):
+        raw_dirs = [raw_dirs]
+    if not isinstance(raw_dirs, list):
+        return []
+    local_skills = get_skills_dir().resolve()
+    out: List[Path] = []
+    for entry in raw_dirs:
+        entry = str(entry).strip()
+        if not entry:
+            continue
+        pth = Path(os.path.expanduser(os.path.expandvars(entry)))
+        try:
+            pth = pth.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if pth == local_skills or not pth.is_dir():
+            continue
+        out.append(pth)
+    return out
+
+
+def get_external_skills_dirs() -> List[Path]:
+    """All external skill dirs in effect: the active config's ``skills.external_dirs``
+    plus the active gateway profile's own ``skills.external_dirs`` (merged, deduped)."""
+    result = _config_external_skills_dirs()
+    extra = _session_profile_external_skills_dirs()
+    if not extra:
+        return result
+    seen = {q.resolve() for q in result}
+    for q in extra:
+        rq = q.resolve()
+        if rq not in seen:
+            seen.add(rq)
+            result.append(q)
     return result
 
 
