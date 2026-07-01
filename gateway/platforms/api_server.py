@@ -1818,10 +1818,47 @@ class APIServerAdapter(BasePlatformAdapter):
 
         scope = (request.query.get("scope") or "").strip().lower()
 
+        # Per-profile slash menu: when the request is agent-scoped (the WebUI has a
+        # specialized profile selected, via ``X-OpenComputer-Agent-Id``), list ONLY
+        # that profile's curated skills — its own vertical pack plus the shared
+        # core — so the "/" menu shows the skills that profile actually surfaces,
+        # not the generic core menu and never another profile's pack. We pin the
+        # profile dir in a COPIED context so ``resolve_profile_skill_scope`` (read
+        # by _find_all_skills) resolves this profile's scope without mutating the
+        # process-global HERMES_HOME or leaking into another request's task.
+        agent_slug = self._parse_oc_agent_id(
+            {"oc_agent_id": request.headers.get("X-OpenComputer-Agent-Id", "")}
+        )
+        profile_dir = None
+        if agent_slug:
+            try:
+                from hermes_constants import get_default_hermes_root
+
+                _pd = get_default_hermes_root() / "agent-profiles" / agent_slug
+                if (_pd / "config.yaml").exists():
+                    profile_dir = _pd
+            except Exception:
+                profile_dir = None
+
         try:
             from tools.skills_tool import _find_all_skills, _sort_skills
-            skills = _sort_skills(_find_all_skills(skip_disabled=False))
-            skills = filter_skills_for_scope(skills, scope)
+
+            if profile_dir is not None:
+                import contextvars
+
+                def _scoped_list():
+                    from gateway.session_context import set_session_profile_dir
+
+                    set_session_profile_dir(str(profile_dir))
+                    return _sort_skills(_find_all_skills(skip_disabled=False))
+
+                # The profile scope already yields the curated (vertical + core)
+                # set, so we do NOT also apply the core-only pack filter here —
+                # that would strip the profile's own vertical pack.
+                skills = contextvars.copy_context().run(_scoped_list)
+            else:
+                skills = _sort_skills(_find_all_skills(skip_disabled=False))
+                skills = filter_skills_for_scope(skills, scope)
         except Exception:
             logger.exception("GET /v1/skills failed")
             return web.json_response(
@@ -1832,7 +1869,7 @@ class APIServerAdapter(BasePlatformAdapter):
         return web.json_response({
             "object": "list",
             "data": skills,
-            "scope": scope or "all",
+            "scope": (agent_slug or scope or "all") if profile_dir is not None else (scope or "all"),
         })
 
     async def _handle_skills_usage(self, request: "web.Request") -> "web.Response":
@@ -3013,6 +3050,10 @@ class APIServerAdapter(BasePlatformAdapter):
         _body_sid = body.get("oc_session_id")
         provided_session_id = (
             request.headers.get("X-OpenComputer-Session-Id", "").strip()
+            # Backward-compat alias for the pre-rebrand header name (mirrors the
+            # `hermes` CLI alias). Validated identically below, so clients still
+            # sending the legacy header get the same traversal/injection guard.
+            or request.headers.get("X-Hermes-Session-Id", "").strip()
             or (_body_sid.strip() if isinstance(_body_sid, str) else "")
         )
         # Slug resolved during session continuation: when the client omits

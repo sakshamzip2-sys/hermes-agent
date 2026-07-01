@@ -330,7 +330,11 @@ def _has_valid_session_token(request: Request) -> bool:
     accept the legacy Bearer path for backward compatibility with older
     dashboard bundles.
     """
-    session_header = request.headers.get(_SESSION_HEADER_NAME, "")
+    # Accept the pre-rebrand header name as a backward-compat alias (mirrors the
+    # `hermes` CLI alias) so older dashboard bundles / clients still authenticate.
+    session_header = request.headers.get(_SESSION_HEADER_NAME, "") or request.headers.get(
+        "X-Hermes-Session-Token", ""
+    )
     if session_header and hmac.compare_digest(
         session_header.encode(),
         _SESSION_TOKEN.encode(),

@@ -381,3 +381,46 @@ class TestSSEAgentFailureFinishReason:
         # No error/hermes pollution on the happy path.
         assert "error" not in finish
         assert "hermes" not in finish
+
+    def test_error_delta_is_emitted_before_finish_chunk(self):
+        """A failing streamed turn must emit the user-visible ⚠️ content delta
+        BEFORE the terminal finish chunk, and the finish chunk must still carry a
+        proper error envelope + [DONE]. Locks in the error-path emission order
+        after the upstream merge changed it from an early return to a fall-through
+        (the ⚠️ delta now precedes the shared finish_chunk builder)."""
+        import json
+
+        async def crash():
+            raise RuntimeError("boom from agent")
+
+        reason, finish, sse = self._run(crash, queue_items=())
+
+        # Parse the ordered SSE data chunks (skip the [DONE] sentinel).
+        chunks = []
+        for line in sse.splitlines():
+            if line.startswith("data: "):
+                payload = line[6:]
+                if payload.strip() == "[DONE]":
+                    continue
+                chunks.append(json.loads(payload))
+
+        # The human-readable ⚠️ delta (content set, finish_reason still None) ...
+        warn_idx = next(
+            i for i, c in enumerate(chunks)
+            if (c["choices"][0].get("delta") or {}).get("content", "").startswith("⚠️")
+        )
+        # ... must come before the terminal finish chunk.
+        finish_idx = next(
+            i for i, c in enumerate(chunks)
+            if c["choices"][0].get("finish_reason") == "error"
+        )
+        assert warn_idx < finish_idx
+
+        # Exact user-facing text (default humanize passes a plain message through).
+        assert chunks[warn_idx]["choices"][0]["delta"]["content"] == "⚠️ boom from agent"
+
+        # The finish chunk still carries a proper error envelope + terminator.
+        assert reason == "error"
+        assert finish["error"]["message"]
+        assert finish["error"]["type"] == "RuntimeError"
+        assert "data: [DONE]" in sse
