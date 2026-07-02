@@ -158,6 +158,46 @@ def harden_import_path(src_root: str | None = None) -> None:
     sys.path.insert(0, root)
 
 
+def suppress_httpx_cli_import() -> bool:
+    """Keep httpx's optional CLI (rich + pygments + click) out of the process.
+
+    ``httpx/__init__.py`` runs ``from ._main import main`` at import time, and
+    ``httpx._main`` imports ``rich``, ``pygments`` and ``click`` purely to power
+    the ``python -m httpx`` shell command. A headless gateway/agent never
+    renders that console, so those ~7-16 MB of resident memory are dead weight
+    on the RAM-constrained VMs (two prod VMs run with ~1 GB free).
+
+    Registering a tiny stub under ``httpx._main`` before httpx is first imported
+    makes httpx's ``from ._main import main`` resolve to the stub, so the CLI
+    dependency chain is never loaded. ``setdefault`` leaves an already-imported
+    real ``httpx._main`` untouched, and if httpx itself is imported before this
+    runs the stub is simply not installed (no-op). Either way behavior is
+    unchanged for every code path except the unused ``python -m httpx`` CLI.
+
+    Never raises. Returns True only if the stub was installed.
+    """
+    try:
+        if "httpx" in sys.modules or "httpx._main" in sys.modules:
+            return False
+        import types
+
+        stub = types.ModuleType("httpx._main")
+
+        def main(*_args: object, **_kwargs: object) -> None:  # pragma: no cover
+            raise SystemExit(
+                "The httpx command-line client is disabled in OpenComputer "
+                "(stubbed by hermes_bootstrap to keep rich/pygments out of the "
+                "server process)."
+            )
+
+        stub.main = main  # type: ignore[attr-defined]
+        sys.modules.setdefault("httpx._main", stub)
+        return True
+    except Exception:
+        # Bootstrap must never crash an entry point.
+        return False
+
+
 def activate_durable_lazy_target() -> None:
     """Put the durable lazy-install dir on ``sys.path`` if one is configured.
 
@@ -188,6 +228,11 @@ def activate_durable_lazy_target() -> None:
 # the very top of their module, before importing anything else.  The
 # import side effect does the right thing.
 apply_windows_utf8_bootstrap()
+
+# Keep httpx's optional CLI (rich + pygments + click) out of the server
+# process. Must run before any backend module imports httpx; hermes_bootstrap
+# is imported at the very top of every entry point, ahead of that.
+suppress_httpx_cli_import()
 
 # Activate the durable lazy-install target (immutable Docker images) so
 # packages installed into the data volume on a previous run are importable
