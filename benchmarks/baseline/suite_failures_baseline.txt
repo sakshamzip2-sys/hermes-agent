@@ -1,0 +1,21 @@
+=== 18 files with test failures (49 tests failed) ===
+  tests/acp/test_auth.py  (2 tests failed)
+  tests/acp/test_registry_manifest.py  (2 tests failed)
+  tests/acp/test_edit_approval.py  (1 test failed)
+  tests/gateway/test_startup_restart_race.py  (1 test failed)
+  tests/gateway/test_wecom_callback.py  (3 tests failed)
+  tests/hermes_cli/test_commands.py  (1 test failed)
+  tests/hermes_cli/test_service_manager.py  (2 tests failed)
+  tests/test_coding_delegation_profile.py  (1 test failed)
+  tests/test_install_lockfile_churn.py  (3 tests failed)
+  tests/test_install_ps1_python_fallback_venv.py  (4 tests failed)
+  tests/test_install_unmerged_index.py  (2 tests failed)
+  tests/test_packaging_metadata.py  (1 test failed)
+  tests/test_windows_subprocess_no_window_flags.py  (1 test failed)
+  tests/tools/test_base_environment.py  (1 test failed)
+  tests/tools/test_execute_code_approval_cluster.py  (7 tests failed)
+  tests/tools/test_modal_sandbox_fixes.py  (1 test failed)
+  tests/tools/test_semantic_search.py  (1 test failed)
+  tests/tui_gateway/test_protocol.py  (15 tests failed)
+=== 1 file where all tests passed but pytest exited non-zero (warnings-as-errors, hook failures, etc.) ===
+=== 9 files where no tests ran (collection/import error, timeout before collection, etc.) ===
