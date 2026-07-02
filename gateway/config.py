@@ -559,6 +559,10 @@ class GatewayConfig:
     group_sessions_per_user: bool = True  # Isolate group/channel sessions per participant when user IDs are available
     thread_sessions_per_user: bool = False  # When False (default), threads are shared across all participants
     max_concurrent_sessions: Optional[int] = None  # Positive int caps simultaneous active chat sessions
+    # Size of the gateway's agent-turn thread pool (blocking agent work across
+    # ALL profiles/platforms shares it). Default 10 preserves prior behavior;
+    # raise it on hosts with spare RAM/CPU to lift the concurrent-turn ceiling.
+    agent_executor_max_workers: int = 10
 
     # Multi-profile multiplexing (opt-in; default off preserves one-gateway-per-profile).
     # When True, the default profile's gateway serves inbound messages for every
@@ -680,6 +684,7 @@ class GatewayConfig:
             "group_sessions_per_user": self.group_sessions_per_user,
             "thread_sessions_per_user": self.thread_sessions_per_user,
             "max_concurrent_sessions": self.max_concurrent_sessions,
+            "agent_executor_max_workers": self.agent_executor_max_workers,
             "multiplex_profiles": self.multiplex_profiles,
             "unauthorized_dm_behavior": self.unauthorized_dm_behavior,
             "streaming": self.streaming.to_dict(),
@@ -742,6 +747,17 @@ class GatewayConfig:
             max_concurrent_raw,
             max_concurrent_key,
         )
+
+        if "agent_executor_max_workers" in data:
+            executor_workers_raw = data.get("agent_executor_max_workers")
+        else:
+            executor_workers_raw = nested_gateway.get("agent_executor_max_workers")
+        try:
+            agent_executor_max_workers = int(executor_workers_raw)
+            if agent_executor_max_workers < 1:
+                agent_executor_max_workers = 10
+        except (TypeError, ValueError):
+            agent_executor_max_workers = 10
         unauthorized_dm_behavior = _normalize_unauthorized_dm_behavior(
             data.get("unauthorized_dm_behavior"),
             "pair",
@@ -770,6 +786,7 @@ class GatewayConfig:
             thread_sessions_per_user=_coerce_bool(thread_sessions_per_user, False),
             multiplex_profiles=_coerce_bool(multiplex_profiles, False),
             max_concurrent_sessions=max_concurrent_sessions,
+            agent_executor_max_workers=agent_executor_max_workers,
             unauthorized_dm_behavior=unauthorized_dm_behavior,
             streaming=StreamingConfig.from_dict(data.get("streaming", {})),
             session_store_max_age_days=session_store_max_age_days,

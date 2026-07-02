@@ -14232,8 +14232,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 raise RuntimeError("Gateway is shutting down; executor unavailable")
             executor = getattr(self, "_executor", None)
             if executor is None or getattr(executor, "_shutdown", False):
+                max_workers = getattr(
+                    getattr(self, "config", None),
+                    "agent_executor_max_workers",
+                    10,
+                )
+                try:
+                    max_workers = int(max_workers)
+                    if max_workers < 1:
+                        max_workers = 10
+                except (TypeError, ValueError):
+                    max_workers = 10
                 executor = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=10,
+                    max_workers=max_workers,
                     thread_name_prefix="hermes-gateway",
                 )
                 self._executor = executor
