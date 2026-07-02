@@ -552,11 +552,49 @@ def is_local_endpoint(base_url: str) -> bool:
     return False
 
 
+# In-process memo for detect_local_server_type. The probe issues up to 4
+# sequential HTTP GETs (2s timeout each), and it runs on every AIAgent
+# construction — which the api_server rebuilds per web request — so against a
+# remote endpoint (OpenRouter, OC-router, Anthropic) the doomed probes were
+# repaid per turn. Server identity at a base_url is stable for a process, so a
+# positive result is cached indefinitely; a negative result is cached only
+# briefly so a local server started after boot is still detected. Keyed on the
+# normalized base_url plus whether an api_key was supplied (auth changes what
+# the endpoints return). Cleared by reset_local_server_type_cache() for tests.
+_LOCAL_SERVER_TYPE_CACHE: "dict[tuple[str, bool], tuple[Optional[str], float]]" = {}
+_LOCAL_SERVER_TYPE_NEG_TTL = 60.0
+
+
+def reset_local_server_type_cache() -> None:
+    """Clear the detect_local_server_type memo (test/hot-reload hook)."""
+    _LOCAL_SERVER_TYPE_CACHE.clear()
+
+
 def detect_local_server_type(base_url: str, api_key: str = "") -> Optional[str]:
     """Detect which local server is running at base_url by probing known endpoints.
 
     Returns one of: "ollama", "lm-studio", "vllm", "llamacpp", or None.
+
+    Result is memoized per (normalized base_url, api_key present) in-process:
+    a detected server type is cached for the process lifetime, and a None
+    (nothing detected) is cached for a short TTL so a local server started after
+    the first probe is still picked up. The probe itself is unchanged.
     """
+    cache_key = (_normalize_base_url(base_url), bool(api_key))
+    cached = _LOCAL_SERVER_TYPE_CACHE.get(cache_key)
+    if cached is not None:
+        value, expires_at = cached
+        if value is not None or expires_at > time.monotonic():
+            return value
+
+    value = _probe_local_server_type(base_url, api_key=api_key)
+    expires_at = 0.0 if value is not None else time.monotonic() + _LOCAL_SERVER_TYPE_NEG_TTL
+    _LOCAL_SERVER_TYPE_CACHE[cache_key] = (value, expires_at)
+    return value
+
+
+def _probe_local_server_type(base_url: str, api_key: str = "") -> Optional[str]:
+    """Probe known local-server endpoints at base_url (uncached inner worker)."""
     import httpx
 
     normalized = _normalize_base_url(base_url)
