@@ -2830,11 +2830,15 @@ class APIServerAdapter(BasePlatformAdapter):
         headers = {"X-OpenComputer-Session-Id": effective_session_id or session_id}
         if gateway_session_key:
             headers["X-OpenComputer-Session-Key"] = gateway_session_key
+        _assistant_message = {"role": "assistant", "content": final_response}
+        _reasoning_text = result.get("reasoning_content") if isinstance(result, dict) else None
+        if _reasoning_text:
+            _assistant_message["reasoning_content"] = _reasoning_text
         return web.json_response(
             {
                 "object": "hermes.session.chat.completion",
                 "session_id": effective_session_id or session_id,
-                "message": {"role": "assistant", "content": final_response},
+                "message": _assistant_message,
                 "usage": usage,
             },
             headers=headers,
@@ -3569,6 +3573,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 "total_tokens": usage.get("total_tokens", 0),
             },
         }
+        # Surface the model's extended-thinking on the non-stream path too, so
+        # non-streaming clients get the same reasoning the SSE path streams as
+        # delta.reasoning_content. Only present when the turn produced it.
+        _reasoning_text = result.get("reasoning_content") if isinstance(result, dict) else None
+        if _reasoning_text:
+            response_data["choices"][0]["message"]["reasoning_content"] = _reasoning_text
         if is_partial or is_failed or not completed:
             response_data["hermes"] = {
                 "completed": completed,
@@ -6149,6 +6159,21 @@ class APIServerAdapter(BasePlatformAdapter):
         # slug; an explicit oc_agent_id is never overridden.
         agent_id_slug = self._effective_agent_slug(session_id, agent_id_slug)
 
+        # Non-streaming callers pass no reasoning_callback, so the model's
+        # extended thinking is generated but never captured — the non-stream
+        # /v1/chat/completions and /api/sessions/{id}/chat handlers returned
+        # content only (reasoning_content was empty even when the streaming
+        # path emitted a full thinking trace). Install a private accumulator
+        # that mirrors the streaming _on_reasoning sink so the turn result
+        # carries reasoning_content for those handlers to surface. A
+        # caller-supplied callback (streaming) is left untouched.
+        _reasoning_capture: List[str] = []
+        if reasoning_callback is None:
+            def _capture_reasoning(_text):
+                if _text:
+                    _reasoning_capture.append(_text)
+            reasoning_callback = _capture_reasoning
+
         def _run():
             from gateway.session_context import clear_session_vars
 
@@ -6242,6 +6267,15 @@ class APIServerAdapter(BasePlatformAdapter):
                 _eff_sid = getattr(agent, "session_id", session_id)
                 if isinstance(_eff_sid, str) and _eff_sid:
                     result["session_id"] = _eff_sid
+                # Surface captured extended-thinking (non-stream path) so the
+                # HTTP response can include reasoning_content. Only fills when we
+                # installed the accumulator and the turn didn't already set it.
+                if (
+                    _reasoning_capture
+                    and isinstance(result, dict)
+                    and not result.get("reasoning_content")
+                ):
+                    result["reasoning_content"] = "".join(_reasoning_capture)
                 return result, usage
             finally:
                 if _notify_registered:
