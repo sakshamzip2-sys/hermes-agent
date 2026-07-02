@@ -476,6 +476,26 @@ async def test_delete_purges_shared_and_profile_dbs(adapter, hermes_home):
 
 
 @pytest.mark.asyncio
+async def test_delete_clears_in_memory_artifact_caches(adapter, hermes_home):
+    """Deleting a session drops its in-memory artifact descriptors so deleted
+    sessions don't leak memory or resurface via _collect_session_artifacts."""
+    sid = "api_artifact_leak"
+    adapter._session_db.create_session(sid, "api_server")
+    adapter._session_artifacts[sid] = [{"artifact_id": "art1"}]
+    adapter._artifacts_by_id["art1"] = {"session": sid, "path": "/tmp/x"}
+    adapter._artifacts_by_id["art_other"] = {"session": "other-session", "path": "/tmp/y"}
+
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        r = await cli.delete(f"/api/sessions/{sid}")
+        assert r.status == 200
+
+    assert sid not in adapter._session_artifacts
+    assert "art1" not in adapter._artifacts_by_id
+    assert "art_other" in adapter._artifacts_by_id  # unrelated session untouched
+
+
+@pytest.mark.asyncio
 async def test_delete_profile_only_session(adapter, hermes_home):
     """A session that only ever lived in the profile db is still deletable."""
     atlas = adapter._get_agent_profile_db("atlas")

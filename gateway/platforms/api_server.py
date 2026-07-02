@@ -2287,6 +2287,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 # Best-effort cleanup across dbs; one failing db must not block
                 # the others or leave the caller with a 500 on a real delete.
                 continue
+        # Drop this session's in-memory artifact descriptors so deleted sessions
+        # don't leak memory (self._session_artifacts / self._artifacts_by_id would
+        # grow unbounded) or resurface via _collect_session_artifacts.
+        self._session_artifacts.pop(session_id, None)
+        for _aid in [k for k, v in self._artifacts_by_id.items() if isinstance(v, dict) and v.get("session") == session_id]:
+            self._artifacts_by_id.pop(_aid, None)
         return web.json_response({"object": "hermes.session.deleted", "id": session_id, "deleted": bool(deleted)})
 
     async def _handle_session_messages(self, request: "web.Request") -> "web.Response":
@@ -6411,7 +6417,34 @@ class APIServerAdapter(BasePlatformAdapter):
                     conversation_history.append({"role": msg["role"], "content": str(content)})
 
         run_id = f"run_{uuid.uuid4().hex}"
+        # Validate a client-supplied session_id with the SAME guard the other
+        # session-accepting handlers use (control chars / path traversal / over-
+        # length). /v1/runs previously trusted it verbatim, yet the id is
+        # interpolated into on-disk run/snapshot artifact paths — so an unsanitized
+        # value was a traversal/injection surface. Server-generated ids (run_id,
+        # stored_session_id) are inherently safe, so only the body value is checked.
+        _client_sid = body.get("session_id")
+        if isinstance(_client_sid, str) and _client_sid:
+            from gateway.session import _is_path_unsafe
+            if (
+                re.search(r'[\r\n\x00]', _client_sid)
+                or _is_path_unsafe(_client_sid)
+                or len(_client_sid) > self._MAX_SESSION_HEADER_LEN
+            ):
+                return web.json_response(
+                    _openai_error("Invalid session ID", code="invalid_session_id"),
+                    status=400,
+                )
         session_id = body.get("session_id") or stored_session_id or run_id
+        # Split-brain guard: /v1/runs calls _create_agent DIRECTLY, bypassing the
+        # _effective_agent_slug chokepoint in _run_agent_impl. Resolve the
+        # session's home here too so this run's turns persist to the same db the
+        # reads use (agent-profiles/<slug>/state.db) instead of always the shared
+        # main state.db. Honors an explicit oc_agent_id, else adopts the session's
+        # existing home; None => shared db (unchanged). Falls back gracefully to
+        # main if the profile db can't be opened (never breaks a run).
+        _run_slug = self._effective_agent_slug(session_id, self._parse_oc_agent_id(body))
+        _run_db = self._get_agent_profile_db(_run_slug) if _run_slug else None
         approval_session_key = gateway_session_key or session_id or run_id
         ephemeral_system_prompt = instructions
         loop = asyncio.get_running_loop()
@@ -6454,6 +6487,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     stream_delta_callback=_text_cb,
                     tool_progress_callback=event_cb,
                     gateway_session_key=gateway_session_key,
+                    session_db_override=_run_db,
                 )
                 self._active_run_agents[run_id] = agent
 

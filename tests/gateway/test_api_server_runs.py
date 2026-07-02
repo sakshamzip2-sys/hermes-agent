@@ -136,6 +136,29 @@ class TestStartRun:
         assert resp.status == 400
 
     @pytest.mark.asyncio
+    async def test_start_rejects_unsafe_client_session_id(self, adapter):
+        """A client-supplied session_id is validated with the same guard as the
+        other session-accepting handlers (control chars / path traversal /
+        over-length) before the run starts — it is interpolated into on-disk
+        run/snapshot artifact paths."""
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            for bad in ["../../etc/passwd", "/abs/evil", "x\r\ny", "z" * 10000]:
+                resp = await cli.post("/v1/runs", json={"input": "hi", "session_id": bad})
+                assert resp.status == 400, f"expected 400 for {bad!r}, got {resp.status}"
+        # A clean id still starts the run (validation passes through).
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.return_value = {"final_response": "ok"}
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+                resp = await cli.post("/v1/runs", json={"input": "hi", "session_id": "api-goodid"})
+                assert resp.status == 202
+
+    @pytest.mark.asyncio
     async def test_start_missing_input_returns_400(self, adapter):
         app = _create_runs_app(adapter)
         async with TestClient(TestServer(app)) as cli:
