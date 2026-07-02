@@ -1872,21 +1872,30 @@ class APIServerAdapter(BasePlatformAdapter):
             from tools.skills_tool import _find_all_skills, _sort_skills
 
             if profile_dir is not None:
-                import contextvars
 
                 def _scoped_list():
                     from gateway.session_context import set_session_profile_dir
 
                     set_session_profile_dir(str(profile_dir))
+                    # The profile scope already yields the curated (vertical +
+                    # core) set, so we do NOT also apply the core-only pack
+                    # filter here — that would strip the profile's own pack.
                     return _sort_skills(_find_all_skills(skip_disabled=False))
 
-                # The profile scope already yields the curated (vertical + core)
-                # set, so we do NOT also apply the core-only pack filter here —
-                # that would strip the profile's own vertical pack.
-                skills = contextvars.copy_context().run(_scoped_list)
+                # Run the ~200-430ms disk scan off the event loop so it doesn't
+                # stall concurrent SSE streams / health checks (api-hotpath F6).
+                # asyncio.to_thread runs the callable in a COPY of the current
+                # context — the same isolation the previous
+                # contextvars.copy_context().run gave — so the pinned profile
+                # dir cannot leak into the loop or another request.
+                skills = await asyncio.to_thread(_scoped_list)
             else:
-                skills = _sort_skills(_find_all_skills(skip_disabled=False))
-                skills = filter_skills_for_scope(skills, scope)
+
+                def _default_list():
+                    listed = _sort_skills(_find_all_skills(skip_disabled=False))
+                    return filter_skills_for_scope(listed, scope)
+
+                skills = await asyncio.to_thread(_default_list)
         except Exception:
             logger.exception("GET /v1/skills failed")
             return web.json_response(
