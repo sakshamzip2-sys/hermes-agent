@@ -1324,6 +1324,12 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
     # the PRAGMA explicitly so it is observable and survives future wrapper
     # changes. Parameter binding is not supported for PRAGMA assignments.
     conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+    # Owner-only perms on kanban.db + WAL/SHM (holds task titles/descriptions).
+    try:
+        from hermes_state import tighten_db_permissions
+        tighten_db_permissions(path)
+    except Exception:
+        pass
     return conn
 
 

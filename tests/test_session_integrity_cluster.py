@@ -55,6 +55,31 @@ def test_platform_message_id_scoped_per_session(tmp_path):
     assert db.has_platform_message_id("b", "dup")
 
 
+def test_durable_dedup_across_connections_multiworker(tmp_path):
+    """Two SessionDB connections to the SAME db file — simulating a second
+    gateway worker, or the same worker after a restart that wiped its in-memory
+    adapter dedup cache — cannot both persist the same inbound message. The
+    UNIQUE(session_id, platform_message_id) index makes the replay a no-op. This
+    is the durable backstop the per-process in-memory caches could not provide
+    (restart / eviction / multi-worker), which was the core audit finding."""
+    dbfile = tmp_path / "state.db"
+    a = SessionDB(dbfile)
+    a.create_session("s", "whatsapp_cloud")
+    a.append_message(session_id="s", role="user", content="hello",
+                     platform_message_id="wamid-1")
+
+    # Worker B (fresh connection, empty in-memory cache) sees it durably and a
+    # redelivered webhook is deduped at the DB layer.
+    b = SessionDB(dbfile)
+    assert b.has_platform_message_id("s", "wamid-1")
+    b.append_message(session_id="s", role="user", content="hello (redelivered)",
+                     platform_message_id="wamid-1")
+
+    # Exactly one user row across the shared db, from either connection's view.
+    assert len([m for m in b.get_messages("s") if m["role"] == "user"]) == 1
+    assert len([m for m in a.get_messages("s") if m["role"] == "user"]) == 1
+
+
 # ── ghost-prune reparents children (FK-safe under PRAGMA foreign_keys=ON) ───
 
 def test_prune_ghost_reparents_children(tmp_path):

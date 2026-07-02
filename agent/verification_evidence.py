@@ -67,6 +67,12 @@ def _connect() -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=5000")
     conn.row_factory = sqlite3.Row
     _ensure_schema(conn)
+    # Owner-only perms on verification_evidence.db + WAL/SHM.
+    try:
+        from hermes_state import tighten_db_permissions
+        tighten_db_permissions(path)
+    except Exception:
+        pass
     return conn
 
 

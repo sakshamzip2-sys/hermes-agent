@@ -187,6 +187,12 @@ def _get_connection(db_path: Path) -> sqlite3.Connection:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(_SCHEMA)
             conn.commit()
+            # Owner-only perms (once per cached connection, not per-op).
+            try:
+                from hermes_state import tighten_db_permissions
+                tighten_db_permissions(db_path)
+            except Exception:
+                pass
             _db_connections[key] = conn
         return _db_connections[key]
 
