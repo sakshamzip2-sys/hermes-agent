@@ -1,0 +1,22 @@
+{
+  "boot_to_ready_s": 8.418,
+  "proc_exited_early": null,
+  "rss_after_ready_mb": 246.6,
+  "health_ms": {
+    "p50": 2.14,
+    "p95": 8.26,
+    "p99": 15.18
+  },
+  "model_availability_auth_header": "Authorization",
+  "model_availability_ms": {
+    "p50": 65.53,
+    "p95": 143.38
+  },
+  "health_conc8": {
+    "reqs": 400,
+    "wall_s": 0.98,
+    "rps": 407.4,
+    "p95_ms": 40.9
+  },
+  "rss_after_load_mb": 119.7
+}

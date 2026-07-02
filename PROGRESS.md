@@ -45,5 +45,12 @@ Riskiest unknown attacked first: whether the full suite passes clean locally on 
 - D3: Per-iteration gate = targeted test files via scripts/run_tests.sh + ruff check + relevant micro-benchmark. Full suite only at baseline and final gate (337 min serial; run with -j parallelism in background).
 - D4: Investigation agents run at effort=high (breadth scanning); final verification inherits session effort. All agents stay on the session model per standing rule (never opus).
 
+- D5: Benchmark discipline. First boot of a fresh HERMES_HOME provisions default skill packs (writes 100+ files) and is NOT the prod-restart metric; warm boot is. Bench sandboxes moved outside the repo after the first run polluted the worktree (fixed, artifacts purged). Machine-load contention: full suite at -j6 inflates absolute timings (empty-home boot 4.42s quiet vs first-boot 23.2s / warm 8.4s under load); every accepted perf delta must be measured before/after under matched conditions, boot metrics re-baselined on a quiet machine before judging any boot-affecting change.
+- D6: Gates recorded. ruff baseline on clean tree (see iteration log; diff-parity gate). ty baseline 13513 diagnostics with a partial fatal (advisory; gate = no new diagnostics in touched files). Auth for api_server: Authorization Bearer works against a warm home; 401 on empty first boot (mechanism to be explained by api-hotpath agent).
+
 ## Iteration log (iter | task | result | evidence)
 - 0 | Setup: skills loaded (godmode, max-eval, max-effort), worktree created from oc-org/main f602ddb4b, Maya observed read-only | OK | benchmarks/baseline/vm-observations.md
+- 0.1 | Baseline captured: imports (cli 76ms, gateway.run 145ms, run_agent 540ms), CLI help 175ms median, gateway empty-home 4.42s/147.6MB quiet; first-boot 23.2s/217MB and warm-boot 8.4s/247MB under -j6 load; /health p50 0.79ms quiet; model_availability p50 65ms warm-under-load | OK | benchmarks/baseline/*.json
+- 0.2 | Baseline contamination found and fixed: bench sandbox provisioned skills INTO repo; scripts repointed to tempdir, artifacts purged, ruff re-baselined | OK | benchmarks/bench_*.py
+- 0.3 | Full suite baseline launched in background (-j6, scripts/run_tests.sh); ty baseline done (13513) | RUNNING | scratchpad/full_suite_baseline.log
+- 0.4 | Investigation fan-out launched: 8 read-only agents via Workflow wf_163c6869-589 | RUNNING | findings/*.md when done

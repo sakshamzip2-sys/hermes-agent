@@ -1,0 +1,79 @@
+{
+  "python": "/Users/saksham/Vscode/OpenComputerV2/OpenComputerV2-perf/.venv/bin/python",
+  "modules": [
+    {
+      "module": "hermes_cli.main",
+      "min_s": 0.0745,
+      "median_s": 0.0763,
+      "all_s": [
+        0.6708,
+        0.0763,
+        0.0765,
+        0.0745,
+        0.0748
+      ]
+    },
+    {
+      "module": "gateway.run",
+      "min_s": 0.1443,
+      "median_s": 0.151,
+      "all_s": [
+        0.5527,
+        0.1456,
+        0.151,
+        0.1527,
+        0.1443
+      ]
+    },
+    {
+      "module": "run_agent",
+      "min_s": 0.5404,
+      "median_s": 0.5957,
+      "all_s": [
+        1.7016,
+        0.6497,
+        0.5449,
+        0.5404,
+        0.5957
+      ]
+    },
+    {
+      "module": "gateway.platforms.api_server",
+      "min_s": 0.1736,
+      "median_s": 0.1763,
+      "all_s": [
+        1.1183,
+        0.1763,
+        0.1737,
+        0.1736,
+        0.1919
+      ]
+    },
+    {
+      "module": "hermes_state",
+      "min_s": 0.0448,
+      "median_s": 0.046,
+      "all_s": [
+        0.0693,
+        0.0489,
+        0.0455,
+        0.046,
+        0.0448
+      ]
+    }
+  ],
+  "cli": {
+    "cmd": "python -m hermes_cli.main --help",
+    "returncode": 0,
+    "min_s": 0.1717,
+    "median_s": 0.1748,
+    "all_s": [
+      0.28,
+      0.1786,
+      0.1717,
+      0.1736,
+      0.1748
+    ],
+    "stdout_bytes": 12333
+  }
+}

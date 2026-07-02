@@ -1,0 +1,13 @@
+/Users/saksham/Vscode/OpenComputerV2/OpenComputerV2-perf/.venv/lib/python3.13/site-packages/lark_oapi/ws/pb/google/__init__.py:2: UserWarning: pkg_resources is deprecated as an API. See https://setuptools.pypa.io/en/latest/pkg_resources.html. The pkg_resources package is slated for removal as early as 2025-11-30. Refrain from using this package or pin to Setuptools<81.
+  __import__('pkg_resources').declare_namespace(__name__)
+WARNING gateway.run: No user allowlists configured. All unauthorized users will be denied. Set GATEWAY_ALLOW_ALL_USERS=true in ~/.hermes/.env to allow open access, or configure platform allowlists (e.g., TELEGRAM_ALLOWED_USERS=your_id).
+WARNING gateway.run: Primary provider auth failed: No inference provider configured. Run 'oc model' to choose a provider and model, or set an API key (OPENROUTER_API_KEY, OPENAI_API_KEY, etc.) in ~/.hermes/.env. — trying fallback
+WARNING gateway.platforms.api_server: API server rejected invalid API key: remote='127.0.0.1' peer_ip='127.0.0.1' method='GET' path='/v1/oc/model_availability' user_agent='Python-urllib/3.13'
+WARNING gateway.run: Shutdown context: signal=SIGTERM under_systemd=no parent_pid=60166 parent_name=? loadavg_1m=21.64 parent_cmdline='(unknown)'
+┌─────────────────────────────────────────────────────────┐
+│           ⚕ OpenComputer Gateway Starting...                 │
+├─────────────────────────────────────────────────────────┤
+│  Messaging platforms + cron scheduler                    │
+│  Press Ctrl+C to stop                                   │
+└─────────────────────────────────────────────────────────┘
+

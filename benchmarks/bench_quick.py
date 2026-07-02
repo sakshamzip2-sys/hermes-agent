@@ -13,6 +13,7 @@ import os
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -77,8 +78,8 @@ def importtime_log(module: str, env: dict, outfile: Path) -> int:
 
 def cli_help_timing(env: dict, outdir: Path, n: int = 5) -> dict:
     times = []
-    out = None
-    for _ in range(n):
+    out = subprocess.CompletedProcess(args=[], returncode=-1, stdout="", stderr="")
+    for _ in range(max(1, n)):
         t = time.perf_counter()
         out = subprocess.run(
             [PY, "-m", "hermes_cli.main", "--help"],
@@ -102,8 +103,10 @@ def cli_help_timing(env: dict, outdir: Path, n: int = 5) -> dict:
 def main() -> None:
     outdir = Path(sys.argv[1])
     outdir.mkdir(parents=True, exist_ok=True)
-    sandbox = outdir / "hermes-home-sandbox"
-    fakehome = outdir / "fake-home"
+    # Sandboxes live OUTSIDE the repo so runtime artifacts never pollute it.
+    bench_root = Path(tempfile.gettempdir()) / "hermes-bench"
+    sandbox = bench_root / "quick-home"
+    fakehome = bench_root / "quick-fakehome"
     for d in ("sessions", "cron", "memories", "skills"):
         (sandbox / d).mkdir(parents=True, exist_ok=True)
     fakehome.mkdir(parents=True, exist_ok=True)

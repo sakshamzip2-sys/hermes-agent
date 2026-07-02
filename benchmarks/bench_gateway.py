@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -46,8 +47,14 @@ def main() -> None:
     outdir = Path(sys.argv[1])
     outdir.mkdir(parents=True, exist_ok=True)
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 8653
-    sandbox = outdir / "gw-home"
-    fakehome = outdir / "gw-fakehome"
+    # Sandboxes live OUTSIDE the repo (first boot provisions skill packs into
+    # HERMES_HOME; that must never land in the worktree). Reusing the same
+    # sandbox across runs measures a warm boot; delete it for first-boot.
+    bench_root = Path(sys.argv[3]) if len(sys.argv) > 3 else (
+        Path(tempfile.gettempdir()) / "hermes-bench"
+    )
+    sandbox = bench_root / "gw-home"
+    fakehome = bench_root / "gw-fakehome"
     for d in ("sessions", "cron", "memories", "skills"):
         (sandbox / d).mkdir(parents=True, exist_ok=True)
     fakehome.mkdir(parents=True, exist_ok=True)
@@ -78,7 +85,7 @@ def main() -> None:
     while time.perf_counter() - t0 < 180:
         if proc.poll() is not None:
             break
-        dt, code, _ = get(base + "/health", timeout=1)
+        _, code, _ = get(base + "/health", timeout=1)
         if code == 200:
             ready = time.perf_counter() - t0
             break
@@ -89,6 +96,7 @@ def main() -> None:
         "proc_exited_early": proc.poll(),
     }
 
+    p = None
     if ready:
         try:
             import psutil
@@ -112,7 +120,7 @@ def main() -> None:
             {"Authorization": "Bearer bench-key"},
             {"X-API-Key": "bench-key"},
         ):
-            dt, code, body = get(base + "/v1/oc/model_availability", headers=hdr)
+            _, code, body = get(base + "/v1/oc/model_availability", headers=hdr)
             if code == 200:
                 result["model_availability_auth_header"] = next(iter(hdr))
                 lats2 = [
@@ -150,10 +158,11 @@ def main() -> None:
             "p95_ms": round(pct(allts, 95) * 1000, 2),
         }
         try:
-            rss = p.memory_info().rss
-            for child in p.children(recursive=True):
-                rss += child.memory_info().rss
-            result["rss_after_load_mb"] = round(rss / 1e6, 1)
+            if p is not None:
+                rss = p.memory_info().rss
+                for child in p.children(recursive=True):
+                    rss += child.memory_info().rss
+                result["rss_after_load_mb"] = round(rss / 1e6, 1)
         except Exception:  # noqa: BLE001
             pass
 

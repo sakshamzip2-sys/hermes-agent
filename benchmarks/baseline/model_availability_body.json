@@ -1,0 +1,1 @@
+{"availability": {}, "probed_at": 1783007195, "error": "provider-resolve:No inference provider configured. Run 'oc model' to choose a provider and model, or set an API key (OPENROUTER_API_KEY, OPENAI_API_KEY, etc.) in ~/.hermes/.env."}
