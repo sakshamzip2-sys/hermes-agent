@@ -127,6 +127,12 @@ def connect() -> Generator[sqlite3.Connection, None, None]:
         conn.commit()
         _local.conn = conn
         _local.path = path
+        # Owner-only perms (once per thread's first connect, not per-op).
+        try:
+            from hermes_state import tighten_db_permissions
+            tighten_db_permissions(path)
+        except Exception:
+            pass
     yield conn
 
 

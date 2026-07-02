@@ -2555,22 +2555,51 @@ class APIServerAdapter(BasePlatformAdapter):
             return web.json_response(_openai_error(f"Session not found: {session_id}", code="session_not_found"), status=404)
 
         deleted = False
+        partial_failure = False
         for db in targets:
             if db is None:
                 continue
-            try:
-                if db.delete_session(session_id):
-                    deleted = True
-            except Exception:
-                # Best-effort cleanup across dbs; one failing db must not block
-                # the others or leave the caller with a 500 on a real delete.
-                continue
+            ok = False
+            _last_exc = None
+            for _attempt in range(2):  # bounded retry for a transient lock/IO error
+                try:
+                    if db.delete_session(session_id):
+                        deleted = True
+                    ok = True
+                    break
+                except Exception as exc:
+                    _last_exc = exc
+                    continue
+            if not ok:
+                # A store that STILL HOLDS this session after a failed delete
+                # would let it be resurrected via _locate_session (dual-store
+                # half-delete). Flag a retryable failure instead of silently
+                # reporting success; one healthy store must not mask another's
+                # surviving copy.
+                try:
+                    survives = db.get_session(session_id) is not None
+                except Exception:
+                    survives = True
+                if survives:
+                    partial_failure = True
+                    logger.error(
+                        "delete_session: %s still present after failed delete: %s",
+                        session_id, _last_exc,
+                    )
         # Drop this session's in-memory artifact descriptors so deleted sessions
         # don't leak memory (self._session_artifacts / self._artifacts_by_id would
         # grow unbounded) or resurface via _collect_session_artifacts.
         self._session_artifacts.pop(session_id, None)
         for _aid in [k for k, v in self._artifacts_by_id.items() if isinstance(v, dict) and v.get("session") == session_id]:
             self._artifacts_by_id.pop(_aid, None)
+        if partial_failure:
+            return web.json_response(
+                _openai_error(
+                    "Session delete partially failed: a store still holds it — retry.",
+                    code="session_delete_partial",
+                ),
+                status=500,
+            )
         return web.json_response({"object": "hermes.session.deleted", "id": session_id, "deleted": bool(deleted)})
 
     async def _handle_session_messages(self, request: "web.Request") -> "web.Response":

@@ -122,7 +122,30 @@ T = TypeVar("T")
 
 DEFAULT_DB_PATH = get_hermes_home() / "state.db"
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
+
+
+def tighten_db_permissions(db_path) -> None:
+    """Force owner-only (0600) perms on a SQLite DB and its WAL/SHM sidecars.
+
+    These stores hold transcript content (prompts, tool payloads, replies); on a
+    shared host no other local user should be able to read them. Best-effort — a
+    chmod failure never blocks DB use — and idempotent: call once after
+    connection-open, not on every write. Shared by every SQLite store (state.db,
+    kanban.db, the oc_runs/oc_agents/oc_teams/oc_flow spine, spend, evidence) so
+    the hardening the ResponseStore had is applied uniformly, not to 1 of ~14.
+    """
+    if not db_path:
+        return
+    from pathlib import Path as _Path
+    base = str(db_path)
+    for candidate in (base, f"{base}-wal", f"{base}-shm"):
+        try:
+            p = _Path(candidate)
+            if p.exists():
+                p.chmod(0o600)
+        except OSError:
+            pass
 
 # Cap on user-controlled FTS5 query input before regex/sanitizer processing.
 # Search queries do not need to be arbitrarily large, and bounding them keeps
@@ -937,6 +960,9 @@ class SessionDB:
                 apply_wal_with_fallback(self._conn, db_label="state.db")
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 self._init_schema()
+                # Owner-only perms on state.db + WAL/SHM (holds full transcript
+                # content). Once per open, after the file exists.
+                tighten_db_permissions(self.db_path)
 
             try:
                 _connect_and_init()
@@ -1321,13 +1347,22 @@ class SessionDB:
                             f'ALTER TABLE "{table_name}" ADD COLUMN "{safe_name}" {col_type}'
                         )
                     except sqlite3.OperationalError as exc:
-                        # Expected: "duplicate column name" from a race or
-                        # re-run.  Unexpected: "Cannot add a NOT NULL column
-                        # with default value NULL" from a schema mistake.
-                        # Log at DEBUG so it's visible in agent.log.
-                        logger.debug(
-                            "reconcile %s.%s: %s", table_name, col_name, exc,
-                        )
+                        # Only "duplicate column name" is the benign expected
+                        # case (a race or re-run). Anything else — notably
+                        # "Cannot add a NOT NULL column with default value NULL"
+                        # — is a genuine schema mistake that would otherwise look
+                        # successful and let schema_version bump. Log those loudly
+                        # so a broken migration fails visibly instead of silently
+                        # degrading.
+                        if "duplicate column name" in str(exc).lower():
+                            logger.debug(
+                                "reconcile %s.%s: %s", table_name, col_name, exc,
+                            )
+                        else:
+                            logger.error(
+                                "reconcile %s.%s FAILED (schema mistake?): %s",
+                                table_name, col_name, exc,
+                            )
 
     def _init_schema(self):
         """Create tables and FTS if they don't exist, reconcile columns.
@@ -1358,8 +1393,14 @@ class SessionDB:
         # makes the initial executescript fail on legacy DBs (the index's
         # WHERE clause references a column that doesn't exist yet).
         try:
+            # UNIQUE so the DB is the authoritative guard against duplicate
+            # inbound-message user turns (the per-adapter in-memory dedup caches
+            # are lost on restart/eviction/multi-worker). Fresh DBs get the
+            # unique index here; existing DBs carrying the old NON-unique index
+            # are upgraded by the v18 migration below (dedupe → drop → recreate),
+            # since IF NOT EXISTS won't replace a same-named non-unique index.
             cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
                 "ON messages(session_id, platform_message_id) "
                 "WHERE platform_message_id IS NOT NULL"
             )
@@ -1522,6 +1563,48 @@ class SessionDB:
                     )
                 except sqlite3.OperationalError:
                     pass
+            if current_version < 18:
+                # v18a: promote the platform_message_id dedup index to UNIQUE so
+                # the DB itself rejects a duplicate inbound-message user turn on
+                # replay (webhook retry after a gateway restart, cache eviction,
+                # multi-worker). De-dupe any legacy duplicate rows FIRST — keep
+                # the earliest id per (session_id, platform_message_id) — then
+                # drop the old non-unique index and recreate it UNIQUE. No-op on
+                # current data (platform_message_id was never populated before
+                # this change), so the DELETE removes nothing on the live fleet.
+                try:
+                    cursor.execute(
+                        "DELETE FROM messages WHERE platform_message_id IS NOT NULL "
+                        "AND id NOT IN ("
+                        "  SELECT MIN(id) FROM messages "
+                        "  WHERE platform_message_id IS NOT NULL "
+                        "  GROUP BY session_id, platform_message_id)"
+                    )
+                    cursor.execute("DROP INDEX IF EXISTS idx_messages_platform_msg_id")
+                    cursor.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
+                        "ON messages(session_id, platform_message_id) "
+                        "WHERE platform_message_id IS NOT NULL"
+                    )
+                except sqlite3.OperationalError as exc:
+                    logger.warning(
+                        "v18 platform_message_id UNIQUE index migration skipped: %s", exc
+                    )
+                # v18b: backfill the handoff_pending -> handoff_state rename. The
+                # ADD-only reconciler cannot express a column rename, so a DB that
+                # shipped the old boolean column reads NULL on handoff_state. Copy
+                # the truthy old value across so pending handoffs are not stranded.
+                try:
+                    _cols = {r[1] for r in cursor.execute("PRAGMA table_info(sessions)").fetchall()}
+                    if "handoff_pending" in _cols and "handoff_state" in _cols:
+                        cursor.execute(
+                            "UPDATE sessions SET handoff_state = 'pending' "
+                            "WHERE handoff_state IS NULL AND handoff_pending = 1"
+                        )
+                except sqlite3.OperationalError as exc:
+                    logger.warning(
+                        "v18 handoff_pending->handoff_state backfill skipped: %s", exc
+                    )
             if current_version < SCHEMA_VERSION and fts_migrations_complete:
                 cursor.execute(
                     "UPDATE schema_version SET version = ?",
@@ -2100,11 +2183,15 @@ class SessionDB:
         if not session_id:
             return None
         now = time.time()
-        row = self._conn.execute(
-            "SELECT holder FROM compression_locks "
-            "WHERE session_id = ? AND expires_at >= ?",
-            (session_id, now),
-        ).fetchone()
+        # Serialize on the shared connection like every other read (the class
+        # relies on self._lock for single-connection statement isolation under
+        # the AsyncSessionDB threadpool).
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT holder FROM compression_locks "
+                "WHERE session_id = ? AND expires_at >= ?",
+                (session_id, now),
+            ).fetchone()
         if row is None:
             return None
         return row["holder"] if isinstance(row, sqlite3.Row) else row[0]
@@ -2309,6 +2396,16 @@ class SessionDB:
             ids = [r[0] if isinstance(r, (tuple, list)) else r["id"] for r in rows]
             if ids:
                 placeholders = ",".join("?" * len(ids))
+                # Reparent any children FIRST (orphan-don't-delete contract):
+                # FKs are enforced at runtime (PRAGMA foreign_keys=ON), so a bare
+                # DELETE of a row still referenced by children.parent_session_id
+                # would ABORT — silently pruning nothing. Match the sibling
+                # delete paths (delete_session/prune_sessions) which null the
+                # child link before removing the parent.
+                conn.execute(
+                    f"UPDATE sessions SET parent_session_id = NULL "
+                    f"WHERE parent_session_id IN ({placeholders})", ids
+                )
                 conn.execute(
                     f"DELETE FROM sessions WHERE id IN ({placeholders})", ids
                 )
@@ -3250,7 +3347,9 @@ class SessionDB:
                    tool_calls, tool_name, timestamp, token_count, finish_reason,
                    reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
                    codex_message_items, platform_message_id, observed)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(session_id, platform_message_id)
+                   WHERE platform_message_id IS NOT NULL DO NOTHING""",
                 (
                     session_id,
                     role,
@@ -3270,6 +3369,18 @@ class SessionDB:
                     1 if observed else 0,
                 ),
             )
+            # Durable dedup backstop: the UNIQUE partial index on
+            # (session_id, platform_message_id) turns a replayed inbound message
+            # into a no-op (rowcount 0). Return the existing row id and skip the
+            # counter bump so a redelivered webhook can't double-count or fork a
+            # duplicate turn even if the in-memory adapter cache missed it.
+            if platform_message_id is not None and cursor.rowcount == 0:
+                existing = conn.execute(
+                    "SELECT id FROM messages WHERE session_id = ? "
+                    "AND platform_message_id = ?",
+                    (session_id, platform_message_id),
+                ).fetchone()
+                return (existing[0] if not isinstance(existing, sqlite3.Row) else existing["id"]) if existing else None
             msg_id = cursor.lastrowid
 
             # Update counters
@@ -5870,12 +5981,13 @@ class SessionDB:
         no handoff record.
         """
         try:
-            cur = self._conn.execute(
-                "SELECT handoff_state, handoff_platform, handoff_error "
-                "FROM sessions WHERE id = ?",
-                (session_id,),
-            )
-            row = cur.fetchone()
+            with self._lock:
+                cur = self._conn.execute(
+                    "SELECT handoff_state, handoff_platform, handoff_error "
+                    "FROM sessions WHERE id = ?",
+                    (session_id,),
+                )
+                row = cur.fetchone()
             if not row:
                 return None
             return {
@@ -5892,12 +6004,14 @@ class SessionDB:
         Used by the gateway's handoff watcher.
         """
         try:
-            cur = self._conn.execute(
-                "SELECT * FROM sessions "
-                "WHERE handoff_state = 'pending' "
-                "ORDER BY started_at ASC"
-            )
-            return [dict(r) for r in cur.fetchall()]
+            with self._lock:
+                cur = self._conn.execute(
+                    "SELECT * FROM sessions "
+                    "WHERE handoff_state = 'pending' "
+                    "ORDER BY started_at ASC"
+                )
+                rows = cur.fetchall()
+            return [dict(r) for r in rows]
         except Exception:
             return []
 

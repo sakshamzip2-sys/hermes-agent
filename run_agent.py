@@ -1882,6 +1882,16 @@ class AIAgent:
                     codex_reasoning_items=msg.get("codex_reasoning_items") if role == "assistant" else None,
                     codex_message_items=msg.get("codex_message_items") if role == "assistant" else None,
                     timestamp=_row_timestamp,
+                    # Populate the durable dedup column on the agent-persisted
+                    # path (append_to_transcript already does this when skip_db is
+                    # False). Only user turns carry an inbound platform id; the
+                    # UNIQUE(session_id, platform_message_id) index + the
+                    # _handle_message chokepoint check then make a replayed
+                    # webhook a no-op instead of a duplicate run/turn.
+                    platform_message_id=(
+                        (msg.get("platform_message_id") or msg.get("message_id"))
+                        if role == "user" else None
+                    ),
                 )
                 msg[_DB_PERSISTED_MARKER] = True
             # The intrinsic markers are now the sole source of truth. Reset the

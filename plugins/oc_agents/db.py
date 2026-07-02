@@ -184,6 +184,12 @@ def connect() -> Generator[sqlite3.Connection, None, None]:
         conn.commit()
         _local.conn = conn
         _local.path = path
+        # Owner-only perms (once per thread's first connect, not per-op).
+        try:
+            from hermes_state import tighten_db_permissions
+            tighten_db_permissions(path)
+        except Exception:
+            pass
     yield conn
 
 
@@ -424,7 +430,25 @@ def delete_session(session_id: str) -> bool:
         conn.execute("DELETE FROM bg_events WHERE session_id=?", (session_id,))
         conn.execute("DELETE FROM bg_inbox WHERE session_id=?", (session_id,))
         conn.commit()
-        return cur.rowcount > 0
+        removed = cur.rowcount > 0
+    # Tombstone the run on the append-only oc_runs spine so its run_events /
+    # run_snapshots don't linger for a session that no longer exists (the spine
+    # has no delete API and is never touched by this DELETE). Best-effort + LAZY
+    # import: a spine-write failure — or the plugin being absent — must never
+    # block the oc_agents delete. Idempotent via dedupe_key.
+    if removed:
+        try:
+            from plugins.oc_runs import db as _spine_db, events as _spine_events
+            _spine_db.append_event(_spine_events.build_event(
+                f"agents:{session_id}",
+                "run.deleted",
+                source=_spine_events.SOURCE_AGENTS,
+                payload={"reason": "session_deleted"},
+                dedupe_key="agents:deleted",
+            ))
+        except Exception:
+            pass
+    return removed
 
 
 def _pid_alive(pid: Optional[int]) -> bool:

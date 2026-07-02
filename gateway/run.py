@@ -10653,6 +10653,28 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         session_entry = self.session_store.get_or_create_session(source)
         session_key = session_entry.session_key
         self._cache_session_source(session_key, source)
+        # Durable inbound-message idempotency (chokepoint). A provider webhook
+        # retry after a gateway restart — or an eviction from a per-adapter
+        # in-memory dedup cache — would otherwise re-run the WHOLE agent turn
+        # (duplicate reply + duplicate billing). If this platform message_id is
+        # already persisted on the session, the message was fully handled: drop
+        # it before enqueue/run. Only for real platform messages that carry a
+        # message_id (internal/system events have none). Backed by the
+        # UNIQUE(session_id, platform_message_id) index + column population on
+        # the persist path (run_agent._flush / append_to_transcript).
+        if (
+            not is_internal
+            and getattr(event, "message_id", None)
+            and self.session_store.has_platform_message_id(
+                session_entry.session_id, str(event.message_id)
+            )
+        ):
+            logger.info(
+                "Dropping duplicate inbound message (message_id=%s) for session "
+                "%s — already persisted; skipping re-run.",
+                event.message_id, session_entry.session_id,
+            )
+            return None
         if await asyncio.to_thread(self._is_telegram_topic_lane, source):
             try:
                 binding = (await self._session_db.get_telegram_topic_binding(

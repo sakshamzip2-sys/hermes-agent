@@ -612,3 +612,26 @@ async def test_delete_missing_session_returns_404(adapter, hermes_home):
             headers={"X-OpenComputer-Agent-Id": "atlas"},
         )
         assert resp.status == 404
+
+
+@pytest.mark.asyncio
+async def test_delete_partial_failure_returns_500_not_false_success(adapter, hermes_home):
+    """If a store that HELD the session fails to delete it (and still holds it),
+    the handler must return 500 — never a false deleted:true, which would let
+    the chat resurrect via _locate_session (dual-store half-delete)."""
+    shared = adapter._session_db
+    shared.create_session("api_halfdel", "api_server")
+
+    def _boom(_sid):
+        raise RuntimeError("simulated store delete failure")
+
+    shared.delete_session = _boom  # type: ignore[assignment]
+
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        resp = await cli.delete("/api/sessions/api_halfdel")
+        assert resp.status == 500
+        body = await resp.json()
+        assert "partial" in str(body).lower()
+    # The row was NOT reported gone and indeed still exists (needs retry).
+    assert shared.get_session("api_halfdel") is not None

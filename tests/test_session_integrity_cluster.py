@@ -1,0 +1,105 @@
+"""Session-integrity hardening cluster (adversarial-audit follow-up).
+
+Covers the net-new fixes:
+  * durable inbound-message dedup: UNIQUE(session_id, platform_message_id)
+    partial index + ON CONFLICT DO NOTHING in add_message.
+  * prune_empty_ghost_sessions reparents children before DELETE (FK-safe).
+  * reconciler adapter: a live-but-slow bg agent is 'slow', never 'stalled'.
+"""
+
+import time
+
+from hermes_state import SessionDB
+
+
+# ── durable inbound-message dedup ──────────────────────────────────────────
+
+def test_platform_message_id_durable_dedup(tmp_path):
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("s1", "telegram")
+    db.append_message(session_id="s1", role="user", content="hi", platform_message_id="m-100")
+    # Replay of the SAME platform message id -> deduped (no second row).
+    db.append_message(session_id="s1", role="user", content="hi (replay)", platform_message_id="m-100")
+
+    user_rows = [m for m in db.get_messages("s1") if m["role"] == "user"]
+    assert len(user_rows) == 1
+    assert db.has_platform_message_id("s1", "m-100")
+    # Not double-counted for the deduped insert.
+    assert db.get_session("s1")["message_count"] == 1
+
+    # A different platform id is NOT deduped.
+    db.append_message(session_id="s1", role="user", content="next", platform_message_id="m-101")
+    assert len([m for m in db.get_messages("s1") if m["role"] == "user"]) == 2
+    assert db.get_session("s1")["message_count"] == 2
+
+
+def test_dedup_only_applies_to_nonnull_platform_id(tmp_path):
+    """Rows with NO platform_message_id (CLI/assistant/tool) are never deduped
+    by the partial unique index."""
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("s2", "cli")
+    db.append_message(session_id="s2", role="user", content="a")
+    db.append_message(session_id="s2", role="user", content="a")  # identical, no platform id
+    assert len(db.get_messages("s2")) == 2
+
+
+def test_platform_message_id_scoped_per_session(tmp_path):
+    """The same platform id in DIFFERENT sessions is allowed (index is scoped
+    by session_id)."""
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("a", "telegram")
+    db.create_session("b", "telegram")
+    db.append_message(session_id="a", role="user", content="x", platform_message_id="dup")
+    db.append_message(session_id="b", role="user", content="x", platform_message_id="dup")
+    assert db.has_platform_message_id("a", "dup")
+    assert db.has_platform_message_id("b", "dup")
+
+
+# ── ghost-prune reparents children (FK-safe under PRAGMA foreign_keys=ON) ───
+
+def test_prune_ghost_reparents_children(tmp_path):
+    db = SessionDB(tmp_path / "state.db")
+    old = time.time() - 90000  # >24h
+    db.create_session("ghost", "tui")
+    db.end_session("ghost", "done")
+    db._conn.execute(
+        "UPDATE sessions SET started_at=?, ended_at=?, title=NULL WHERE id=?",
+        (old, old, "ghost"),
+    )
+    db._conn.commit()
+    # A child references the soon-to-be-pruned ghost as its parent.
+    db.create_session("child", "api_server", parent_session_id="ghost")
+
+    removed = db.prune_empty_ghost_sessions()
+    assert removed >= 1
+    assert db.get_session("ghost") is None  # ghost pruned (did not abort)
+    child = db.get_session("child")
+    assert child is not None  # child preserved, not deleted
+    assert child.get("parent_session_id") in (None, "")  # reparented
+
+
+# ── reconciler: live pid + stale progress => slow, never stalled ───────────
+
+def test_reconciler_live_but_slow_is_slow_not_stalled():
+    from plugins.oc_runs import agents_adapter, reconciler
+    from plugins.oc_runs.reconciler import ReconcileConfig
+
+    now = 1_000_000.0
+    started = now - 300     # past startup grace (45), within absolute_timeout (1800)
+    updated = now - 300     # progress stale (>180) — a long-but-live tool call
+    row = {"id": "bg1", "status": "running", "pid": 4242,
+           "started_at": started, "updated_at": updated}
+    cfg = ReconcileConfig()
+
+    # Live pid: liveness fresh (=now), progress stale -> 'slow', NOT 'stalled'.
+    rl_live = agents_adapter._runliveness(row, now=now, pid_alive=lambda pid, st: True)
+    assert rl_live.last_liveness_at == now
+    assert rl_live.last_progress_at == updated
+    v_live = reconciler.classify(rl_live, now=now, cfg=cfg, pid_alive=lambda pid, st: True)
+    assert v_live.action == "slow"
+
+    # Dead pid: liveness None -> classify's dead-pid branch -> 'failed'.
+    rl_dead = agents_adapter._runliveness(row, now=now, pid_alive=lambda pid, st: False)
+    assert rl_dead.last_liveness_at is None
+    v_dead = reconciler.classify(rl_dead, now=now, cfg=cfg, pid_alive=lambda pid, st: False)
+    assert v_dead.action == "failed"
