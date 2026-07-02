@@ -229,8 +229,102 @@ def _compute_relative_dest(skill_dir: Path, bundled_dir: Path) -> Path:
     return SKILLS_DIR / rel
 
 
+# Persistent memo for _dir_hash. The content hash byte-reads and md5s every
+# file in a skill tree; sync_skills runs it for every bundled skill (source)
+# AND every installed skill (dest) on every gateway boot, so on skill-heavy VMs
+# (Maya ships 117 skills / 130MB) it is the largest single warm-boot cost. A
+# tree's content is unchanged unless a file's (path, size, mtime_ns) changes, so
+# we memoize content_hash keyed on that cheap stat-only signature and skip the
+# byte-read when the signature matches — the same mtime+size trust model make(1)
+# uses. The memo persists to disk (next to the manifest) so it survives across
+# boots; bundled skills change only on `oc update`, which updates mtimes.
+_DIR_HASH_CACHE_FILE = SKILLS_DIR / ".dirhash_cache.json"
+_DIR_HASH_MEMO: Dict[str, Tuple[str, str]] = {}
+_dir_hash_memo_loaded = False
+
+
+def _dir_signature(directory: Path) -> Optional[str]:
+    """Cheap stat-only signature of a directory tree, or None if it can't be read.
+
+    Returns a hash of every file's (relative path, size, mtime_ns). None signals
+    "do not trust the cache for this tree" so the caller recomputes the content
+    hash rather than risk a stale result.
+    """
+    hasher = hashlib.md5()
+    try:
+        for fpath in sorted(directory.rglob("*")):
+            if fpath.is_file():
+                st = fpath.stat()
+                rel = fpath.relative_to(directory).as_posix()
+                hasher.update(f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\0".encode("utf-8"))
+    except OSError:
+        return None
+    return hasher.hexdigest()
+
+
+def _load_dir_hash_memo() -> None:
+    global _dir_hash_memo_loaded
+    if _dir_hash_memo_loaded:
+        return
+    _dir_hash_memo_loaded = True
+    try:
+        raw = json.loads(_DIR_HASH_CACHE_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for key, val in raw.items():
+                if (
+                    isinstance(key, str)
+                    and isinstance(val, list)
+                    and len(val) == 2
+                    and all(isinstance(v, str) for v in val)
+                ):
+                    _DIR_HASH_MEMO[key] = (val[0], val[1])
+    except (OSError, ValueError):
+        pass
+
+
+def _save_dir_hash_memo() -> None:
+    """Persist the _dir_hash memo atomically (best-effort; never raises)."""
+    import tempfile
+
+    if not _DIR_HASH_MEMO:
+        return
+    try:
+        _DIR_HASH_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        data = json.dumps({k: [s, h] for k, (s, h) in _DIR_HASH_MEMO.items()})
+        fd, tmp_path = tempfile.mkstemp(
+            dir=str(_DIR_HASH_CACHE_FILE.parent),
+            prefix=".dirhash_cache_",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(data)
+            atomic_replace(tmp_path, _DIR_HASH_CACHE_FILE)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+    except Exception as e:
+        logger.debug("Failed to write dir-hash cache %s: %s", _DIR_HASH_CACHE_FILE, e, exc_info=True)
+
+
 def _dir_hash(directory: Path) -> str:
-    """Compute a hash of all file contents in a directory for change detection."""
+    """Compute a hash of all file contents in a directory for change detection.
+
+    Memoized on the tree's cheap (path, size, mtime_ns) signature so an
+    unchanged tree skips the byte-read. The returned value is identical to a
+    full content hash whenever the signature matches.
+    """
+    _load_dir_hash_memo()
+    signature = _dir_signature(directory)
+    key = str(directory)
+    if signature is not None:
+        cached = _DIR_HASH_MEMO.get(key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+
     hasher = hashlib.md5()
     try:
         for fpath in sorted(directory.rglob("*")):
@@ -240,7 +334,11 @@ def _dir_hash(directory: Path) -> str:
                 hasher.update(fpath.read_bytes())
     except (OSError, IOError):
         pass
-    return hasher.hexdigest()
+    content_hash = hasher.hexdigest()
+
+    if signature is not None:
+        _DIR_HASH_MEMO[key] = (signature, content_hash)
+    return content_hash
 
 
 def _safe_rel_install_path(path: Path, base: Path) -> str:
@@ -706,6 +804,10 @@ def sync_skills(quiet: bool = False) -> dict:
 
     _write_manifest(manifest)
     optional_provenance_backfilled = _backfill_optional_provenance(quiet=quiet)
+
+    # Persist the dir-hash signatures computed above so the next boot's sync can
+    # skip the byte-read for every unchanged skill tree.
+    _save_dir_hash_memo()
 
     return {
         "copied": copied,
