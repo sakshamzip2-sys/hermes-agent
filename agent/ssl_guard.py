@@ -92,3 +92,45 @@ def verify_ca_bundle_with_fallback() -> None:
     failing later. Keep the wrapper name but enforce the same check.
     """
     verify_ca_bundle()
+
+
+# Process-shared TLS client contexts, keyed on the env vars that select the
+# trust store. httpx builds a fresh ``ssl.SSLContext`` for every ``Client`` /
+# transport that receives no explicit ``verify=``, and each build re-reads and
+# re-parses the full CA bundle (~150 certs) via ``load_verify_locations``. On
+# the agent-construction path several httpx clients are built per request, so
+# that parse is paid 6-7 times per web turn (~110-300ms of pure CPU, measured
+# by cProfile). Caching one context and passing it as ``verify=`` removes the
+# repeat parse. The cache is unbounded by design: the key space is at most a
+# few env-var combinations, all process-stable.
+_shared_ssl_context: dict[tuple[bool, str | None, str | None], "ssl.SSLContext"] = {}
+
+
+def get_shared_ssl_context(*, trust_env: bool = True) -> "ssl.SSLContext | None":
+    """Return a process-shared TLS client context equal to httpx's default.
+
+    The context is produced by httpx's own ``create_ssl_context`` and keyed on
+    the environment variables that choose the trust store (``SSL_CERT_FILE`` /
+    ``SSL_CERT_DIR``), so verification behavior is byte-for-byte identical to a
+    default ``httpx.Client()`` while the ~150-cert bundle is parsed only once.
+
+    Returns ``None`` if the context cannot be built (e.g. httpx unavailable),
+    so callers fall back to passing ``verify=True`` and httpx's default path
+    stays in force, unchanged.
+    """
+    trust_env = bool(trust_env)
+    key = (
+        trust_env,
+        os.environ.get("SSL_CERT_FILE") if trust_env else None,
+        os.environ.get("SSL_CERT_DIR") if trust_env else None,
+    )
+    ctx = _shared_ssl_context.get(key)
+    if ctx is None:
+        try:
+            import httpx
+
+            ctx = httpx.create_ssl_context(verify=True, trust_env=trust_env)
+        except Exception:
+            return None
+        _shared_ssl_context[key] = ctx
+    return ctx

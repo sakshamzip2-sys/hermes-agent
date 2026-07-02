@@ -3707,8 +3707,19 @@ class AIAgent:
             import httpx as _httpx
             import socket as _socket
 
+            # Reuse one process-shared TLS context so httpx does not re-parse
+            # the ~150-cert CA bundle on every client build. A None result
+            # falls back to httpx's default (verify=True), unchanged behavior.
+            from agent.ssl_guard import get_shared_ssl_context
+
+            _shared_verify = get_shared_ssl_context()
+
             if "api.githubcopilot.com" in str(base_url or "").lower():
-                return _httpx.Client()
+                return (
+                    _httpx.Client(verify=_shared_verify)
+                    if _shared_verify is not None
+                    else _httpx.Client()
+                )
 
             _sock_opts = [(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)]
             if hasattr(_socket, "TCP_KEEPIDLE"):
@@ -3722,8 +3733,13 @@ class AIAgent:
             # Explicitly read proxy settings while still honoring NO_PROXY for
             # loopback / local endpoints such as a locally hosted sub2api.
             _proxy = _get_proxy_for_base_url(base_url)
+            _transport = (
+                _httpx.HTTPTransport(socket_options=_sock_opts, verify=_shared_verify)
+                if _shared_verify is not None
+                else _httpx.HTTPTransport(socket_options=_sock_opts)
+            )
             return _httpx.Client(
-                transport=_httpx.HTTPTransport(socket_options=_sock_opts),
+                transport=_transport,
                 proxy=_proxy,
             )
         except Exception:
