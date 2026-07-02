@@ -6515,7 +6515,13 @@ class APIServerAdapter(BasePlatformAdapter):
         async def _run_and_close():
             try:
                 self._set_run_status(run_id, "running")
-                agent = self._create_agent(
+                # Build the agent off the event loop. Construction is ~235ms+ of
+                # sync CPU (config load, client/SSL setup) and can issue provider
+                # HTTP probes, so running it inline here stalled every concurrent
+                # SSE stream and health check. The chat-completions path already
+                # constructs in the executor; this mirrors it. (api-hotpath F2)
+                agent = await asyncio.to_thread(
+                    self._create_agent,
                     ephemeral_system_prompt=ephemeral_system_prompt,
                     session_id=session_id,
                     stream_delta_callback=_text_cb,
