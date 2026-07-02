@@ -960,7 +960,14 @@ class WebhookAdapter(BasePlatformAdapter):
             )
 
         try:
-            result = subprocess.run(
+            # Run gh off the event loop: it is a network round-trip to GitHub
+            # (up to the 30s timeout) and this handler is async, so an inline
+            # subprocess.run stalled the whole gateway per delivered reply.
+            # asyncio.to_thread preserves the exact call, timeout, and the
+            # FileNotFoundError/TimeoutExpired exceptions the except arms below
+            # already handle. (blocking-async BA-4)
+            result = await asyncio.to_thread(
+                subprocess.run,
                 [
                     "gh",
                     "pr",
