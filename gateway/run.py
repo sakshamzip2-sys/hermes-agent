@@ -7183,6 +7183,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         _update_prompt_pending = getattr(self, "_update_prompt_pending", None)
                         if isinstance(_update_prompt_pending, dict):
                             _update_prompt_pending.pop(key, None)
+                        # Ephemeral per-session turn/run state that had no
+                        # teardown and grew one entry per distinct session id
+                        # for the process lifetime (memory-rss F4). Safe to drop
+                        # here: the session is finalized and will not resume, so
+                        # no queued event or pending image is still awaited.
+                        _queued_events = getattr(self, "_queued_events", None)
+                        if isinstance(_queued_events, dict):
+                            _queued_events.pop(key, None)
+                        _pending_native = getattr(
+                            self, "_pending_native_image_paths_by_session", None
+                        )
+                        if isinstance(_pending_native, dict):
+                            _pending_native.pop(key, None)
+                        _run_generation = getattr(self, "_session_run_generation", None)
+                        if isinstance(_run_generation, dict):
+                            _run_generation.pop(key, None)
                         with self.session_store._lock:
                             entry.expiry_finalized = True
                             self.session_store._save()
