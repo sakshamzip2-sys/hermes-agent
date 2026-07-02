@@ -47,8 +47,23 @@ def _module_registers_tools(module_path: Path) -> bool:
     """
     try:
         source = module_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+    # Cheap substring prefilter before the expensive ast.parse: a top-level
+    # ``registry.register(...)`` call necessarily contains the text
+    # "registry.register" (it is the exact attribute form the ast check below
+    # matches), so a file without that text cannot register a tool and can be
+    # skipped without parsing. On this tree ~60 of ~100 tool files are helper
+    # modules with no registration; skipping their parse removes the bulk of
+    # discovery's ~225ms ast-scan. Files that DO contain the text still get the
+    # full top-level check, so the resolved tool set is unchanged.
+    if "registry.register" not in source:
+        return False
+
+    try:
         tree = ast.parse(source, filename=str(module_path))
-    except (OSError, SyntaxError):
+    except SyntaxError:
         return False
 
     return any(_is_registry_register_call(stmt) for stmt in tree.body)
