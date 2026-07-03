@@ -2872,6 +2872,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # Track background tasks to prevent garbage collection mid-execution
         self._background_tasks: set = set()
+        # Long-lived supervised watchers live in their OWN set, deliberately
+        # separate from _background_tasks: _scale_to_zero_has_live_background_work()
+        # treats every not-done _background_tasks entry as in-flight transient
+        # work that must block suspend, and these watchers never complete
+        # (`while self._running`), so counting them there would permanently
+        # prevent scale-to-zero dormancy. This set only provides a strong
+        # reference (anti-GC) + error surfacing; the watchers still stop when
+        # `self._running` flips, exactly as when they were bare create_task.
+        self._supervised_tasks: set = set()
 
         # scale-to-zero (Phase 0, F13): gateway-scoped "last inbound seen" clock.
         # There is no such clock today (only a per-agent _last_activity_ts), so the
@@ -7131,16 +7140,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             pass
         # Defensive attribute access (the idiom used across this class): a
         # partially-constructed runner may not have run __init__'s
-        # `_background_tasks` setup yet. Bind the set locally so the
+        # `_supervised_tasks` setup yet. Bind the set locally so the
         # done-callback holds it even if the attribute is later replaced.
-        bg_tasks = getattr(self, "_background_tasks", None)
-        if bg_tasks is None:
-            bg_tasks = set()
-            self._background_tasks = bg_tasks
-        bg_tasks.add(task)
+        # NOTE: this is _supervised_tasks, NOT _background_tasks — see the init
+        # comment; putting never-completing watchers in _background_tasks would
+        # permanently block scale-to-zero suspend.
+        sup_tasks = getattr(self, "_supervised_tasks", None)
+        if sup_tasks is None:
+            sup_tasks = set()
+            self._supervised_tasks = sup_tasks
+        sup_tasks.add(task)
 
         def _on_done(t: "asyncio.Task") -> None:
-            bg_tasks.discard(t)
+            sup_tasks.discard(t)
             if t.cancelled():
                 return
             exc = t.exception()
