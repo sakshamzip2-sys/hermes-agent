@@ -1440,6 +1440,32 @@ def dump_api_request_debug(
 
 
 
+# One-time-per-route dedup for the "Claude model not getting cached" warning,
+# so a mis-detected endpoint is surfaced once instead of on every agent build.
+_prompt_cache_disabled_warned: set[str] = set()
+
+
+def _prompt_caching_config_setting() -> str:
+    """Read ``model.prompt_caching`` (``on`` | ``off`` | ``auto``); default auto.
+
+    Escape hatch for the host allow-list below: ``on`` force-enables caching for
+    a known-good Anthropic-compatible endpoint the allow-list doesn't recognize,
+    ``off`` force-disables it. Never raises (config problems fall back to auto).
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly() or {}
+        model_cfg = cfg.get("model") or {}
+        if isinstance(model_cfg, dict):
+            val = str(model_cfg.get("prompt_caching", "auto")).strip().lower()
+            if val in {"on", "off", "auto"}:
+                return val
+    except Exception:
+        pass
+    return "auto"
+
+
 def anthropic_prompt_cache_policy(
     agent,
     *,
@@ -1492,6 +1518,15 @@ def anthropic_prompt_cache_policy(
         and (eff_provider == "anthropic" or base_url_hostname(eff_base_url) == "api.anthropic.com")
     )
 
+    # Config escape hatch (model.prompt_caching): force caching on/off regardless
+    # of the host allow-list below. 'on' picks the native inner-block layout on
+    # the Anthropic wire and the envelope layout otherwise (LLM-2).
+    _cache_setting = _prompt_caching_config_setting()
+    if _cache_setting == "off":
+        return False, False
+    if _cache_setting == "on":
+        return True, is_anthropic_wire
+
     if is_native_anthropic:
         return True, True
     if (is_openrouter or is_nous_portal) and is_claude:
@@ -1541,6 +1576,22 @@ def anthropic_prompt_cache_policy(
         # content parts, not top-level tool messages.  Matches
         # pi-mono's "alibaba" cacheControlFormat.
         return True, False
+
+    # A Claude model falling through to no-cache usually means the endpoint
+    # isn't on the allow-list above, so the full prompt is re-billed every turn.
+    # Surface it once per route so operators can set model.prompt_caching: on
+    # if the endpoint actually supports Anthropic cache_control (LLM-2).
+    if is_claude:
+        _key = eff_base_url or eff_provider or eff_model
+        if _key not in _prompt_cache_disabled_warned:
+            _prompt_cache_disabled_warned.add(_key)
+            logger.warning(
+                "Prompt caching OFF for Claude model %r (base_url=%r provider=%r): "
+                "route not on the cache-enable allow-list, so the full prompt is "
+                "re-billed every turn. If this endpoint supports Anthropic "
+                "cache_control, set model.prompt_caching: on in config.yaml.",
+                eff_model, eff_base_url, eff_provider,
+            )
 
     return False, False
 
