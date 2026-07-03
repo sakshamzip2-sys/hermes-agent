@@ -54,6 +54,23 @@ DELEGATE_BLOCKED_TOOLS = frozenset(
     ]
 )
 
+# Toolsets a subagent may be asked to enable, and the human-readable list shown
+# in the delegate_task schema. (Restored during the upstream merge: this OC
+# definition block was dropped when its conflict hunk resolved to upstream's
+# side, leaving the _TOOLSET_LIST_STR reference in the schema undefined.)
+# "delegation" is intentionally excluded from the advertised capability hint —
+# nested delegation goes through role='orchestrator', which re-adds it in
+# _build_child_agent regardless of this exclusion.
+_EXCLUDED_TOOLSET_NAMES = frozenset({"debugging", "safe", "delegation", "rl"})
+_SUBAGENT_TOOLSETS = sorted(
+    name
+    for name, defn in TOOLSETS.items()
+    if name not in _EXCLUDED_TOOLSET_NAMES
+    and not name.startswith("hermes-")
+    and not all(t in DELEGATE_BLOCKED_TOOLS for t in defn.get("tools", []))
+)
+_TOOLSET_LIST_STR = ", ".join(f"'{n}'" for n in _SUBAGENT_TOOLSETS)
+
 
 # ---------------------------------------------------------------------------
 # Subagent approval callbacks
