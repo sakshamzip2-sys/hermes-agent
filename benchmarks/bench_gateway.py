@@ -75,10 +75,14 @@ def main() -> None:
 
     logf = open(outdir / "gateway_boot.log", "wb")
     t0 = time.perf_counter()
+    # Run from the sandbox, NOT the repo: the gateway/CLI can write a default
+    # cli-config.yaml into its cwd, which would pollute the worktree (and leak
+    # into tests that read the repo-root cli-config.yaml). The editable install
+    # resolves hermes modules regardless of cwd.
     proc = subprocess.Popen(
         [PY, "-m", "hermes_cli.main", "gateway", "run"],
         env=env, stdout=logf, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL, cwd=str(REPO),
+        stdin=subprocess.DEVNULL, cwd=str(bench_root),
     )
     base = f"http://127.0.0.1:{port}"
     ready = None

@@ -7119,11 +7119,28 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         mirrors the add + discard pattern already used at the other
         ``_background_tasks`` call site, adding exception surfacing.
         """
-        task = asyncio.create_task(coro, name=name)
-        self._background_tasks.add(task)
+        # Create first, then name via set_name() rather than create_task(name=)
+        # so this helper does not depend on the create_task callable accepting a
+        # name kwarg — keeps it compatible with an instrumented/wrapped
+        # create_task (the historical single-arg contract used across the
+        # gateway and its tests). set_name is a no-op-safe call on a real Task.
+        task = asyncio.create_task(coro)
+        try:
+            task.set_name(name)
+        except Exception:
+            pass
+        # Defensive attribute access (the idiom used across this class): a
+        # partially-constructed runner may not have run __init__'s
+        # `_background_tasks` setup yet. Bind the set locally so the
+        # done-callback holds it even if the attribute is later replaced.
+        bg_tasks = getattr(self, "_background_tasks", None)
+        if bg_tasks is None:
+            bg_tasks = set()
+            self._background_tasks = bg_tasks
+        bg_tasks.add(task)
 
         def _on_done(t: "asyncio.Task") -> None:
-            self._background_tasks.discard(t)
+            bg_tasks.discard(t)
             if t.cancelled():
                 return
             exc = t.exception()
