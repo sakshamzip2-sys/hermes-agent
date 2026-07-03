@@ -53,4 +53,19 @@ Riskiest unknown attacked first: whether the full suite passes clean locally on 
 - 0.1 | Baseline captured: imports (cli 76ms, gateway.run 145ms, run_agent 540ms), CLI help 175ms median, gateway empty-home 4.42s/147.6MB quiet; first-boot 23.2s/217MB and warm-boot 8.4s/247MB under -j6 load; /health p50 0.79ms quiet; model_availability p50 65ms warm-under-load | OK | benchmarks/baseline/*.json
 - 0.2 | Baseline contamination found and fixed: bench sandbox provisioned skills INTO repo; scripts repointed to tempdir, artifacts purged, ruff re-baselined | OK | benchmarks/bench_*.py
 - 0.3 | Full suite baseline launched in background (-j6, scripts/run_tests.sh); ty baseline done (13513) | RUNNING | scratchpad/full_suite_baseline.log
-- 0.4 | Investigation fan-out launched: 8 read-only agents via Workflow wf_163c6869-589 | RUNNING | findings/*.md when done
+- 0.4 | Investigation: 8 read-only agents (2 workflows after a session-limit reset); all 8 findings/*.md + SUMMARY + IMPLEMENTATION_PLAN committed | OK | findings/
+- 1 | SSL-ctx: shared SSL context across keepalive builders | GREEN commit c569d0448 | 30->0 CA re-parses, cert set byte-identical, 374 tests
+- 2 | MEM-F1: stub httpx._main | GREEN d8f523ed3 | -8.1MB RSS, httpx intact, 18 tests
+- 3 | BOOT-F1: tool-discovery substring prefilter | GREEN 012bdaa7e | ~90ms, golden identical, 70 tests
+- 4 | META-probe: memoize detect_local_server_type | GREEN 0c02c7dc7 | 10 calls->1 probe, cached==fresh, 37 tests
+- 5 | BOOT-F2: sync_skills dir-hash memo | GREEN a6c43708d | warm boot 1209->391ms, A/B identical, 75 tests
+- 6 | API-F2: /v1/runs off event loop | GREEN 2b51bb300 | 225 tests
+- 7 | API-F6: /v1/skills scan off event loop | GREEN e3821ed07 | profile scope preserved, 208 tests
+- 8 | MEM-F4: drop 3 per-session dicts on finalization | GREEN 717fd8f20 | placement proven safe, 35 tests
+- 9 | BA-5: supervise 9 watcher tasks | GREEN 63a62a2ac | gateway boots, 1 pre-existing fail unchanged, 9 tests
+- 10 | BA-4: gh pr comment off event loop | GREEN b7ba5eb56 | 31 tests
+- 11 | BA-3: configurable executor pool (default 10) | GREEN fc4639df3 | 6 round-trip cases, 83 tests
+- 12 | SIO-F5: kanban notifier stat-not-create | GREEN 1e2daf9ed | 30 tests
+- REJECTED | BA-7 weixin timeout | FALSE-POSITIVE | sends bounded via asyncio.wait_for; not fixed (would regress)
+- DEFERRED | SIO-F4 state.db synchronous=NORMAL | GATED | durability trade -> NEEDS HUMAN DECISION
+- Loop STOP: high-value/low-risk non-gated tier exhausted; remaining ranked items are medium-risk (BA-1/SIO-F3/BOOT-F4/API-F5/F7/LLM-2) or marginal (TEST-F5/F6/LLM-5). Moving to final gates rather than grinding the medium-risk tail (would jeopardize the clean run). Remaining opportunities ranked in OPTIMIZATION_REPORT.md.
