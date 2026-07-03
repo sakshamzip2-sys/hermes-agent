@@ -226,6 +226,22 @@ class GatewayKanbanWatchersMixin:
                             )
                             continue
                         seen_db_paths.add(resolved_db_path)
+                        # Don't let the poll CREATE the board DB. connect() does
+                        # path.parent.mkdir + sqlite3.connect, so on an install
+                        # that never uses kanban every tick would otherwise
+                        # materialize an empty kanban.db (and pay a full
+                        # connect + 5-PRAGMA + schema migration). A board whose
+                        # DB file does not exist has no subscriptions — they are
+                        # stored inside that DB — so skipping it delivers the
+                        # exact same (empty) result without the side effect.
+                        if not resolved_db_path.startswith("slug:") and not Path(
+                            resolved_db_path
+                        ).exists():
+                            logger.debug(
+                                "kanban notifier: board %s DB not created yet; skipping tick",
+                                slug,
+                            )
+                            continue
                         try:
                             conn = _kb.connect(board=slug)
                         except Exception as exc:

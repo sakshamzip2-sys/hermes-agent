@@ -22,4 +22,4 @@
 - none yet; populated by Phase B investigation.
 
 ## NEEDS HUMAN DECISION
-- none yet.
+- **SIO-F4 (state.db `PRAGMA synchronous=NORMAL`)** — DEFERRED from the loop as a durability Gate. Setting synchronous=NORMAL on the WAL state.db removes a per-commit fsync (real VM latency + disk-wear win) and is SQLite's recommended production setting, but it trades commit-level durability: a power loss / launchd system shutdown may roll back the last commits since the previous checkpoint (up to `_CHECKPOINT_EVERY_N_WRITES`=50 writes). It is NOT corruption (the macOS `_apply_macos_checkpoint_barrier` `checkpoint_fullfsync=1` still barriers the checkpoint image). state.db durability has been deliberately hardened (issues #30636, #45966, #50502) around synchronous=FULL, so flipping it is a production-affecting judgment for a human. RECOMMENDATION: adopt WAL+NORMAL for state.db message appends (keep FULL on the DELETE fallback path and for kanban.db, which is intentionally FULL), OR expose it as a config knob defaulting to FULL. Evidence: state-io finding F4.
