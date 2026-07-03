@@ -303,6 +303,53 @@ class TestBuiltinDiscovery:
 
         assert imported == expected
 
+    def test_substring_prefilter_matches_full_parse_oracle(self):
+        """Regression (perf 012bdaa7e): the "registry.register" substring
+        prefilter in _module_registers_tools must never skip a file that full
+        ast.parse discovery would classify as registering a tool.
+
+        The commit's cited proof (benchmarks/dump_golden.py "golden
+        byte-identical") is vacuous for this: dump_golden dumps the
+        already-discovered toolsets through the SAME prefilter, so it could not
+        detect a prefilter that wrongly skipped a real registrar. Prove
+        equivalence directly against a no-prefilter, full-parse oracle over
+        every real tools/*.py file. (A divergence would appear, e.g., for a
+        top-level ``registry . register(...)`` written with spaces around the
+        dot — ast matches it but the substring is absent.)"""
+        import ast as _ast
+
+        from tools.registry import _is_registry_register_call
+
+        def _oracle_registers(path):
+            # Pre-optimization behavior: full parse, NO substring prefilter.
+            try:
+                source = path.read_text(encoding="utf-8")
+                tree = _ast.parse(source, filename=str(path))
+            except (OSError, SyntaxError):
+                return False
+            return any(_is_registry_register_call(stmt) for stmt in tree.body)
+
+        tools_dir = Path(__file__).resolve().parents[2] / "tools"
+        files = [p for p in sorted(tools_dir.glob("*.py")) if p.name != "__init__.py"]
+        assert files, "no tool files discovered — test harness is misconfigured"
+
+        mismatches = [
+            p.name for p in files
+            if _module_registers_tools(p) != _oracle_registers(p)
+        ]
+        assert not mismatches, (
+            "substring prefilter diverges from full-parse discovery for: "
+            f"{mismatches} — the prefilter dropped (or added) a tool module"
+        )
+
+        # Guard against a vacuous pass: if the oracle found nothing, agreement
+        # would be trivially true. The real tree has ~40 self-registering tools.
+        registering = [p.name for p in files if _oracle_registers(p)]
+        assert len(registering) >= 20, (
+            f"expected many self-registering tool files, got {len(registering)} "
+            "— oracle looks broken, so the equivalence check is not meaningful"
+        )
+
     def test_imports_only_self_registering_modules(self, tmp_path):
         tools_dir = tmp_path / "tools"
         tools_dir.mkdir()
