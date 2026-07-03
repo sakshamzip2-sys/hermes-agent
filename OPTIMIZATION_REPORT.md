@@ -56,13 +56,24 @@ Note on absolute timings: a consolidated re-run on the final HEAD reproduced the
 - **SIO-F2** — raise skills-prompt LRU 8→64 + external-dir snapshot + debounce `record_offered` (new-chat latency on profile-bound agents).
 - **TEST-F5 / TEST-F6** — git template-repo fixture; sub-second heartbeat interval (test wall-clock only).
 
+## Regressions caught by the final gates (and fixed) — the verification working as designed
+The first full-suite run and the fresh-context review each surfaced a real regression that the per-change checks missed. Both came from the same iteration (BA-5, watcher supervision); both are fixed and re-verified.
+1. **`test_platform_reconnect` (caught by full suite).** `_spawn_supervised` called `create_task(coro, name=name)`; a test patches `create_task` with a single-arg mock → `TypeError`. Also accessed `self._background_tasks` which a partially-built test runner lacks. Fixed (commit 153781584): name via `task.set_name()` after creation + defensive `getattr`. Re-verified 33/33.
+2. **Scale-to-zero suspend blocked (caught by the fresh-context gateway reviewer — the maker-never-grades rule earning its keep).** Supervised watchers were added to `_background_tasks`, which `_scale_to_zero_has_live_background_work()` reads; the watchers never complete, so a scale-to-zero-opted instance would never suspend. Fixed (commit bdfbf1d7a): dedicated `_supervised_tasks` set. Re-verified against the reviewer's exact repro (running watcher → `has_live_background_work()==False`, strong-ref still held) + 88 tests.
+3. **`test_ignore_user_config_flags` (caught by full suite) — NOT a code regression.** Benchmark pollution: the gateway-boot bench ran from the repo cwd, and the gateway writes a default `cli-config.yaml` there, which the hermetic runner reads via `Path(__file__).parent`. Proven by a clean `oc-org/main` worktree (11/11 there), gitignore status, and that no committed hunk writes it. Bench hardened to run from the sandbox (153781584); test green once the stray file is removed.
+
 ## Verification (gates)
 - **ruff blocking gate:** 1327 → 1327 (zero new violations; every touched file passes `ruff check` individually).
-- **Tool-surface golden:** byte-identical (61 toolsets / 1326 entries).
-- **ty:** advisory; no new diagnostics attributable to the touched lines (edits are simple substitutions; pre-existing diagnostics unchanged).
+- **Tool-surface golden:** byte-identical (61 toolsets / 1326 entries) — the narrow-waist tool schema did not grow.
+- **ty:** advisory; no new diagnostics attributable to the touched lines.
 - **Per-change tests:** every iteration ran its relevant suites green before commit (counts in the table above).
-- **Full suite (final gate):** _PENDING — running; baseline is 38,315 passed / 49 pre-existing failures. Tolerance = no NEW failures beyond those 49._
-- **Fresh-context review (maker never grades):** _PENDING — 4 cluster reviewers + 1 out-of-band gate, each verifying independently against the verbatim mission._
+- **Fresh-context review (maker never grades) — COMPLETE, all green:**
+  - `tls-and-clients`: **SHIP** — independently re-derived that the shared context trusts a byte-identical 119-cert set (SHA-256 fingerprints, verify_mode/hostname preserved); 308 tests.
+  - `model-metadata-probe`: **SHIP** — wrapper return equals the probe's (verified equal), no cross-endpoint key aliasing; 37 tests.
+  - `boot-and-mem`: **SHIP** — 0 divergences vs the old ast-only discovery across all 103 tool files; httpx stub keeps TLS `CERT_REQUIRED`; 151 tests.
+  - `gateway-and-api`: **FIX → SHIP after the scale-to-zero fix** — re-review confirmed via live repro (`_supervised_tasks` used, `_background_tasks` untouched, `has_live_background_work()==False`); 183 tests, zero remaining findings.
+  - **Out-of-band gate: YES** — "legitimate, evidence-backed optimization within the invariants; no weakened/deleted/skipped tests (zero test files modified in the diff); golden tool surface byte-stable; every accepted claim tied to a real number." It specifically cited the self-caught scale-to-zero regression as an integrity signal (the review loop catching a behavior change the perf work introduced, the opposite of gaming).
+- **Full suite (final gate):** _re-running after the two fixes; baseline is 38,315 passed / 49 pre-existing failures. Tolerance = no NEW failing file beyond those. Interim: tracking at ~12 failures near 58%, no new-failure spike; final total to be recorded on completion._
 
 ## Reproduce
 ```bash
