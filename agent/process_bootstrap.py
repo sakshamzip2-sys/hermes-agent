@@ -146,6 +146,7 @@ def build_keepalive_http_client(
     base_url: str = "",
     *,
     async_mode: bool = False,
+    verify: Any = True,
 ) -> Optional[Any]:
     """Build an httpx client for OpenAI SDK calls with env-only proxy policy.
 
@@ -154,21 +155,35 @@ def build_keepalive_http_client(
     ``trust_env`` path, so macOS system proxy settings from
     ``urllib.request.getproxies()`` (which omit the ExceptionsList) are not
     applied. Mirrors ``AIAgent._build_keepalive_http_client``.
+
+    ``verify`` is forwarded to httpx so auxiliary-client calls (compression,
+    vision, web_extract, title generation, etc.) honor the same per-provider
+    ``ssl_ca_cert`` / ``ssl_verify`` and ``HERMES_CA_BUNDLE`` settings the main
+    client uses. It is passed on the ``HTTPTransport`` (which owns the SSL
+    context when a custom transport is supplied) and, for the copilot branch
+    that has no custom transport, on the client itself.
     """
     try:
         import httpx
         import socket
 
-        # Reuse one process-shared TLS context so httpx does not re-parse the
-        # ~150-cert CA bundle on every client build. verify=None falls back to
-        # httpx's default (verify=True), so behavior is unchanged either way.
-        from agent.ssl_guard import get_shared_ssl_context
+        # Reuse one process-shared TLS context when the caller uses the default
+        # verify=True, so httpx does not re-parse the ~150-cert CA bundle on
+        # every client build (perf). When the caller passes an explicit verify
+        # (a per-provider CA path / SSLContext / bool for ssl_ca_cert / ssl_verify
+        # — upstream's per-provider threading), honor it unchanged. If the shared
+        # context can't be built, fall back to verify=True (httpx's default).
+        effective_verify: Any = verify
+        if verify is True:
+            from agent.ssl_guard import get_shared_ssl_context
 
-        shared_verify = get_shared_ssl_context()
+            shared_verify = get_shared_ssl_context()
+            if shared_verify is not None:
+                effective_verify = shared_verify
 
         if "api.githubcopilot.com" in str(base_url or "").lower():
             client_cls = httpx.AsyncClient if async_mode else httpx.Client
-            return client_cls(verify=shared_verify) if shared_verify is not None else client_cls()
+            return client_cls(verify=effective_verify)
 
         sock_opts = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
         if hasattr(socket, "TCP_KEEPIDLE"):
@@ -181,13 +196,10 @@ def build_keepalive_http_client(
         proxy = _get_proxy_for_base_url(base_url)
         transport_cls = httpx.AsyncHTTPTransport if async_mode else httpx.HTTPTransport
         client_cls = httpx.AsyncClient if async_mode else httpx.Client
-        transport = (
-            transport_cls(socket_options=sock_opts, verify=shared_verify)
-            if shared_verify is not None
-            else transport_cls(socket_options=sock_opts)
-        )
+        # verify lives on the transport: httpx ignores the client-level
+        # ``verify`` when a custom ``transport=`` is supplied.
         return client_cls(
-            transport=transport,
+            transport=transport_cls(socket_options=sock_opts, verify=effective_verify),
             proxy=proxy,
         )
     except Exception:
