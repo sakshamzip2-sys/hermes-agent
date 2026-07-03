@@ -188,10 +188,10 @@ function ClarifyToolPending({ args }: ToolCallMessagePartProps) {
     return (
       <ClarifyShell
         aria-label={copy.loadingQuestion}
-        className="grid min-h-24 place-items-center px-3 py-6"
+        className="grid min-h-12 place-items-center px-2.5 py-3"
         role="status"
       >
-        <Loader2 aria-hidden className="size-5 animate-spin text-muted-foreground/80" />
+        <Loader2 aria-hidden className="size-4 animate-spin text-(--ui-text-tertiary)" />
       </ClarifyShell>
     )
   }
