@@ -602,6 +602,38 @@ class TestToolNamePreservation(unittest.TestCase):
         self.assertEqual(captured["provider"], "copilot-acp")
         self.assertEqual(captured["acp_command"], "copilot")
 
+    def test_build_child_agent_reasoning_effort_false_disables_thinking(self):
+        """Regression (upstream 5a6720b88): delegation.reasoning_effort: false
+        (YAML boolean False) must DISABLE thinking for children, not be coerced
+        to "" and silently inherit the parent's reasoning. The old call site did
+        ``str(cfg.get("reasoning_effort") or "").strip()`` which mapped False to
+        "" and skipped the override entirely."""
+        parent = _make_mock_parent(depth=0)
+        parent.reasoning_config = {"enabled": True, "effort": "high"}
+        captured = {}
+
+        with patch("run_agent.AIAgent") as MockAgent, \
+             patch("tools.delegate_tool._load_config",
+                   return_value={"reasoning_effort": False}):
+            MockAgent.return_value = MagicMock()
+
+            _build_child_agent(
+                task_index=0,
+                goal="disable thinking for the child",
+                context=None,
+                toolsets=None,
+                model=None,
+                max_iterations=10,
+                parent_agent=parent,
+                task_count=1,
+            )
+
+            _, kwargs = MockAgent.call_args
+            captured["reasoning_config"] = kwargs.get("reasoning_config")
+
+        # Child thinking OFF as configured, NOT the parent's enabled/high.
+        self.assertEqual(captured["reasoning_config"], {"enabled": False})
+
     def test_schema_prunes_acp_command_when_no_acp_binary(self):
         """Schema-level defense: delegate_task tool schema must NOT advertise
         acp_command / acp_args to the model when no ACP binary is installed.
