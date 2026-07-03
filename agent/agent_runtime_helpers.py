@@ -1458,7 +1458,18 @@ def _prompt_caching_config_setting() -> str:
         cfg = load_config_readonly() or {}
         model_cfg = cfg.get("model") or {}
         if isinstance(model_cfg, dict):
-            val = str(model_cfg.get("prompt_caching", "auto")).strip().lower()
+            raw = model_cfg.get("prompt_caching", "auto")
+            # YAML coerces the natural unquoted forms on/off (and yes/no,
+            # true/false) to Python booleans, so accept those too — otherwise
+            # `prompt_caching: off` would stringify to "false" and silently fall
+            # back to "auto", defeating the escape hatch.
+            if isinstance(raw, bool):
+                raw = "on" if raw else "off"
+            val = str(raw).strip().lower()
+            if val in {"true", "yes"}:
+                val = "on"
+            elif val in {"false", "no"}:
+                val = "off"
             if val in {"on", "off", "auto"}:
                 return val
     except Exception:
