@@ -396,3 +396,67 @@ class TestHardenImportPath:
             sys.path[:] = original
             if original_env is not None:
                 os.environ["HERMES_PYTHON_SRC_ROOT"] = original_env
+
+
+class TestSuppressHttpxCliImport:
+    """Regression coverage for the httpx._main stub (perf commit d8f523ed3).
+
+    ``httpx/__init__.py`` runs ``from ._main import main`` at import time, and
+    ``httpx._main`` drags in rich + pygments + click purely for the unused
+    ``python -m httpx`` CLI. hermes_bootstrap installs a stub under
+    ``httpx._main`` before httpx is first imported so a headless server never
+    loads those ~7-16 MB. This was shipped without a test; these lock it in.
+    """
+
+    def test_stub_keeps_rich_pygments_out_of_a_fresh_process(self):
+        """The real behavioral proof, in a clean interpreter: importing
+        hermes_bootstrap then httpx must NOT pull in rich/pygments, and
+        httpx._main must be the bootstrap stub."""
+        import pathlib
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        code = textwrap.dedent(
+            """
+            import sys
+            import hermes_bootstrap  # installs the httpx._main stub on import
+            import httpx  # its `from ._main import main` must resolve to the stub
+            leaked = sorted(
+                m for m in sys.modules
+                if m.split(".")[0] in ("rich", "pygments")
+            )
+            stubbed = getattr(sys.modules.get("httpx._main"), "__name__", "") == "httpx._main" \
+                and not hasattr(sys.modules.get("httpx._main"), "__file__")
+            print("LEAKED=" + ",".join(leaked))
+            print("STUBBED=" + str(stubbed))
+            """
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, f"subprocess failed: {proc.stderr}"
+        out = proc.stdout
+        leaked_line = next(line for line in out.splitlines() if line.startswith("LEAKED="))
+        assert leaked_line == "LEAKED=", f"rich/pygments leaked into headless process: {leaked_line}"
+        assert "STUBBED=True" in out, f"httpx._main was not the bootstrap stub:\n{out}"
+
+    def test_noop_when_httpx_already_imported(self):
+        """setdefault must not clobber an already-imported real httpx._main;
+        the function returns False and installs nothing."""
+        import hermes_bootstrap as hb
+
+        # httpx is already imported in this test session (httpx/_main too), so
+        # the guard must short-circuit to a no-op.
+        import httpx  # noqa: F401
+
+        assert hb.suppress_httpx_cli_import() is False
+
+    def test_never_raises(self):
+        """Bootstrap must never crash an entry point, even called repeatedly."""
+        import hermes_bootstrap as hb
+
+        for _ in range(3):
+            assert hb.suppress_httpx_cli_import() in (True, False)
