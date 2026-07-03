@@ -30,6 +30,9 @@ class TestGatewayLifecyclePattern:
         "oc gateway stop",
         "oc gateway start",
         "oc  gateway  restart",         # double spaces
+        "hermes gateway restart",
+        "hermes gateway stop",
+        "hermes  gateway  restart",     # double spaces
         "Hermez Gateway Restart".lower().replace("z", "s"),  # case handled
         "OPENCOMPUTER GATEWAY RESTART",           # uppercase
     ])

@@ -6,6 +6,7 @@ pause/resume/run/remove, status, and tick.
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Iterable, List, Optional
@@ -17,13 +18,41 @@ from hermes_cli.colors import Colors, color
 
 # Gateway-lifecycle command detection lives in ``cron.lifecycle_guard`` so it
 # can be shared across every job-creation path (CLI + the agent's ``cronjob``
-# model tool via ``cron.jobs.create_job``) without a circular import. Re-export
-# ``_contains_gateway_lifecycle_command`` here for back-compat: ``tools/
-# terminal_tool.py`` imports it from this module to hard-block the same
-# commands at execution time when ``_HERMES_GATEWAY=1``.
-from cron.lifecycle_guard import (  # noqa: F401  (re-exported for terminal_tool)
-    contains_gateway_lifecycle_command as _contains_gateway_lifecycle_command,
+# model tool via ``cron.jobs.create_job``) without a circular import. The shared
+# detector only recognizes ``hermes``-branded commands (plus the tightened
+# launchctl/systemctl branches and both pkill token orders); OpenComputer also
+# ships the ``oc``/``opencomputer`` CLI aliases, so we wrap it and extend
+# detection to those brands below. ``tools/terminal_tool.py`` imports
+# ``_contains_gateway_lifecycle_command`` from this module to hard-block the
+# same commands at execution time when ``_HERMES_GATEWAY=1``.
+from cron.lifecycle_guard import (
+    contains_gateway_lifecycle_command as _contains_hermes_gateway_lifecycle_command,
 )
+
+# OpenComputer branding layer: catch ``oc``/``opencomputer`` gateway commands
+# that the shared (``hermes``-only) detector misses. Anchored on a concrete
+# command identifier so it can only fire on shell-command-shaped strings.
+_OC_GATEWAY_LIFECYCLE_PATTERNS = re.compile(
+    r"(?i)"
+    r"((oc|opencomputer)\s+gateway\s+(restart|stop|start))"
+    r"|(p?kill\s+.*(oc|opencomputer).*gateway)"
+)
+
+
+def _contains_gateway_lifecycle_command(text: str) -> bool:
+    """Return True if *text* contains a gateway lifecycle command pattern.
+
+    Combines the shared ``cron.lifecycle_guard`` detection (``hermes``-branded
+    commands, tightened launchctl/systemctl branches, both pkill token orders)
+    with OpenComputer-branding detection for the ``oc``/``opencomputer`` CLI
+    aliases. Re-exported for ``tools/terminal_tool.py``.
+    """
+    if not text:
+        return False
+    return (
+        _contains_hermes_gateway_lifecycle_command(text)
+        or bool(_OC_GATEWAY_LIFECYCLE_PATTERNS.search(text))
+    )
 
 
 def _normalize_skills(single_skill=None, skills: Optional[Iterable[str]] = None) -> Optional[List[str]]:
@@ -297,12 +326,31 @@ def _print_active_jobs_summary(jobs) -> None:
 
 
 def cron_create(args):
-    # The gateway-lifecycle guard lives in cron.jobs.create_job so it fires on
-    # every job-creation path (this CLI subcommand AND the agent's `cronjob`
-    # model tool, which calls create_job directly). When it blocks, create_job
-    # raises GatewayLifecycleBlocked, the `cronjob` tool wrapper catches it and
-    # returns it as result["error"], and the `if not result.get("success")`
-    # branch below prints it in red and exits 1 — same UX as before.
+    # Defense: reject cron jobs that contain gateway lifecycle commands.
+    # Prevents agents from scheduling their own restart/stop, which creates
+    # SIGTERM-respawn loops under launchd/systemd KeepAlive (#30719). The shared
+    # cron.jobs.create_job guard also fires (covering the agent's `cronjob` tool
+    # path for `hermes`-branded commands), but this CLI-layer check additionally
+    # catches OpenComputer's `oc`/`opencomputer` CLI aliases and resolves bare
+    # script paths the same way the scheduler (and the shared guard) does.
+    prompt = getattr(args, "prompt", None) or ""
+    script = getattr(args, "script", None)
+    combined = prompt
+    if script:
+        from cron.lifecycle_guard import _read_script_for_scanning
+        script_text = _read_script_for_scanning(script)
+        if script_text:
+            combined = f"{combined}\n{script_text}"
+    if _contains_gateway_lifecycle_command(combined):
+        print(color(
+            "Blocked: cron job contains a gateway lifecycle command "
+            "(restart/stop/kill).\n"
+            "This is blocked to prevent restart loops (#30719).\n"
+            "Use `oc gateway restart` from a shell outside the gateway.",
+            Colors.RED,
+        ))
+        return 1
+
     result = _cron_api(
         action="create",
         schedule=args.schedule,
