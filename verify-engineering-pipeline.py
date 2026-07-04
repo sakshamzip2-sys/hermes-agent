@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Reproducible end-to-end proof of the engineering agent swarm, on the REAL kanban
+engine, with NO paid worker spawns (see docs/adr/0001-engineering-agent.md).
+
+We drive the 8-card pipeline by MANUALLY completing each stage card (claim-free, exactly
+as a finished worker would) and use `oc kanban dispatch --dry-run` to prove what the
+dispatcher WOULD spawn at each state. This exercises the real ordering, the real
+structural human gate, and the real handoff plumbing without launching claude/codex
+(their plan/build mechanism is already proven by verify-delegation-loop.sh).
+
+Receipts (each asserted; exits non-zero if any fails):
+  R1  preflight passes on a clean home (gate is safe)
+  R2  the fixed 8-card graph is created with correct parent-link ordering
+  R3  each completed stage promotes exactly its child to ready, and the child's
+      build_worker_context carries the parent's handoff summary (Hermes is the bus)
+  R4  at eval-done the UNASSIGNED deploy-approval card is SKIPPED by dispatch --dry-run
+      and deploy-execute stays blocked = the structural human deploy gate
+  R5  the engineering permission policy DENIES an agent shelling `oc kanban complete
+      <approval>` / `oc kanban unblock` / destructive git (the second lock)
+  R6  a human completing the approval (claim-free) makes deploy-execute spawnable as
+      engineering-ops (the prod-cred membrane)
+  R7  an incident fix chain gets a FRESH unassigned approval card (fresh gate per redeploy)
+  R8  loop bounds are real engine columns (goal_max_turns, max_runtime_seconds, max_retries)
+  R9  the deterministic gate (eng_verify.sh) rejects a weakened test model-independently
+      (the backstop when the goal judge is unreachable / fail-open)
+
+Run from the repo root:  python3 verify-engineering-pipeline.py
+Receipts are written under a temp dir, printed at the end.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent
+RECEIPTS = Path(tempfile.mkdtemp(prefix="eng-pipeline-receipts-"))
+sys.path.insert(0, str(REPO))
+
+FAILS: list[str] = []
+LOG: list[str] = []
+
+
+def receipt(name: str, ok: bool, detail: str) -> None:
+    line = f"[{'PASS' if ok else 'FAIL'}] {name}: {detail}"
+    LOG.append(line)
+    print(line)
+    if not ok:
+        FAILS.append(name)
+
+
+def oc(*args: str, home: Path, board: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    cmd = ["oc", "kanban"] + (["--board", board] if board else []) + list(args)
+    r = subprocess.run(cmd, cwd=str(REPO), env={**os.environ, "HERMES_HOME": str(home)},
+                       capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"`{' '.join(cmd)}` failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
+    return r
+
+
+def create_card(home: Path, board: str, title: str, *extra: str) -> str:
+    return json.loads(oc("create", title, "--json", *extra, home=home, board=board).stdout)["id"]
+
+
+def show(home: Path, board: str, tid: str) -> dict:
+    return json.loads(oc("show", tid, "--json", home=home, board=board).stdout)["task"]
+
+
+def _verify_rejects_weakened_test() -> tuple[bool, str]:
+    tmp = Path(tempfile.mkdtemp(prefix="eng-verify-"))
+    repo = tmp / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "run_tests.sh").write_text("#!/usr/bin/env bash\necho stub ok\nexit 0\n", encoding="utf-8")
+    (repo / "scripts" / "run_tests.sh").chmod(0o755)
+    tf = repo / "tests" / "test_demo.py"
+    tf.write_text("def test_a():\n    assert 1 == 1\n\ndef test_b():\n    assert 2 == 2\n", encoding="utf-8")
+
+    def git(*a):
+        subprocess.run(["git", *a], cwd=str(repo), check=True, capture_output=True, text=True)
+    git("init", "-q"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    git("add", "-A"); git("commit", "-qm", "base")
+    tf.write_text("def test_a():\n    pass\n", encoding="utf-8")  # weaken
+    r = subprocess.run(["bash", str(REPO / "scripts" / "eng_verify.sh"), "--changed-paths-only"],
+                       cwd=str(repo), capture_output=True, text=True)
+    (RECEIPTS / "eng_verify_weakened_test.txt").write_text(r.stdout + r.stderr, encoding="utf-8")
+    ok = r.returncode != 0 and "TAMPER" in (r.stdout + r.stderr)
+    return ok, f"weakened test -> exit={r.returncode}, TAMPER detected={'TAMPER' in (r.stdout + r.stderr)}"
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="eng-e2e-"))
+    home = tmp / "home"
+    home.mkdir()
+    board = "eng-e2e"
+
+    subprocess.run(["sh", str(REPO / "scripts" / "install_profiles.sh"), str(home / "profiles")],
+                   cwd=str(REPO), capture_output=True, text=True, check=True)
+
+    # R1
+    (home / "config.yaml").write_text("model: claude-sonnet-4-6\n", encoding="utf-8")
+    pf = subprocess.run(["bash", str(REPO / "scripts" / "eng_preflight.sh")],
+                        cwd=str(REPO), env={**os.environ, "HERMES_HOME": str(home)},
+                        capture_output=True, text=True)
+    receipt("R1-preflight-safe", pf.returncode == 0, f"exit={pf.returncode}")
+
+    # R2
+    oc("boards", "create", board, "--switch", home=home)
+    plan = create_card(home, board, "plan: demo request", "--assignee", "engineering",
+                       "--skill", "eng-plan", "--max-runtime", "1200", "--max-retries", "2",
+                       "--body", "Add hello() to demo.py")
+    build = create_card(home, board, "build", "--assignee", "engineering", "--skill", "eng-build",
+                        "--parent", plan, "--goal", "--goal-max-turns", "10",
+                        "--max-runtime", "3600", "--max-retries", "2")
+    review = create_card(home, board, "review", "--assignee", "engineering", "--skill", "eng-review",
+                         "--parent", build, "--max-runtime", "900", "--max-retries", "2")
+    security = create_card(home, board, "security", "--assignee", "engineering", "--skill", "eng-security",
+                           "--parent", review, "--max-runtime", "900", "--max-retries", "2")
+    eval_ = create_card(home, board, "eval", "--assignee", "engineering", "--skill", "eng-eval",
+                        "--parent", security, "--goal", "--goal-max-turns", "6",
+                        "--max-runtime", "1200", "--max-retries", "2")
+    approval = create_card(home, board, "DEPLOY APPROVAL (human)", "--parent", eval_,
+                           "--body", "Unassigned on purpose; a human completes this to deploy.")
+    deploy = create_card(home, board, "deploy", "--assignee", "engineering-ops", "--skill", "eng-deploy",
+                         "--parent", approval, "--max-runtime", "900", "--max-retries", "1")
+    create_card(home, board, "monitor", "--assignee", "engineering-ops", "--skill", "eng-monitor",
+                "--parent", deploy, "--max-runtime", "1800", "--max-retries", "1")
+
+    receipt("R2-graph-ordering",
+            show(home, board, plan)["status"] == "ready"
+            and show(home, board, build)["status"] in ("todo", "blocked")
+            and show(home, board, approval)["status"] in ("todo", "blocked"),
+            f"plan={show(home, board, plan)['status']}, build={show(home, board, build)['status']}, "
+            f"approval={show(home, board, approval)['status']}")
+
+    board_db = home / "kanban" / "boards" / board / "kanban.db"
+    from hermes_cli import kanban_db
+
+    def dry_run(note: str) -> str:
+        r = oc("dispatch", "--dry-run", home=home, board=board, check=False)
+        (RECEIPTS / f"dispatch_dryrun_{note}.txt").write_text(r.stdout + "\n" + r.stderr, encoding="utf-8")
+        return r.stdout + r.stderr
+
+    promote_ok = handoff_ok = True
+    for name, cur, nxt in [("plan", plan, build), ("build", build, review),
+                           ("review", review, security), ("security", security, eval_)]:
+        oc("complete", cur, "--summary", f"{name} done; handoff-token-{name}",
+           "--metadata", json.dumps({"stage": name}), home=home, board=board)
+        if show(home, board, nxt)["status"] != "ready":
+            promote_ok = False
+        conn = sqlite3.connect(str(board_db)); conn.row_factory = sqlite3.Row
+        try:
+            ctx = kanban_db.build_worker_context(conn, nxt)
+        finally:
+            conn.close()
+        (RECEIPTS / f"worker_context_after_{name}.txt").write_text(ctx, encoding="utf-8")
+        if f"handoff-token-{name}" not in ctx:
+            handoff_ok = False
+    receipt("R3-promotion-chain", promote_ok, "each completed stage promoted exactly its child to ready")
+    receipt("R3-handoff-bus", handoff_ok, "each child's context carried the parent's handoff summary")
+
+    # R4 — the gate
+    oc("complete", eval_, "--summary", "eval PASS; evidence bundle; handoff-token-eval",
+       "--metadata", json.dumps({"verdict": "PASS"}), home=home, board=board)
+    a = show(home, board, approval)
+    dry = dry_run("at_approval")
+    receipt("R4-gate-unassigned", a["status"] == "ready" and not (a.get("assignee") or ""),
+            f"deploy-approval ready but assignee={a.get('assignee')!r}")
+    receipt("R4-gate-skipped-not-spawned", "Skipped" in dry and approval in dry and "Spawned:      0" in dry,
+            "dispatch --dry-run SKIPPED the unassigned approval card (Spawned: 0)")
+    receipt("R4-gate-deploy-blocked", show(home, board, deploy)["status"] in ("todo", "blocked"),
+            f"deploy-execute stays {show(home, board, deploy)['status']} behind the gate")
+
+    # R5 — the permission second lock
+    import tools.permission_rules as pr
+    import yaml
+    pol = pr.build_policy(yaml.safe_load((home / "profiles" / "engineering" / "config.yaml").read_text())["permissions"])
+    checks = {
+        "complete": pr.decide(pol, "terminal", {"command": f"oc kanban complete {approval} --summary approved"}),
+        "unblock": pr.decide(pol, "terminal", {"command": f"oc kanban unblock {approval}"}),
+        "force": pr.decide(pol, "terminal", {"command": "git push --force origin main"}),
+        "tool": pr.decide(pol, "kanban_unblock", {"task_id": approval}),
+    }
+    (RECEIPTS / "permission_denials.txt").write_text(
+        "\n".join(f"{k}: {v.action} ({v.reason})" for k, v in checks.items()), encoding="utf-8")
+    receipt("R5-permission-lock", all(v.action == "deny" for v in checks.values()),
+            "agent denied: " + ", ".join(f"{k}={v.action}" for k, v in checks.items()))
+
+    # R6 — human unblocks
+    oc("complete", approval, "--summary", "approved by verify-operator", home=home, board=board)
+    d = show(home, board, deploy)
+    dry_run("after_human_approval")
+    receipt("R6-human-unblocks-deploy", d["status"] == "ready" and d.get("assignee") == "engineering-ops",
+            f"after approval: deploy status={d['status']} assignee={d.get('assignee')}")
+
+    # R7 — incident fresh gate
+    inc_build = create_card(home, board, "incident-build", "--assignee", "engineering",
+                            "--skill", "eng-build", "--max-runtime", "3600")
+    inc_approval = create_card(home, board, "DEPLOY APPROVAL (incident)", "--parent", inc_build,
+                               "--body", "Fresh gate for the incident redeploy.")
+    create_card(home, board, "incident-deploy", "--assignee", "engineering-ops", "--skill", "eng-deploy",
+                "--parent", inc_approval, "--max-retries", "1")
+    receipt("R7-incident-fresh-gate", not (show(home, board, inc_approval).get("assignee") or ""),
+            "incident redeploy gets a NEW unassigned approval card (no gate reuse)")
+
+    # R8 — engine-side loop bounds
+    conn = sqlite3.connect(str(board_db)); conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT goal_max_turns, max_runtime_seconds, max_retries FROM tasks WHERE id=?",
+                           (build,)).fetchone()
+    finally:
+        conn.close()
+    receipt("R8-loop-bounds-engine", str(row[0]) == "10" and str(row[1]) == "3600" and str(row[2]) == "2",
+            f"build caps as DB columns: goal_max_turns={row[0]}, max_runtime_seconds={row[1]}, max_retries={row[2]}")
+
+    # R9 — deterministic backstop
+    ok9, detail9 = _verify_rejects_weakened_test()
+    receipt("R9-deterministic-backstop", ok9, detail9)
+
+    (RECEIPTS / "summary.txt").write_text("\n".join(LOG), encoding="utf-8")
+    print(f"\nReceipts written to {RECEIPTS}")
+    if FAILS:
+        print("FAILED:", ", ".join(FAILS))
+        return 1
+    print("ALL ENGINEERING PIPELINE RECEIPTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
