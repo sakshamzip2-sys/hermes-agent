@@ -1,0 +1,4 @@
+Engineering-ops profile: runs with exactly the bundled skills in this profile
+(claude-code, plus the eng-deploy, eng-monitor, and eng-incident stage skills). No
+global bundled-skill sync, so the profile is self-contained and behaves identically on
+any host (local + VM).

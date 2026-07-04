@@ -1,0 +1,86 @@
+# Engineering-ops profile — the DEPLOY + MONITOR membrane of the engineering swarm.
+#
+# This is the SECOND, minimal membrane in the engineering agent pipeline (ADR
+# docs/adr/0001-engineering-agent.md). It exists for exactly one reason: to be the SOLE
+# holder of production deploy credentials, so those secrets never reach the plan/build/
+# review/security/eval workers that run in the `engineering` membrane. The dispatcher
+# injects a per-assignee HERMES_HOME on spawn, so a card assigned to `engineering-ops`
+# runs with THIS home's `.env` secret scope — a different scope from `engineering`.
+#
+# It owns two stages: deploy-execute (runs one allowlisted deploy script AFTER the
+# human completes the unassigned deploy-approval card) and monitor (a bounded
+# production soak that opens an incident chain on failure). It never plans, builds,
+# reviews, or grades.
+#
+# Self-contained (.no-bundled-skills): bundles claude-code (for reasoning about logs)
+# and the eng-deploy / eng-monitor / eng-incident skills.
+#
+# Install (installer substitutes <REPO> with the repo root):
+#   scripts/install_profiles.sh ~/.hermes/profiles          # CLI home: `oc -p engineering-ops`
+#   scripts/install_profiles.sh ~/.hermes/agent-profiles     # delegation/gallery home
+#
+# SECRET: production deploy credentials are NOT committed here. After install, add them
+# to the runtime ~/.hermes/profiles/engineering-ops/.env ONLY — never to this template,
+# and never to the `engineering` membrane. The model api_key is likewise supplied at
+# runtime or via the gateway.
+model:
+  default: claude-sonnet-4-6
+  provider: custom
+  base_url: https://router.tryopencomputer.com/v1
+  api_mode: chat_completions
+  max_tokens: 32000
+  context_length: 200000
+
+personalities:
+  cautious-deploy: "Cautious-deploy mode: confirm the approval card was completed by a human before running the deploy script; run exactly the one allowlisted script; capture its full output as the handoff; never improvise a second deploy path."
+  soak: "Soak mode: watch production health for the bounded window, correlate health probes with watch-pattern hits, and only open an incident on a real, sustained failure — not a single transient blip."
+
+skills:
+  bundles:
+    - core
+
+# Money backstop on this membrane's own Hermes-side token spend.
+spend_limits:
+  session_max_usd: 5.0
+  daily_max_usd: 25.0
+
+delegation:
+  subagent_auto_approve: false
+  subagent_unrestricted_tools: false
+
+kanban:
+  auto_decompose: false
+
+approvals:
+  mode: smart
+  destructive_slash_confirm: true
+
+# Permission engine. The deploy stage is the ONLY place a production deploy runs, and it
+# runs exactly one allowlisted script. deny > allow, so the human-gate denies hold here
+# too: no worker in this membrane can complete/unblock a kanban card (the approval card
+# is completed by a human outside any membrane), and destructive git is denied. Replace
+# <REPO>/scripts/eng_deploy.sh with your real deploy entrypoint at adoption; keep it a
+# SINGLE, reviewed script, not an open shell.
+permissions:
+  mode: normal
+  allow:
+    # The one allowlisted deploy entrypoint. Adopters point this at their real deploy
+    # script; the installer substitutes <REPO>. Keep it a single reviewed command.
+    - Bash(<REPO>/scripts/eng_deploy.sh*)
+  deny:
+    # Human deploy gate — the approval card is completed by a human, never an agent.
+    - Bash(*kanban complete*)
+    - Bash(*kanban unblock*)
+    - Bash(*kanban_db*)
+    - kanban_unblock
+    # Destructive git — never without a human.
+    - Bash(*push --force*)
+    - Bash(*push -f*)
+    - Bash(*reset --hard*)
+    - Bash(*rm -rf*)
+    - Bash(*git clean -fdx*)
+  ask: []
+
+tools:
+  tool_search:
+    enabled: "on"
