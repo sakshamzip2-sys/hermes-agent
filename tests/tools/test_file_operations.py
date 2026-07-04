@@ -449,21 +449,44 @@ def file_ops(mock_env):
 class TestReadFileLineCounting:
     """Regressions for read_file line-count / line-number bugs."""
 
-    def test_add_line_numbers_no_phantom_trailing_line(self, mock_env):
-        """_add_line_numbers must not emit a phantom empty numbered line for
-        newline-terminated content (``sed -n p`` always appends a newline to the
-        last line, so ``split('\\n')`` used to yield a trailing '')."""
+    def test_add_line_numbers_is_convention_neutral(self, mock_env):
+        """_add_line_numbers must number exactly ``content.split('\\n')`` — it is
+        convention-neutral. The sed terminator is stripped by the read_file
+        CALL SITE, not here, so the newline-SEPARATED doc-extraction caller
+        (tools/file_tools.py, ``"\\n".join(...)``) keeps its trailing blank line.
+        """
         ops = ShellFileOperations(mock_env)
-        # Newline-terminated (the common case): 2 real lines, no phantom 3rd.
-        out = ops._add_line_numbers("alpha\nbeta\n", start_line=1)
-        assert out == "1|alpha\n2|beta"
-        assert "3|" not in out
-        # No trailing newline: last line preserved, still no phantom.
-        out2 = ops._add_line_numbers("alpha\nbeta", start_line=1)
-        assert out2 == "1|alpha\n2|beta"
-        # A genuinely blank final line (double newline) survives.
-        out3 = ops._add_line_numbers("alpha\n\n", start_line=1)
-        assert out3 == "1|alpha\n2|"
+        # Separated convention: 2 lines incl. a trailing blank -> both numbered.
+        assert ops._add_line_numbers("alpha\n", start_line=1) == "1|alpha\n2|"
+        assert ops._add_line_numbers("alpha\nbeta", start_line=1) == "1|alpha\n2|beta"
+
+    def test_read_file_no_phantom_trailing_line(self, mock_env):
+        """read_file (the sed caller) strips the one sed newline terminator so
+        there is no phantom empty numbered line, while a genuine blank final
+        line still survives."""
+        def make(sed_out, nlines):
+            def side_effect(command, **kwargs):
+                if command.startswith("wc -c"):
+                    return {"output": "20\n", "returncode": 0}
+                if command.startswith("head -c"):
+                    return {"output": "alpha\n", "returncode": 0}
+                if command.startswith("sed -n"):
+                    return {"output": sed_out, "returncode": 0}
+                if command.startswith("awk 'END{print NR}'"):
+                    return {"output": f"{nlines}\n", "returncode": 0}
+                return {"output": "", "returncode": 0}
+            return side_effect
+
+        ops = ShellFileOperations(mock_env)
+        # sed emits "alpha\nbeta\n" (2 lines, terminated) -> no phantom 3rd line.
+        mock_env.execute.side_effect = make("alpha\nbeta\n", 2)
+        r = ops.read_file("/tmp/test/f.txt")
+        assert r.content == "1|alpha\n2|beta"
+        assert "3|" not in r.content
+        # sed emits "alpha\n\n" (line1 + genuine blank line2) -> blank survives.
+        mock_env.execute.side_effect = make("alpha\n\n", 2)
+        r2 = ops.read_file("/tmp/test/f.txt")
+        assert r2.content == "1|alpha\n2|"
 
     def test_read_file_counts_final_line_without_trailing_newline(self, mock_env):
         """read_file must count a file's final line even when it has no trailing

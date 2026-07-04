@@ -883,13 +883,14 @@ class ShellFileOperations(FileOperations):
         """
         from tools.tool_output_limits import get_max_line_length
         max_line_length = get_max_line_length()
-        # ``sed -n 'a,b p'`` (and most producers) terminate the LAST emitted line
-        # with a newline, so ``split('\n')`` would yield a trailing empty string
-        # rendered as a phantom empty numbered line after the real content. Drop
-        # exactly ONE trailing newline (the line terminator) before splitting; a
-        # genuinely blank final line survives because it keeps its own newline.
-        if content.endswith('\n'):
-            content = content[:-1]
+        # NOTE: this helper is convention-NEUTRAL — it numbers exactly the lines
+        # produced by ``content.split('\n')``. Callers whose ``content`` is
+        # newline-TERMINATED (e.g. ``sed -n p`` output) must strip the single
+        # trailing terminator themselves before calling, or they get a phantom
+        # empty trailing line. Callers whose ``content`` is newline-SEPARATED
+        # (e.g. ``"\n".join(...)`` from file_tools doc extraction) must NOT
+        # strip, so a genuine blank final line keeps its gutter. Doing the strip
+        # here would silently drop the separated caller's last blank line.
         lines = content.split('\n')
         numbered = []
         for i, line in enumerate(lines, start=start_line):
@@ -1141,8 +1142,13 @@ class ShellFileOperations(FileOperations):
         if truncated:
             hint = f"Use offset={end_line + 1} to continue reading (showing {offset}-{end_line} of {total_lines} lines)"
         
+        # ``sed -n p`` terminates its last emitted line with a newline; strip
+        # exactly that one terminator so _add_line_numbers (convention-neutral)
+        # doesn't render a phantom empty trailing line. A genuinely blank final
+        # line keeps its own newline and survives.
+        numbered_input = read_output[:-1] if read_output.endswith('\n') else read_output
         return ReadResult(
-            content=self._add_line_numbers(read_output, offset),
+            content=self._add_line_numbers(numbered_input, offset),
             total_lines=total_lines,
             file_size=file_size,
             truncated=truncated,
