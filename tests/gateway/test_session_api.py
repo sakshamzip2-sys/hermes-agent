@@ -210,6 +210,22 @@ async def test_session_fork_uses_current_sessiondb_branch_primitives(adapter, se
     assert [m["content"] for m in session_db.get_messages(fork["id"])] == ["first path", "answer"]
     assert session_db.get_session(source_id)["end_reason"] == "branched"
 
+    # Regression: the fork must carry the ``_branched_from`` marker so it is a
+    # DIVERGENT branch, not a compression-continuation. Without it, once the
+    # fork diverges, reads on the PARENT get redirected into the fork by
+    # resolve_resume_session_id (the parent shows the fork's messages).
+    import json as _json
+    fork_cfg = _json.loads(session_db.get_session(fork["id"]).get("model_config") or "{}")
+    assert fork_cfg.get("_branched_from") == source_id, (
+        "fork is missing the _branched_from marker; the parent session's reads "
+        "will be redirected into the diverged fork"
+    )
+    # Diverge the fork, then confirm the PARENT still resolves to itself.
+    session_db.append_message(fork["id"], "user", "fork-only path")
+    assert session_db.resolve_resume_session_id(source_id) == source_id, (
+        "parent session redirected into the diverged fork (fork split-brain)"
+    )
+
 
 @pytest.mark.asyncio
 async def test_session_chat_loads_history_and_preserves_session_headers(auth_adapter, session_db):

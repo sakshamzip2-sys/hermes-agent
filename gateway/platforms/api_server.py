@@ -3056,6 +3056,14 @@ class APIServerAdapter(BasePlatformAdapter):
             model=source.get("model"),
             system_prompt=source.get("system_prompt"),
             parent_session_id=source_id,
+            # Stamp the stable ``_branched_from`` marker (same as the CLI/TUI
+            # /branch) so resolve_resume_session_id / get_compression_tip treat
+            # this as a DIVERGENT branch, not a compression-continuation child.
+            # Without it, once the fork diverges, reads on the PARENT session
+            # get redirected into the fork (its messages/artifacts show the
+            # fork's content) because the resolver walks parent_session_id and
+            # only excludes children whose model_config carries _branched_from.
+            model_config={"_branched_from": source_id},
         )
         messages = db.get_messages(source_id)
         db.replace_messages(fork_id, messages)
