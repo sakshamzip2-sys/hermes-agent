@@ -38,56 +38,60 @@ def _session_id_assignments_followed_by_save(source: str) -> list[tuple[int, boo
     tree = ast.parse(textwrap.dedent(source))
     results: list[tuple[int, bool]] = []
 
-    class _Visitor(ast.NodeVisitor):
-        def _is_session_id_assign(self, node: ast.AST) -> bool:
-            if not isinstance(node, ast.Assign):
-                return False
-            for target in node.targets:
+    def _is_session_id_assign(node: ast.AST) -> bool:
+        if not isinstance(node, ast.Assign):
+            return False
+        for target in node.targets:
+            if (
+                isinstance(target, ast.Attribute)
+                and target.attr == "session_id"
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "session_entry"
+            ):
+                return True
+        return False
+
+    def _block_has_save_after(body: list[ast.stmt], idx: int) -> bool:
+        # A ``_save()`` in the same statement list within the next 6 statements,
+        # OR nested inside one of them (e.g. the assign + save live together in
+        # an ``if _hyg_rotated:`` block that itself sits under a broader guard).
+        for stmt in body[idx : idx + 6]:
+            for sub in ast.walk(stmt):
                 if (
-                    isinstance(target, ast.Attribute)
-                    and target.attr == "session_id"
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id == "session_entry"
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "_save"
                 ):
                     return True
-            return False
+        return False
 
-        def _block_has_save_after(self, body: list[ast.stmt], idx: int) -> bool:
-            for stmt in body[idx : idx + 6]:
-                for sub in ast.walk(stmt):
-                    if (
-                        isinstance(sub, ast.Call)
-                        and isinstance(sub.func, ast.Attribute)
-                        and sub.func.attr == "_save"
-                    ):
-                        return True
-            return False
+    # Robust recursion: scan a statement list for session_id assigns, then
+    # recurse into EVERY nested statement list (any control-flow / function
+    # depth). The previous walker used a hand-rolled child filter and silently
+    # missed deeply-nested assignments — a session_id assignment that skipped
+    # ``_save()`` could hide from the invariant. De-dupe by id() of each block
+    # because ast.walk re-yields nested nodes.
+    _seen_blocks: set[int] = set()
 
-        def _walk_body(self, body: list[ast.stmt]) -> None:
-            for i, stmt in enumerate(body):
-                if self._is_session_id_assign(stmt):
-                    results.append((stmt.lineno, self._block_has_save_after(body, i)))
-                for child in ast.iter_child_nodes(stmt):
-                    if isinstance(child, (ast.If, ast.For, ast.While, ast.With,
-                                          ast.Try, ast.AsyncWith, ast.AsyncFor)):
-                        self._walk_node(child)
+    def _scan_once(body: list[ast.stmt]) -> None:
+        if id(body) in _seen_blocks:
+            return
+        _seen_blocks.add(id(body))
+        for i, stmt in enumerate(body):
+            if _is_session_id_assign(stmt):
+                results.append((stmt.lineno, _block_has_save_after(body, i)))
+        for stmt in body:
+            for node in ast.walk(stmt):
+                for attr in ("body", "orelse", "finalbody"):
+                    inner = getattr(node, attr, None)
+                    if isinstance(inner, list) and inner and isinstance(inner[0], ast.stmt):
+                        _scan_once(inner)
+                for handler in getattr(node, "handlers", []) or []:
+                    _scan_once(handler.body)
 
-        def _walk_node(self, node: ast.AST) -> None:
-            for attr in ("body", "orelse", "finalbody"):
-                inner = getattr(node, attr, None)
-                if isinstance(inner, list):
-                    self._walk_body(inner)
-            if hasattr(node, "handlers"):
-                for handler in node.handlers:
-                    self._walk_body(handler.body)
-
-        def visit(self, node: ast.AST) -> None:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                self._walk_body(node.body)
-            for child in ast.iter_child_nodes(node):
-                self.visit(child)
-
-    _Visitor().visit(tree)
+    for top in ast.walk(tree):
+        if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+            _scan_once(top.body)
     return results
 
 
@@ -114,6 +118,71 @@ def test_every_post_compression_session_id_assignment_persists():
         f"(lines: {missing}). Every post-compression session_id update must persist "
         f"or the next turn loads the pre-compression transcript and triggers an "
         f"infinite compression loop. See issue #29335."
+    )
+
+
+def test_hygiene_rewrite_transcript_return_is_checked_before_repoint():
+    """The auto-hygiene compression path in gateway/run.py must treat a failed
+    ``rewrite_transcript`` as FATAL (guard its return, raise) and must persist
+    the compressed transcript BEFORE repointing ``session_entry.session_id``.
+
+    Regression for the silent-history-loss bug: the hygiene path used to
+    ``session_entry.session_id = new; _save()`` FIRST and then call
+    ``rewrite_transcript(...)`` with its return value ignored. If that single
+    durable write failed (ENOSPC, disk/IO error, lock contention past the retry
+    budget), ``rewrite_transcript`` catches the exception and returns False —
+    leaving the routing entry pointing at a brand-new EMPTY session while the
+    turn reported success, so the user's entire conversation silently vanished
+    on the next message ("there's no prior content to convert"). The sibling
+    ``/compress`` path always guarded this; the auto path did not. This pins the
+    guard structurally so it can't regress again.
+    """
+    source = inspect.getsource(gateway_run)
+    tree = ast.parse(source)
+
+    # Find every `rewrite_transcript(...)` call and classify how its result is
+    # used. A SAFE use is one wrapped in `if not <call>:` (or `if <call>:` with
+    # an else) — i.e. the return value gates control flow. An UNSAFE use is a
+    # bare expression statement that discards the return.
+    unsafe_lines = []
+    safe_lines = []
+
+    class _Walk(ast.NodeVisitor):
+        def _is_rewrite_call(self, node):
+            return (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "rewrite_transcript"
+            )
+
+        def visit_If(self, node):
+            # `if not rewrite_transcript(...)` / `if rewrite_transcript(...)`
+            test = node.test
+            inner = test.operand if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) else test
+            if self._is_rewrite_call(inner):
+                for sub in ast.walk(inner):
+                    if self._is_rewrite_call(sub):
+                        safe_lines.append(sub.lineno)
+            self.generic_visit(node)
+
+        def visit_Expr(self, node):
+            # bare `self.session_store.rewrite_transcript(...)` — return discarded
+            if self._is_rewrite_call(node.value):
+                unsafe_lines.append(node.value.lineno)
+            self.generic_visit(node)
+
+    _Walk().visit(tree)
+
+    assert safe_lines, (
+        "No guarded rewrite_transcript(...) call found in gateway/run.py — either "
+        "the hygiene path was removed or the AST walker is broken."
+    )
+    assert not unsafe_lines, (
+        f"{len(unsafe_lines)} rewrite_transcript(...) call(s) in gateway/run.py "
+        f"discard the return value (lines: {unsafe_lines}). A failed transcript "
+        f"write must be treated as fatal (guard with `if not ...:` and raise) and "
+        f"the session must NOT be repointed onto the new/empty session_id — "
+        f"otherwise a transient DB/IO error silently drops the user's conversation."
     )
 
 
