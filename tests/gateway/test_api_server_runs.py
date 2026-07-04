@@ -213,6 +213,30 @@ class TestStartRun:
                 )
                 assert resp.status == 202
 
+    @pytest.mark.asyncio
+    async def test_start_input_array_of_strings_does_not_500(self, adapter):
+        """Regression: `input` as an array whose last element is a bare STRING
+        (e.g. {"input": ["hello"]} or a mix ending in a string) must not crash
+        with AttributeError -> HTTP 500. The last element used to be `.get()`ed
+        unconditionally; a string element has no `.get`."""
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.run_conversation.return_value = {"final_response": "ok"}
+                mock_agent.session_prompt_tokens = 0
+                mock_agent.session_completion_tokens = 0
+                mock_agent.session_total_tokens = 0
+                mock_create.return_value = mock_agent
+
+                for payload in (
+                    {"input": ["hello"]},
+                    {"input": [{"role": "user", "content": "hi"}, "and one more"]},
+                ):
+                    resp = await cli.post("/v1/runs", json=payload)
+                    assert resp.status != 500, f"{payload} caused a 500"
+                    assert resp.status in (202, 400), f"unexpected {resp.status} for {payload}"
+
 
 # ---------------------------------------------------------------------------
 # GET /v1/runs/{run_id} — poll run status

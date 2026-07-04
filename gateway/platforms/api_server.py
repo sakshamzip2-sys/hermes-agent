@@ -3309,6 +3309,16 @@ class APIServerAdapter(BasePlatformAdapter):
         conversation_messages: List[Dict[str, str]] = []
 
         for idx, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                # A bare string / non-object element would crash ``.get`` with
+                # AttributeError -> HTTP 500; reject with a clear 400 instead.
+                return web.json_response(
+                    _openai_error(
+                        f"messages[{idx}] must be an object with 'role' and 'content'",
+                        code="invalid_request_error",
+                    ),
+                    status=400,
+                )
             role = msg.get("role", "")
             raw_content = msg.get("content", "")
             if role == "system":
@@ -6681,7 +6691,22 @@ class APIServerAdapter(BasePlatformAdapter):
         if not raw_input:
             return web.json_response(_openai_error("Missing 'input' field"), status=400)
 
-        user_message = raw_input if isinstance(raw_input, str) else (raw_input[-1].get("content", "") if isinstance(raw_input, list) else "")
+        # ``input`` may be a plain string, or an array whose last element is
+        # either a message dict ({"role","content"}) or a bare string. A bare
+        # string element used to hit ``.get`` -> AttributeError -> HTTP 500;
+        # coerce each shape to text instead.
+        if isinstance(raw_input, str):
+            user_message = raw_input
+        elif isinstance(raw_input, list) and raw_input:
+            last = raw_input[-1]
+            if isinstance(last, dict):
+                user_message = str(last.get("content", "") or "")
+            elif isinstance(last, str):
+                user_message = last
+            else:
+                user_message = ""
+        else:
+            user_message = ""
         if not user_message:
             return web.json_response(_openai_error("No user message found in input"), status=400)
 
