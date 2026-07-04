@@ -25,8 +25,10 @@ finding blocks the chain and cannot be overridden from any agent context.
    `pyproject`/`package.json`/lockfiles.
 
 2. **Delegate to Claude Code with the security-reviewer agent def** (strong model,
-   read-only tools). It ships at `.claude/agents/security-reviewer.md` and is passed
-   inline so it travels with the invocation:
+   read-only tools). The canonical definition is version-controlled at
+   `.hermes/agents/security-reviewer.md`; the OPERATIVE definition is passed INLINE via
+   `--agents` so it travels with the invocation into any target repo (a repo-local
+   `.claude/agents/security-reviewer.md` is a local-only convenience, gitignored here):
 
    terminal(command="claude -p 'Security-review this diff. Report each finding with
    file:line, severity (critical/high/medium/low), and the concrete fix. Cover:

@@ -51,12 +51,13 @@ plan -> build -> review -> security -> eval -> deploy-approval -> deploy-execute
 
 ## Preflight (do this once, before writing any board)
 
-1. **Refuse if the human gate could evaporate.** Check that `kanban.default_assignee`
-   is NOT set in the dispatching home's config: run
-   `oc config get kanban.default_assignee` (or read the active config). If it is set,
-   STOP and tell the operator: the dispatcher would auto-assign and spawn a worker onto
-   the unassigned deploy-approval card in one tick (#27145), destroying the human gate.
-   Do not create the board until it is unset.
+1. **Refuse if the human gate could evaporate.** Run the preflight guard:
+   `scripts/eng_preflight.sh` (installer path `<REPO>/scripts/eng_preflight.sh`). It exits
+   3 if `kanban.default_assignee` is set in the dispatching home's config — in which case
+   the dispatcher would auto-assign and spawn a worker onto the unassigned
+   deploy-approval card in one tick (#27145), destroying the human gate. If it exits
+   non-zero, STOP and tell the operator; do not create the board until it passes (it also
+   warns if the claude/codex worker CLIs are missing).
 2. **Confirm the workers exist.** `claude --version` and `claude auth status`;
    `codex --version` and `codex login status`. Confirm the `engineering-ops` profile is
    installed (`oc profile list` or `ls ~/.hermes/profiles/engineering-ops`) — it holds

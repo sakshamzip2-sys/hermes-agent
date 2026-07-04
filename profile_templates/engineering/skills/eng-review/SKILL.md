@@ -26,8 +26,10 @@ structured verdict, BEFORE the eval stage, so architectural drift is caught chea
    timeout=60). Read `SPEC.md` (the parent-of-parent plan handoff names it).
 
 2. **Delegate the review to Claude Code, read-only, with the reviewer agent def.** The
-   reviewer definition ships at `.claude/agents/reviewer.md` and is also passed inline
-   so it travels with the invocation:
+   canonical reviewer definition is version-controlled at `.hermes/agents/reviewer.md`;
+   the OPERATIVE definition is passed INLINE via `--agents` so it travels with the
+   invocation into any target repo (a repo-local `.claude/agents/reviewer.md` is a
+   local-only convenience and is gitignored in this repo):
 
    terminal(command="claude -p 'Review this change against its spec and return exactly
    one verdict PASS, REVISE, or REJECT with concrete file:line reasons. Treat tests as

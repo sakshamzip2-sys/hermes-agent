@@ -6423,7 +6423,12 @@ class APIServerAdapter(BasePlatformAdapter):
         all apply for the turn.
         """
         # Profiles that bind their full skill membrane on the API chat path.
-        _bound = {"security"}
+        # `engineering` and `engineering-ops` are here so their permissions/approvals
+        # blocks (the human-deploy-gate denies on kanban complete/unblock, the
+        # destructive-git denies, and engineering-ops' single-script deploy allowlist)
+        # and per-profile `.env` secret scope actually take effect on API-served chats,
+        # not just skills/SOUL scoping. See docs/adr/0001-engineering-agent.md.
+        _bound = {"security", "engineering", "engineering-ops"}
         if not slug or not isinstance(slug, str) or slug not in _bound:
             return None
         try:
