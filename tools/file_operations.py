@@ -883,6 +883,13 @@ class ShellFileOperations(FileOperations):
         """
         from tools.tool_output_limits import get_max_line_length
         max_line_length = get_max_line_length()
+        # ``sed -n 'a,b p'`` (and most producers) terminate the LAST emitted line
+        # with a newline, so ``split('\n')`` would yield a trailing empty string
+        # rendered as a phantom empty numbered line after the real content. Drop
+        # exactly ONE trailing newline (the line terminator) before splitting; a
+        # genuinely blank final line survives because it keeps its own newline.
+        if content.endswith('\n'):
+            content = content[:-1]
         lines = content.split('\n')
         numbered = []
         for i, line in enumerate(lines, start=start_line):
@@ -1115,8 +1122,12 @@ class ShellFileOperations(FileOperations):
         if offset == 1:
             read_output, _ = _strip_bom(read_output)
         
-        # Get total line count
-        wc_cmd = f"wc -l < {self._escape_shell_arg(path)}"
+        # Get total line count. Use ``awk END{print NR}`` rather than ``wc -l``:
+        # ``wc -l`` counts NEWLINES, so a file whose final line has no trailing
+        # newline is undercounted by 1 — which made read_file silently drop that
+        # last line AND report truncated=False (the model thought it read the
+        # whole file). awk's NR counts the final unterminated line too.
+        wc_cmd = f"awk 'END{{print NR}}' {self._escape_shell_arg(path)}"
         wc_result = self._exec(wc_cmd)
         wc_output = _strip_terminal_fence_leaks(wc_result.stdout)
         try:

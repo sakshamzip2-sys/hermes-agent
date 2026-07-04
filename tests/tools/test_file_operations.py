@@ -446,6 +446,54 @@ def file_ops(mock_env):
     return ShellFileOperations(mock_env)
 
 
+class TestReadFileLineCounting:
+    """Regressions for read_file line-count / line-number bugs."""
+
+    def test_add_line_numbers_no_phantom_trailing_line(self, mock_env):
+        """_add_line_numbers must not emit a phantom empty numbered line for
+        newline-terminated content (``sed -n p`` always appends a newline to the
+        last line, so ``split('\\n')`` used to yield a trailing '')."""
+        ops = ShellFileOperations(mock_env)
+        # Newline-terminated (the common case): 2 real lines, no phantom 3rd.
+        out = ops._add_line_numbers("alpha\nbeta\n", start_line=1)
+        assert out == "1|alpha\n2|beta"
+        assert "3|" not in out
+        # No trailing newline: last line preserved, still no phantom.
+        out2 = ops._add_line_numbers("alpha\nbeta", start_line=1)
+        assert out2 == "1|alpha\n2|beta"
+        # A genuinely blank final line (double newline) survives.
+        out3 = ops._add_line_numbers("alpha\n\n", start_line=1)
+        assert out3 == "1|alpha\n2|"
+
+    def test_read_file_counts_final_line_without_trailing_newline(self, mock_env):
+        """read_file must count a file's final line even when it has no trailing
+        newline. ``wc -l`` counts newlines and undercounts by 1, which silently
+        dropped the last line from the truncation math (truncated=False when the
+        last line was actually unread). We now use ``awk 'END{print NR}'``."""
+        # A 3-line file with NO trailing newline, read with limit=2 -> the 3rd
+        # line is genuinely unread, so truncated MUST be True and total_lines 3.
+        def side_effect(command, **kwargs):
+            if command.startswith("wc -c"):
+                return {"output": "17\n", "returncode": 0}
+            if command.startswith("head -c"):
+                return {"output": "l1\nl2\nl3", "returncode": 0}
+            if command.startswith("sed -n"):
+                return {"output": "l1\nl2\n", "returncode": 0}
+            if command.startswith("awk 'END{print NR}'"):
+                return {"output": "3\n", "returncode": 0}  # awk counts all 3
+            if command.startswith("wc -l"):
+                # If the code regressed to wc -l, it would undercount to 2.
+                return {"output": "2\n", "returncode": 0}
+            return {"output": "", "returncode": 0}
+
+        mock_env.execute.side_effect = side_effect
+        ops = ShellFileOperations(mock_env)
+        result = ops.read_file("/tmp/test/f.txt", offset=1, limit=2)
+        assert result.error is None
+        assert result.total_lines == 3, "final no-newline line was not counted"
+        assert result.truncated is True, "unread 3rd line was reported as complete"
+
+
 class TestShellFileOpsHelpers:
     def test_normalize_read_pagination_clamps_invalid_values(self):
         assert normalize_read_pagination(offset=0, limit=0) == (1, 1)
