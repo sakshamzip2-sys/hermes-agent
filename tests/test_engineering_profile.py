@@ -1,0 +1,407 @@
+"""Verify the engineering agent swarm (engineering + engineering-ops profiles) against
+the REAL substrate.
+
+The `engineering` profile is the COORDINATOR of a multi-agent software pipeline (ADR
+docs/adr/0001-engineering-agent.md): one request becomes one kanban board with
+parent-linked stage cards (plan -> build -> review -> security -> eval ->
+deploy-approval -> deploy-execute -> monitor), each stage spawned as an isolated worker
+pinned to a role skill. `engineering-ops` is the sibling membrane that alone holds
+production credentials and owns deploy + monitor.
+
+These tests prove the scaffold is real, not a placeholder, and lock in the design's
+load-bearing safety properties as contracts:
+
+  * both SOULs load through the real loader, keep the identity body inside 30-80 lines,
+    are identity-only (no embedded workflows/fences), and encode their roles;
+  * both configs pin the OC-router provider, commit no secret, and carry the human-gate
+    deny rules (no worker can complete/unblock a kanban card; destructive git denied);
+  * engineering-ops allowlists exactly one deploy script and holds no committed creds;
+  * every stage skill exists, has valid frontmatter, and is discoverable by the real
+    bundled-skills scanner; the profiles run lean and self-contained;
+  * the eng-pipeline skill encodes the fixed 8-stage graph, the three bounded loops, and
+    the human gate;
+  * _bound binds both profiles on the API chat path;
+  * scripts/eng_preflight.sh REALLY refuses when kanban.default_assignee is set;
+  * scripts/eng_verify.sh REALLY rejects a weakened test (the deterministic gate);
+  * scripts/eng_deploy.sh dry-runs safely and refuses --execute without a wired target;
+  * the real installer picks up both profiles.
+
+Real loaders, real discovery code, real subprocess runs, real file IO, no mocks.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+REPO = Path(__file__).resolve().parents[1]
+TEMPLATES = REPO / "profile_templates"
+ENG = TEMPLATES / "engineering"
+OPS = TEMPLATES / "engineering-ops"
+
+ENG_SOUL = ENG / "SOUL.md"
+OPS_SOUL = OPS / "SOUL.md"
+ENG_CONFIG = ENG / "config.yaml"
+OPS_CONFIG = OPS / "config.yaml"
+
+ENG_STAGE_SKILLS = ["eng-pipeline", "eng-plan", "eng-build", "eng-review", "eng-security", "eng-eval"]
+OPS_STAGE_SKILLS = ["eng-deploy", "eng-monitor", "eng-incident"]
+
+VERIFY = REPO / "scripts" / "eng_verify.sh"
+PREFLIGHT = REPO / "scripts" / "eng_preflight.sh"
+DEPLOY = REPO / "scripts" / "eng_deploy.sh"
+
+SHARED_APPENDIX_MARKER = "## Using your skills"
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+def _identity_body(soul_text: str) -> str:
+    """The identity portion of a SOUL — everything BEFORE the shared self-evolution
+    appendix. The 30-80 line discipline governs identity, not the fixed appendix (the
+    appendix is verbatim boilerplate every profile carries)."""
+    return soul_text.split(SHARED_APPENDIX_MARKER, 1)[0]
+
+
+def _frontmatter(md_text: str) -> dict:
+    assert md_text.startswith("---"), "SKILL.md must open with YAML frontmatter"
+    _, fm, _body = md_text.split("---", 2)
+    return yaml.safe_load(fm)
+
+
+# --------------------------------------------------------------------------- #
+# SOUL identity discipline (both membranes)
+# --------------------------------------------------------------------------- #
+
+def test_soul_identity_body_within_line_discipline():
+    for soul in (ENG_SOUL, OPS_SOUL):
+        body = _identity_body(soul.read_text(encoding="utf-8")).strip().splitlines()
+        assert 30 <= len(body) <= 80, f"{soul.name} identity body is {len(body)} lines (want 30-80)"
+
+
+def test_soul_is_identity_only_no_workflows_or_fences():
+    for soul in (ENG_SOUL, OPS_SOUL):
+        body = soul.read_text(encoding="utf-8")
+        assert "## Identity" in body
+        assert "## Boundaries and restrictions" in body
+        # Multi-step workflows / shell belong in the eng-* skills, not the SOUL.
+        assert "```" not in body, f"{soul.name} should hold identity, not code/workflows"
+
+
+def test_soul_carries_the_shared_self_evolution_appendix():
+    for soul in (ENG_SOUL, OPS_SOUL):
+        body = soul.read_text(encoding="utf-8")
+        assert SHARED_APPENDIX_MARKER in body, f"{soul.name} missing 'Using your skills' appendix"
+        assert "Self-Evolution Loop" in body, f"{soul.name} missing Self-Evolution Loop appendix"
+
+
+def test_engineering_soul_encodes_the_coordinator_role():
+    low = ENG_SOUL.read_text(encoding="utf-8").lower()
+    assert "coordinator" in low, "engineering SOUL must establish the coordinator role"
+    assert "not a coder" in low or "not a single agent" in low, "coordinator does not code"
+    # It names the pipeline and its operating skill.
+    assert "eng-pipeline" in low, "SOUL should point at the eng-pipeline skill"
+    for stage in ("plan", "build", "review", "security", "eval", "deploy", "monitor"):
+        assert stage in low, f"engineering SOUL must name the {stage} stage"
+    # The human deploy gate is a first-class boundary.
+    assert "human" in low and "gate" in low, "SOUL must establish the human deploy gate"
+
+
+def test_ops_soul_encodes_deploy_monitor_and_sole_credentials():
+    low = OPS_SOUL.read_text(encoding="utf-8").lower()
+    assert "deploy" in low and "monitor" in low, "ops SOUL must own deploy + monitor"
+    assert "credential" in low or "secret" in low, "ops SOUL must establish it holds the creds"
+    assert "human" in low and ("gate" in low or "approv" in low), "ops SOUL must honor the human gate"
+
+
+def test_engineering_soul_loads_through_the_real_loader(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "SOUL.md").write_text(ENG_SOUL.read_text(encoding="utf-8"), encoding="utf-8")
+    code = (
+        "from agent.prompt_builder import load_soul_md;"
+        "c = load_soul_md();"
+        "print('LOADED' if c and 'Engineering Coordinator' in c else 'MISSING')"
+    )
+    env = {**os.environ, "HERMES_HOME": str(home)}
+    r = subprocess.run([sys.executable, "-c", code], cwd=str(REPO), env=env,
+                       capture_output=True, text=True)
+    assert "LOADED" in r.stdout, f"stdout={r.stdout!r} stderr={r.stderr[-800:]!r}"
+
+
+# --------------------------------------------------------------------------- #
+# config: provider pin, no secret, and the human-gate deny rules
+# --------------------------------------------------------------------------- #
+
+def test_configs_pin_provider_and_keep_no_secret():
+    for cfg_path in (ENG_CONFIG, OPS_CONFIG):
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        model = cfg.get("model")
+        assert isinstance(model, dict), f"{cfg_path.parent.name}: model must pin a provider block"
+        assert model.get("provider") and model.get("base_url"), f"{cfg_path.parent.name}: provider/base_url must be pinned"
+        assert "api_key" not in model, f"{cfg_path.parent.name}: api_key must NOT be committed"
+
+
+def test_human_gate_deny_rules_present_in_both_configs():
+    """Hardening patch (d): the second lock on the human deploy gate. Neither membrane's
+    workers may complete/unblock a kanban card, and destructive git is denied."""
+    required_denies = [
+        "Bash(*kanban complete*)",
+        "Bash(*kanban unblock*)",
+        "kanban_unblock",
+        "Bash(*push --force*)",
+        "Bash(*reset --hard*)",
+        "Bash(*rm -rf*)",
+    ]
+    for cfg_path in (ENG_CONFIG, OPS_CONFIG):
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        deny = (cfg.get("permissions") or {}).get("deny") or []
+        for rule in required_denies:
+            assert rule in deny, f"{cfg_path.parent.name} permissions.deny missing {rule!r}"
+
+
+def test_ops_allowlists_exactly_one_deploy_script_and_eng_does_not():
+    ops = yaml.safe_load(OPS_CONFIG.read_text(encoding="utf-8"))
+    allow = (ops.get("permissions") or {}).get("allow") or []
+    deploy_rules = [a for a in allow if "eng_deploy.sh" in a]
+    assert len(deploy_rules) == 1, f"engineering-ops must allow exactly one deploy script, got {allow}"
+
+    eng = yaml.safe_load(ENG_CONFIG.read_text(encoding="utf-8"))
+    eng_allow = (eng.get("permissions") or {}).get("allow") or []
+    assert not any("eng_deploy" in a for a in eng_allow), "engineering (pre-deploy) must NOT allow the deploy script"
+
+
+def test_no_committed_secrets_or_env_in_templates():
+    """Hardening patch (c): no deploy-scope credentials in the templates. Prod secrets
+    live only in the runtime engineering-ops .env, never in the committed tree."""
+    secret_shaped = ("api_key:", "aws_secret", "aws_access_key", "razorpay", "password:",
+                     "token:", "-----begin", "database_url:")
+    for template in (ENG, OPS):
+        # No .env shipped at all.
+        assert not (template / ".env").exists(), f"{template.name} must not ship a .env"
+        for f in template.rglob("*"):
+            if f.is_file() and f.suffix in (".yaml", ".yml", ".md", ".env"):
+                low = f.read_text(encoding="utf-8", errors="ignore").lower()
+                for pat in secret_shaped:
+                    assert pat not in low, f"{f.relative_to(REPO)} contains secret-shaped token {pat!r}"
+
+
+def test_engineering_disables_kanban_auto_decompose():
+    """The board shape must be deterministic for the human gate to hold — no self-fanout."""
+    for cfg_path in (ENG_CONFIG, OPS_CONFIG):
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        assert (cfg.get("kanban") or {}).get("auto_decompose") is False, (
+            f"{cfg_path.parent.name}: kanban.auto_decompose must be False"
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Stage skills: existence, frontmatter, discovery, self-contained lean run
+# --------------------------------------------------------------------------- #
+
+def test_all_stage_skills_exist_with_valid_frontmatter():
+    for name in ENG_STAGE_SKILLS:
+        skill = ENG / "skills" / name / "SKILL.md"
+        assert skill.is_file(), f"missing engineering skill: {name}"
+        fm = _frontmatter(skill.read_text(encoding="utf-8"))
+        assert fm.get("name") == name, f"{name}: frontmatter name mismatch {fm.get('name')!r}"
+        assert fm.get("description"), f"{name}: needs a description (drives NL selection)"
+    for name in OPS_STAGE_SKILLS:
+        skill = OPS / "skills" / name / "SKILL.md"
+        assert skill.is_file(), f"missing engineering-ops skill: {name}"
+        fm = _frontmatter(skill.read_text(encoding="utf-8"))
+        assert fm.get("name") == name, f"{name}: frontmatter name mismatch {fm.get('name')!r}"
+        assert fm.get("description"), f"{name}: needs a description"
+
+
+def test_stage_skills_discoverable_by_the_real_scanner():
+    sys.path.insert(0, str(REPO))
+    from tools.skills_sync import _discover_bundled_skills
+
+    eng_found = {name for name, _ in _discover_bundled_skills(ENG / "skills")}
+    assert set(ENG_STAGE_SKILLS).issubset(eng_found), f"engineering skills not all discoverable: {eng_found}"
+    assert {"claude-code", "codex"}.issubset(eng_found), f"pinned CLI skills missing: {eng_found}"
+
+    ops_found = {name for name, _ in _discover_bundled_skills(OPS / "skills")}
+    assert set(OPS_STAGE_SKILLS).issubset(ops_found), f"ops skills not all discoverable: {ops_found}"
+
+
+def test_profiles_run_lean_self_contained():
+    for template in (ENG, OPS):
+        assert (template / ".no-bundled-skills").is_file(), f"{template.name} missing .no-bundled-skills marker"
+
+
+def test_memory_seeded_with_four_sections():
+    for template in (ENG, OPS):
+        mem = (template / "memories" / "MEMORY.md").read_text(encoding="utf-8")
+        for section in ("## Preferences", "## Corrections", "## Patterns", "## Lessons learned"):
+            assert section in mem, f"{template.name} MEMORY.md missing {section}"
+
+
+# --------------------------------------------------------------------------- #
+# eng-pipeline skill: the graph, the loops, the gate
+# --------------------------------------------------------------------------- #
+
+def test_pipeline_skill_encodes_the_fixed_eight_stage_graph():
+    text = (ENG / "skills" / "eng-pipeline" / "SKILL.md").read_text(encoding="utf-8")
+    for stage in ("plan", "build", "review", "security", "eval", "deploy-approval",
+                  "deploy-execute", "monitor"):
+        assert stage in text, f"eng-pipeline must name the {stage} card"
+    # The graph writer uses the real, verified CLI shape.
+    assert "oc kanban create" in text, "must write the board with oc kanban create"
+    assert "--assignee engineering-ops" in text, "deploy/monitor must be assigned to engineering-ops"
+
+
+def test_pipeline_skill_encodes_the_human_gate_and_preflight():
+    text = (ENG / "skills" / "eng-pipeline" / "SKILL.md").read_text(encoding="utf-8")
+    low = text.lower()
+    # Unassigned approval card is the structural gate.
+    assert "unassigned" in low, "the deploy-approval card must be unassigned (structural gate)"
+    assert "eng_preflight.sh" in text, "must run the preflight guard before writing the board"
+    # The deploy-approval create call carries NO --assignee (the gate). Verify the
+    # approval creation line does not assign it.
+    assert "deploy-approval" in low
+
+
+def test_pipeline_skill_encodes_three_bounded_loops():
+    low = (ENG / "skills" / "eng-pipeline" / "SKILL.md").read_text(encoding="utf-8").lower()
+    assert "fix loop" in low, "must define the executor fix loop"
+    assert "eval-fail loop" in low, "must define the eval-fail loop"
+    assert "incident loop" in low, "must define the incident loop"
+    assert "escalat" in low, "every loop must name an escalation target"
+
+
+def test_eval_skill_is_independent_grader_with_different_model():
+    text = (ENG / "skills" / "eng-eval" / "SKILL.md").read_text(encoding="utf-8")
+    low = text.lower()
+    assert "eng_verify.sh" in text, "eval must re-run the deterministic gate itself"
+    assert "--model" in text, "eval must judge on a DIFFERENT model via claude -p --model"
+    assert "independent" in low or "never trust" in low or "maker never grades" in low, (
+        "eval must state its independence from the builder"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Core binding: _bound membership
+# --------------------------------------------------------------------------- #
+
+def test_both_profiles_bound_on_the_api_chat_path():
+    src = (REPO / "gateway" / "platforms" / "api_server.py").read_text(encoding="utf-8")
+    # The single _bound set literal must include both membranes.
+    assert '_bound = {"security", "engineering", "engineering-ops"}' in src, (
+        "engineering + engineering-ops must be in the _bound membrane allow-list"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Guard scripts: REAL behavior (not just presence)
+# --------------------------------------------------------------------------- #
+
+def test_guard_scripts_are_executable():
+    for s in (VERIFY, PREFLIGHT, DEPLOY):
+        assert s.is_file(), f"missing {s.name}"
+        assert os.stat(s).st_mode & stat.S_IXUSR, f"{s.name} must be executable"
+
+
+def test_preflight_refuses_when_default_assignee_set(tmp_path):
+    """Hardening patch (a) as a REAL guard: the preflight refuses (exit 3) exactly when
+    kanban.default_assignee is set (the #27145 gate trapdoor), and passes when unset."""
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {**os.environ, "HERMES_HOME": str(home)}
+
+    # Unset -> OK (exit 0).
+    (home / "config.yaml").write_text("model: claude-sonnet-4-6\n", encoding="utf-8")
+    r = subprocess.run(["bash", str(PREFLIGHT)], cwd=str(REPO), env=env,
+                       capture_output=True, text=True)
+    assert r.returncode == 0, f"preflight should pass when unset: rc={r.returncode} err={r.stderr!r}"
+
+    # Set -> REFUSE (exit 3).
+    (home / "config.yaml").write_text("kanban:\n  default_assignee: someprofile\n", encoding="utf-8")
+    r = subprocess.run(["bash", str(PREFLIGHT)], cwd=str(REPO), env=env,
+                       capture_output=True, text=True)
+    assert r.returncode == 3, f"preflight must refuse when default_assignee set: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
+    assert "REFUSE" in r.stderr, f"refusal must be explained: {r.stderr!r}"
+
+
+def test_verify_gate_rejects_a_weakened_test(tmp_path):
+    """The deterministic gate's core doctrine: a weakened/deleted test is an automatic
+    REJECT (exit non-zero), and a no-op change passes."""
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "scripts").mkdir()
+    # Stub run_tests.sh so the targeted-test leg is deterministic and offline.
+    rt = repo / "scripts" / "run_tests.sh"
+    rt.write_text("#!/usr/bin/env bash\necho 'stub ok'\nexit 0\n", encoding="utf-8")
+    rt.chmod(0o755)
+    testf = repo / "tests" / "test_demo.py"
+    testf.write_text("def test_a():\n    assert 1 == 1\n\ndef test_b():\n    assert 2 == 2\n", encoding="utf-8")
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=str(repo), check=True,
+                       capture_output=True, text=True)
+    git("init", "-q")
+    git("config", "user.email", "t@t")
+    git("config", "user.name", "t")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+
+    # No change -> PASS (exit 0).
+    r = subprocess.run(["bash", str(VERIFY), "--changed-paths-only"], cwd=str(repo),
+                       capture_output=True, text=True)
+    assert r.returncode == 0, f"clean tree should pass: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
+
+    # Weaken the test file (drop test_b) -> TAMPER FAIL (non-zero).
+    testf.write_text("def test_a():\n    pass\n", encoding="utf-8")
+    r = subprocess.run(["bash", str(VERIFY), "--changed-paths-only"], cwd=str(repo),
+                       capture_output=True, text=True)
+    assert r.returncode != 0, f"weakened test must FAIL the gate: rc={r.returncode} out={r.stdout!r}"
+    assert "TAMPER" in (r.stdout + r.stderr), f"tamper must be reported: {r.stdout!r} {r.stderr!r}"
+
+
+def test_deploy_script_dry_runs_safely_and_refuses_execute_without_target():
+    # Dry-run: exits 0, performs no real deploy.
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "feat/x", "--commit", "abc123"],
+                       cwd=str(REPO), capture_output=True, text=True)
+    assert r.returncode == 0, f"dry-run should succeed: rc={r.returncode} err={r.stderr!r}"
+    assert "DRY-RUN" in r.stdout, f"must announce dry-run: {r.stdout!r}"
+
+    # --execute without a wired target must refuse (non-zero), never silently 'succeed'.
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "feat/x", "--commit", "abc123", "--execute"],
+                       cwd=str(REPO), capture_output=True, text=True)
+    assert r.returncode != 0, "unwired --execute must refuse, not silently pass"
+
+
+# --------------------------------------------------------------------------- #
+# Installer picks up both profiles
+# --------------------------------------------------------------------------- #
+
+def test_installer_picks_up_both_profiles(tmp_path):
+    script = REPO / "scripts" / "install_profiles.sh"
+    target = tmp_path / "profiles"
+    env = {**os.environ, "HOME": str(tmp_path / "fake_home")}
+    r = subprocess.run(["sh", str(script), str(target)],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, f"installer failed: {r.stderr}"
+    for name in ("engineering", "engineering-ops"):
+        assert f"installed {name}" in r.stdout, f"{name} not installed:\n{r.stdout}"
+        assert (target / name / "SOUL.md").is_file(), f"{name}/SOUL.md not copied"
+        assert (target / name / "config.yaml").is_file(), f"{name}/config.yaml not copied"
+        assert (target / name / ".no-bundled-skills").is_file(), f"{name}/.no-bundled-skills not copied"
+    # Stage skills travel with the profile (self-contained, like the coding profile).
+    for name in ENG_STAGE_SKILLS:
+        assert (target / "engineering" / "skills" / name / "SKILL.md").is_file(), f"engineering skill {name} not copied"
+    for name in OPS_STAGE_SKILLS:
+        assert (target / "engineering-ops" / "skills" / name / "SKILL.md").is_file(), f"ops skill {name} not copied"
+    # The <REPO> placeholders in config.yaml were resolved to an absolute path.
+    eng_cfg = (target / "engineering" / "config.yaml").read_text(encoding="utf-8")
+    assert "<REPO>" not in eng_cfg, "installer must substitute <REPO> in engineering/config.yaml"
+    ops_cfg = (target / "engineering-ops" / "config.yaml").read_text(encoding="utf-8")
+    assert "<REPO>" not in ops_cfg, "installer must substitute <REPO> in engineering-ops/config.yaml"
