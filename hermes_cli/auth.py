@@ -2385,6 +2385,15 @@ def _mark_google_gemini_cli_active(creds: Dict[str, Any]) -> None:
         _save_auth_store(auth_store)
 
 
+# Base URL for the google-gemini-cli (Cloud Code Assist) provider. Value matches
+# agent/gemini_cloudcode_adapter.py's MARKER_BASE_URL and upstream's historical
+# constant; ``cloudcode-pa://`` is a marker scheme the adapter resolves to
+# cloudcode-pa.googleapis.com. This was referenced by
+# resolve_gemini_oauth_runtime_credentials() but never defined, so any call to
+# that function raised NameError (pre-existing; predates the 2026-07 fork sync).
+DEFAULT_GEMINI_CLOUDCODE_BASE_URL = "cloudcode-pa://google"
+
+
 def resolve_gemini_oauth_runtime_credentials(
     *,
     force_refresh: bool = False,
