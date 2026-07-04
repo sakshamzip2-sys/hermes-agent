@@ -363,6 +363,38 @@ def test_session_chat_history_reads_from_owning_profile_db(adapter, hermes_home)
     assert any("shared hello" in str(m.get("content")) for m in hist_shared)
 
 
+def test_home_db_for_session_resolves_profile_owner_without_header(adapter, hermes_home):
+    """Regression: session-scoped READS (artifacts, messages) must resolve the
+    db that OWNS the session even when the X-OpenComputer-Agent-Id header is
+    absent or wrong. Otherwise a gallery agent's artifacts read from the shared
+    db and vanish (empty list / 404 preview / 404 download) — the same
+    read(shared)/write(profile) split-brain as the conversation-history bug.
+
+    ``_handle_artifact_list`` / preview / download route their db lookup through
+    ``_home_db_for_session``; this pins that resolver.
+    """
+    class _Req:
+        def __init__(self, headers=None):
+            self.headers = headers or {}
+
+    shared = adapter._session_db
+    atlas = adapter._get_agent_profile_db("atlas")
+    atlas.create_session("art_sess", "api_server")
+
+    # No header at all -> must still resolve the atlas profile db (its home).
+    assert adapter._home_db_for_session(_Req(), "art_sess") is atlas
+    # A WRONG header (points at a profile that doesn't own it) -> still atlas.
+    assert (
+        adapter._home_db_for_session(
+            _Req({"X-OpenComputer-Agent-Id": "sales"}), "art_sess"
+        )
+        is atlas
+    )
+    # A shared/main session with no profile owner -> shared db.
+    shared.create_session("art_shared", "api_server")
+    assert adapter._home_db_for_session(_Req(), "art_shared") is shared
+
+
 def test_effective_agent_slug_routes_writes_to_session_home(adapter, hermes_home):
     """WRITE routing follows the session's home so writes land where reads look.
 

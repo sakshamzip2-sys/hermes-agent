@@ -1432,6 +1432,24 @@ class APIServerAdapter(BasePlatformAdapter):
         slug = self._parse_oc_agent_id({"oc_agent_id": raw})
         return self._get_agent_profile_db(slug) if slug else None
 
+    def _home_db_for_session(self, request: "web.Request", session_id: str):
+        """Resolve the db that OWNS ``session_id``, header-independent.
+
+        Prefer the request's agent-scoped profile db, but when the header is
+        absent or wrong (e.g. a gateway-streamed ``api-*`` id whose agent slug
+        never reached the session->persona map), fall back to
+        ``_locate_session`` so a specialized-agent chat's data (messages,
+        artifacts) is found in its profile db instead of the shared db. Mirrors
+        ``_handle_session_messages`` so every session-scoped READ resolves the
+        SAME db the writes went to. Final fallback is the shared base db.
+        """
+        db = self._agent_db_for_request(request)
+        if db is None or db.get_session(session_id) is None:
+            _home_slug, home_db = self._locate_session(session_id)
+            if home_db is not None:
+                return home_db
+        return db or self._ensure_session_db()
+
     def _locate_session(self, session_id: str):
         """Find which store actually owns ``session_id`` regardless of any
         per-request agent header/slug.
@@ -2732,7 +2750,7 @@ class APIServerAdapter(BasePlatformAdapter):
         if auth_err:
             return auth_err
         session_id = request.match_info["session_id"]
-        items = self._collect_session_artifacts(session_id, self._agent_db_for_request(request) or self._ensure_session_db())
+        items = self._collect_session_artifacts(session_id, self._home_db_for_session(request, session_id))
         data = [
             {k: v for k, v in rec.items() if k not in ("path", "session_id")}
             for rec in items
@@ -2751,7 +2769,7 @@ class APIServerAdapter(BasePlatformAdapter):
         # live cache). This both survives restarts and acts as the auth guard:
         # we only ever serve a file the session actually produced.
         rec = None
-        for cand in self._collect_session_artifacts(session_id, self._agent_db_for_request(request) or self._ensure_session_db()):
+        for cand in self._collect_session_artifacts(session_id, self._home_db_for_session(request, session_id)):
             if cand.get("artifact_id") == artifact_id:
                 rec = cand
                 break
@@ -2812,7 +2830,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 _openai_error("Invalid path", code="invalid_path"), status=400
             )
         rec = None
-        for cand in self._collect_session_artifacts(session_id, self._agent_db_for_request(request) or self._ensure_session_db()):
+        for cand in self._collect_session_artifacts(session_id, self._home_db_for_session(request, session_id)):
             cand_path = cand.get("path")
             if not cand_path:
                 continue
