@@ -2287,8 +2287,25 @@ class APIServerAdapter(BasePlatformAdapter):
             return None, web.json_response(_openai_error(f"Session not found: {session_id}", code="session_not_found"), status=404)
         return session, None
 
-    def _conversation_history_for_session(self, session_id: str) -> List[Dict[str, Any]]:
-        db = self._ensure_session_db()
+    def _conversation_history_for_session(self, session_id: str, db=None) -> List[Dict[str, Any]]:
+        """Load prior-turn history for a session, from the db that OWNS it.
+
+        A specialized-agent ("gallery") chat persists its session and every
+        turn in ``agent-profiles/<slug>/state.db`` (the write path routes there
+        via ``_effective_agent_slug``), NOT the shared base ``state.db``. This
+        helper must therefore resolve the session's HOME db via
+        ``_locate_session`` — exactly like the sibling reads (GET /messages,
+        ``/v1/chat/completions``). Reading the shared db unconditionally was a
+        read(shared)/write(profile) split-brain: a follow-up turn loaded EMPTY
+        history and the model replied "there's no prior content to convert",
+        even though the earlier turns were persisted (and visible via
+        GET /messages) in the profile db. Callers that already located the
+        owner db may pass it in to avoid a redundant lookup.
+        """
+        if db is None:
+            _slug, db = self._locate_session(session_id)
+            if db is None:
+                db = self._ensure_session_db()
         if db is None:
             return []
         try:
@@ -3060,7 +3077,9 @@ class APIServerAdapter(BasePlatformAdapter):
         system_prompt = body.get("system_message") or body.get("instructions")
         if system_prompt is not None and not isinstance(system_prompt, str):
             return web.json_response(_openai_error("system_message must be a string", code="invalid_system_message"), status=400)
-        history = self._conversation_history_for_session(session_id)
+        # Load history from the db that OWNS the session (profile db for a
+        # gallery agent), which we already located above — NOT the shared db.
+        history = self._conversation_history_for_session(session_id, _stream_db)
         result, usage = await self._run_agent(
             user_message=user_message,
             conversation_history=history,
@@ -3180,7 +3199,9 @@ class APIServerAdapter(BasePlatformAdapter):
             try:
                 await queue.put(_event_payload("run.started", {"user_message": {"role": "user", "content": user_message}}))
                 await queue.put(_event_payload("message.started", {"message": {"id": message_id, "role": "assistant"}}))
-                history = self._conversation_history_for_session(session_id)
+                # Load history from the session's owning db (profile db for a
+                # gallery agent), located above — NOT the shared db.
+                history = self._conversation_history_for_session(session_id, _stream_db)
                 result, usage = await self._run_agent(
                     user_message=user_message,
                     conversation_history=history,

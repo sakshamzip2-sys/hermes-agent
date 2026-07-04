@@ -320,6 +320,49 @@ def test_locate_session_returns_home_and_is_deterministic(adapter, hermes_home):
     assert db is atlas
 
 
+def test_session_chat_history_reads_from_owning_profile_db(adapter, hermes_home):
+    """Regression: the follow-up-turn history load must come from the db that
+    OWNS the session (the profile db for a gallery/specialized agent), not the
+    shared base db.
+
+    A specialized-agent chat persists its session AND every turn into
+    ``agent-profiles/<slug>/state.db`` (the write path routes there via
+    ``_effective_agent_slug``). If ``_conversation_history_for_session`` reads
+    the shared db instead, turn 2 loads EMPTY history and the model replies
+    "There's no prior content ... to convert" (e.g. to "make it into an Excel
+    file"). This read(shared)/write(profile) split-brain kept RECURRING because
+    every other read path (GET /messages, /v1/chat/completions) was made
+    profile-aware while this one helper was missed each time. This test pins the
+    helper so it can never silently regress."""
+    shared = adapter._session_db
+    atlas = adapter._get_agent_profile_db("atlas")
+
+    # A profile-owned session with a completed first turn, and NOTHING for that
+    # id in the shared db — the exact bug condition.
+    atlas.create_session("chat_ctx", "api_server")
+    atlas.append_message("chat_ctx", role="user", content="make me a table of the Q3 numbers")
+    atlas.append_message("chat_ctx", role="assistant", content="Here is the table of Q3 numbers ...")
+    assert shared.get_messages_as_conversation("chat_ctx") == []  # shared db is empty for this id
+
+    # header-independent load (self-resolves the owner via _locate_session)
+    history = adapter._conversation_history_for_session("chat_ctx")
+    contents = " ".join(str(m.get("content")) for m in history)
+    assert "Q3 numbers" in contents, (
+        f"follow-up turn lost prior history (got {history!r}) — the "
+        "read(shared)/write(profile) split-brain regressed"
+    )
+
+    # and when the caller passes the already-located owner db, identical result
+    _slug, owner_db = adapter._locate_session("chat_ctx")
+    assert adapter._conversation_history_for_session("chat_ctx", owner_db) == history
+
+    # a main/shared session is unaffected (no profile owner -> shared db)
+    shared.create_session("chat_shared", "api_server")
+    shared.append_message("chat_shared", role="user", content="shared hello")
+    hist_shared = adapter._conversation_history_for_session("chat_shared")
+    assert any("shared hello" in str(m.get("content")) for m in hist_shared)
+
+
 def test_effective_agent_slug_routes_writes_to_session_home(adapter, hermes_home):
     """WRITE routing follows the session's home so writes land where reads look.
 
