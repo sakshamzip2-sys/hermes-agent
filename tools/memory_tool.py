@@ -607,6 +607,14 @@ class MemoryStore:
                             target,
                             f"{pos}: content is required (use action='remove' to delete).",
                         )
+                    if ENTRY_DELIMITER.strip() in old_text or ENTRY_DELIMITER in old_text:
+                        return self._batch_error(
+                            target,
+                            f"{pos}: old_text spans multiple entries (it contains the "
+                            f"'§' entry delimiter). Match ONE entry at a time — pass a "
+                            f"substring of a single entry as old_text (no '§'), and use "
+                            f"one operation per entry to consolidate.",
+                        )
                     matches = [j for j, e in enumerate(working) if old_text in e]
                     if not matches:
                         return self._batch_error(target, f"{pos}: no entry matched '{old_text}'.")
@@ -620,6 +628,14 @@ class MemoryStore:
                 elif act == "remove":
                     if not old_text:
                         return self._batch_error(target, f"{pos}: old_text is required.")
+                    if ENTRY_DELIMITER.strip() in old_text or ENTRY_DELIMITER in old_text:
+                        return self._batch_error(
+                            target,
+                            f"{pos}: old_text spans multiple entries (it contains the "
+                            f"'§' entry delimiter). Remove ONE entry at a time — pass a "
+                            f"substring of a single entry as old_text (no '§'), one "
+                            f"remove operation per entry.",
+                        )
                     matches = [j for j, e in enumerate(working) if old_text in e]
                     if not matches:
                         return self._batch_error(target, f"{pos}: no entry matched '{old_text}'.")

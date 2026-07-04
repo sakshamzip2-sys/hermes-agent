@@ -477,6 +477,31 @@ class TestMemoryConsolidationGracefulDegrade:
         r = store.replace("memory", "nope", "x")
         assert "continue with your reply" in r["error"]
 
+    def test_replace_old_text_spanning_entries_gives_actionable_error(self, store):
+        """Regression: when memory is full the model tries to consolidate by
+        copying a §-joined blob from ``current_entries`` into ``old_text``. That
+        matched no single entry and returned a generic 'no entry matched', so the
+        model retried and looped into the consolidation-failure guardrail
+        ('Memory consolidation failed N times this turn' — seen live on the Maya
+        VM). The delimiter-spanning case now returns a SPECIFIC actionable error
+        so the model consolidates one entry at a time instead of looping."""
+        from tools.memory_tool import ENTRY_DELIMITER
+
+        store.add("memory", "Lives in Pune. HQ in Bangalore.")
+        store.add("memory", "Product ships on Fridays.")
+        blob = "Lives in Pune. HQ in Bangalore." + ENTRY_DELIMITER + "Product ships on Fridays."
+
+        r = store.apply_batch(
+            "memory", [{"action": "replace", "old_text": blob, "content": "Pune-based; ships Fri."}]
+        )
+        assert r["success"] is False
+        assert "spans multiple entries" in r["error"]
+        assert "one" in r["error"].lower()  # tells the model to do one at a time
+
+        r2 = store.apply_batch("memory", [{"action": "remove", "old_text": blob}])
+        assert r2["success"] is False
+        assert "spans multiple entries" in r2["error"]
+
 
 class TestMemoryStorePersistence:
     def test_save_and_load_roundtrip(self, tmp_path, monkeypatch):
