@@ -10665,9 +10665,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if (
             not bool(getattr(event, "internal", False))
             and getattr(event, "message_id", None)
-            and await asyncio.to_thread(
-                self.session_store.has_platform_message_id,
-                session_entry.session_id, str(event.message_id),
+            # `is True` deliberately: dropping an inbound message is the one
+            # failure mode this guard must never reach by accident. Only a
+            # definitive boolean "already persisted" from the store drops the
+            # message; any non-bool answer (a test double, a stubbed store, a
+            # degraded lookup) fails OPEN to normal processing, where the
+            # persist-time dedup still prevents duplicate transcript rows.
+            and (
+                await asyncio.to_thread(
+                    self.session_store.has_platform_message_id,
+                    session_entry.session_id, str(event.message_id),
+                )
+                is True
             )
         ):
             logger.info(
