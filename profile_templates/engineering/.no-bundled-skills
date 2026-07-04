@@ -1,0 +1,4 @@
+Engineering coordinator profile: runs with exactly the bundled skills in this
+profile (claude-code, codex, and the eng-* stage skills: eng-pipeline, eng-plan,
+eng-build, eng-review, eng-security, eng-eval). No global bundled-skill sync, so the
+profile is self-contained and behaves identically on any host (local + VM).

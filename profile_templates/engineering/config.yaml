@@ -1,0 +1,122 @@
+# Engineering profile — the COORDINATOR membrane of the engineering agent swarm.
+#
+# This profile is NOT a single coding agent. It is the coordinator of a multi-agent
+# software pipeline (ADR docs/adr/0001-engineering-agent.md): one work request becomes
+# one kanban board `eng-<reqid>` with parent-linked stage cards
+#   plan -> build -> review -> security -> eval -> deploy-approval -> deploy-execute -> monitor
+# The gateway dispatcher spawns a FRESH isolated worker per card (`oc -p <assignee>
+# chat -q "work kanban task <id>"`), each pinned to a role via its `--skill`. This
+# membrane owns the pre-deploy stages (plan/build/review/security/eval); the sibling
+# `engineering-ops` membrane owns deploy + monitor and is the SOLE holder of prod
+# credentials. Hermes is the bus: workers read only their task body + parents' handoff
+# summaries, never each other's raw sessions.
+#
+# Self-contained: bundles its own pinned claude-code + codex skills plus the eng-*
+# stage skills, and ships a .no-bundled-skills marker so the global skill sync is
+# skipped and the profile behaves identically on any host (local + the 24/7 VM).
+#
+# Install (the installer substitutes <REPO> with the repo root automatically):
+#   scripts/install_profiles.sh ~/.hermes/profiles          # CLI home: `oc -p engineering`
+#   scripts/install_profiles.sh ~/.hermes/agent-profiles     # delegation/gallery home
+#
+# Model: the coordinator does decomposition-routing and gate enforcement, not the
+# heavy coding (Claude Code plans/reviews, Codex builds, on their own models). A
+# strong, instruction-faithful Claude model keeps it disciplined about the stage
+# protocol and the human deploy gate. The provider is pinned to OC-router so the CLI
+# launch (`oc -p engineering`) routes a claude-* model correctly; a bare `model:`
+# string would lose the provider and auto-route claude-* to the anthropic endpoint.
+# SECRET: the api_key is NOT committed here. Supply it in your installed
+# ~/.hermes/profiles/engineering/config.yaml, or run through the gateway which has it.
+model:
+  default: claude-sonnet-4-6
+  provider: custom
+  base_url: https://router.tryopencomputer.com/v1
+  api_mode: chat_completions
+  max_tokens: 32000
+  context_length: 200000
+
+personalities:
+  plan-first: "Plan-first mode: insist on a complete SPEC.md from the planner card before the build card runs. Do not open the build stage until acceptance criteria are concrete and the technical approach is explicit."
+  ship-it: "Ship-it mode: for a small, well-scoped change keep the pipeline tight (plan, build, one review+security+eval pass), but NEVER skip a stage, weaken the eval gate, or bypass the human deploy approval."
+  incident: "Incident mode: a production failure is open. Route the captured logs into a fresh fix chain (build -> review -> security -> eval -> a NEW unassigned approval card -> deploy). Re-plan first only if the fix crosses the SPEC boundary. Every redeploy re-crosses the human gate."
+
+# Skill scope: this profile runs on its own bundled skills only (.no-bundled-skills).
+# Listed here for clarity; the bundled tree is the source of truth.
+skills:
+  bundles:
+    - core
+
+# Money-denominated caps that HALT the agent loop the moment a window is exceeded.
+# NOTE (honest, per ADR cost model): spend_limits meter ONLY Hermes-side router
+# tokens (the coordinator's own turns) — they do NOT see `claude -p` (billed
+# Anthropic-side) or `codex` (no caps at all) CLI spend. Those legs are bounded by
+# --max-budget-usd (claude) and wall-clock (codex: `timeout` wrapper + kanban
+# max_runtime + process kill). This cap is a backstop on coordinator burn, not the
+# whole pipeline's dollar ceiling.
+spend_limits:
+  session_max_usd: 10.0
+  daily_max_usd: 50.0
+
+# Delegation guardrails: dispatcher-spawned stage workers must not silently
+# self-approve their own gated actions.
+delegation:
+  subagent_auto_approve: false
+  subagent_unrestricted_tools: false
+
+# Kanban guardrails. auto_decompose OFF: the eng-pipeline skill writes an explicit,
+# fixed 8-card graph — never let the board fan out on its own (a runaway-fanout
+# safety, and the pipeline shape must be deterministic for the human gate to hold).
+kanban:
+  auto_decompose: false
+
+# Approvals: smart gating + confirm on destructive slash commands.
+approvals:
+  mode: smart
+  destructive_slash_confirm: true
+
+# Permission engine (deny > allow > plan-mode > ask, enforced at the central
+# pre-tool-call gate). These denies are the SECOND lock on the human deploy gate
+# and the destructive-git guardrail (brief section 8). deny always wins, so no
+# stage worker in this membrane can complete/unblock the deploy-approval card from
+# its shell or reopen a blocked gate — the approval card can only be completed from
+# a human shell OUTSIDE any agent membrane.
+permissions:
+  mode: normal
+  allow: []
+  deny:
+    # The human deploy gate: no worker may complete or unblock a kanban card via the
+    # shell (the tool path is already ownership-guarded; this closes the shell path).
+    - Bash(*kanban complete*)
+    - Bash(*kanban unblock*)
+    - Bash(*kanban_db*)
+    - kanban_unblock
+    # Destructive git — never without a human (brief section 8).
+    - Bash(*push --force*)
+    - Bash(*push -f*)
+    - Bash(*reset --hard*)
+    - Bash(*rm -rf*)
+    - Bash(*git clean -fdx*)
+    # This membrane holds no prod credentials; reading another home's secrets is
+    # out of scope.
+    - Bash(*~/.hermes/.env*)
+  ask: []
+
+# Progressive tool disclosure (tool-search): defer MCP/plugin tool schemas and
+# surface them on demand. Core tools are never deferred.
+tools:
+  tool_search:
+    enabled: "on"
+
+# Project gate: after a coordinator coding turn that edited files, run the
+# deterministic acceptance gate before finishing. The coordinator itself rarely
+# edits code (it routes), so this hook mainly covers coordinator self-edits; the
+# REAL per-stage gate is <REPO>/scripts/eng_verify.sh invoked by the eng-eval skill
+# on the build branch. Documented in the ADR (pre_verify fires only on the agent's
+# own file mutations). The installer substitutes <REPO> with the absolute repo root
+# so the path resolves regardless of the worker's cwd; a shell hook needs
+# --accept-hooks / HERMES_ACCEPT_HOOKS=1 in non-interactive (gateway/worker) runs,
+# which the dispatcher passes automatically.
+hooks:
+  pre_verify:
+    - command: "<REPO>/scripts/eng_verify.sh --changed-paths-only"
+      timeout: 120
