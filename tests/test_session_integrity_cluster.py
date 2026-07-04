@@ -219,3 +219,99 @@ def test_v18_migration_dedupes_legacy_duplicates(tmp_path):
         ).fetchall()) == 1
     finally:
         db2.close()
+
+
+# ── D2: compaction re-insert must survive the dedup index ──────────────────
+
+def test_archive_and_compact_survives_same_platform_message_id(tmp_path):
+    """archive_and_compact soft-archives the live rows and re-inserts the
+    retained tail carrying the SAME platform_message_id. The UNIQUE index is
+    scoped to active = 1 rows precisely so this cannot abort the compaction
+    transaction (the reviewer reproduced a full silent rollback here when the
+    index was unscoped)."""
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("c1", "telegram")
+    db.append_message(session_id="c1", role="user", content="q1",
+                      platform_message_id="tg-a")
+    db.append_message(session_id="c1", role="assistant", content="a1")
+    db.append_message(session_id="c1", role="user", content="q2",
+                      platform_message_id="tg-b")
+
+    # Compact: summary + the retained tail row that still carries tg-b.
+    compacted = [
+        {"role": "assistant", "content": "[summary of earlier turns]"},
+        {"role": "user", "content": "q2", "platform_message_id": "tg-b"},
+    ]
+    inserted = db.archive_and_compact("c1", compacted)
+    assert inserted == 2  # did NOT roll back
+
+    live = db.get_messages("c1")
+    assert [m["content"] for m in live] == ["[summary of earlier turns]", "q2"]
+    # Archived history preserved on disk.
+    everything = db.get_messages("c1", include_inactive=True)
+    assert len(everything) == 5
+
+    # The dedup guard still works against the LIVE copy after compaction.
+    db.append_message(session_id="c1", role="user", content="q2 (replay)",
+                      platform_message_id="tg-b")
+    assert len([m for m in db.get_messages("c1") if m["role"] == "user"]) == 1
+    # And a replay of the ARCHIVED turn's id is still flagged as handled for
+    # the gateway chokepoint (lookup covers active = 0 rows).
+    assert db.has_platform_message_id("c1", "tg-a")
+
+
+# ── D3: failed v18a must not bump the version, must not brick writes ───────
+
+def test_v18a_failure_withholds_bump_and_writes_still_work(tmp_path):
+    """Simulate a v18a failure (a TABLE squatting on the index name makes
+    DROP INDEX a no-op and CREATE UNIQUE INDEX fail). The DB must: stay at
+    v17 so the migration retries, keep accepting message writes via the
+    plain-INSERT fallback, and self-heal at the next clean open."""
+    import sqlite3 as _sq
+
+    from hermes_state import SCHEMA_VERSION
+
+    dbfile = tmp_path / "state.db"
+    db = SessionDB(dbfile)
+    db.create_session("s", "telegram")
+    db.close()
+
+    raw = _sq.connect(dbfile)
+    raw.execute("DROP INDEX IF EXISTS idx_messages_platform_msg_id")
+    raw.execute("DROP INDEX IF EXISTS idx_messages_pmid_lookup")
+    raw.execute("UPDATE schema_version SET version = 17")
+    # Same-namespace squatter: CREATE UNIQUE INDEX with this name now fails.
+    raw.execute("CREATE TABLE idx_messages_platform_msg_id (x)")
+    raw.commit()
+    raw.close()
+
+    db2 = SessionDB(dbfile)
+    ver = db2._conn.execute("SELECT version FROM schema_version").fetchone()[0]
+    assert ver == 17  # bump withheld, migration will retry
+    # Writes must still work (plain-INSERT fallback, no upsert brick).
+    mid = db2.append_message(session_id="s", role="user", content="hello",
+                             platform_message_id="m1")
+    assert mid is not None
+    assert db2._pmid_upsert_ok is False  # degraded mode entered, once
+    db2.close()
+
+    # Self-heal: remove the squatter, reopen, migration completes.
+    raw = _sq.connect(dbfile)
+    raw.execute("DROP TABLE idx_messages_platform_msg_id")
+    raw.commit()
+    raw.close()
+    db3 = SessionDB(dbfile)
+    ver = db3._conn.execute("SELECT version FROM schema_version").fetchone()[0]
+    assert ver == SCHEMA_VERSION
+    idx = db3._conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' "
+        "AND name='idx_messages_platform_msg_id'"
+    ).fetchone()[0]
+    assert idx.upper().startswith("CREATE UNIQUE INDEX")
+    assert "active = 1" in idx
+    # Upsert path live again on the healed DB: replay is deduped.
+    db3.append_message(session_id="s", role="user", content="hello (replay)",
+                       platform_message_id="m1")
+    user_rows = [m for m in db3.get_messages("s") if m["role"] == "user"]
+    assert len(user_rows) == 1
+    db3.close()

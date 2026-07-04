@@ -10663,10 +10663,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # UNIQUE(session_id, platform_message_id) index + column population on
         # the persist path (run_agent._flush / append_to_transcript).
         if (
-            not is_internal
+            not bool(getattr(event, "internal", False))
             and getattr(event, "message_id", None)
-            and self.session_store.has_platform_message_id(
-                session_entry.session_id, str(event.message_id)
+            and await asyncio.to_thread(
+                self.session_store.has_platform_message_id,
+                session_entry.session_id, str(event.message_id),
             )
         ):
             logger.info(

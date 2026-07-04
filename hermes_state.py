@@ -920,6 +920,10 @@ class SessionDB:
         self._fts_enabled = False
         self._trigram_available = False
         self._fts_unavailable_warned = False
+        # add_message uses the active-scoped UNIQUE platform_message_id upsert
+        # only while this holds; it flips False (with a plain-INSERT fallback)
+        # if the index is absent because the v18a migration is pending retry.
+        self._pmid_upsert_ok = True
         self._conn = None
         try:
             if read_only:
@@ -1395,12 +1399,26 @@ class SessionDB:
         try:
             # UNIQUE so the DB is the authoritative guard against duplicate
             # inbound-message user turns (the per-adapter in-memory dedup caches
-            # are lost on restart/eviction/multi-worker). Fresh DBs get the
-            # unique index here; existing DBs carrying the old NON-unique index
-            # are upgraded by the v18 migration below (dedupe → drop → recreate),
-            # since IF NOT EXISTS won't replace a same-named non-unique index.
+            # are lost on restart/eviction/multi-worker). Scoped to active = 1
+            # rows: compaction (archive_and_compact) soft-archives a turn and
+            # re-inserts its retained copy with the SAME platform_message_id —
+            # an unscoped unique index would abort that transaction. Fresh DBs
+            # get the unique index here; existing DBs carrying the old
+            # NON-unique index are upgraded by the v18 migration below
+            # (dedupe → drop → recreate), since IF NOT EXISTS won't replace a
+            # same-named non-unique index.
             cursor.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
+                "ON messages(session_id, platform_message_id) "
+                "WHERE platform_message_id IS NOT NULL AND active = 1"
+            )
+            # Companion NON-unique lookup index over ALL rows (archived too):
+            # has_platform_message_id must keep treating an archived turn as
+            # "already handled" — a webhook redelivery arriving right after a
+            # compaction must not re-run the turn — and the partial unique
+            # index above no longer covers active = 0 rows.
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_pmid_lookup "
                 "ON messages(session_id, platform_message_id) "
                 "WHERE platform_message_id IS NOT NULL"
             )
@@ -1413,6 +1431,11 @@ class SessionDB:
 
         fts5_available = self._sqlite_supports_fts5(cursor)
         fts_migrations_complete = True
+        # v18a gate: if promoting the platform_message_id index to UNIQUE
+        # fails (e.g. transient lock on a busy host), the version bump is
+        # withheld so the migration retries at the next open. Bumping anyway
+        # would strand the DB on v18 without the UNIQUE guard.
+        dedup_migration_complete = True
         if not fts5_available:
             # Existing FTS triggers can still fire on messages INSERT/UPDATE
             # even though the current sqlite runtime cannot read the virtual
@@ -1564,31 +1587,46 @@ class SessionDB:
                 except sqlite3.OperationalError:
                     pass
             if current_version < 18:
-                # v18a: promote the platform_message_id dedup index to UNIQUE so
-                # the DB itself rejects a duplicate inbound-message user turn on
-                # replay (webhook retry after a gateway restart, cache eviction,
-                # multi-worker). De-dupe any legacy duplicate rows FIRST — keep
-                # the earliest id per (session_id, platform_message_id) — then
-                # drop the old non-unique index and recreate it UNIQUE. No-op on
-                # current data (platform_message_id was never populated before
-                # this change), so the DELETE removes nothing on the live fleet.
+                # v18a: promote the platform_message_id dedup index to UNIQUE
+                # (scoped to active = 1 — see _init_schema) so the DB itself
+                # rejects a duplicate inbound-message user turn on replay
+                # (webhook retry after a gateway restart, cache eviction,
+                # multi-worker). De-dupe any legacy duplicate ACTIVE rows FIRST
+                # — keep the earliest id per (session_id, platform_message_id);
+                # archived (active = 0) rows are history, not dedup candidates
+                # — then drop the old non-unique index and recreate it UNIQUE.
+                # Verified a no-op DELETE on the current live fleet DBs (0
+                # populated platform_message_id rows on Maya as of 2026-07-04),
+                # but the dedupe handles any adapter that did populate it.
+                # On ANY failure the schema_version bump below is withheld so
+                # the whole block re-runs (idempotent) at next open — a DB must
+                # never record v18 without the UNIQUE guard actually in place.
                 try:
                     cursor.execute(
                         "DELETE FROM messages WHERE platform_message_id IS NOT NULL "
+                        "AND active = 1 "
                         "AND id NOT IN ("
                         "  SELECT MIN(id) FROM messages "
-                        "  WHERE platform_message_id IS NOT NULL "
+                        "  WHERE platform_message_id IS NOT NULL AND active = 1 "
                         "  GROUP BY session_id, platform_message_id)"
                     )
                     cursor.execute("DROP INDEX IF EXISTS idx_messages_platform_msg_id")
                     cursor.execute(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
+                        "CREATE UNIQUE INDEX idx_messages_platform_msg_id "
+                        "ON messages(session_id, platform_message_id) "
+                        "WHERE platform_message_id IS NOT NULL AND active = 1"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_messages_pmid_lookup "
                         "ON messages(session_id, platform_message_id) "
                         "WHERE platform_message_id IS NOT NULL"
                     )
                 except sqlite3.OperationalError as exc:
-                    logger.warning(
-                        "v18 platform_message_id UNIQUE index migration skipped: %s", exc
+                    dedup_migration_complete = False
+                    logger.error(
+                        "v18 platform_message_id UNIQUE index migration FAILED "
+                        "(will retry at next open; schema_version bump withheld): %s",
+                        exc,
                     )
                 # v18b: backfill the handoff_pending -> handoff_state rename. The
                 # ADD-only reconciler cannot express a column rename, so a DB that
@@ -1605,7 +1643,11 @@ class SessionDB:
                     logger.warning(
                         "v18 handoff_pending->handoff_state backfill skipped: %s", exc
                     )
-            if current_version < SCHEMA_VERSION and fts_migrations_complete:
+            if (
+                current_version < SCHEMA_VERSION
+                and fts_migrations_complete
+                and dedup_migration_complete
+            ):
                 cursor.execute(
                     "UPDATE schema_version SET version = ?",
                     (SCHEMA_VERSION,),
@@ -3342,45 +3384,85 @@ class SessionDB:
             num_tool_calls = len(tool_calls) if isinstance(tool_calls, list) else 1
 
         def _do(conn):
-            cursor = conn.execute(
+            _params = (
+                session_id,
+                role,
+                stored_content,
+                tool_call_id,
+                tool_calls_json,
+                tool_name,
+                message_timestamp,
+                token_count,
+                finish_reason,
+                reasoning,
+                reasoning_content,
+                reasoning_details_json,
+                codex_items_json,
+                codex_message_items_json,
+                platform_message_id,
+                1 if observed else 0,
+            )
+            _cols_sql = (
                 """INSERT INTO messages (session_id, role, content, tool_call_id,
                    tool_calls, tool_name, timestamp, token_count, finish_reason,
                    reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
                    codex_message_items, platform_message_id, observed)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(session_id, platform_message_id)
-                   WHERE platform_message_id IS NOT NULL DO NOTHING""",
-                (
-                    session_id,
-                    role,
-                    stored_content,
-                    tool_call_id,
-                    tool_calls_json,
-                    tool_name,
-                    message_timestamp,
-                    token_count,
-                    finish_reason,
-                    reasoning,
-                    reasoning_content,
-                    reasoning_details_json,
-                    codex_items_json,
-                    codex_message_items_json,
-                    platform_message_id,
-                    1 if observed else 0,
-                ),
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
             )
+            cursor = None
+            if self._pmid_upsert_ok:
+                # The conflict target must repeat the partial index's WHERE
+                # (active-scoped; see _init_schema) for SQLite to bind it.
+                try:
+                    cursor = conn.execute(
+                        _cols_sql
+                        + """
+                   ON CONFLICT(session_id, platform_message_id)
+                   WHERE platform_message_id IS NOT NULL AND active = 1
+                   DO NOTHING""",
+                        _params,
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "on conflict clause does not match" not in str(exc).lower():
+                        raise
+                    # The UNIQUE index is missing (v18a migration failed and is
+                    # pending retry). A hard-coded upsert would brick every
+                    # insert; degrade to a plain INSERT — the gateway chokepoint
+                    # (has_platform_message_id) still guards replays upstream.
+                    self._pmid_upsert_ok = False
+                    logger.warning(
+                        "platform_message_id upsert unavailable (UNIQUE index "
+                        "missing; v18a pending retry) — using plain INSERT: %s",
+                        exc,
+                    )
+            if cursor is None:
+                try:
+                    cursor = conn.execute(_cols_sql, _params)
+                except sqlite3.IntegrityError as exc:
+                    # Racing replay: the index reappeared (another connection
+                    # completed v18a) and rejected a duplicate. Resolve to the
+                    # existing row like the upsert path would.
+                    if "platform_message_id" not in str(exc):
+                        raise
+                    cursor = None
             # Durable dedup backstop: the UNIQUE partial index on
-            # (session_id, platform_message_id) turns a replayed inbound message
-            # into a no-op (rowcount 0). Return the existing row id and skip the
-            # counter bump so a redelivered webhook can't double-count or fork a
-            # duplicate turn even if the in-memory adapter cache missed it.
-            if platform_message_id is not None and cursor.rowcount == 0:
+            # (session_id, platform_message_id) WHERE active = 1 turns a
+            # replayed inbound message into a no-op (rowcount 0). Return the
+            # existing row id and skip the counter bump so a redelivered
+            # webhook can't double-count or fork a duplicate turn even if the
+            # in-memory adapter cache missed it.
+            if platform_message_id is not None and (
+                cursor is None or cursor.rowcount == 0
+            ):
                 existing = conn.execute(
                     "SELECT id FROM messages WHERE session_id = ? "
-                    "AND platform_message_id = ?",
+                    "AND platform_message_id = ? AND active = 1 "
+                    "ORDER BY id LIMIT 1",
                     (session_id, platform_message_id),
                 ).fetchone()
                 return (existing[0] if not isinstance(existing, sqlite3.Row) else existing["id"]) if existing else None
+            if cursor is None:
+                return None
             msg_id = cursor.lastrowid
 
             # Update counters
@@ -4167,13 +4249,36 @@ class SessionDB:
                 (session_id, since_message_id),
             )
             ids = [r[0] for r in cursor.fetchall()]
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
+            if not ids:
+                return 0
+            placeholders = ",".join("?" for _ in ids)
+            try:
                 conn.execute(
                     f"UPDATE messages SET active = 1 WHERE id IN ({placeholders})",
                     ids,
                 )
-            return len(ids)
+                return len(ids)
+            except sqlite3.IntegrityError:
+                # The active-scoped UNIQUE(session_id, platform_message_id)
+                # index can reject a reactivation whose platform id is now
+                # held by a live row (e.g. a compaction re-insert). Restore
+                # row-by-row and skip only the conflicting ones instead of
+                # losing the whole batch.
+                restored = 0
+                for _id in ids:
+                    try:
+                        conn.execute(
+                            "UPDATE messages SET active = 1 WHERE id = ?",
+                            (_id,),
+                        )
+                        restored += 1
+                    except sqlite3.IntegrityError:
+                        logger.warning(
+                            "restore_rewound: skipping message %s — its "
+                            "platform_message_id is held by an active row",
+                            _id,
+                        )
+                return restored
 
         return self._execute_write(_do)
 
