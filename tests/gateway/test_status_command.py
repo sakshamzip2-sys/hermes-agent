@@ -735,3 +735,59 @@ async def test_post_delivery_callback_generation_snapshot_happens_after_bind():
     assert fired == []
     assert session_key in adapter._post_delivery_callbacks
     assert adapter._post_delivery_callbacks[session_key][0] == 2
+
+
+@pytest.mark.asyncio
+async def test_chokepoint_drops_message_only_on_definitive_true(monkeypatch):
+    """The durable-idempotency chokepoint suppresses an inbound message ONLY
+    when the store answers exactly True for its platform message_id. A truthy
+    non-bool (mock, stub, degraded lookup) must fail OPEN and run the agent —
+    dropping a customer message is the one accident this guard can't afford."""
+    import gateway.run as gateway_run
+
+    def _entry():
+        return SessionEntry(
+            session_key=build_session_key(_make_source()),
+            session_id="sess-choke",
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+            platform=Platform.TELEGRAM,
+            chat_type="dm",
+        )
+
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+    monkeypatch.setattr(
+        "agent.model_metadata.get_model_context_length",
+        lambda *_args, **_kwargs: 100000,
+    )
+    run_result = {
+        "final_response": "ok",
+        "messages": [],
+        "tools": [],
+        "history_offset": 0,
+        "last_prompt_tokens": 1,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "model": "openai/test-model",
+    }
+
+    # Already persisted (True) -> dropped, agent never runs.
+    runner = _make_runner(_entry())
+    runner.session_store.has_platform_message_id.return_value = True
+    runner._run_agent = AsyncMock(return_value=run_result)
+    assert await runner._handle_message(_make_event("hello")) is None
+    runner._run_agent.assert_not_awaited()
+
+    # Not persisted (False) -> normal processing.
+    runner = _make_runner(_entry())
+    runner.session_store.has_platform_message_id.return_value = False
+    runner._run_agent = AsyncMock(return_value=run_result)
+    assert await runner._handle_message(_make_event("hello")) == "ok"
+    runner._run_agent.assert_awaited()
+
+    # Truthy NON-bool (an unconfigured mock / degraded store) -> fail open.
+    runner = _make_runner(_entry())
+    runner.session_store.has_platform_message_id.return_value = object()
+    runner._run_agent = AsyncMock(return_value=run_result)
+    assert await runner._handle_message(_make_event("hello")) == "ok"
+    runner._run_agent.assert_awaited()
