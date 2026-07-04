@@ -128,3 +128,94 @@ def test_reconciler_live_but_slow_is_slow_not_stalled():
     assert rl_dead.last_liveness_at is None
     v_dead = reconciler.classify(rl_dead, now=now, cfg=cfg, pid_alive=lambda pid, st: False)
     assert v_dead.action == "failed"
+
+
+# ── v18 migration: legacy DB with pre-existing duplicate rows ───────────────
+
+def test_v18_migration_dedupes_legacy_duplicates(tmp_path):
+    """The exact production scenario the migration must survive: a v17 DB whose
+    non-unique index allowed duplicate (session_id, platform_message_id) rows.
+    Opening with current code must dedupe (keeping the EARLIEST row), preserve
+    every non-duplicate row, recreate the index UNIQUE, and bump the version."""
+    import sqlite3 as _sq
+
+    from hermes_state import SCHEMA_VERSION
+
+    dbfile = tmp_path / "state.db"
+    db = SessionDB(dbfile)
+    db.create_session("legacy", "telegram")
+    db.create_session("other", "telegram")
+    db.close()
+
+    # Downgrade to a v17 shape: non-unique index + version 17, then seed
+    # duplicates raw (as a legacy binary would have written them).
+    raw = _sq.connect(dbfile)
+    raw.execute("DROP INDEX IF EXISTS idx_messages_platform_msg_id")
+    raw.execute(
+        "CREATE INDEX idx_messages_platform_msg_id "
+        "ON messages(session_id, platform_message_id) "
+        "WHERE platform_message_id IS NOT NULL"
+    )
+    raw.execute("UPDATE schema_version SET version = 17")
+    rows = [
+        ("legacy", "user", "first copy", "tg-1"),
+        ("legacy", "user", "second copy (dup)", "tg-1"),
+        ("legacy", "user", "third copy (dup)", "tg-1"),
+        ("legacy", "user", "unique msg", "tg-2"),
+        ("legacy", "assistant", "no platform id", None),
+        ("other", "user", "same id other session", "tg-1"),
+    ]
+    for i, (sid, role, content, pmid) in enumerate(rows):
+        raw.execute(
+            "INSERT INTO messages (session_id, role, content, "
+            "platform_message_id, timestamp) VALUES (?, ?, ?, ?, ?)",
+            (sid, role, content, pmid, 1_700_000_000.0 + i),
+        )
+    raw.commit()
+    keep_id = raw.execute(
+        "SELECT MIN(id) FROM messages WHERE session_id='legacy' "
+        "AND platform_message_id='tg-1'"
+    ).fetchone()[0]
+    raw.close()
+
+    # Reopen with current code -> v18 migration runs.
+    db2 = SessionDB(dbfile)
+    try:
+        conn = db2._conn
+        # Duplicates collapsed to the earliest row, content preserved.
+        survivors = conn.execute(
+            "SELECT id, content FROM messages WHERE session_id='legacy' "
+            "AND platform_message_id='tg-1'"
+        ).fetchall()
+        assert len(survivors) == 1
+        assert survivors[0][0] == keep_id
+        assert survivors[0][1] == "first copy"
+        # Non-duplicate rows all intact (tg-2, NULL-id assistant, other session).
+        remaining = {
+            (r[0], r[1])
+            for r in conn.execute(
+                "SELECT session_id, content FROM messages ORDER BY id"
+            ).fetchall()
+        }
+        assert ("legacy", "unique msg") in remaining
+        assert ("legacy", "no platform id") in remaining
+        assert ("other", "same id other session") in remaining
+        assert len(remaining) == 4
+        # Index recreated UNIQUE.
+        idx_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' "
+            "AND name='idx_messages_platform_msg_id'"
+        ).fetchone()[0]
+        assert idx_sql.upper().startswith("CREATE UNIQUE INDEX")
+        # Version bumped to current.
+        ver = conn.execute("SELECT version FROM schema_version").fetchone()[0]
+        assert ver == SCHEMA_VERSION
+        # And the upgraded DB now durably rejects a replay.
+        db2.append_message(session_id="legacy", role="user",
+                           content="replay", platform_message_id="tg-2")
+        assert len(conn.execute(
+            "SELECT id FROM messages WHERE session_id='legacy' "
+            "AND platform_message_id='tg-2'"
+        ).fetchall()) == 1
+    finally:
+        db2.close()
