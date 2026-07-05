@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -190,3 +191,190 @@ def test_empty_db_stamps_run(env, monkeypatch, tmp_path):
     )
     assert summary.counts()["promoted"] == 0
     assert env["store"].last_run_ts() > 0
+
+
+# -----------------------------------------------------------------------
+# maybe_run_in_background's synchronous pre-check (_any_profile_due).
+#
+# on_session_start fires this on every new chat session, on every platform.
+# Before this gate existed, EVERY trigger spawned a brand-new OS thread plus
+# a brand-new asyncio event loop, even though min_interval_hours (default 6)
+# means the overwhelming majority of those triggers do nothing but discover
+# "too soon, skip" from inside that freshly-spawned thread. That per-trigger
+# create/destroy churn is the most probable source of an intermittent,
+# hard-to-reproduce "OSError: Bad file descriptor" observed in production
+# under concurrent load (an abandoned event loop's __del__ finalizer racing
+# an unrelated concurrent file open elsewhere in the process). These tests
+# assert the actual, observable thread-spawn behavior — not a mock of the
+# decision function — so a regression here (e.g. someone "simplifying" the
+# gate back out) would be caught.
+# -----------------------------------------------------------------------
+
+
+def _await_thread_spawn(monkeypatch):
+    """Patch threading.Thread to record spawns without needing time.sleep
+    races; return the list any spawned thread names land in."""
+    import threading as _threading
+
+    spawned: list = []
+    orig_thread = _threading.Thread
+
+    def _tracking_thread(*a, **k):
+        spawned.append(k.get("name"))
+        return orig_thread(*a, **k)
+
+    monkeypatch.setattr(_threading, "Thread", _tracking_thread)
+    return spawned
+
+
+def _force_dreaming_enabled(monkeypatch, **overrides):
+    """Make runner.load_dreaming_config() return an ENABLED config regardless
+    of what's on disk.
+
+    tests/conftest.py's autouse _hermetic_environment fixture redirects
+    HERMES_HOME to a fresh, empty per-test tempdir with no config.yaml, so
+    load_dreaming_config() silently falls back to its on-disk default of
+    enabled=False. Without this helper, every _any_profile_due test below
+    would pass or fail for the WRONG reason (short-circuiting on "disabled"
+    before ever reaching the debounce/profile logic under test) — this was
+    caught by the tests themselves failing once the hermetic fixture
+    existed, not by inspection."""
+    block = {"enabled": True, "min_interval_hours": 6}
+    block.update(overrides)
+    cfg = load_dreaming_config(block)
+    monkeypatch.setattr(runner, "load_dreaming_config", lambda *a, **k: cfg)
+    return cfg
+
+
+def test_maybe_run_in_background_skips_thread_when_disabled(monkeypatch, tmp_path):
+    spawned = _await_thread_spawn(monkeypatch)
+
+    fake_store_path = tmp_path / "dreaming.db"
+    monkeypatch.setattr(runner, "_store_path", lambda: fake_store_path)
+    monkeypatch.setattr(runner, "_agent_profile_homes", lambda: [])
+
+    cfg = load_dreaming_config({"enabled": False})
+    monkeypatch.setattr(runner, "load_dreaming_config", lambda *a, **k: cfg)
+
+    runner.maybe_run_in_background(force=False)
+    assert spawned == []
+
+
+def test_maybe_run_in_background_skips_thread_within_debounce_window(monkeypatch, tmp_path):
+    import time
+
+    spawned = _await_thread_spawn(monkeypatch)
+    _force_dreaming_enabled(monkeypatch)
+
+    fake_store_path = tmp_path / "dreaming.db"
+    monkeypatch.setattr(runner, "_store_path", lambda: fake_store_path)
+    monkeypatch.setattr(runner, "_agent_profile_homes", lambda: [])
+
+    DreamStore(fake_store_path).set_last_run_ts(time.time())  # "just ran"
+
+    runner.maybe_run_in_background(force=False)
+    assert spawned == []
+
+
+def _stub_out_real_cycle(monkeypatch):
+    """maybe_run_in_background's thread-spawn DECISION is what these tests
+    check — not whether a real dream cycle runs correctly (already covered
+    by test_debounce_skips_within_interval and friends above). Replacing
+    run_dream_cycle_all_profiles with a fast no-op means the spawned thread
+    joins near-instantly and never touches real files or real module state,
+    eliminating a genuine cross-test race: a real cycle reads/writes
+    runner._store_path via a bare-name lookup at whatever moment the
+    background thread happens to execute, which is not guaranteed to be
+    before this test's monkeypatch fixture tears down — a leaked real
+    thread from one test was observed mutating shared module state read by
+    a LATER, unrelated test."""
+    async def _noop(*, force=False):
+        return []
+
+    monkeypatch.setattr(runner, "run_dream_cycle_all_profiles", _noop)
+
+
+def test_maybe_run_in_background_spawns_thread_when_overdue(monkeypatch, tmp_path):
+    import time
+
+    spawned = _await_thread_spawn(monkeypatch)
+    _stub_out_real_cycle(monkeypatch)
+    _force_dreaming_enabled(monkeypatch)
+
+    fake_store_path = tmp_path / "dreaming.db"
+    monkeypatch.setattr(runner, "_store_path", lambda: fake_store_path)
+    monkeypatch.setattr(runner, "_agent_profile_homes", lambda: [])
+
+    DreamStore(fake_store_path).set_last_run_ts(time.time() - 999999)  # long overdue
+
+    runner.maybe_run_in_background(force=False)
+    assert spawned == ["dreaming-cycle"]
+    # Let the (now-trivial) background thread finish so it doesn't leak past the test.
+    for t in threading.enumerate():
+        if t.name == "dreaming-cycle":
+            t.join(timeout=5)
+            assert not t.is_alive(), "background thread leaked past the join timeout"
+
+
+def test_maybe_run_in_background_force_always_spawns(monkeypatch, tmp_path):
+    import time
+
+    spawned = _await_thread_spawn(monkeypatch)
+    _stub_out_real_cycle(monkeypatch)
+
+    fake_store_path = tmp_path / "dreaming.db"
+    monkeypatch.setattr(runner, "_store_path", lambda: fake_store_path)
+    monkeypatch.setattr(runner, "_agent_profile_homes", lambda: [])
+
+    DreamStore(fake_store_path).set_last_run_ts(time.time())  # "just ran"
+
+    runner.maybe_run_in_background(force=True)
+    assert spawned == ["dreaming-cycle"]
+    for t in threading.enumerate():
+        if t.name == "dreaming-cycle":
+            t.join(timeout=5)
+            assert not t.is_alive(), "background thread leaked past the join timeout"
+
+
+def test_any_profile_due_fails_open_on_config_error(monkeypatch):
+    """A bug in the pre-check itself must never suppress a legitimate run —
+    only ever cause an extra (harmless) thread spawn."""
+
+    def _boom(*a, **k):
+        raise RuntimeError("config load exploded")
+
+    monkeypatch.setattr(runner, "load_dreaming_config", _boom)
+    assert runner._any_profile_due(force=False) is True
+
+
+def test_any_profile_due_checks_gallery_agent_profiles_too(monkeypatch, tmp_path):
+    """Global store within debounce window must NOT short-circuit a due
+    gallery-agent profile — each profile has its own independent store."""
+    import time
+
+    _force_dreaming_enabled(monkeypatch)
+
+    global_store = tmp_path / "global_dreaming.db"
+    monkeypatch.setattr(runner, "_store_path", lambda: global_store)
+    DreamStore(global_store).set_last_run_ts(time.time())  # global: not due
+
+    profile_home = tmp_path / "agent-profiles" / "sage"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setattr(runner, "_agent_profile_homes", lambda: [profile_home])
+
+    def _fake_override(path):
+        # Redirect _store_path to the profile's own dreaming.db while "inside"
+        # the override, mirroring what set_hermes_home_override really does.
+        monkeypatch.setattr(runner, "_store_path", lambda: Path(path) / "dreaming.db")
+        return object()
+
+    def _fake_reset(token):
+        monkeypatch.setattr(runner, "_store_path", lambda: global_store)
+
+    import hermes_constants
+
+    monkeypatch.setattr(hermes_constants, "set_hermes_home_override", _fake_override)
+    monkeypatch.setattr(hermes_constants, "reset_hermes_home_override", _fake_reset)
+
+    # Profile's own store has never run -> due, even though global just ran.
+    assert runner._any_profile_due(force=False) is True

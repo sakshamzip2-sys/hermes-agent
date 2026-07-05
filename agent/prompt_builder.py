@@ -1132,7 +1132,19 @@ def build_environment_hints() -> str:
         elif sys.platform == "win32":
             host_lines.append(f"Host: Windows ({platform.release()})")
         elif sys.platform == "darwin":
-            mac_ver = platform.mac_ver()[0]
+            # platform.mac_ver() opens /System/Library/CoreServices/SystemVersion.plist.
+            # Observed in production under concurrent load: this open() can
+            # intermittently raise OSError("Bad file descriptor") — a rare,
+            # racy OS-level condition (see plugins/dreaming/runner.py's
+            # _any_profile_due docstring for the suspected mechanism) — and
+            # since this whole function builds the system prompt on the hot
+            # path of every single turn, an unguarded failure here previously
+            # killed the entire turn just to render a cosmetic version
+            # string. Never let purely-decorative host info crash a turn.
+            try:
+                mac_ver = platform.mac_ver()[0]
+            except OSError:
+                mac_ver = None
             host_lines.append(f"Host: macOS ({mac_ver or platform.release()})")
         else:
             host_lines.append(f"Host: {platform.system()} ({platform.release()})")

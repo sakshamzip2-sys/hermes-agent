@@ -4111,8 +4111,15 @@ class APIServerAdapter(BasePlatformAdapter):
                 raise
             except Exception as exc:
                 agent_error = exc
+                # exc_info=True: this class of failure (observed: intermittent
+                # OSError "Bad file descriptor" on unrelated files under
+                # concurrent load) only showed a one-line message previously,
+                # with the real traceback never captured. Full traceback +
+                # thread name make any recurrence immediately diagnosable.
                 logger.error(
-                    "Agent task %s failed during SSE streaming: %s", completion_id, exc
+                    "Agent task %s failed during SSE streaming (thread=%s): %s",
+                    completion_id, threading.current_thread().name, exc,
+                    exc_info=True,
                 )
 
             # Audit + spend for STREAMING web-UI turns (mirrors the non-streaming

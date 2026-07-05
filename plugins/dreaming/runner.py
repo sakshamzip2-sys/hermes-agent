@@ -402,13 +402,87 @@ async def run_dream_cycle_all_profiles(*, force: bool = False) -> list["DreamRun
     return summaries
 
 
+def _any_profile_due(*, force: bool = False) -> bool:
+    """Cheap, synchronous pre-check: would a dream cycle actually do anything
+    right now, for the global store or any gallery-agent profile?
+
+    ``maybe_run_in_background`` fires on every ``on_session_start`` — i.e.
+    every new chat session, on every platform. ``min_interval_hours``
+    defaults to 6, so in normal usage the overwhelming majority of those
+    triggers are a no-op debounce-skip discovered only AFTER a brand-new OS
+    thread and a brand-new asyncio event loop have already been spun up and
+    torn down. That per-trigger create/destroy churn is the most probable
+    source of a rare, hard-to-pin-down CPython/asyncio hazard: an abandoned
+    event loop's ``__del__`` finalizer closing its internal self-pipe fd at
+    an unpredictable later moment, which can race a completely unrelated
+    concurrent ``open()``/``chown()`` elsewhere in the process and manifest
+    as an intermittent ``OSError: Bad file descriptor`` on an innocent file
+    under concurrent load (observed: ``platform.mac_ver()`` reading
+    ``/System/Library/CoreServices/SystemVersion.plist`` while building an
+    unrelated turn's system prompt). Fewer loop creations monotonically
+    shrinks the window for that race, regardless of the exact mechanism.
+
+    This mirrors ``run_dream_cycle``'s own debounce check exactly (same
+    config, same ``last_run_ts`` read) so it can never decide differently —
+    only earlier, before paying for a thread+loop. Every failure path here
+    fails OPEN (returns True / lets the real cycle run) so a bug in this
+    pre-check can only cause an extra thread spawn, never a missed run.
+    """
+    if force:
+        return True
+    try:
+        cfg = load_dreaming_config()
+    except Exception:  # noqa: BLE001
+        return True
+    if not cfg.enabled:
+        return False
+
+    def _due(store_path: Path) -> bool:
+        try:
+            last_run = DreamStore(store_path).last_run_ts()
+        except Exception:  # noqa: BLE001
+            return True
+        return not last_run or (time.time() - last_run) >= cfg.min_interval_seconds
+
+    if _due(_store_path()):
+        return True
+
+    homes = _agent_profile_homes()
+    if not homes:
+        return False
+    try:
+        from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    except Exception:  # noqa: BLE001
+        return False
+    for home in homes:
+        token = None
+        try:
+            token = set_hermes_home_override(str(home))
+            if _due(_store_path()):
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+        finally:
+            if token is not None:
+                try:
+                    reset_hermes_home_override(token)
+                except Exception:  # noqa: BLE001
+                    pass
+    return False
+
+
 def maybe_run_in_background(*, force: bool = False) -> None:
     """Fire-and-forget a dream cycle on a daemon thread. Never blocks the caller.
 
     Used by the ``on_session_start`` hook: dreaming must never delay a user's
     turn, so it runs in its own thread with its own event loop. Runs the global
     store AND every gallery-agent profile (each scoped to its own db/membrane).
+
+    Gated on :func:`_any_profile_due` first — see its docstring for why.
     """
+    if not _any_profile_due(force=force):
+        return
+
     def _worker() -> None:
         if not _run_lock.acquire(blocking=False):
             return  # a cycle is already running; skip this trigger
