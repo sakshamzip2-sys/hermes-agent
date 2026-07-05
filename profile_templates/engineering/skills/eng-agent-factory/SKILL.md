@@ -90,29 +90,46 @@ coordinator — no `HERMES_KANBAN_TASK`, so the worker gate guards do not bind y
 approval + install + monitor with the recorded hash. Run `scripts/eng_preflight.sh`
 first and subscribe the operator to every card, exactly as in `eng-pipeline`.
 
-Phase A (same verified CLI flags as `eng-pipeline`; short kebab-case board `mint-<slug>`):
+Phase A (short kebab-case board `mint-<slug>`). CRITICAL board-scoping rule: run the
+WHOLE board write as ONE shell command (a single terminal call), and put `--board
+mint-<slug>` on EVERY create. `boards create --switch` sets the "current board" only for
+that one shell invocation — it does NOT persist to a later, separate `oc kanban create`
+call, so if you split the creates across shell calls without `--board`, the cards land on
+the wrong board (or vanish). Belt and suspenders: `export HERMES_KANBAN_BOARD=mint-<slug>`
+at the top of the same single shell too.
 
 ```
-oc kanban boards create mint-<slug> --switch
-PLAN=$(oc kanban create "plan: factory SPEC for new agent <slug>" --assignee engineering \
-  --skill eng-plan --workspace worktree --branch feat/mint-<slug> --max-runtime 1200 \
+export HERMES_KANBAN_BOARD=mint-<slug>
+oc kanban boards create mint-<slug> >/dev/null 2>&1 || true
+PLAN=$(oc kanban --board mint-<slug> create "plan: factory SPEC for new agent <slug>" --assignee engineering \
+  --skill eng-plan --workspace worktree:<repo> --branch feat/mint-<slug> --max-runtime 1200 \
   --max-retries 2 --body "<intake bundle: slug, risk class, category+domain, persona \
   brief, credential draft, absolute repo path. State: FACTORY run — deliverable is \
   profile_templates/<slug>/, gate is agent_factory_verify.sh, NOT eng_verify.sh.>" \
   --json | jq -r .id)
-BUILD=$(oc kanban create "build: author persona.md, then agent_factory_emit.sh <slug>" \
-  --assignee engineering --skill eng-build --workspace worktree --branch feat/mint-<slug> \
+BUILD=$(oc kanban --board mint-<slug> create "build: author persona.md, then agent_factory_emit.sh <slug>" \
+  --assignee engineering --skill eng-build --workspace worktree:<repo> --branch feat/mint-<slug> \
   --parent $PLAN --goal --goal-max-turns 6 --max-runtime 1800 --max-retries 2 --json | jq -r .id)
-REVIEW=$(oc kanban create "review: persona.md vs the persona brief" --assignee engineering \
-  --skill eng-review --workspace worktree --branch feat/mint-<slug> --parent $BUILD \
+REVIEW=$(oc kanban --board mint-<slug> create "review: persona.md vs the persona brief" --assignee engineering \
+  --skill eng-review --workspace worktree:<repo> --branch feat/mint-<slug> --parent $BUILD \
   --max-runtime 900 --max-retries 2 --json | jq -r .id)
-SEC=$(oc kanban create "security: persona.md injection/exfil review + CREDENTIALS names-only" \
-  --assignee engineering --skill eng-security --workspace worktree --branch feat/mint-<slug> \
+SEC=$(oc kanban --board mint-<slug> create "security: persona.md injection/exfil review + CREDENTIALS names-only" \
+  --assignee engineering --skill eng-security --workspace worktree:<repo> --branch feat/mint-<slug> \
   --parent $REVIEW --max-runtime 900 --max-retries 2 --json | jq -r .id)
-EVAL=$(oc kanban create "eval: agent_factory_verify.sh --lint/--smoke/--hash on <slug>" \
-  --assignee engineering --skill eng-eval --workspace worktree --branch feat/mint-<slug> \
+EVAL=$(oc kanban --board mint-<slug> create "eval: agent_factory_verify.sh --lint/--smoke/--hash on <slug>" \
+  --assignee engineering --skill eng-eval --workspace worktree:<repo> --branch feat/mint-<slug> \
   --parent $SEC --goal --goal-max-turns 6 --max-runtime 1200 --max-retries 2 --json | jq -r .id)
+oc kanban --board mint-<slug> list   # READ-BACK: confirm all five persisted before Phase B
 ```
+
+**MANDATORY read-back (evidence, not assertion).** After creating the cards, run
+`oc kanban --board mint-<slug> list` and READ the real output. Confirm all five cards
+(plan, build, review, security, eval) actually exist with the right parents, and that
+each `$PLAN/$BUILD/...` variable captured a real `t_...` id (a create that failed leaves
+the variable empty). Do NOT report a board you did not read back — if any card is missing
+or any id is empty, STOP, say which create failed with its real error, and do not
+proceed to Phase B. Your final board summary must be the pasted `oc kanban list` output,
+never a reconstructed or intended one.
 
 ### What each stage means in a factory run (put this in each card body)
 
