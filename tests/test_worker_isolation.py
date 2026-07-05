@@ -121,3 +121,21 @@ def test_chown_tree_never_escapes_workspace_root(tmp_path):
                            side_effect=lambda p, u, g, follow_symlinks=True: chowned.append(os.path.realpath(p))):
         kb._chown_worker_tree_safely(str(ws), str(tmp_path / "nolog"), 2000, 2000)
     assert os.path.realpath(str(outside / "root_file")) not in chowned
+
+
+def test_chown_tree_skips_hardlinked_files(tmp_path):
+    """Defense-in-depth beyond the OS default fs.protected_hardlinks=1: a regular file with
+    nlink>1 (a possible hardlink to an external inode) is NOT chowned, so the shared inode's
+    ownership can't be flipped to the worker uid."""
+    ws = tmp_path / "ws"; ws.mkdir()
+    external = tmp_path / "external_root_file"; external.write_text("secret")
+    hard = ws / "innocent.txt"
+    os.link(external, hard)                 # hardlink inside ws -> shares external's inode
+    assert os.stat(hard).st_nlink >= 2
+    (ws / "normal.txt").write_text("ok")    # nlink==1, should be chowned
+    chowned = []
+    with mock.patch.object(kb.os, "chown",
+                           side_effect=lambda p, u, g, follow_symlinks=True: chowned.append(os.path.realpath(p))):
+        kb._chown_worker_tree_safely(str(ws), str(tmp_path / "nolog"), 2000, 2000)
+    assert os.path.realpath(str(hard)) not in chowned, "a hardlinked file must be skipped"
+    assert os.path.realpath(str(ws / "normal.txt")) in chowned, "normal files still chowned"

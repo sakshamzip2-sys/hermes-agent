@@ -7757,8 +7757,18 @@ def _chown_worker_tree_safely(workspace, log_dir, drop_uid, drop_gid):
     """
     def _safe_chown(path):
         try:
-            if os.path.islink(path):
+            st = os.lstat(path)  # lstat: never follows a symlink
+            import stat as _stat
+            if _stat.S_ISLNK(st.st_mode):
                 return  # never chown through / into a symlink
+            # A regular file with >1 hardlink shares its inode with another directory
+            # entry — possibly a hardlink the worker planted to a file OUTSIDE the
+            # workspace; chowning it would change that shared inode's owner. Linux's
+            # default fs.protected_hardlinks=1 already forbids a low-priv worker
+            # hardlinking a root-owned file, but skip nlink>1 as defense-in-depth (a
+            # fresh worktree file / log legitimately has nlink==1).
+            if _stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                return
             os.chown(path, drop_uid, drop_gid, follow_symlinks=False)
         except (OSError, NotImplementedError):
             pass
@@ -7944,11 +7954,18 @@ def _default_spawn(
         except Exception:
             pass
 
-    # Use 'a' so a re-run on unblock appends rather than overwrites.
-    log_f = open(log_path, "ab")
+    # Use append so a re-run on unblock appends rather than overwrites.
+    # O_NOFOLLOW: log_dir is a re-spawnable, previously-dropped-privilege
+    # worker's directory (see _chown_worker_tree_safely above) — a symlink
+    # planted at log_path by that worker must make this open() fail, not
+    # silently write/chown through it to whatever it points at. chown the
+    # open FD (not the path) so there is no TOCTOU window between opening
+    # and chowning a different filesystem object.
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    log_f = os.fdopen(log_fd, "ab")
     if drop is not None:
         try:
-            os.chown(log_path, drop[0], drop[1])
+            os.fchown(log_fd, drop[0], drop[1])
         except OSError:
             pass
     try:
