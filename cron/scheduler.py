@@ -2558,11 +2558,13 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 else str(delivery_target["thread_id"])
             )
 
-        # Model resolution precedence: per-job override > HERMES_MODEL env >
-        # config.yaml ``model:`` (string or ``{default: ...}``). The per-job
-        # value is intentionally re-read from storage every tick so a
-        # ``cronjob action=update model=...`` after a failed run takes effect
-        # on the next tick — there is no in-memory cache.
+        # Model resolution precedence for an unpinned job: config.yaml
+        # ``cron.model`` > ``model.default`` (or bare ``model:`` string) >
+        # HERMES_MODEL env (the env value seeds ``model`` here but a truthy
+        # config value below overwrites it). A per-job ``model`` pin beats
+        # everything. The per-job value is intentionally re-read from storage
+        # every tick so a ``cronjob action=update model=...`` after a failed
+        # run takes effect on the next tick — there is no in-memory cache.
         model = job.get("model") or os.getenv("HERMES_MODEL") or ""
 
         # Load config.yaml for model, reasoning, prefill, toolsets, provider routing
