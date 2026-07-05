@@ -98,7 +98,11 @@ try:
     # 2. The runtime skill index must resolve to >=1 skill, not merely have a scope KEY.
     import yaml
     cfg = yaml.safe_load(open(os.path.join(dest, "config.yaml"), encoding="utf-8")) or {}
-    scope = cfg.get("skills") or {}
+    if not isinstance(cfg, dict):
+        fails.append("config.yaml is not a mapping — cannot resolve a skill scope")
+        cfg = {}
+    scope = cfg.get("skills")
+    scope = scope if isinstance(scope, dict) else {}
     resolved = 0
     mode = "STRUCTURAL"
     # Try the real resolver (available under the hermes venv, e.g. on the VM eval stage).
@@ -186,13 +190,21 @@ for label, p in (("config.yaml", config_p), ("SOUL.md", soul_p), ("memories/MEMO
 cfg, cfg_text = None, ""
 if os.path.isfile(config_p):
     cfg_text = open(config_p, encoding="utf-8", errors="replace").read()
+    have_yaml = True
     try:
         import yaml
         cfg = yaml.safe_load(cfg_text)
     except ImportError:
+        have_yaml = False
         warn("pyyaml unavailable — skipped structured config checks")
     except Exception as e:
         fail("CONFIG", f"config.yaml is not valid YAML: {e}")
+    # A config that parses but is NOT a mapping (a bare string, list, or null) would skip
+    # every structural check below and pass vacuously. That is a gate hole: refuse it.
+    if have_yaml and cfg is not None and not isinstance(cfg, dict):
+        fail("CONFIG", f"config.yaml must be a YAML mapping, got {type(cfg).__name__}")
+    if have_yaml and cfg is None and cfg_text.strip():
+        fail("CONFIG", "config.yaml parsed to null (empty mapping) — no model/skills scope")
     if isinstance(cfg, dict):
         if "model" not in cfg:
             fail("CONFIG", "config.yaml has no `model:` block")

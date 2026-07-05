@@ -59,7 +59,10 @@ context; a brief that fails intake never gets a board.
    to; defaults to the slug. Plus a one-line `--domain` description.
 4. **Persona brief** — bullet points the build stage's claude-write turns into
    `persona.md`: identity, domain and boundaries, tone, what to refuse, when to
-   escalate to a human. This goes in the plan card body verbatim.
+   escalate to a human. This goes in the plan card body verbatim. REQUIRED SHAPE (the
+   `--smoke` gate enforces it, so the plan card must demand it): a first-person
+   `## Identity` section of at least ~60 characters that starts "I am <Name>, ..." — a
+   thin or third-person identity lints PASS but SMOKE FAILs and burns a re-plan cycle.
 5. **Credential-requirements draft** — env-var NAMES only, as `${ENV}` refs destined
    for `CREDENTIALS.md` (e.g. `${HELPDESK_API_TOKEN}`). Never a value. At install,
    names are filtered through `profile_templates/engineering-ops/factory-keys.yaml`
@@ -69,7 +72,7 @@ context; a brief that fails intake never gets a board.
 `eng-agent-factory` / `eng-agent-install` / `eng-deploy` / `eng-pipeline` /
 `eng-monitor` / `eng-incident` skills, scopes itself to the `engineering` or
 `engineering-ops` categories, or allowlists the privileged scripts
-(`agent_install.sh`, `eng_deploy.sh`, `agent_factory_verify.sh`) — REFUSE at intake and
+(`agent_install.sh`, `eng_deploy.sh`, `agent_factory_verify.sh`, `eng_verify.sh`) — REFUSE at intake and
 say why. The lint gate would kill it anyway (RECURSION checks: a manufactured agent
 may never be a factory or an installer); do not spend pipeline cycles proving that.
 
@@ -160,9 +163,20 @@ APPROVAL=$(oc kanban create "AGENT-MINT APPROVAL: <slug> @ ${HASH}" --parent $EV
   (lint PASS, smoke PASS, hash above)." --json | jq -r .id)
 INSTALL=$(oc kanban create "install: agent_install.sh <slug>" --assignee engineering-ops \
   --skill eng-agent-install --parent $APPROVAL --max-runtime 900 --max-retries 1 --json | jq -r .id)
-MONITOR=$(oc kanban create "monitor: re-hash <slug> vs .factory-manifest.json" \
+MONITOR=$(oc kanban create "monitor: verify installed <slug> vs .factory-manifest.json" \
   --assignee engineering-ops --skill eng-monitor --parent $INSTALL --max-runtime 1800 \
-  --max-retries 1 --json | jq -r .id)
+  --max-retries 1 \
+  --body "FACTORY MONITOR (not an HTTP soak — a manufactured membrane serves no endpoint). \
+Run the real mechanism: <REPO>/scripts/agent_monitor.sh --slug <slug> --profile-dir \
+<REPO>/profile_templates/<slug> --home <HERMES_HOME> --board <this-board> --open-incident \
+--smoke . It re-hashes the source membrane vs the approved content_hash in \
+<HERMES_HOME>/agents/.factory-manifest.json and, on DRIFT (exit 90), opens an UNASSIGNED \
+incident card for human triage; exit 91 = missing install; exit 92 = the agent no longer \
+loads. Do NOT curl a health endpoint and do NOT open a service incident for a missing \
+endpoint. On any non-zero exit, block this card with the script output and let the human \
+decide (re-review + FRESH AGENT-MINT approval for --update, revert, or --revoke) — the \
+factory incident path re-enters the FACTORY, never eng_deploy.sh." \
+  --json | jq -r .id)
 ```
 
 - **install** (`engineering-ops`, `eng-agent-install` — the ONLY membrane whose

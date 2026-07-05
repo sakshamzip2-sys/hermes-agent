@@ -20,7 +20,27 @@ with a FRESH human gate. You do not watch forever — your card's `max_runtime` 
 soak; a standing watch is re-armed by a conditional cron (operator guide), not by an
 unbounded loop here.
 
-## Steps
+## Two monitor modes — read your card body FIRST
+
+There are two kinds of monitor card and they are NOT interchangeable:
+
+- **Factory monitor (a manufactured AGENT was installed).** Your card body says "FACTORY
+  MONITOR" and names `agent_monitor.sh`. A manufactured membrane serves NO http endpoint,
+  so do NOT curl `/health` and do NOT open a service incident for a missing endpoint (that
+  is a false positive). Instead run the mechanism the card body gives you verbatim:
+  `<REPO>/scripts/agent_monitor.sh --slug <slug> --profile-dir <REPO>/profile_templates/<slug>
+  --home <HERMES_HOME> --board <board> --open-incident --smoke`. It re-hashes the source
+  membrane against the human-approved `content_hash` in `<HERMES_HOME>/agents/.factory-manifest.json`
+  and exits: 0 = healthy; 90 = DRIFT (bytes changed after approval — it opens an UNASSIGNED
+  incident card for human triage); 91 = missing install; 92 = the agent no longer loads. On
+  any non-zero exit, block your card with the script output. The factory incident path
+  re-enters the FACTORY (emit -> verify -> a FRESH AGENT-MINT approval -> `agent_install.sh
+  --update`/`--revoke`), NEVER `eng_deploy.sh`. Then STOP — the rest of this skill (the
+  HTTP soak) does not apply to a factory monitor.
+- **Deploy monitor (a code DEPLOY happened).** Your card body names `deployed_sha` and a
+  service. Follow the HTTP-soak steps below.
+
+## Steps (deploy monitor only)
 
 1. **Establish the baseline.** Read `deployed_sha` from the deploy handoff. Probe health:
 

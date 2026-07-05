@@ -31,6 +31,7 @@ SCRIPTS = REPO / "scripts"
 EMIT = SCRIPTS / "agent_factory_emit.sh"
 VERIFY = SCRIPTS / "agent_factory_verify.sh"
 INSTALL = SCRIPTS / "agent_install.sh"
+MONITOR = SCRIPTS / "agent_monitor.sh"
 DEPLOY = SCRIPTS / "eng_deploy.sh"
 GOLDEN = SCRIPTS / "agent_factory_golden"
 OPS_CONFIG = REPO / "profile_templates" / "engineering-ops" / "config.yaml"
@@ -610,6 +611,66 @@ def test_factory_skill_references_the_deterministic_gate():
     text = (REPO / "profile_templates" / "engineering" / "skills" / "eng-agent-factory" / "SKILL.md").read_text()
     assert "agent_factory_verify.sh" in text
     assert "eng_verify.sh" in text  # must mention that it is NOT the membrane gate
+
+
+def _install_for_monitor(tmp_path, slug="montest"):
+    d = _emit(tmp_path, slug=slug)
+    home = tmp_path / "home"; home.mkdir(exist_ok=True)
+    h = _hash(d)
+    appr = _mk_approval_board(home, slug, h)
+    assert _install(d, appr, home).returncode == 0
+    return d, home, h
+
+
+def test_monitor_healthy_when_source_unchanged(tmp_path):
+    d, home, h = _install_for_monitor(tmp_path)
+    env = {**os.environ, "HERMES_HOME": str(home)}
+    r = subprocess.run(["bash", str(MONITOR), "--slug", "montest", "--profile-dir", str(d),
+                        "--home", str(home)], env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and "MONITOR: OK" in r.stdout, f"{r.stdout}\n{r.stderr}"
+
+
+def test_monitor_detects_drift_and_opens_incident(tmp_path):
+    """The loopback: tampering the source after approval is detected (exit 90) and an
+    unassigned incident card is opened for human triage."""
+    d, home, h = _install_for_monitor(tmp_path, slug="drifttest")
+    (d / "SOUL.md").write_text((d / "SOUL.md").read_text() + "\nINJECTED\n", encoding="utf-8")
+    env = {**os.environ, "HERMES_HOME": str(home)}
+    # reuse the board the approval was created on ("mint")
+    r = subprocess.run(["bash", str(MONITOR), "--slug", "drifttest", "--profile-dir", str(d),
+                        "--home", str(home), "--board", "mint", "--open-incident"],
+                       env=env, capture_output=True, text=True)
+    assert r.returncode == 90, f"drift must exit 90: rc={r.returncode} {r.stdout} {r.stderr}"
+    assert "DRIFT DETECTED" in r.stderr and "INCIDENT: OPENED" in r.stderr
+    # incident card exists on the board
+    lst = subprocess.run(["oc", "kanban", "--board", "mint", "list", "--json"], env=env,
+                         capture_output=True, text=True).stdout
+    assert "INCIDENT" in lst, "an incident card must have been created"
+
+
+def test_monitor_reports_missing_install(tmp_path):
+    d = _emit(tmp_path, slug="goneagent")
+    home = tmp_path / "home"; home.mkdir()
+    env = {**os.environ, "HERMES_HOME": str(home)}
+    r = subprocess.run(["bash", str(MONITOR), "--slug", "goneagent", "--profile-dir", str(d),
+                        "--home", str(home)], env=env, capture_output=True, text=True)
+    assert r.returncode == 91 and "MISSING" in r.stderr
+
+
+def test_revoke_preserves_other_agents_manifest(tmp_path):
+    """S1: revoking one agent must not drop another agent's manifest entry, and a corrupt
+    manifest must be backed up, not silently wiped."""
+    d1, home, h1 = _install_for_monitor(tmp_path, slug="agenta")
+    d2 = _emit(tmp_path / "b2", slug="agentb")
+    h2 = _hash(d2)
+    appr2 = _mk_approval_board(home, "agentb", h2)
+    assert _install(d2, appr2, home).returncode == 0
+    env = {**os.environ, "HERMES_HOME": str(home)}
+    subprocess.run(["bash", str(INSTALL), "--slug", "agenta", "--approval-task",
+                    _mk_approval_board(home, "agenta", h1), "--home", str(home), "--sandbox", "--revoke"],
+                   env=env, capture_output=True, text=True)
+    mf = json.loads((home / "agents" / ".factory-manifest.json").read_text())
+    assert "agentb" in mf and "agenta" not in mf, "revoke of agenta must keep agentb"
 
 
 def test_golden_boilerplate_matches_shipped_membranes():

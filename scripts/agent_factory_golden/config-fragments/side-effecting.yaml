@@ -2,12 +2,13 @@
 # --- risk class: side-effecting ---------------------------------------------------
 # An agent that sends messages, files records, or calls write connectors. It follows the
 # SAME shape as the shipped side-effecting verticals (marketing/sales): allow:[category]
-# + bundles:[core], NOT membrane-bound. Binding (gateway.membrane_bound) repoints the
-# runtime skill home to the profile dir and drops the global `core` bundle (compose-skills,
-# memory, verification) — a functional regression for a business agent — so it is reserved
-# for self-contained ops membranes that ship all their own skills (engineering-ops), not
-# manufactured business agents. These permission guardrails still enforce on the CLI path
-# (`oc -p <slug>`), and the human approval gate is independent of chat-path binding.
+# + bundles:[core], and is intentionally NOT bound on the API chat path (which would
+# repoint the runtime skill home to the profile dir and drop the global `core` bundle:
+# compose-skills, memory, verification — a functional regression for a business agent).
+# Full-membrane API-path binding via the gateway flag is reserved for self-contained ops
+# membranes that ship all their own skills (engineering-ops), not manufactured business
+# agents. These permission guardrails still enforce on the CLI path (`oc -p <slug>`), and
+# the human approval gate is independent of chat-path binding.
 approvals:
   mode: smart
   destructive_slash_confirm: true

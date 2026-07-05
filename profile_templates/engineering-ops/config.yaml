@@ -73,6 +73,10 @@ permissions:
     # (the script itself re-checks the done+unassigned approval + content hash, exit 77/78,
     # and refuses a prod install without OS isolation, exit 79).
     - Bash(<REPO>/scripts/agent_install.sh*)
+    # The AGENT-MONITOR entrypoint (factory monitor + incident loopback): re-hashes an
+    # installed membrane vs the approval manifest and opens an unassigned incident card on
+    # drift. Read-mostly (hash + create-card); never installs or completes a gate.
+    - Bash(<REPO>/scripts/agent_monitor.sh*)
   deny:
     # Human deploy gate — defense in depth (primary locks are the unassigned card +
     # the CLI-layer ownership guard in hermes_cli/kanban.py). Wildcards catch the

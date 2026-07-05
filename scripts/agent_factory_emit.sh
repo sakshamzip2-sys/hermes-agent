@@ -48,6 +48,17 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -z "$SLUG" ] || [ -z "$PERSONA" ]; then
   echo "agent_factory_emit.sh: --slug and --persona-file are required" >&2; exit 64
 fi
+# Validate slug + category BEFORE any filesystem write or sed substitution — a slug with
+# a slash, '..', or a shell metacharacter would otherwise write outside the target or
+# corrupt the sed. Same grammar the lint enforces (^[a-z0-9][a-z0-9-]{0,63}$).
+for name_kind in "slug:$SLUG" "category:$CATEGORY"; do
+  kind="${name_kind%%:*}"; val="${name_kind#*:}"
+  case "$val" in
+    *[!a-z0-9-]*|"") echo "agent_factory_emit.sh: invalid $kind '$val' (lowercase alnum + hyphen only)" >&2; exit 64 ;;
+    -*)              echo "agent_factory_emit.sh: $kind '$val' may not start with a hyphen" >&2; exit 64 ;;
+  esac
+  if [ "${#val}" -gt 64 ]; then echo "agent_factory_emit.sh: $kind too long (>64)" >&2; exit 64; fi
+done
 if [ ! -f "$PERSONA" ]; then
   echo "agent_factory_emit.sh: persona file not found: $PERSONA" >&2; exit 64
 fi

@@ -198,14 +198,23 @@ if [ "$ACTION" = "revoke" ]; then
   fi
   rm -rf "$PROFILES_DIR/$SLUG" "$AGENT_PROFILES_DIR/$SLUG" "$AGENTS_DIR/$SLUG.md"
   python3 - "$MANIFEST" "$SLUG" <<'PY' 2>/dev/null || true
-import json, os, sys
+import json, os, shutil, sys
 mf, slug = sys.argv[1], sys.argv[2]
+if not os.path.isfile(mf):
+    raise SystemExit(0)
 try:
-    data = json.load(open(mf)) if os.path.isfile(mf) else {}
+    loaded = json.load(open(mf))
+    data = loaded if isinstance(loaded, dict) else {}
+    if not isinstance(loaded, dict):
+        raise ValueError("manifest is not a JSON object")
 except Exception:
-    data = {}
+    # Do NOT wipe every other agent's record on a corrupt manifest — back it up and stop.
+    shutil.copy2(mf, mf + ".corrupt")
+    raise SystemExit(0)
 data.pop(slug, None)
-json.dump(data, open(mf, "w"), indent=2)
+tmp = mf + ".tmp"
+json.dump(data, open(tmp, "w"), indent=2)
+os.replace(tmp, mf)  # atomic
 PY
   echo "agent_install.sh: REVOKED '$SLUG' (both trees + manifest entry removed)."
   echo "INSTALL: REVOKED slug=$SLUG ts=$(stamp)"
@@ -263,14 +272,25 @@ fi
   echo "Manufactured by the engineering agent factory. See profiles/$SLUG/SOUL.md."
 } > "$AGENTS_DIR/$SLUG.md"
 python3 - "$MANIFEST" "$SLUG" "$APPROVED_HASH" "$APPROVAL_TASK" "$SANDBOX" "$(stamp)" <<'PY'
-import json, os, sys
+import json, os, shutil, sys
 mf, slug, h, appr, sandbox, ts = sys.argv[1:7]
-try:
-    data = json.load(open(mf)) if os.path.isfile(mf) else {}
-except Exception:
-    data = {}
+data, existed = {}, os.path.isfile(mf)
+if existed:
+    try:
+        loaded = json.load(open(mf))
+        data = loaded if isinstance(loaded, dict) else {}
+        if not isinstance(loaded, dict):
+            raise ValueError("manifest is not a JSON object")
+    except Exception as e:
+        # A corrupt/partial manifest must NOT silently wipe every other agent's record.
+        # Preserve it as a .corrupt backup and refuse to overwrite blindly.
+        shutil.copy2(mf, mf + ".corrupt")
+        print(f"agent_install.sh: WARN — manifest was corrupt ({e}); backed up to {mf}.corrupt", file=sys.stderr)
+        data = {}
 data[slug] = {"content_hash": h, "approval_task": appr, "sandbox": sandbox == "1", "installed_at": ts}
-json.dump(data, open(mf, "w"), indent=2)
+tmp = mf + ".tmp"
+json.dump(data, open(tmp, "w"), indent=2)
+os.replace(tmp, mf)  # atomic write so a crash mid-write cannot truncate the manifest
 PY
 echo "agent_install.sh: wrote manifest -> $AGENTS_DIR/$SLUG.md + .factory-manifest.json"
 
