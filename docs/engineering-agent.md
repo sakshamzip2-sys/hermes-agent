@@ -23,15 +23,27 @@ The installer substitutes `<REPO>` in both configs with the absolute repo root (
 resolve). Both profiles are self-contained (`.no-bundled-skills`): they ship their own
 `claude-code`, `codex`, and `eng-*` stage skills.
 
-**Before first use, wire three things (never committed in the templates):**
+**Before first use, wire these (never committed in the templates):**
 1. **Model key** — add your OC-router `api_key` under the `model:` block of the installed
    `~/.hermes/profiles/engineering/config.yaml` (and `engineering-ops`), or run through the
-   gateway which already has it.
+   gateway which already has it. On an isolated profile home the profile reads its OWN
+   config, so it will NOT inherit the base `~/.hermes/config.yaml` key — copy the key in.
 2. **Production deploy** — replace `scripts/eng_deploy.sh`'s REAL-DEPLOY block with your
    real deploy command, and put its credentials in
    `~/.hermes/profiles/engineering-ops/.env` **only**. Never in the `engineering` membrane.
-3. **Worker CLIs** — `claude` and `codex` installed and authed on the host
-   (`npm install -g @anthropic-ai/claude-code @openai/codex`; auth per-CLI in its own home).
+3. **Worker CLIs** — `claude` (and optionally `codex`) installed and authed on the host
+   (`npm install -g @anthropic-ai/claude-code @openai/codex`). The worker `claude` calls
+   need Anthropic auth; on a VM without a `claude.ai` login you can route them through the
+   OC-router by setting, in the engineering/engineering-ops profile `.env`:
+   `ANTHROPIC_BASE_URL=https://router.tryopencomputer.com` (note: no `/v1`) and
+   `ANTHROPIC_AUTH_TOKEN=<your OC-router key>`. If `codex` cannot authenticate (e.g. no
+   OpenAI/ChatGPT login — `codex exec` hardcodes `api.openai.com` and ignores
+   `OPENAI_BASE_URL`), the `eng-build` stage automatically falls back to Claude-with-write-
+   tools, so the pipeline still runs; codex is a build-speed optimization, not a requirement.
+4. **Test tooling** — the target repo's `scripts/run_tests.sh` must run in the worker's
+   environment (e.g. `pytest` available). `eng_verify.sh` runs `ruff` when a runner
+   (`uv`/`ruff`/`python -m ruff`) is present and skips it with a WARN otherwise; the
+   targeted tests + tamper guard are always enforced.
 
 ## Invoke
 
