@@ -7719,6 +7719,15 @@ def _worker_privilege_drop(profile_arg, kanban_cfg=None):
         return None
     username = str(uid_map[profile_arg] or "").strip()
     if not username:
+        # The profile IS listed in worker_uid_map (isolation was intended) but its value
+        # is empty/garbage. On a root dispatcher that is a misconfiguration that would
+        # otherwise silently run the untrusted worker as root — fail CLOSED, consistent
+        # with the missing-user and unreadable-config cases. Non-root can't drop anyway.
+        if is_root:
+            raise RuntimeError(
+                f"kanban worker_uid_map[{profile_arg!r}] is empty/invalid; refusing to "
+                f"spawn as root (fail-closed). Set a valid user or remove the entry."
+            )
         return None
     if not is_root:
         _log.warning(

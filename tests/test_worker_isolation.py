@@ -139,3 +139,14 @@ def test_chown_tree_skips_hardlinked_files(tmp_path):
         kb._chown_worker_tree_safely(str(ws), str(tmp_path / "nolog"), 2000, 2000)
     assert os.path.realpath(str(hard)) not in chowned, "a hardlinked file must be skipped"
     assert os.path.realpath(str(ws / "normal.txt")) in chowned, "normal files still chowned"
+
+
+def test_empty_map_value_fails_closed_as_root():
+    """Consistency: a profile listed in the map with an empty/garbage value (isolation was
+    intended) must fail closed on a root dispatcher, not silently spawn as root."""
+    with mock.patch.object(kb.os, "geteuid", return_value=0):
+        with pytest.raises(RuntimeError, match="empty/invalid"):
+            kb._worker_privilege_drop("engineering", kanban_cfg={"worker_uid_map": {"engineering": ""}})
+    # non-root: still a no-drop (can't drop anyway), not a crash
+    with mock.patch.object(kb.os, "geteuid", return_value=1000):
+        assert kb._worker_privilege_drop("engineering", kanban_cfg={"worker_uid_map": {"engineering": ""}}) is None
