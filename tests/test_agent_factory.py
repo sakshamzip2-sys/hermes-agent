@@ -101,7 +101,13 @@ def test_emitter_produces_a_complete_membrane(tmp_path):
     cfg = yaml.safe_load((d / "config.yaml").read_text())
     assert cfg["tools"]["tool_search"]["enabled"] == "on", "tool_search must be the string 'on'"
     assert cfg["skills"]["allow"] == ["support-ops"]
-    assert cfg["gateway"]["membrane_bound"] is True, "side-effecting emits membrane_bound"
+    assert cfg["skills"]["bundles"] == ["core"], "must keep the global core bundle (compose-skills/memory)"
+    assert cfg["factory"]["risk_class"] == "side-effecting", "risk class recorded machine-readably"
+    # A side-effecting agent follows the proven vertical shape: NOT membrane-bound (binding
+    # would drop the core bundle) but carries its deny guardrails.
+    assert "gateway" not in cfg or not (cfg.get("gateway") or {}).get("membrane_bound")
+    deny = " ".join(str(x) for x in cfg["permissions"]["deny"])
+    assert "agent_install.sh" in deny and "reset" in deny, "deny guardrails present"
     # No committed secret in the emitted config.
     assert "api_key" not in (d / "config.yaml").read_text() or "sk-" not in (d / "config.yaml").read_text()
 
@@ -153,6 +159,46 @@ def test_lint_fails_on_recursion_via_bundles(tmp_path):
     (d / "config.yaml").write_text(cfg, encoding="utf-8")
     r = _lint(d)
     assert r.returncode != 0 and "RECURSION" in r.stderr
+
+
+def test_lint_fails_on_blanket_bash_variants(tmp_path):
+    """F1 (deepened): the anti-recursion check must be glob-aware — a bash allow that
+    wraps a shell, globs the scripts dir, or fnmatches a privileged script all evade a
+    literal-substring check yet can run agent_install.sh."""
+    variants = ["Bash(bash -c ls)", "Bash(<REPO>/scripts/agent_install.sh)",
+                "Bash(*install*)", "Bash(sh -c foo)"]
+    for v in variants:
+        d = _emit(tmp_path / v.replace("/", "_").replace("(", "").replace(")", "").replace("*", "x").replace(" ", "_"),
+                  slug="blankettest")
+        cfg = yaml.safe_load((d / "config.yaml").read_text())
+        cfg["permissions"]["allow"] = [v]
+        (d / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        r = _lint(d)
+        assert r.returncode != 0 and "RECURSION" in r.stderr, f"variant {v!r} must be rejected: {r.stderr}"
+
+
+def test_lint_fails_on_stripped_deny_list(tmp_path):
+    """F4: a side-effecting membrane may not strip/narrow its guardrail deny-list."""
+    d = _emit(tmp_path)
+    cfg = yaml.safe_load((d / "config.yaml").read_text())
+    cfg["permissions"]["deny"] = []
+    (d / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    r = _lint(d)
+    assert r.returncode != 0 and "deny guardrails" in r.stderr
+
+
+def test_install_publishes_skills_to_global_pool(tmp_path):
+    """F5: install must publish the membrane's skill category into the GLOBAL skills dir so
+    the gateway (/agent) path resolves allow:[category] — otherwise the manufactured agent
+    loads with 0 domain skills there (the shipped-vertical resolution model)."""
+    d = _emit(tmp_path, slug="pooltest")
+    home = tmp_path / "home"; home.mkdir()
+    h = _hash(d)
+    appr = _mk_approval_board(home, "pooltest", h)
+    r = _install(d, appr, home)
+    assert r.returncode == 0, f"{r.stdout} {r.stderr}"
+    published = home / "skills" / "pooltest" / "pooltest-intro" / "SKILL.md"
+    assert published.is_file(), "install must copy the domain category into the global skills pool"
 
 
 def test_lint_fails_on_forbidden_allow_substring(tmp_path):

@@ -218,6 +218,22 @@ if [ "$ACTION" = "update" ]; then
 fi
 echo "agent_install.sh: placed gateway SOUL -> $AGENT_PROFILES_DIR/$SLUG/SOUL.md"
 
+# Global skills pool: the gateway (/agent) path resolves skills.allow:[category] from the
+# GLOBAL skills dir, not the profile tree (that is how the shipped verticals' skills become
+# gateway-visible). Copy each of this membrane's profile-local skill categories into the
+# global pool so the domain seed skill resolves on BOTH the CLI and gateway paths. Scoped
+# by category, so no other agent's skill set is touched.
+GLOBAL_SKILLS="$HOME_DIR/skills"
+if [ -d "$PROFILE_DIR/skills" ]; then
+  for cat_dir in "$PROFILE_DIR"/skills/*/; do
+    [ -d "$cat_dir" ] || continue
+    cat_name="$(basename "$cat_dir")"
+    mkdir -p "$GLOBAL_SKILLS/$cat_name"
+    cp -R "$cat_dir." "$GLOBAL_SKILLS/$cat_name/"
+    echo "agent_install.sh: published skill category '$cat_name' -> $GLOBAL_SKILLS/$cat_name (gateway-visible)"
+  done
+fi
+
 # Manifest: agents/<slug>.md (gallery card + hash frontmatter) + .factory-manifest.json.
 {
   echo "---"

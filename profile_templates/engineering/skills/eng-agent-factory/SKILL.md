@@ -50,10 +50,11 @@ context; a brief that fails intake never gets a board.
    messaging`. Rules of thumb: research/analysis/drafting only = `readonly`; read-only
    but needs connector credentials (read-scope API keys) = `readonly-connectors`;
    files records, edits external systems, or calls write connectors =
-   `side-effecting` (its config fragment sets `gateway.membrane_bound: true`, binding
-   the full permission membrane on the API chat path); owns a chat adapter
-   (Telegram/Slack/...) = `messaging` (side-effecting + messaging fragments; install is
-   restart-required). When in doubt, pick the HIGHER class.
+   `side-effecting` (carries its permission-deny guardrails, enforced on the CLI path,
+   following the shipped-vertical shape — NOT membrane-bound, which would drop the global
+   `core` skill bundle); owns a chat adapter (Telegram/Slack/...) = `messaging`
+   (side-effecting + messaging fragments; install is restart-required). When in doubt,
+   pick the HIGHER class.
 3. **Skill category** — the profile-local category the emitter scopes `skills.allow`
    to; defaults to the slug. Plus a one-line `--domain` description.
 4. **Persona brief** — bullet points the build stage's claude-write turns into

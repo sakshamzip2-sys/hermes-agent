@@ -105,7 +105,7 @@ try:
     try:
         if repo_root not in sys.path:
             sys.path.insert(0, repo_root)
-        from hermes_cli import skill_utils  # noqa: F401
+        from agent import skill_utils  # noqa: F401  (real module is agent.skill_utils)
         mode = "REAL(import-ok)"
     except Exception as e:
         notes.append(f"real resolver unavailable ({type(e).__name__}); structural resolution")
@@ -211,9 +211,19 @@ if os.path.isfile(config_p):
         elif rc not in VALID_CLASSES:
             fail("CONFIG", f"factory.risk_class '{rc}' is not one of {sorted(VALID_CLASSES)}")
         elif rc in ("side-effecting", "messaging"):
-            gw = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
-            if gw.get("membrane_bound") is not True:
-                fail("CONFIG", f"risk_class '{rc}' must set gateway.membrane_bound: true (permission membrane must bind)")
+            # A state-changing agent MUST carry its guardrail deny-list intact — a stripped
+            # or narrowed deny (deny: []) is an escalation, so the golden guardrails must be
+            # present verbatim, not merely "no forbidden entry added".
+            perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
+            deny = perms.get("deny") or []
+            deny_str = " ".join(str(x) for x in deny)
+            REQUIRED_DENY = ["push*--force", "reset*--hard", "rm*-rf",
+                             "agent_install.sh", "eng_deploy.sh", "kanban*complete",
+                             "/.hermes/profiles/"]
+            missing = [g for g in REQUIRED_DENY if g.replace("*", "") not in deny_str.replace("*", "")]
+            if missing:
+                fail("CONFIG", f"risk_class '{rc}' is missing required deny guardrails: {missing} "
+                               f"(a side-effecting membrane may not strip its deny list)")
 
 # --- 4. SOUL.md verbatim boilerplate ---------------------------------------------
 def norm(s):
@@ -331,6 +341,7 @@ if isinstance(cfg, dict):
         # An external_dirs path that points into the engineering profile trees.
         if key == "external_dirs" and ("engineering" in tok):
             fail("RECURSION", f"skills.external_dirs '{tok}' points at engineering skills")
+    import fnmatch
     perms = cfg.get("permissions") or {}
     for bucket in ("allow", "ask"):
         for entry in (perms.get(bucket) or []):
@@ -341,12 +352,20 @@ if isinstance(cfg, dict):
             for sub in FORBIDDEN_ALLOW_SUBSTR:
                 if sub in e:
                     fail("RECURSION", f"permissions.{bucket} entry '{e}' references forbidden '{sub}'")
-            # A leading-wildcard Bash allow (Bash(*...)) can match ANY command, including
-            # the privileged scripts and `kanban complete` — so the specific-script check
-            # above is not enough. A manufactured agent may not hold unrestricted bash.
-            if re.match(r"^Bash\(\s*\*", e):
-                fail("RECURSION", f"membrane allowlists overbroad bash '{e}' in permissions.{bucket} "
-                                  f"(a leading-wildcard Bash(*...) can run the privileged scripts)")
+            # Glob-aware: extract the pattern inside Bash(...) and reject it if it is a
+            # blanket shell wrapper OR would fnmatch-match a privileged script. This catches
+            # Bash(*), Bash(bash *), Bash(sh -c *), Bash(<REPO>/scripts/*), Bash(*install*)
+            # — none of which name a forbidden script literally, yet all can run one.
+            mb = re.match(r"^Bash\((.*)\)\s*$", e)
+            if mb:
+                pat = mb.group(1).strip()
+                blanket = re.match(r"^\*", pat) or re.match(r"^(bash|sh|zsh|env|eval|exec)\b", pat) \
+                    or "scripts/*" in pat or pat in ("*", "**")
+                matches_script = any(fnmatch.fnmatch(scr, pat) or fnmatch.fnmatch("x/" + scr, pat)
+                                     for scr in FORBIDDEN_SCRIPTS + ["oc", "hermes"])
+                if blanket or matches_script:
+                    fail("RECURSION", f"membrane allowlists overbroad/dangerous bash '{e}' in permissions.{bucket} "
+                                      f"(can run the privileged scripts or arbitrary commands)")
 # Also scan any bundled skill dir names for the forbidden skills.
 if os.path.isdir(skills_dir):
     for d in os.listdir(skills_dir):
