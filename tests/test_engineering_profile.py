@@ -477,6 +477,51 @@ def test_cli_ownership_guard_blocks_promote_assign_reassign(tmp_path):
     assert r.returncode == 0, f"human assign must work: {r.stderr}"
 
 
+def test_eng_deploy_requires_human_approval_ancestor(tmp_path):
+    """The deterministic deploy-side backstop: eng_deploy.sh REFUSES unless the deploy
+    task has a done + UNASSIGNED approval ancestor (only a human can complete an
+    unassigned card, so that is unforgeable proof of human approval). Closes the
+    archive- and create-a-rogue-ops-card bypasses that the CLI guards structurally can't.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    subprocess.run(["sh", str(REPO / "scripts" / "install_profiles.sh"), str(home / "profiles")],
+                   cwd=str(REPO), capture_output=True, text=True, check=True)
+
+    def oc(args, extra_env=None):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env, capture_output=True, text=True)
+
+    def deploy_run(task_id):
+        env = {**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": "g", "HERMES_KANBAN_TASK": task_id}
+        return subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c"],
+                              cwd=str(REPO), env=env, capture_output=True, text=True)
+
+    oc(["boards", "create", "g", "--switch"])
+    ev = json.loads(oc(["--board", "g", "create", "eval", "--assignee", "engineering", "--json"]).stdout)["id"]
+    oc(["--board", "g", "complete", ev, "--summary", "done"])
+    approval = json.loads(oc(["--board", "g", "create", "APPROVAL", "--parent", ev, "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "g", "create", "deploy", "--assignee", "engineering-ops",
+                            "--skill", "eng-deploy", "--parent", approval, "--json"]).stdout)["id"]
+
+    # Before a human approval: refuse (exit 77).
+    r = deploy_run(deploy)
+    assert r.returncode == 77, f"deploy must refuse before human approval: rc={r.returncode} {r.stdout} {r.stderr}"
+
+    # A freshly-minted engineering-ops deploy card (no approval ancestor): refuse.
+    rogue = json.loads(oc(["--board", "g", "create", "rogue", "--assignee", "engineering-ops",
+                           "--skill", "eng-deploy", "--json"]).stdout)["id"]
+    assert deploy_run(rogue).returncode == 77, "a rogue-minted ops deploy card must be refused"
+
+    # After a HUMAN completes the unassigned approval: proceed (dry-run, exit 0).
+    oc(["--board", "g", "complete", approval, "--summary", "approved by human"])
+    r = deploy_run(deploy)
+    assert r.returncode == 0 and "verified" in (r.stdout + r.stderr).lower(), (
+        f"deploy must proceed after human approval: rc={r.returncode} {r.stdout} {r.stderr}")
+
+
 def test_verify_gate_rejects_all_asserts_stripped(tmp_path):
     """The tamper guard's worst case: stripping ALL asserts from a changed test file
     while keeping the test-function count must still FAIL (was a false-negative from a

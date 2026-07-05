@@ -157,3 +157,35 @@ run found more real defects. Fixed on this branch:
 - **Still open (Gates):** a live run through the full gateway *dispatcher* (vs. driving the
   stage commands directly) and a real production deploy remain unproven — both need paid
   spend + a target; the incident self-heal is proven structurally, not from a live monitor.
+
+## Post-audit amendments — round 3 (2026-07-05, convergence adversary)
+
+A convergence adversary (fresh agent, enumerate every remaining verb) found two MORE gate
+routes, both fixed:
+
+- **ARCHIVE:** a worker `oc kanban archive <deploy-approval>` — `recompute_ready` counted
+  an `archived` parent as satisfied, releasing deploy-execute. Fixed: `_cmd_archive` (and
+  `--rm` purge) now carry the gate guard, and `_gate_ancestor` no longer treats `archived`
+  as a cleared gate (only a genuine `done`).
+- **CREATE:** a worker mints a brand-new card assigned to `engineering-ops` with
+  `--skill eng-deploy` — spawnable, skipping the pipeline entirely. The CLI guards
+  structurally cannot close this (incident self-heal legitimately creates ops cards), so
+  the fix is a **deterministic deploy-side backstop**: `scripts/eng_deploy.sh` now REFUSES
+  (exit 77) unless the deploy task has a `done` + **UNASSIGNED** approval ancestor. Only a
+  human can complete an unassigned card (the worker guard blocks workers from completing
+  unassigned cards), so `done+unassigned` is unforgeable proof of human approval for any
+  CLI-abiding worker. This closes both the archive and create routes at the point of
+  action; E2E receipts R4f/R4g/R6b + a unit test prove it. 547 kanban tests green.
+
+**The converged security model (state it plainly):** the software gate — the unassigned
+approval card + the CLI ownership guard across all state-advancing verbs
+(complete/unblock/assign/reassign/promote/link/unlink/schedule/archive) + the deploy-side
+`done+unassigned` re-check — stops a *confused or content-prompt-injected* worker that acts
+through the documented CLI/tool contract. It does NOT stop a *fully hostile* worker with an
+arbitrary shell on the box: such a worker can write the kanban SQLite DB directly (forge a
+`done`/`completed_at`), strip its own `HERMES_KANBAN_TASK` to masquerade as a human, or
+otherwise forge an approval chain. Closing that is an **OS-isolation** problem, not a
+software one — run the pre-deploy workers under a uid that cannot write the board DB or read
+the `engineering-ops` `.env`, and/or isolate the ops membrane in its own container/VM. The
+software gate is layered defense on top of OS isolation, never a substitute for it. This is
+the honest v1 posture.

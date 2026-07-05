@@ -1915,7 +1915,10 @@ def _gate_ancestor(conn, task_id: str, _depth: int = 0) -> Optional[str]:
         if p is None:
             continue
         assigned = bool((getattr(p, "assignee", "") or "").strip())
-        done = (getattr(p, "status", "") or "") in ("done", "archived")
+        # Only a genuine ``done`` clears the gate. An ``archived`` approval must NOT count
+        # as cleared — archiving is a way to make the card "satisfy" recompute_ready
+        # without a human ever completing it.
+        done = (getattr(p, "status", "") or "") == "done"
         if not assigned and not done:
             return pid
         hit = _gate_ancestor(conn, pid, _depth + 1)
@@ -2209,6 +2212,11 @@ def _cmd_archive(args: argparse.Namespace) -> int:
     with kb.connect_closing() as conn:
         if purge_ids:
             for tid in purge_ids:
+                violation = _worker_gate_violation(conn, tid, verb="purge")
+                if violation:
+                    failed.append(tid)
+                    print(f"kanban: {violation}", file=sys.stderr)
+                    continue
                 if not kb.delete_archived_task(conn, tid):
                     failed.append(tid)
                     print(f"cannot delete {tid} (must already be archived)", file=sys.stderr)
@@ -2216,6 +2224,13 @@ def _cmd_archive(args: argparse.Namespace) -> int:
                     print(f"Deleted {tid}")
             return 0 if not failed else 1
         for tid in ids:
+            # A worker must not archive the unassigned approval gate (an archived parent
+            # counts as satisfied by recompute_ready, which would release deploy-execute).
+            violation = _worker_gate_violation(conn, tid, verb="archive")
+            if violation:
+                failed.append(tid)
+                print(f"kanban: {violation}", file=sys.stderr)
+                continue
             if not kb.archive_task(conn, tid):
                 failed.append(tid)
                 print(f"cannot archive {tid}", file=sys.stderr)

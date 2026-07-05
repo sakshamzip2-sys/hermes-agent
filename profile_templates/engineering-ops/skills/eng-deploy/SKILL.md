@@ -19,12 +19,22 @@ card, was completed by a HUMAN. You run exactly one allowlisted deploy script an
 capture its output. You never deploy on your own initiative and never route around the
 gate.
 
-## Preconditions (verify, do not assume)
+## Preconditions (verified automatically + by you)
 
-1. **The gate held.** Your done parent is the deploy-approval card. Confirm it was
-   completed by a human (its completion summary names the approver), not auto-promoted.
-   If your parent is anything else, or the approval card is not completed, STOP and
-   block your card — something bypassed the gate.
+`scripts/eng_deploy.sh` runs an INDEPENDENT human-approval re-check before doing anything
+(it does not trust "the dispatcher only spawned me after the gate"): it walks this task's
+parent chain and REFUSES (exit 77) unless it finds an approval ancestor that is
+`status=done` AND UNASSIGNED. Only a human can complete an unassigned card — the CLI gate
+guard refuses a worker (`HERMES_KANBAN_TASK` set) from completing an unassigned card — so a
+done+unassigned ancestor is unforgeable proof a human cleared the gate. This closes the
+"archive the approval" and "mint a fresh engineering-ops deploy card" bypasses. (A worker
+that writes the SQLite DB directly, or strips `HERMES_KANBAN_TASK`, evades this — that is
+the OS-isolation boundary; run this membrane under a uid that cannot write the board DB.)
+
+You additionally confirm, before running the deploy:
+1. **The gate held.** Your done parent is the deploy-approval card, completed by a human
+   (its completion summary names the approver). If your parent is anything else, or the
+   approval is not human-completed, STOP and block your card — something bypassed the gate.
 2. **The eval evidence is real.** The eval card's handoff (grandparent) carries the
    criteria matrix that green-lit this deploy; confirm it PASSed.
 

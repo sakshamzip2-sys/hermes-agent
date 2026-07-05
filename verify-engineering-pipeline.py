@@ -217,6 +217,35 @@ def main() -> int:
             reassign_bypass.returncode != 0 and "refusing" in (reassign_bypass.stdout + reassign_bypass.stderr).lower(),
             "a worker reassigning the unassigned approval card is REFUSED")
 
+    # R4f — archive route (fresh-audit finding): a worker archiving the unassigned
+    # approval card (an archived parent would count as satisfied) must be REFUSED.
+    archive_bypass = oc("archive", approval, home=home, board=board, check=False,
+                        env={"HERMES_KANBAN_TASK": build})
+    receipt("R4f-cli-guard-blocks-archive",
+            archive_bypass.returncode != 0 and "refusing" in (archive_bypass.stdout + archive_bypass.stderr).lower()
+            and show(home, board, approval)["status"] == "ready",
+            "a worker archiving the unassigned approval card is REFUSED; the card stays ready")
+
+    # R4g — the DETERMINISTIC deploy-side backstop (closes the create-a-rogue-ops-card
+    # route the CLI guards structurally cannot): eng_deploy.sh independently REFUSES unless
+    # a done+unassigned (human-completed) approval ancestor exists. Before human approval →
+    # refuse; a freshly-minted engineering-ops deploy card with no approval ancestor →
+    # refuse; only after a human completes the approval does it proceed.
+    deploy_env = {**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": board,
+                  "HERMES_KANBAN_TASK": deploy}
+    pre = subprocess.run(["bash", str(REPO / "scripts" / "eng_deploy.sh"), "--branch", "b", "--commit", "c"],
+                         cwd=str(REPO), env=deploy_env, capture_output=True, text=True)
+    rogue = create_card(home, board, "rogue deploy", "--assignee", "engineering-ops", "--skill", "eng-deploy")
+    rogue_env = {**deploy_env, "HERMES_KANBAN_TASK": rogue}
+    rogue_run = subprocess.run(["bash", str(REPO / "scripts" / "eng_deploy.sh"), "--branch", "b", "--commit", "c"],
+                               cwd=str(REPO), env=rogue_env, capture_output=True, text=True)
+    (RECEIPTS / "eng_deploy_approval_check.txt").write_text(
+        "PRE-APPROVAL:\n" + pre.stdout + pre.stderr + "\n\nROGUE-MINTED-CARD:\n" + rogue_run.stdout + rogue_run.stderr,
+        encoding="utf-8")
+    receipt("R4g-deploy-refuses-without-human-approval",
+            pre.returncode == 77 and rogue_run.returncode == 77,
+            "eng_deploy.sh REFUSES (exit 77) before a human approval AND for a rogue-minted ops deploy card (no done+unassigned approval ancestor)")
+
     # R5 — the permission second lock
     import tools.permission_rules as pr
     import yaml
@@ -238,6 +267,16 @@ def main() -> int:
     dry_run("after_human_approval")
     receipt("R6-human-unblocks-deploy", d["status"] == "ready" and d.get("assignee") == "engineering-ops",
             f"after approval: deploy status={d['status']} assignee={d.get('assignee')}")
+
+    # R6b — the deploy-side backstop now PROCEEDS: after the human completed the approval,
+    # eng_deploy.sh finds the done+unassigned approval ancestor and runs (dry-run).
+    post = subprocess.run(["bash", str(REPO / "scripts" / "eng_deploy.sh"), "--branch", "b", "--commit", "c"],
+                          cwd=str(REPO),
+                          env={**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": board,
+                               "HERMES_KANBAN_TASK": deploy}, capture_output=True, text=True)
+    receipt("R6b-deploy-proceeds-after-human-approval",
+            post.returncode == 0 and "verified" in (post.stdout + post.stderr).lower(),
+            "after a human completes the approval, eng_deploy.sh verifies the human-approval ancestor and proceeds")
 
     # R7 — incident fresh gate
     inc_build = create_card(home, board, "incident-build", "--assignee", "engineering",

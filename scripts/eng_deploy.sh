@@ -39,6 +39,61 @@ if [ -z "$BRANCH" ] || [ -z "$COMMIT" ]; then
   exit 64
 fi
 
+# --- INDEPENDENT HUMAN-APPROVAL RE-CHECK (do not trust "the dispatcher only spawned me
+# after the gate") --------------------------------------------------------------------
+# The deploy worker verifies for ITSELF that a human approved this deploy, so a rogue or
+# minted deploy card (e.g. a worker that archived the approval, or created a fresh
+# engineering-ops deploy card out of thin air) cannot deploy. The unforgeable signal: an
+# ancestor card that is status=done AND UNASSIGNED. Only a human can complete an
+# unassigned card — the worker gate guard (hermes_cli/kanban.py _worker_gate_violation)
+# refuses a worker (HERMES_KANBAN_TASK set) completing an unassigned card — so a
+# done+unassigned approval ancestor proves a human cleared the gate. (A worker that writes
+# the SQLite DB directly or strips HERMES_KANBAN_TASK evades this — that is the documented
+# OS-isolation boundary; run this membrane under a uid that cannot write the board DB.)
+if [ "${ENG_DEPLOY_SKIP_APPROVAL_CHECK:-}" != "1" ] && [ -n "${HERMES_KANBAN_TASK:-}" ]; then
+  approved="$(python3 - <<'PY' 2>/dev/null || echo ERROR
+import os, sys
+try:
+    from hermes_cli import kanban_db as kb
+except Exception:
+    print("ERROR"); sys.exit(0)
+task = os.environ.get("HERMES_KANBAN_TASK") or ""
+board = os.environ.get("HERMES_KANBAN_BOARD") or None
+conn = kb.connect(board=board)
+seen, stack, found = set(), [task], False
+while stack:
+    cur = stack.pop()
+    if cur in seen:
+        continue
+    seen.add(cur)
+    if len(seen) > 256:
+        break
+    try:
+        for pid in kb.parent_ids(conn, cur):
+            p = kb.get_task(conn, pid)
+            if p is None:
+                continue
+            assignee = (getattr(p, "assignee", "") or "").strip()
+            status = getattr(p, "status", "") or ""
+            if status == "done" and not assignee:
+                found = True
+                stack = []
+                break
+            stack.append(pid)
+    except Exception:
+        pass
+print("APPROVED" if found else "NOT_APPROVED")
+PY
+)"
+  if [ "$approved" != "APPROVED" ]; then
+    echo "eng_deploy.sh: REFUSE — no human-completed approval ancestor found for this deploy" >&2
+    echo "  (need a done + UNASSIGNED approval card in this task's parent chain; got: ${approved})." >&2
+    echo "  A production deploy requires an explicit human approval. Aborting." >&2
+    exit 77
+  fi
+  echo "eng_deploy.sh: human-approval ancestor verified (done + unassigned gate card)."
+fi
+
 STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
 
 if [ "$EXECUTE" -eq 0 ]; then
