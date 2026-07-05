@@ -156,12 +156,16 @@ spawn workers by hand. Watch the board (`oc kanban --board eng-<reqid> show <id>
    re-entry) instead; if the re-planned pipeline also fails eval, create an UNASSIGNED
    escalation card and wake the human. Never exceed the cap by adding a third silent
    fix card.
-3. **Incident loop** (from `eng-monitor`): each incident opens a FRESH fix chain with a
-   FRESH unassigned approval card — never reuse a spent gate. Cap: **2 incident chains
-   per component per 24h**, tracked on the board-root blackboard (a root comment holding
-   authored JSON `{component: count, window_start}`). The 3rd incident on the same
-   component in 24h opens no new pipeline: create an unassigned escalation card with the
-   full history and wake the human.
+3. **Incident loop** (from `eng-monitor`/`eng-incident`): the monitor/incident WORKER
+   cannot mint the fresh gate structure (the CLI guards forbid a worker creating the
+   unassigned approval or parenting cards under a foreign card — this is the anti-rogue-
+   deploy protection). So the incident worker SIGNALS you (its handoff carries the
+   sanitized incident spec) and YOU, the coordinator (no `HERMES_KANBAN_TASK`), open the
+   FRESH fix chain with a FRESH unassigned approval card — never reuse a spent gate. Cap:
+   **2 incident chains per component per 24h**, tracked on the board-root blackboard
+   (`{component: count, window_start}`). The 3rd incident on the same component in 24h
+   opens no new pipeline: create an unassigned escalation card with the full history and
+   wake the human.
 
 ## The human deploy gate (three independent locks — do not weaken any)
 

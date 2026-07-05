@@ -37,16 +37,22 @@ reuses a spent gate and never loops without a cap.
      escalation card with the full incident history and wake the human. Repeated failure
      of the same component is a human decision, not an automated retry.
 
-3. **Open the FRESH fix chain.** Mirror the eng-pipeline graph, seeded with the incident
-   evidence as the request, on a new branch `feat/eng-<reqid>-fix<N>`:
-   build -> review -> security -> eval -> **a NEW unassigned deploy-approval card** ->
-   deploy -> monitor. If the fix would cross the original SPEC boundary (new behavior,
-   not just a bug fix), prepend a re-plan card so the spec is updated first. Every
-   redeploy re-crosses a fresh human gate — never reuse the prior approval.
+3. **SIGNAL the coordinator to open the fix chain — do NOT create it yourself.** A worker
+   may not mint the fresh gate structure (the CLI guards forbid a worker parenting new
+   cards under a foreign/approval card, and creating the unassigned approval — this is
+   what stops a rogue worker from injecting a deploy card that rides a human approval).
+   The COORDINATOR (the `engineering` agent, which has no `HERMES_KANBAN_TASK`) owns board
+   creation. So: write the sanitized incident spec (failing component, evidence, whether
+   it crosses the SPEC boundary) and hand it back so the coordinator opens the FRESH chain
+   via the eng-pipeline skill: build -> review -> security -> eval -> **a NEW unassigned
+   deploy-approval card** -> deploy -> monitor, on a new branch `feat/eng-<reqid>-fix<N>`
+   (re-plan first if the fix crosses the SPEC). Every redeploy re-crosses a fresh human
+   gate — never reuse a spent approval.
 
-4. **Subscribe + hand off.** Subscribe the operator channel to the new cards, then let
-   the coordinator/dispatcher drive the chain. Complete your incident card with a summary
-   of what failed, what was captured, and the fix-chain root id.
+4. **Hand off.** Complete your incident card with a structured summary: what failed, the
+   sanitized evidence, the component, the incident count, and the recommendation to open a
+   fix chain. The coordinator reads this handoff (via build_worker_context) and creates the
+   chain + subscribes the operator channel. You never create the gate cards yourself.
 
 ## Rules
 

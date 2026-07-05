@@ -189,3 +189,32 @@ software one — run the pre-deploy workers under a uid that cannot write the bo
 the `engineering-ops` `.env`, and/or isolate the ops membrane in its own container/VM. The
 software gate is layered defense on top of OS isolation, never a substitute for it. This is
 the honest v1 posture.
+
+## Post-audit amendments — round 4 (2026-07-05, second convergence adversary)
+
+A second convergence adversary defeated the round-3 deploy-side re-check: the worker's OWN
+stage card (e.g. `eval`) is already an ANCESTOR of the deploy card, and the own-card
+exemption let a worker `complete` then `reassign none` its own card — fabricating the
+`done + unassigned` "human approval" the re-check trusts. A related variant: a worker mints
+a rogue engineering-ops deploy card parented under the REAL approval to ride the human's
+approval of the legitimate deploy. Both fixed:
+
+- **A worker may not UNASSIGN any card** (`_worker_unassign_violation`, wired into
+  assign/reassign). Making a card unassigned fabricates a gate/placeholder — the forge
+  primitive. Only the coordinator/human (no `HERMES_KANBAN_TASK`) may unassign.
+- **A worker may only parent a NEW card under its OWN card** (`create` runs the gate guard
+  on each `--parent`). This stops the rogue-deploy-under-real-approval injection.
+- **Consequence — the coordinator owns ALL board-structure creation.** Because a worker can
+  no longer mint gate structures, the incident self-heal was moved to be coordinator-driven:
+  `eng-incident`/`eng-monitor` now SIGNAL the coordinator (sanitized incident spec in their
+  handoff) and the coordinator (exempt) opens the fresh fix chain. This matches the ADR's
+  "coordinator owns the board" principle. 559 kanban tests green; +1 unit test.
+
+**Converged posture (final for v1).** With a worker scoped to its own task, forbidden from
+unassigning any card, and able to parent new cards only under its own, a CLI-abiding worker
+cannot fabricate the `done+unassigned` approval `eng_deploy.sh` requires, nor inject a
+deploy card that rides a human approval. Two convergence adversaries now find no further
+CLI-abiding route. The residual is unchanged and documented: a fully hostile worker with an
+arbitrary shell (direct `sqlite3` DB writes, `HERMES_KANBAN_TASK` stripping) is an
+OS-isolation problem — run the pre-deploy workers under a uid that cannot write the board DB
+or read the `engineering-ops` `.env`. The software gate is layered defense on top of that.

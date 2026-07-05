@@ -477,6 +477,44 @@ def test_cli_ownership_guard_blocks_promote_assign_reassign(tmp_path):
     assert r.returncode == 0, f"human assign must work: {r.stderr}"
 
 
+def test_worker_cannot_forge_approval_via_self_unassign_or_rogue_parent(tmp_path):
+    """Two convergence-audit bypasses: (1) a worker completes its OWN ancestor card then
+    unassigns it to fabricate a done+unassigned 'human approval'; (2) a worker mints a
+    rogue engineering-ops deploy card parented under the REAL approval to ride the human's
+    approval. Both must be refused: a worker may not unassign ANY card, nor parent a new
+    card under a card it does not own. The coordinator (no HERMES_KANBAN_TASK) is exempt.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def oc(args, extra_env=None):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env, capture_output=True, text=True)
+
+    oc(["boards", "create", "g", "--switch"])
+    ev = json.loads(oc(["--board", "g", "create", "eval", "--assignee", "engineering", "--json"]).stdout)["id"]
+    approval = json.loads(oc(["--board", "g", "create", "APPROVAL", "--parent", ev, "--json"]).stdout)["id"]
+    worker = {"HERMES_KANBAN_TASK": ev}
+
+    # (1) Self-forge: worker completes its own eval, then tries to unassign it → refused.
+    oc(["--board", "g", "complete", ev, "--summary", "x"], worker)  # own card, allowed
+    r = oc(["--board", "g", "reassign", ev, "none"], worker)
+    assert r.returncode != 0 and "unassign" in (r.stdout + r.stderr).lower(), f"worker must not unassign its own card: {r.stdout} {r.stderr}"
+    r = oc(["--board", "g", "assign", ev, "none"], worker)
+    assert r.returncode != 0 and "unassign" in (r.stdout + r.stderr).lower(), f"worker must not unassign via assign: {r.stdout} {r.stderr}"
+
+    # (2) Rogue-parent: worker mints a deploy card parented under the foreign approval → refused.
+    r = oc(["--board", "g", "create", "rogue", "--assignee", "engineering-ops",
+            "--skill", "eng-deploy", "--parent", approval], worker)
+    assert r.returncode != 0 and "refusing" in (r.stdout + r.stderr).lower(), f"worker must not parent under a foreign approval: {r.stdout} {r.stderr}"
+
+    # Control: the coordinator (no worker env) can unassign and create parented cards.
+    assert oc(["--board", "g", "reassign", ev, "none"]).returncode == 0, "coordinator must be able to unassign"
+    assert oc(["--board", "g", "create", "legit", "--parent", ev]).returncode == 0, "coordinator must be able to parent"
+
+
 def test_eng_deploy_requires_human_approval_ancestor(tmp_path):
     """The deterministic deploy-side backstop: eng_deploy.sh REFUSES unless the deploy
     task has a done + UNASSIGNED approval ancestor (only a human can complete an

@@ -1341,6 +1341,16 @@ def _cmd_create(args: argparse.Namespace) -> int:
         )
         return 2
     with kb.connect_closing() as conn:
+        # A worker may only parent a NEW card under its OWN card. This stops a pre-deploy
+        # worker from injecting a rogue engineering-ops deploy card under the (foreign)
+        # real approval card, which would ride the human's approval to deploy an
+        # attacker-chosen commit. The coordinator (no HERMES_KANBAN_TASK) is exempt and
+        # owns pipeline / incident-chain creation.
+        for _pid in (args.parent or ()):
+            pv = _worker_gate_violation(conn, _pid, verb="parent a new card under")
+            if pv:
+                print(f"kanban: {pv}", file=sys.stderr)
+                return 1
         task_id = kb.create_task(
             conn,
             title=args.title,
@@ -1630,8 +1640,26 @@ def _cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _worker_unassign_violation() -> Optional[str]:
+    """A worker (``HERMES_KANBAN_TASK`` set) may never UNASSIGN a card. Making a card
+    unassigned fabricates a human-gate/placeholder — the forge primitive behind the
+    "complete my own card, then unassign it to look like a human-completed approval"
+    bypass. Orchestrators / humans (no ``HERMES_KANBAN_TASK``) may unassign freely."""
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        return (
+            "refusing: a worker may not unassign a card — an unassigned card is a human "
+            "gate/placeholder. Leave assignment to the coordinator (no HERMES_KANBAN_TASK)."
+        )
+    return None
+
+
 def _cmd_assign(args: argparse.Namespace) -> int:
     profile = None if args.profile.lower() in {"none", "-", "null"} else args.profile
+    if profile is None:
+        unassign_v = _worker_unassign_violation()
+        if unassign_v:
+            print(f"kanban: {unassign_v}", file=sys.stderr)
+            return 1
     with kb.connect_closing() as conn:
         violation = _worker_gate_violation(conn, args.task_id, verb="assign")
         if violation:
@@ -1663,6 +1691,11 @@ def _cmd_reclaim(args: argparse.Namespace) -> int:
 
 def _cmd_reassign(args: argparse.Namespace) -> int:
     profile = None if args.profile.lower() in {"none", "-", "null"} else args.profile
+    if profile is None:
+        unassign_v = _worker_unassign_violation()
+        if unassign_v:
+            print(f"kanban: {unassign_v}", file=sys.stderr)
+            return 1
     with kb.connect_closing() as conn:
         violation = _worker_gate_violation(conn, args.task_id, verb="reassign")
         if violation:
