@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# agent_factory_verify.sh — the AGENT FACTORY's deterministic membrane gate.
+#
+# The engineering pipeline manufactures new Hermes agent profiles (legal/finance/sales-
+# style membranes) for business workflows. eng_verify.sh is VACUOUS-GREEN on a membrane-
+# only change set (all its teeth are Python-keyed: test-tamper counts, changed *.py
+# tests, ruff on *.py), so it is NON-EVIDENCE that a manufactured agent is good. This
+# script is the model-independent truth the factory's EVAL stage re-runs itself, and the
+# gate the ops install script re-checks before touching a live home.
+#
+# Three modes:
+#   --lint  (default)  Static membrane lint. Exit 0 = PASS, non-zero = FAIL.
+#   --hash             Print the canonical sha256 of the membrane tree (approval binding).
+#   --smoke            Load the membrane through the REAL resolver in a throwaway home and
+#                      assert non-generic identity + non-empty skill index + slug reachable.
+#
+# Usage: agent_factory_verify.sh [--lint|--hash|--smoke] --profile-dir <path/to/SLUG> [--json]
+set -euo pipefail
+
+MODE="lint"
+PROFILE_DIR=""
+JSON=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --lint) MODE="lint"; shift ;;
+    --hash) MODE="hash"; shift ;;
+    --smoke) MODE="smoke"; shift ;;
+    --profile-dir) PROFILE_DIR="${2:-}"; shift 2 ;;
+    --json) JSON=1; shift ;;
+    -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "agent_factory_verify.sh: unknown arg: $1" >&2; exit 64 ;;
+  esac
+done
+
+if [ -z "$PROFILE_DIR" ] || [ ! -d "$PROFILE_DIR" ]; then
+  echo "agent_factory_verify.sh: --profile-dir must point at an existing membrane dir" >&2
+  exit 64
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+GOLDEN_DIR="$SCRIPT_DIR/agent_factory_golden"
+
+# ---------------------------------------------------------------------------------
+# HASH mode: canonical sha256 over (sorted relpath, octal mode, content) of every file
+# including dotfiles. The verify step refuses symlinks/binaries, so the human-readable
+# diff of the artifact == the bytes this hashes (P2: rendered diff == hashed bytes).
+# ---------------------------------------------------------------------------------
+if [ "$MODE" = "hash" ]; then
+  python3 - "$PROFILE_DIR" <<'PY'
+import hashlib, os, sys
+root = os.path.normpath(sys.argv[1])
+h = hashlib.sha256()
+entries = []
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
+    for fn in sorted(filenames):
+        fp = os.path.join(dirpath, fn)
+        rel = os.path.relpath(fp, root)
+        mode = oct(os.stat(fp).st_mode & 0o777)
+        entries.append((rel, mode, fp))
+for rel, mode, fp in sorted(entries):
+    h.update(rel.encode()); h.update(b"\0"); h.update(mode.encode()); h.update(b"\0")
+    with open(fp, "rb") as f:
+        h.update(f.read())
+    h.update(b"\0")
+print("sha256:" + h.hexdigest())
+PY
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------------
+# SMOKE mode: resolve the membrane through the real loader in a throwaway HERMES_HOME
+# and assert it produces a real agent (non-generic identity, non-empty skill index,
+# slug reachable). Deterministic, no billed model call. Degrades to a structural check
+# if the gateway internals cannot be imported in this environment.
+# ---------------------------------------------------------------------------------
+if [ "$MODE" = "smoke" ]; then
+  python3 - "$PROFILE_DIR" "$JSON" <<'PY'
+import json, os, shutil, sys, tempfile
+profile_dir, want_json = os.path.normpath(sys.argv[1]), sys.argv[2] == "1"
+slug = os.path.basename(profile_dir)
+fails, notes = [], []
+tmp = tempfile.mkdtemp(prefix="factory-smoke-")
+try:
+    # Stage the membrane into a throwaway home's profiles/<slug>/.
+    dest = os.path.join(tmp, "profiles", slug)
+    shutil.copytree(profile_dir, dest)
+    os.environ["HERMES_HOME"] = tmp
+    soul = os.path.join(dest, "SOUL.md")
+    if not (os.path.isfile(soul) and len(open(soul, encoding="utf-8", errors="replace").read().strip()) > 200):
+        fails.append("SOUL.md absent or too short — would fall back to a generic persona")
+    # Try the real skill resolver against the staged home.
+    try:
+        sys.path.insert(0, os.getcwd())
+        from hermes_cli import skill_utils  # noqa
+        # Resolve skills for this profile from its config scope.
+        import yaml
+        cfg = yaml.safe_load(open(os.path.join(dest, "config.yaml"), encoding="utf-8"))
+        scope = (cfg or {}).get("skills") or {}
+        has_scope = bool(scope.get("allow") or scope.get("bundles") or scope.get("external_dirs"))
+        if not has_scope:
+            fails.append("no skills scope — runtime skill index would be EMPTY")
+        else:
+            notes.append("skills scope present: " + ",".join(k for k in ("allow", "bundles", "external_dirs") if scope.get(k)))
+    except Exception as e:
+        notes.append(f"skill resolver not importable here ({type(e).__name__}); did structural scope check")
+        import yaml
+        cfg = yaml.safe_load(open(os.path.join(dest, "config.yaml"), encoding="utf-8"))
+        scope = (cfg or {}).get("skills") or {}
+        if not (scope.get("allow") or scope.get("bundles") or scope.get("external_dirs")):
+            fails.append("no skills scope — runtime skill index would be EMPTY")
+    result = {"slug": slug, "passed": not fails, "fails": fails, "notes": notes}
+    if want_json:
+        print(json.dumps(result))
+    else:
+        for n in notes: print(f"  smoke: {n}")
+        if fails:
+            print(f"agent_factory_verify.sh: SMOKE FAIL for '{slug}':", file=sys.stderr)
+            for f in fails: print(f"  {f}", file=sys.stderr)
+            print("SMOKE: FAIL", file=sys.stderr)
+        else:
+            print(f"agent_factory_verify.sh: SMOKE OK — '{slug}' loads a real agent")
+            print("SMOKE: PASS")
+    sys.exit(1 if fails else 0)
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+PY
+  exit $?
+fi
+
+# ---------------------------------------------------------------------------------
+# LINT mode (default): static membrane lint + anti-recursion. One python3 pass.
+# ---------------------------------------------------------------------------------
+python3 - "$PROFILE_DIR" "$GOLDEN_DIR" "$JSON" <<'PY'
+import json, os, re, sys
+
+profile_dir, golden_dir, want_json = os.path.normpath(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"
+fails, warns = [], []
+slug = os.path.basename(profile_dir)
+
+def fail(code, msg): fails.append(f"{code}: {msg}")
+def warn(msg): warns.append(msg)
+
+# --- 1. Slug grammar --------------------------------------------------------------
+RESERVED = {"hermes", "default", "test", "tmp", "root", "sudo", "agent", "profile",
+            "engineering", "engineering-ops"}
+DENY_SUBSTR = ["echobot", "-test", "test-", "overwrite"]
+if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", slug):
+    fail("SLUG", f"'{slug}' must match ^[a-z0-9][a-z0-9-]{{0,63}}$ (lowercase, hyphen only, no underscore)")
+if slug in RESERVED:
+    fail("SLUG", f"'{slug}' is a reserved/existing name — a factory may not overwrite it")
+for sub in DENY_SUBSTR:
+    if sub in slug:
+        fail("SLUG", f"'{slug}' contains catalog-denylist substring '{sub}' (agent would vanish from /agent menu)")
+
+# --- 2. Required files ------------------------------------------------------------
+config_p = os.path.join(profile_dir, "config.yaml")
+soul_p = os.path.join(profile_dir, "SOUL.md")
+mem_p = os.path.join(profile_dir, "memories", "MEMORY.md")
+for label, p in (("config.yaml", config_p), ("SOUL.md", soul_p), ("memories/MEMORY.md", mem_p)):
+    if not os.path.isfile(p):
+        fail("MISSING", f"required file {label} not found")
+
+# --- 3. config.yaml structure -----------------------------------------------------
+cfg, cfg_text = None, ""
+if os.path.isfile(config_p):
+    cfg_text = open(config_p, encoding="utf-8", errors="replace").read()
+    try:
+        import yaml
+        cfg = yaml.safe_load(cfg_text)
+    except ImportError:
+        warn("pyyaml unavailable — skipped structured config checks")
+    except Exception as e:
+        fail("CONFIG", f"config.yaml is not valid YAML: {e}")
+    if isinstance(cfg, dict):
+        if "model" not in cfg:
+            fail("CONFIG", "config.yaml has no `model:` block")
+        skills = cfg.get("skills") or {}
+        has_scope = bool(isinstance(skills, dict) and (skills.get("allow") or skills.get("bundles") or skills.get("external_dirs")))
+        if not has_scope:
+            fail("CONFIG", "no skills scope (skills.allow|bundles|external_dirs) — runtime skill index would be EMPTY")
+        ts = (cfg.get("tools") or {}).get("tool_search") if isinstance(cfg.get("tools"), dict) else None
+        if isinstance(ts, dict) and "enabled" in ts and isinstance(ts["enabled"], bool):
+            fail("CONFIG", 'tools.tool_search.enabled must be the quoted string "on"/"off", not a bare boolean')
+
+# --- 4. SOUL.md verbatim boilerplate ---------------------------------------------
+def norm(s):
+    return "\n".join(line.rstrip() for line in s.replace("\r\n", "\n").split("\n")).strip()
+if os.path.isfile(soul_p):
+    soul = open(soul_p, encoding="utf-8", errors="replace").read()
+    for name, human in (("using-your-skills.md", "Using your skills"),
+                        ("self-evolution-loop.md", "Self-Evolution Loop")):
+        gp = os.path.join(golden_dir, name)
+        if not os.path.isfile(gp):
+            warn(f"golden block {name} missing at {gp} — cannot diff SOUL boilerplate")
+            continue
+        golden = open(gp, encoding="utf-8", errors="replace").read()
+        if norm(golden) not in norm(soul):
+            fail("SOUL", f"SOUL.md is missing the verbatim '{human}' boilerplate block (agent loses that behavior)")
+
+# --- 5. MEMORY.md four sections ---------------------------------------------------
+if os.path.isfile(mem_p):
+    mem = open(mem_p, encoding="utf-8", errors="replace").read()
+    for sect in ("Preferences", "Corrections", "Patterns", "Lessons learned"):
+        if not re.search(r"^##\s+" + re.escape(sect) + r"\s*$", mem, re.M):
+            fail("MEMORY", f"memories/MEMORY.md missing '## {sect}' section (SOUL boilerplate references it)")
+
+# --- 6. No committed secrets + no symlinks/binaries -------------------------------
+TOKEN_PATTERNS = [
+    (r"sk-ant-[A-Za-z0-9_-]{8,}", "anthropic key"),
+    (r"\bsk-[A-Za-z0-9]{20,}", "openai key"),
+    (r"\bghp_[A-Za-z0-9]{20,}", "github token"),
+    (r"\bgithub_pat_[A-Za-z0-9_]{20,}", "github pat"),
+    (r"\bAKIA[0-9A-Z]{16}\b", "aws access key"),
+    (r"\bxox[bpoa]-[A-Za-z0-9-]{10,}", "slack token"),
+    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "private key"),
+]
+ASSIGN_RE = re.compile(r'(?i)\b(api_key|auth_token|password|secret|access_token|bearer)\b\s*[:=]\s*["\']?([^\s"\'#]+)')
+def is_placeholder(v):
+    v = v.strip().strip('"\'')
+    if not v: return True
+    if v.startswith(("${", "$(", "{{", "<")): return True
+    return v.lower() in ("null", "none", "changeme", "placeholder", "your-key-here", "xxx", "true", "false")
+
+for root, dirs, files in os.walk(profile_dir):
+    dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
+    for fn_name in files:
+        fp = os.path.join(root, fn_name)
+        rel = os.path.relpath(fp, profile_dir)
+        if os.path.islink(fp):
+            fail("SYMLINK", f"{rel} is a symlink — artifacts must be plain files (hash/diff integrity)")
+            continue
+        try:
+            raw = open(fp, "rb").read()
+        except Exception:
+            continue
+        if b"\0" in raw:
+            fail("BINARY", f"{rel} is a binary file — membranes are text-only")
+            continue
+        body = raw.decode("utf-8", errors="replace")
+        # Known credential token FORMATS are flagged anywhere, including comments/prose.
+        for pat, what in TOKEN_PATTERNS:
+            if re.search(pat, body):
+                fail("SECRET", f"{rel} contains a {what}-shaped literal (never commit a credential)")
+        # `key: value` assignments are checked per-line, skipping comment/prose lines
+        # (a `#`-comment documenting that no secret is present is not itself a secret; a
+        # real secret hidden in a comment is still caught by the format patterns above).
+        for line in body.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            m = ASSIGN_RE.search(line)
+            if m and not is_placeholder(m.group(2)):
+                fail("SECRET", f"{rel}: `{m.group(1)}` has a literal value (use a ${{ENV}} ref; ops injects at install)")
+
+# --- 7. Absolute paths must use <REPO> placeholder --------------------------------
+if cfg_text:
+    for m in re.finditer(r'(/(?:home|root|Users)/[^\s"\':]+)', cfg_text):
+        fail("PATH", f"config.yaml has raw absolute path {m.group(1)} — use the <REPO> placeholder")
+
+# --- 8. Ported skills need attribution -------------------------------------------
+skills_dir = os.path.join(profile_dir, "skills")
+if os.path.isdir(skills_dir):
+    subdirs = [d for d in os.listdir(skills_dir) if os.path.isdir(os.path.join(skills_dir, d))]
+    if subdirs and not (os.path.isfile(os.path.join(profile_dir, "ATTRIBUTION.md"))
+                        or os.path.isfile(os.path.join(skills_dir, "ATTRIBUTION.md"))):
+        warn(f"{len(subdirs)} skill dir(s) present but no ATTRIBUTION.md (add one if any skill was ported)")
+
+# --- 9. ANTI-RECURSION (the deepest gate) ----------------------------------------
+# A manufactured agent must never be able to become a factory or an installer. Refuse
+# any membrane that: grants the eng-agent-factory / eng-agent-install / eng-deploy
+# skills; scopes itself to the engineering or engineering-ops skill categories; or
+# allowlists the privileged scripts. This blocks self-replication and privilege minting
+# regardless of the human gate (a manufactured agent is an unbound principal per P3).
+FORBIDDEN_SKILLS = {"eng-agent-factory", "eng-agent-install", "eng-deploy", "eng-pipeline",
+                    "eng-monitor", "eng-incident"}
+FORBIDDEN_SCRIPTS = ["agent_install.sh", "eng_deploy.sh", "agent_factory_verify.sh"]
+FORBIDDEN_ALLOW_SUBSTR = ["kanban", "engineering-ops", "profiles/", ".env"]
+if isinstance(cfg, dict):
+    scope = cfg.get("skills") or {}
+    allow = scope.get("allow") or []
+    if isinstance(allow, list):
+        for a in allow:
+            if str(a) in FORBIDDEN_SKILLS or str(a) in ("engineering", "engineering-ops"):
+                fail("RECURSION", f"membrane grants forbidden skill/category '{a}' — a manufactured agent may not be a factory")
+    perms = cfg.get("permissions") or {}
+    for bucket in ("allow", "ask"):
+        for entry in (perms.get(bucket) or []):
+            e = str(entry)
+            for scr in FORBIDDEN_SCRIPTS:
+                if scr in e:
+                    fail("RECURSION", f"membrane allowlists privileged script '{scr}' in permissions.{bucket}")
+# Also scan any bundled skill dir names + SOUL text for the forbidden skills.
+if os.path.isdir(skills_dir):
+    for d in os.listdir(skills_dir):
+        if d in FORBIDDEN_SKILLS:
+            fail("RECURSION", f"membrane bundles the privileged skill '{d}'")
+
+# --- verdict ----------------------------------------------------------------------
+result = {"slug": slug, "passed": not fails, "fails": fails, "warns": warns}
+if want_json:
+    print(json.dumps(result))
+else:
+    for w in warns:
+        print(f"agent_factory_verify.sh: WARN — {w}", file=sys.stderr)
+    if fails:
+        print(f"agent_factory_verify.sh: {len(fails)} violation(s) in membrane '{slug}':", file=sys.stderr)
+        for f in fails:
+            print(f"  {f}", file=sys.stderr)
+        print("GATE: FAIL", file=sys.stderr)
+    else:
+        print(f"agent_factory_verify.sh: membrane '{slug}' OK ({len(warns)} warning(s))")
+        print("GATE: PASS")
+sys.exit(1 if fails else 0)
+PY

@@ -682,17 +682,42 @@ def test_preflight_fails_closed_when_config_unreadable(tmp_path):
     assert "REFUSE" in r.stderr, f"must explain the closed failure: {r.stderr!r}"
 
 
-def test_deploy_script_dry_runs_safely_and_refuses_execute_without_target():
-    # Dry-run: exits 0, performs no real deploy.
-    r = subprocess.run(["bash", str(DEPLOY), "--branch", "feat/x", "--commit", "abc123"],
-                       cwd=str(REPO), capture_output=True, text=True)
-    assert r.returncode == 0, f"dry-run should succeed: rc={r.returncode} err={r.stderr!r}"
+def test_deploy_script_dry_runs_safely_and_refuses_execute_without_target(tmp_path):
+    # eng_deploy.sh is now FAIL-CLOSED (ADR-0002): every invocation requires a human
+    # approval, so the dry-run is exercised with a real done+unassigned approval card
+    # named via --approval-task (a non-worker call). The old test ran with no approval
+    # and expected success — that fail-open path is exactly what was closed.
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def oc(args):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+                              capture_output=True, text=True)
+
+    oc(["boards", "create", "d", "--switch"])
+    appr = json.loads(oc(["--board", "d", "create", "APPROVAL", "--json"]).stdout)["id"]
+    oc(["--board", "d", "complete", appr, "--summary", "approved by human"])
+    env = {**os.environ, "HERMES_HOME": str(home)}
+
+    # Dry-run WITH approval: exits 0, performs no real deploy.
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "feat/x", "--commit", "abc123",
+                        "--approval-task", appr], cwd=str(REPO), env=env, capture_output=True, text=True)
+    assert r.returncode == 0, f"dry-run should succeed with approval: rc={r.returncode} err={r.stderr!r}"
     assert "DRY-RUN" in r.stdout, f"must announce dry-run: {r.stdout!r}"
 
     # --execute without a wired target must refuse (non-zero), never silently 'succeed'.
-    r = subprocess.run(["bash", str(DEPLOY), "--branch", "feat/x", "--commit", "abc123", "--execute"],
-                       cwd=str(REPO), capture_output=True, text=True)
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "feat/x", "--commit", "abc123",
+                        "--approval-task", appr, "--execute"],
+                       cwd=str(REPO), env=env, capture_output=True, text=True)
     assert r.returncode != 0, "unwired --execute must refuse, not silently pass"
+
+    # And with NO approval at all, a non-worker dry-run must now REFUSE (77) — the
+    # fail-open regression guard.
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "feat/x", "--commit", "abc123"],
+                       cwd=str(REPO), env={**os.environ, "HERMES_HOME": str(home)},
+                       capture_output=True, text=True)
+    assert r.returncode == 77, f"no-approval dry-run must refuse fail-closed: rc={r.returncode}"
 
 
 # --------------------------------------------------------------------------- #

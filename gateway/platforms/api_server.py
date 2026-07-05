@@ -930,6 +930,35 @@ except Exception:  # pragma: no cover - scanner is optional hardening
     _scan_cron_prompt = None
 
 
+def _config_opts_into_membrane_binding(config_path) -> bool:
+    """True iff an installed profile config.yaml sets ``gateway.membrane_bound: true``.
+
+    The agent factory (ADR-0002) uses this so a manufactured side-effecting agent's
+    ``permissions``/``approvals``/``.env`` scope actually enforces on the API chat path
+    (P3), without adding each new slug to the hardcoded ``_bound`` literal. It is a
+    FAIL-CLOSED signal: any parse error, missing key, or non-``true`` value returns
+    False (unbound), never True. The flag is written only by ops via
+    scripts/agent_install.sh. A cheap substring guard keeps the hot path fast — the vast
+    majority of profiles never contain the token, so they skip the YAML parse entirely.
+    """
+    try:
+        text = config_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+    if "membrane_bound" not in text:
+        return False
+    try:
+        import yaml
+
+        cfg = yaml.safe_load(text)
+    except Exception:
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    gw = cfg.get("gateway")
+    return isinstance(gw, dict) and gw.get("membrane_bound") is True
+
+
 class APIServerAdapter(BasePlatformAdapter):
     """
     OpenAI-compatible HTTP API server adapter.
@@ -6429,13 +6458,28 @@ class APIServerAdapter(BasePlatformAdapter):
         # and per-profile `.env` secret scope actually take effect on API-served chats,
         # not just skills/SOUL scoping. See docs/adr/0001-engineering-agent.md.
         _bound = {"security", "engineering", "engineering-ops"}
-        if not slug or not isinstance(slug, str) or slug not in _bound:
+        if not slug or not isinstance(slug, str):
             return None
         try:
             from hermes_constants import get_hermes_home
 
             home = get_hermes_home() / "profiles" / slug
-            return home if (home / "config.yaml").exists() else None
+            cfg = home / "config.yaml"
+            if not cfg.exists():
+                return None
+            # Hardcoded members always bind.
+            if slug in _bound:
+                return home
+            # Config-driven binding (agent-factory, ADR-0002): a manufactured profile opts
+            # into full-membrane API-path enforcement (its permissions/approvals/.env scope)
+            # by setting `gateway.membrane_bound: true` in its installed config.yaml. This
+            # flag is written ONLY by ops via scripts/agent_install.sh, so binding is a
+            # fail-closed direction: absence => unbound (skills/SOUL still scope, but the
+            # permission membrane does not), never the reverse. A cheap substring guard
+            # avoids parsing YAML for the overwhelming majority of unbound profiles.
+            if _config_opts_into_membrane_binding(cfg):
+                return home
+            return None
         except Exception:
             return None
 

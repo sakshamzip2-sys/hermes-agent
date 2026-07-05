@@ -1,0 +1,46 @@
+# factory-keys.yaml — the per-risk-class allowlist of env-var NAMES the agent factory's
+# ops install step (scripts/agent_install.sh) may inject into a manufactured agent's .env.
+#
+# NAMES ONLY — never values. Values live in engineering-ops/.env and are copied by name at
+# install time, filtered through this allowlist. A manufactured agent's CREDENTIALS.md
+# requests names; agent_install.sh injects only the intersection of (requested, this class's
+# allow-set, present in ops .env) and DENIES the rest. This is the P5 closure: a low-trust
+# support persona cannot request the production deploy token by naming it in CREDENTIALS.md.
+#
+# Keys are grouped by risk class (the class the coordinator assigns at intake). A membrane's
+# class is recorded in its config.yaml; the install step reads the matching list here.
+# Add a class or a name ONLY through a reviewed change to this file — it is the credential
+# blast-radius control for the whole factory.
+
+# read-only research/analysis agents: no state-changing creds. Model access only.
+readonly:
+  - OC_ROUTER_API_KEY
+  - ANTHROPIC_AUTH_TOKEN
+
+# agents that call read connectors (search, fetch, dashboards) but change no external state.
+readonly-connectors:
+  - OC_ROUTER_API_KEY
+  - ANTHROPIC_AUTH_TOKEN
+  - UNIPILE_API_KEY
+  - SERPAPI_API_KEY
+
+# side-effecting business agents (send messages, file/create records) — scoped connector
+# creds, still NO infra/deploy/billing secrets.
+side-effecting:
+  - OC_ROUTER_API_KEY
+  - ANTHROPIC_AUTH_TOKEN
+  - UNIPILE_API_KEY
+  - SLACK_BOT_TOKEN
+  - NOTION_API_KEY
+
+# messaging-enabled agents (own a chat adapter) — messaging platform creds.
+messaging:
+  - OC_ROUTER_API_KEY
+  - ANTHROPIC_AUTH_TOKEN
+  - TELEGRAM_BOT_TOKEN
+  - SLACK_BOT_TOKEN
+  - SLACK_APP_TOKEN
+
+# NOTE: infra, deploy, and payment-processor credentials, cloud provider keys, and
+# datastore connection strings are DELIBERATELY absent from every class. A manufactured
+# agent can never be granted them by the factory; those stay in engineering-ops alone.

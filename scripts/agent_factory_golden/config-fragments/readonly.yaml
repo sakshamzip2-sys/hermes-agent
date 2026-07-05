@@ -1,0 +1,11 @@
+
+# --- risk class: readonly ---------------------------------------------------------
+# A read-only agent (research, analysis, drafting) acts freely on non-mutating work and
+# asks before anything that changes state or leaves the building. No permission membrane
+# binding is needed (it holds no credentials that mint privilege), so it is NOT added to
+# the API-path _bound set. Smart approvals still gate any accidental state-changing tool.
+approvals:
+  mode: smart
+delegation:
+  subagent_auto_approve: false
+  subagent_unrestricted_tools: false

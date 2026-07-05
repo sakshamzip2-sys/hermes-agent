@@ -67,6 +67,12 @@ permissions:
     # The one allowlisted deploy entrypoint. Adopters point this at their real deploy
     # script; the installer substitutes <REPO>. Keep it a single reviewed command.
     - Bash(<REPO>/scripts/eng_deploy.sh*)
+    # The one allowlisted AGENT-INSTALL entrypoint (agent factory, ADR-0002). Installing a
+    # manufactured agent is privilege minting + credential injection, so it runs only via
+    # this single reviewed script, only in engineering-ops, and only behind the human gate
+    # (the script itself re-checks the done+unassigned approval + content hash, exit 77/78,
+    # and refuses a prod install without OS isolation, exit 79).
+    - Bash(<REPO>/scripts/agent_install.sh*)
   deny:
     # Human deploy gate — defense in depth (primary locks are the unassigned card +
     # the CLI-layer ownership guard in hermes_cli/kanban.py). Wildcards catch the

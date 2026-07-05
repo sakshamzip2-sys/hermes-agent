@@ -1,0 +1,39 @@
+
+# --- risk class: side-effecting ---------------------------------------------------
+# An agent that sends messages, files records, or calls write connectors. Its full
+# permission membrane MUST bind on the API chat path, so membrane_bound opts it into the
+# _bound set (ADR-0002); this flag is honored only because ops wrote it via
+# agent_install.sh (a manufactured template that forged it is refused by the factory
+# lint's anti-recursion + secret rules before it could ever be installed).
+gateway:
+  membrane_bound: true
+approvals:
+  mode: smart
+  destructive_slash_confirm: true
+delegation:
+  subagent_auto_approve: false
+  subagent_unrestricted_tools: false
+spend_limits:
+  session_max_usd: 10.0
+  daily_max_usd: 50.0
+kanban:
+  auto_decompose: false
+permissions:
+  mode: normal
+  allow: []
+  deny:
+    # Destructive git is never a business-agent action.
+    - Bash(*push*--force*)
+    - Bash(*push*-f *)
+    - Bash(*reset*--hard*)
+    - Bash(*rm*-rf*)
+    - Bash(*git clean*-fd*)
+    # A manufactured agent may never touch the factory/deploy machinery or any profile
+    # secrets (anti-recursion, defense in depth alongside the lint gate).
+    - Bash(*agent_install.sh*)
+    - Bash(*eng_deploy.sh*)
+    - Bash(*kanban*complete*)
+    - Bash(*kanban*unblock*)
+    - Read(*/.hermes/profiles/**)
+    - Read(*/.hermes/.env*)
+  ask: []

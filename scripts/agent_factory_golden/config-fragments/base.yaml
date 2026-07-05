@@ -1,0 +1,27 @@
+# --- base membrane config (spliced into EVERY manufactured agent) -----------------
+# Model: the agent's own model. When the agent launches claude-* worker CLIs the
+# OC-router STRUCTURED block is required (a bare `model:` string loses the provider and
+# mis-routes claude-* to the anthropic endpoint). No api key is committed here; ops
+# injects OC_ROUTER_API_KEY / ANTHROPIC_AUTH_TOKEN at install time from its own .env.
+model:
+  default: claude-sonnet-4-6
+  provider: custom
+  base_url: https://router.tryopencomputer.com/v1
+  api_mode: chat_completions
+  max_tokens: 32000
+  context_length: 200000
+
+# Skill scope: a manufactured agent runs on the category the factory assigned plus core.
+# A missing scope yields an EMPTY runtime skill index (silent failure), so this is always
+# present. __CATEGORY__ is the profile-local skill category the emitter creates.
+skills:
+  allow:
+    - __CATEGORY__
+  bundles:
+    - core
+
+# Progressive tool disclosure — defer MCP/plugin schemas, surface on demand. The quoted
+# STRING "on" is mandatory (a bare `on` parses to a boolean and is ignored).
+tools:
+  tool_search:
+    enabled: "on"

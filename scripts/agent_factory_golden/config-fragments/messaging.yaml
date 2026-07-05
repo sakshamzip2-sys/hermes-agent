@@ -1,0 +1,9 @@
+
+# --- risk class: messaging (appended AFTER side-effecting) -------------------------
+# A messaging-enabled agent owns a chat adapter (Telegram/Slack/etc.). The gateway
+# enumerates per-profile messaging adapters ONCE at startup, so installing or removing
+# such an agent is NOT zero-downtime — the install receipt marks it restart-required
+# (Gate 4). Connector env-var NAMES are declared in CREDENTIALS.md and injected by ops
+# from the `messaging` allow-set in factory-keys.yaml.
+messaging:
+  restart_required_on_install: true
