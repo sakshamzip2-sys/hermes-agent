@@ -163,6 +163,16 @@ repo_root_for_lint = sys.argv[4] if len(sys.argv) > 4 else ""
 fails, warns = [], []
 slug = os.path.basename(profile_dir)
 
+# The real permission engine — used to resolve an allow/ask entry to the tools it grants
+# (so the anti-recursion check catches every shell spelling, not a string form). Optional.
+_pr_mod = None
+try:
+    if repo_root_for_lint and repo_root_for_lint not in sys.path:
+        sys.path.insert(0, repo_root_for_lint)
+    from tools import permission_rules as _pr_mod  # noqa: F401
+except Exception:
+    _pr_mod = None
+
 def fail(code, msg): fails.append(f"{code}: {msg}")
 def warn(msg): warns.append(msg)
 
@@ -215,6 +225,15 @@ if os.path.isfile(config_p):
         ts = (cfg.get("tools") or {}).get("tool_search") if isinstance(cfg.get("tools"), dict) else None
         if isinstance(ts, dict) and "enabled" in ts and isinstance(ts["enabled"], bool):
             fail("CONFIG", 'tools.tool_search.enabled must be the quoted string "on"/"off", not a bare boolean')
+        # A manufactured membrane may not self-bind the API-path permission membrane: the
+        # gateway honors gateway.membrane_bound only for a reviewed self-contained profile,
+        # and the factory's own docs say a manufactured business agent is NOT bound (binding
+        # drops the global core bundle). A template that forges it must be rejected here, so
+        # the "only ops sets it" guarantee actually holds. (max-eval Defect 2.)
+        gw = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
+        if gw.get("membrane_bound") is True:
+            fail("CONFIG", "gateway.membrane_bound: true is not allowed in a manufactured membrane "
+                           "(business agents are not API-path bound; only a reviewed ops profile may bind)")
         # Factory provenance: the risk class MUST be recorded so install filters creds to
         # exactly this class's allow-set (not the union). Absence would let install fall
         # back to a broader set. Also enforce consistency: side-effecting/messaging bind.
@@ -400,17 +419,31 @@ if isinstance(cfg, dict):
             for sub in FORBIDDEN_ALLOW_SUBSTR:
                 if sub in elow:
                     fail("RECURSION", f"permissions.{bucket} entry '{e}' references forbidden '{sub}'")
-            # DEFAULT-DENY all bash allowlisting for a manufactured membrane. A business
-            # agent acts through its skills and tools, never a raw `Bash(...)` allow — and
-            # ANY bash allow (a shell/interpreter wrapper, an absolute path, a glob) can be
-            # steered to run the privileged scripts, read a .env, or write the board DB in
-            # process, defeating the deny rules and the kanban gate. So there is no
-            # "safe" Bash allow to enumerate: reject every one. (deny rules are fine; a
-            # reviewed exception would be a hand-added _bound ops profile, never a factory
-            # output.)
-            if re.match(r"^\s*bash\s*\(", elow):
-                fail("RECURSION", f"membrane allowlists bash '{e}' in permissions.{bucket} — a manufactured "
-                                  f"agent may hold NO Bash(...) allow (any form can run the privileged scripts)")
+            # DEFAULT-DENY every allow entry that grants the TERMINAL (shell) tool, in ANY
+            # spelling. A business agent acts through its skills and tools, never a raw
+            # shell allow — any shell allow can be steered to run the privileged scripts,
+            # read a .env, or write the board DB in process, defeating the deny rules and
+            # the kanban gate. Resolving through the engine's OWN vocabulary (not a string
+            # match on "bash(") is what catches the bare/aliased forms `Bash`, `terminal`,
+            # `Terminal`, `Shell`, `Terminal(*)` — all of which parse to the terminal tool
+            # and, as tool-name-only rules, auto-allow ANY command. (Fixes max-eval Defect 1.)
+            grants_terminal = False
+            if _pr_mod is not None:
+                try:
+                    rule = _pr_mod.parse_rule(e, bucket)
+                    if rule is not None and ("terminal" in rule.tools or "*" in rule.tools):
+                        grants_terminal = True
+                except Exception:
+                    grants_terminal = False
+            # Fallback if the engine is not importable: reject any entry whose tool token
+            # (before an optional paren) is a known shell alias, or a bare "*".
+            if not grants_terminal:
+                head = re.split(r"[(\s]", e.strip(), 1)[0].casefold()
+                if head in ("bash", "terminal", "shell", "sh", "zsh", "*"):
+                    grants_terminal = True
+            if grants_terminal:
+                fail("RECURSION", f"membrane allowlists the shell/terminal tool via '{e}' in permissions.{bucket} — "
+                                  f"a manufactured agent may hold NO terminal allow (any form can run the privileged scripts)")
 # Also scan any bundled skill dir names for the forbidden skills.
 if os.path.isdir(skills_dir):
     for d in os.listdir(skills_dir):
