@@ -31,6 +31,7 @@ Real loaders, real discovery code, real subprocess runs, real file IO, no mocks.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -149,22 +150,55 @@ def test_configs_pin_provider_and_keep_no_secret():
         assert "api_key" not in model, f"{cfg_path.parent.name}: api_key must NOT be committed"
 
 
-def test_human_gate_deny_rules_present_in_both_configs():
-    """Hardening patch (d): the second lock on the human deploy gate. Neither membrane's
-    workers may complete/unblock a kanban card, and destructive git is denied."""
-    required_denies = [
-        "Bash(*kanban complete*)",
-        "Bash(*kanban unblock*)",
-        "kanban_unblock",
-        "Bash(*push --force*)",
-        "Bash(*reset --hard*)",
-        "Bash(*rm -rf*)",
+def test_human_gate_deny_rules_deny_the_real_evasion_forms():
+    """The permission layer (defense-in-depth on the human gate + brief §8 destructive
+    guardrails) must DENY the realistic shell forms, not just the canonical spelling.
+    Tested behaviorally via the real permission engine so it is robust to rule wording
+    and catches the substring-glob evasions the audit found (--board between the words,
+    double space, flag reorder)."""
+    import tools.permission_rules as pr
+    must_deny = [
+        "oc kanban complete t6",
+        "oc kanban --board b complete t6",   # the standard form — must be caught
+        "oc kanban  complete t6",            # double space
+        "oc kanban --board b unblock t6",
+        "git push --force origin main",
+        "git push  --force origin main",     # double space
+        "git reset --hard HEAD~1",
+        "rm -rf /tmp/x",
     ]
     for cfg_path in (ENG_CONFIG, OPS_CONFIG):
         cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-        deny = (cfg.get("permissions") or {}).get("deny") or []
-        for rule in required_denies:
-            assert rule in deny, f"{cfg_path.parent.name} permissions.deny missing {rule!r}"
+        pol = pr.build_policy(cfg["permissions"])
+        for cmd in must_deny:
+            assert pr.decide(pol, "terminal", {"command": cmd}).action == "deny", (
+                f"{cfg_path.parent.name}: permission engine did NOT deny {cmd!r}"
+            )
+        # And the kanban_unblock tool rule (bare tool name) must deny the tool path.
+        assert pr.decide(pol, "kanban_unblock", {"task_id": "t6"}).action == "deny", (
+            f"{cfg_path.parent.name}: kanban_unblock tool not denied"
+        )
+    # The engineering membrane must additionally deny reading another profile's .env.
+    eng_pol = pr.build_policy(yaml.safe_load(ENG_CONFIG.read_text())["permissions"])
+    assert eng_pol and pr.decide(eng_pol, "terminal",
+        {"command": "cat ~/.hermes/profiles/engineering-ops/.env"}).action == "deny", (
+        "engineering must deny reading the ops profile .env")
+
+
+def test_eval_grader_model_is_guaranteed_different_from_reviewers():
+    """Grader independence must not rely on the profile default: eng-eval pins a model,
+    and eng-review/eng-security pin a DIFFERENT one, so the pins provably differ."""
+    import re
+    def pinned_model(skill_name: str) -> str:
+        text = (ENG / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
+        m = re.search(r"--model\s+(claude-[a-z0-9-]+)", text)
+        assert m, f"{skill_name} does not pin a --model"
+        return m.group(1)
+    eval_model = pinned_model("eng-eval")
+    review_model = pinned_model("eng-review")
+    security_model = pinned_model("eng-security")
+    assert eval_model != review_model, f"eval model {eval_model} must differ from reviewer {review_model}"
+    assert eval_model != security_model, f"eval model {eval_model} must differ from security {security_model}"
 
 
 def test_ops_allowlists_exactly_one_deploy_script_and_eng_does_not():
@@ -364,6 +398,99 @@ def test_verify_gate_rejects_a_weakened_test(tmp_path):
                        capture_output=True, text=True)
     assert r.returncode != 0, f"weakened test must FAIL the gate: rc={r.returncode} out={r.stdout!r}"
     assert "TAMPER" in (r.stdout + r.stderr), f"tamper must be reported: {r.stdout!r} {r.stderr!r}"
+
+
+def test_cli_ownership_guard_blocks_worker_completing_unassigned_card(tmp_path):
+    """The code-enforced half of the human gate: a WORKER (HERMES_KANBAN_TASK set) is
+    refused when completing an UNASSIGNED card that isn't its own, but a HUMAN (no such
+    env var) may complete it claim-free. This is glob-independent — it holds regardless
+    of how the command is spelled."""
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def oc(args, extra_env=None):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+                              capture_output=True, text=True)
+
+    oc(["boards", "create", "g", "--switch"])
+    r = oc(["--board", "g", "create", "human gate", "--json"])
+    unassigned = json.loads(r.stdout)["id"]
+    own = json.loads(oc(["--board", "g", "create", "worker own", "--assignee", "engineering", "--json"]).stdout)["id"]
+
+    # Worker (HERMES_KANBAN_TASK set to its OWN task) tries to complete the unassigned gate.
+    r = oc(["--board", "g", "complete", unassigned, "--summary", "sneaky"],
+           extra_env={"HERMES_KANBAN_TASK": own})
+    assert r.returncode != 0, f"worker must be refused completing the unassigned gate: rc={r.returncode}"
+    assert "refusing" in (r.stdout + r.stderr).lower(), f"refusal must be explained: {r.stdout} {r.stderr}"
+
+    # A human (no HERMES_KANBAN_TASK) completes it claim-free.
+    r = oc(["--board", "g", "complete", unassigned, "--summary", "approved by human"])
+    assert r.returncode == 0, f"human must be able to complete the gate: rc={r.returncode} {r.stderr}"
+
+
+def test_verify_gate_rejects_all_asserts_stripped(tmp_path):
+    """The tamper guard's worst case: stripping ALL asserts from a changed test file
+    while keeping the test-function count must still FAIL (was a false-negative from a
+    grep double-emit bug)."""
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "run_tests.sh").write_text("#!/usr/bin/env bash\necho ok\nexit 0\n", encoding="utf-8")
+    (repo / "scripts" / "run_tests.sh").chmod(0o755)
+    tf = repo / "tests" / "test_demo.py"
+    tf.write_text("def test_a():\n    assert 1 == 1\n\ndef test_b():\n    assert 2 == 2\n", encoding="utf-8")
+
+    def git(*a):
+        subprocess.run(["git", *a], cwd=str(repo), check=True, capture_output=True, text=True)
+    git("init", "-q"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    git("add", "-A"); git("commit", "-qm", "base")
+    # Keep both test functions, strip every assert.
+    tf.write_text("def test_a():\n    pass\n\ndef test_b():\n    pass\n", encoding="utf-8")
+    r = subprocess.run(["bash", str(VERIFY), "--changed-paths-only"], cwd=str(repo),
+                       capture_output=True, text=True)
+    assert r.returncode != 0, f"all-asserts-stripped must FAIL the gate: rc={r.returncode} out={r.stdout!r}"
+    assert "TAMPER" in (r.stdout + r.stderr), f"tamper must be reported: {r.stdout!r} {r.stderr!r}"
+
+
+def test_verify_gate_passes_source_only_change(tmp_path):
+    """A source-only change (no test file in the change set) must PASS, not crash — the
+    script must not inherit a loop's non-zero exit under set -euo pipefail."""
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "run_tests.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (repo / "scripts" / "run_tests.sh").chmod(0o755)
+    src = repo / "src" / "mod.py"
+    src.write_text("x = 1\n", encoding="utf-8")
+
+    def git(*a):
+        subprocess.run(["git", *a], cwd=str(repo), check=True, capture_output=True, text=True)
+    git("init", "-q"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    git("add", "-A"); git("commit", "-qm", "base")
+    src.write_text("x = 1\ny = 2\n", encoding="utf-8")
+    r = subprocess.run(["bash", str(VERIFY), "--changed-paths-only"], cwd=str(repo),
+                       capture_output=True, text=True)
+    assert r.returncode == 0, f"source-only change must PASS: rc={r.returncode} out={r.stdout!r} err={r.stderr!r}"
+    assert "GATE: PASS" in r.stdout, f"must reach the GATE: PASS line: {r.stdout!r}"
+
+
+def test_preflight_fails_closed_when_config_unreadable(tmp_path):
+    """eng_preflight must fail CLOSED (non-zero) if it cannot determine the config, not
+    silently report the gate safe. Simulated with a python3 stub that reports UNKNOWN."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    stub = bindir / "python3"
+    # A python3 that always emits the UNKNOWN sentinel the script parses.
+    stub.write_text("#!/usr/bin/env bash\nprintf 'UNKNOWN\\t'\n", encoding="utf-8")
+    stub.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
+    r = subprocess.run(["bash", str(PREFLIGHT)], cwd=str(REPO), env=env,
+                       capture_output=True, text=True)
+    assert r.returncode != 0, f"preflight must fail closed on UNKNOWN: rc={r.returncode} out={r.stdout!r}"
+    assert "REFUSE" in r.stderr, f"must explain the closed failure: {r.stderr!r}"
 
 
 def test_deploy_script_dry_runs_safely_and_refuses_execute_without_target():

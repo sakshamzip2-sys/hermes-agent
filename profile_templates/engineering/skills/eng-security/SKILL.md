@@ -39,9 +39,12 @@ finding blocks the chain and cannot be overridden from any agent context.
    DIFF: <diff>. DEPS: <changed manifests>.' --agents '{\"security-reviewer\":
    {\"description\": \"Scoped security reviewer\", \"prompt\": \"You are a security
    reviewer; read only; find injection/authz/secrets/deserialization/deps issues; verdict
-   PASS or BLOCK.\"}}' --agent security-reviewer --allowedTools 'Read Glob Grep
-   Bash(git diff*)' --output-format json --max-budget-usd 2 --no-session-persistence",
-   workdir="<worktree>", timeout=180)
+   PASS or BLOCK.\"}}' --agent security-reviewer --model claude-sonnet-4-6 --allowedTools
+   'Read Glob Grep Bash(git diff*)' --output-format json --max-budget-usd 2
+   --no-session-persistence", workdir="<worktree>", timeout=180)
+
+   Pin `--model claude-sonnet-4-6` (as in eng-review) so the eval grader's
+   `claude-opus-4-8` judgment is guaranteed a different model.
 
    Parse the verdict + `total_cost_usd` (post cost to the blackboard).
 

@@ -80,12 +80,17 @@ echo "$CHANGED" | sed 's/^/  /'
 is_test_file() { case "$1" in tests/*|*/tests/*) case "$1" in *test_*.py|*_test.py) return 0;; esac;; esac; return 1; }
 
 count_in_ref() { # count_in_ref <ref> <path> <pattern> ; ref="WT" means working tree
-  local ref="$1" path="$2" pat="$3"
+  # Always print exactly ONE integer. `grep -c` already prints 0 on no match and
+  # exits 1; we must swallow that exit WITHOUT re-emitting a second 0 (the earlier
+  # `|| echo 0` produced "0\n0", which broke the numeric comparisons and let an
+  # all-asserts-stripped test file slip through — a tamper false-negative).
+  local ref="$1" path="$2" pat="$3" n=0
   if [ "$ref" = "WT" ]; then
-    [ -f "$path" ] && grep -cE "$pat" "$path" 2>/dev/null || echo 0
+    if [ -f "$path" ]; then n=$(grep -cE "$pat" "$path" 2>/dev/null) || n=0; fi
   else
-    git show "${ref}:${path}" 2>/dev/null | grep -cE "$pat" 2>/dev/null || echo 0
+    n=$(git show "${ref}:${path}" 2>/dev/null | grep -cE "$pat" 2>/dev/null) || n=0
   fi
+  printf '%s' "${n:-0}"
 }
 
 TEST_PAT='^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+test_'
@@ -122,7 +127,18 @@ if [ "$tamper" -ne 0 ]; then
 fi
 
 # --- 2. Targeted tests -------------------------------------------------------------
-CHANGED_TESTS="$(echo "$CHANGED" | while IFS= read -r f; do is_test_file "$f" && [ -f "$f" ] && echo "$f"; done)"
+# Build the changed-test list via a heredoc loop (a `$(echo | while …)` pipeline under
+# `set -euo pipefail` inherits the loop's non-zero exit when the last iteration is a
+# non-test path, killing the script with no GATE line on any source-only change).
+CHANGED_TESTS=""
+while IFS= read -r f; do
+  [ -z "$f" ] && continue
+  if is_test_file "$f" && [ -f "$f" ]; then
+    CHANGED_TESTS="${CHANGED_TESTS:+$CHANGED_TESTS }$f"
+  fi
+done <<EOF
+$CHANGED
+EOF
 if [ -n "$CHANGED_TESTS" ]; then
   echo "eng_verify.sh: running targeted tests:"
   echo "$CHANGED_TESTS" | sed 's/^/  /'

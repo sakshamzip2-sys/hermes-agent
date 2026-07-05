@@ -40,7 +40,8 @@ resolve). Both profiles are self-contained (`.no-bundled-skills`): they ship the
 - Gateway / API: header `X-OpenComputer-Agent-Id: engineering` (both profiles are bound on
   the API chat path so their permissions/approvals and `.env` scope apply).
 - The gateway's kanban **dispatcher** (on by default) spawns each stage worker as its
-  parents finish. Watch progress with `oc kanban show --board eng-<reqid>`.
+  parents finish. Watch progress with `oc kanban --board eng-<reqid> list` (`--board`
+  is a top-level flag, before the subcommand).
 
 ## Role map
 
@@ -79,16 +80,23 @@ Every bound is a real engine column or config key (proven by
    `skipped_unassigned` and never runs it. A human completes it claim-free:
    `oc kanban complete <approval-id> --summary 'approved by <name>'` from a shell **outside
    any agent membrane**.
-2. **Permissions** — both membranes `deny` `Bash(*kanban complete*)`, `Bash(*kanban
-   unblock*)`, the `kanban_unblock` tool, and destructive git; `deny` beats `allow` at the
-   central pre-tool-call gate, so no agent can approve its own deploy or reopen the gate.
-3. **Credentials** — production secrets live only in the `engineering-ops` `.env`; the
-   pre-deploy workers physically lack them.
+2. **CLI ownership guard (code-enforced) + permission denies (defense-in-depth)** — a
+   worker (`HERMES_KANBAN_TASK` set) is refused at the CLI layer from completing/unblocking
+   any *unassigned* card that isn't its own (`hermes_cli/kanban.py` `_worker_gate_violation`),
+   so the gate holds no matter how the command is spelled. On top of that both membranes
+   `deny` `Bash(*kanban*complete*)`, `Bash(*kanban*unblock*)`, the `kanban_unblock` tool,
+   and destructive git — best-effort against the realistic shell forms (a substring glob
+   cannot fully sandbox a shell, so it is not the guarantee).
+3. **Credentials** — production secrets live only in the `engineering-ops` `.env`, so they
+   are not in the pre-deploy workers' process env, and the engineering membrane denies
+   reads of `*/.hermes/profiles/*.env*`. This is env-scope + deny, **not** a filesystem
+   boundary: for a fully hostile worker, set OS file perms (`chmod 600` the ops `.env`,
+   ideally a distinct uid or a container) — that is the complete isolation.
 
 **Guard rail:** run `scripts/eng_preflight.sh` before building a board (the `eng-pipeline`
-skill does). It **refuses (exit 3)** if `kanban.default_assignee` is set, which would let
+skill does). It **refuses (exit 3)** if `kanban.default_assignee` is set — which would let
 the dispatcher auto-assign and spawn the unassigned approval card (#27145) and evaporate
-the gate.
+the gate — and **fails closed (exit 4)** if it cannot read the config to check.
 
 ## Post-install wiring (operator, not shipped in templates)
 

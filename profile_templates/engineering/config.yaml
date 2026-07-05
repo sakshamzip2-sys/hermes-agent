@@ -84,21 +84,35 @@ permissions:
   mode: normal
   allow: []
   deny:
-    # The human deploy gate: no worker may complete or unblock a kanban card via the
-    # shell (the tool path is already ownership-guarded; this closes the shell path).
-    - Bash(*kanban complete*)
-    - Bash(*kanban unblock*)
+    # The human deploy gate — DEFENSE IN DEPTH. The PRIMARY locks are (1) the
+    # deploy-approval card is unassigned so the dispatcher never spawns a worker onto
+    # it, and (2) a CLI-layer ownership guard (hermes_cli/kanban.py `_worker_gate_violation`)
+    # refuses a worker completing/unblocking an unassigned card regardless of command
+    # spelling. These globs are best-effort only — a substring glob cannot stop a shell
+    # (sqlite3/python/etc.) — so the `*kanban*` wildcards catch the realistic `oc kanban
+    # [--board X] complete/unblock` forms (including the double-space and flag-reordered
+    # variants) but are not the gate's guarantee.
+    - Bash(*kanban*complete*)
+    - Bash(*kanban*unblock*)
     - Bash(*kanban_db*)
     - kanban_unblock
-    # Destructive git — never without a human (brief section 8).
-    - Bash(*push --force*)
-    - Bash(*push -f*)
-    - Bash(*reset --hard*)
-    - Bash(*rm -rf*)
-    - Bash(*git clean -fdx*)
-    # This membrane holds no prod credentials; reading another home's secrets is
-    # out of scope.
-    - Bash(*~/.hermes/.env*)
+    # Destructive git — never without a human (brief section 8). Wildcards between the
+    # words catch reordered/extra-space forms; still best-effort (OS sandbox is complete).
+    - Bash(*push*--force*)
+    - Bash(*push*-f *)
+    - Bash(*reset*--hard*)
+    - Bash(*rm*-rf*)
+    - Bash(*rm *-r *-f*)
+    - Bash(*git clean*-fd*)
+    # This membrane holds no prod credentials. Deny the obvious read paths to any
+    # profile's .env (the ops deploy secrets live in engineering-ops/.env). Note:
+    # env-scope already keeps those secrets out of this worker's process env; these
+    # globs block the obvious file reads; OS file perms (chmod 600, ideally a distinct
+    # uid) are the COMPLETE isolation — see docs/engineering-agent.md.
+    - Bash(*/.hermes/profiles/*.env*)
+    - Bash(*.hermes/.env*)
+    - Read(*/.hermes/profiles/**)
+    - Read(*/.hermes/.env*)
   ask: []
 
 # Progressive tool disclosure (tool-search): defer MCP/plugin tool schemas and

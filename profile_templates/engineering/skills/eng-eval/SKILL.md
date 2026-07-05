@@ -40,9 +40,21 @@ below), not on the card.
    workdir="<repo>", timeout=300)
 
    `eng_verify.sh` (a) hash-freezes the test files and REJECTS if the diff weakened or
-   deleted a test, (b) runs the planner's acceptance commands, and (c) runs the targeted
-   test + changed-path ruff gate proven fast in the capabilities report. It is the
-   authoritative pass/fail. Read its real exit code and output.
+   deleted a test, and (b) runs the targeted tests + changed-path ruff gate. It is the
+   deterministic, model-independent pass/fail on tampering and the repo's own checks.
+   Read its real exit code and output.
+
+2b. **Run the planner's ACCEPTANCE CRITERIA commands yourself.** `eng_verify.sh` does
+   NOT execute the SPEC's acceptance commands (arbitrary commands parsed from a
+   semi-trusted spec are not run inside the shared gate). YOU run each one, in the
+   worktree, and read its real exit code — this is the evidence half of the acceptance
+   check:
+
+   terminal(command="<each ACCEPTANCE CRITERIA command from SPEC.md>", workdir="<repo>",
+   timeout=300)
+
+   A criterion is MET only if its command exits 0. Any non-zero is a FAIL. Never accept a
+   criterion on the build's say-so; run it.
 
 3. **Fill the acceptance-criteria matrix and judge on a DIFFERENT model.** Give the
    spec, the diff, and the real gate output to a fresh Claude on a different model than

@@ -130,7 +130,8 @@ done
 The gateway dispatcher promotes each card when its parents are done and spawns a
 fresh isolated worker (`oc -p <assignee> chat -q "work kanban task <id>"`) with the
 role skill, goal caps, timeouts, and per-profile HERMES_HOME injected. You do NOT
-spawn workers by hand. Watch the board (`oc kanban show --board eng-<reqid>`) and:
+spawn workers by hand. Watch the board (`oc kanban --board eng-<reqid> show <id>`, or
+`oc kanban --board eng-<reqid> list`) and:
 
 - **Deliver the eval bundle to the human.** When the `eval` card completes green, its
   handoff summary is the evidence bundle. Relay it to the operator with the approval
@@ -147,8 +148,9 @@ spawn workers by hand. Watch the board (`oc kanban show --board eng-<reqid>`) an
    route once back to build with the failure as context; a second gave_up escalates to
    the human.
 2. **Eval-fail loop** (eval REJECT/REVISE): hard max **2 regenerations**. Count them
-   deterministically from the board, never from memory: `oc kanban list --board
-   eng-<reqid> --json` and count build-fix cards under this root. On an eval fail,
+   deterministically from the board, never from memory: `oc kanban --board eng-<reqid>
+   list --json` (`--board` is a top-level flag, before the subcommand) and count
+   build-fix cards under this root. On an eval fail,
    append ONE fix card (`eng-build`, parent = the failed eval) then re-run
    review/security/eval. After 2 failed cycles, append ONE re-plan card (`eng-plan`,
    re-entry) instead; if the re-planned pipeline also fails eval, create an UNASSIGNED

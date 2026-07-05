@@ -68,17 +68,20 @@ permissions:
     # script; the installer substitutes <REPO>. Keep it a single reviewed command.
     - Bash(<REPO>/scripts/eng_deploy.sh*)
   deny:
-    # Human deploy gate — the approval card is completed by a human, never an agent.
-    - Bash(*kanban complete*)
-    - Bash(*kanban unblock*)
+    # Human deploy gate — defense in depth (primary locks are the unassigned card +
+    # the CLI-layer ownership guard in hermes_cli/kanban.py). Wildcards catch the
+    # realistic `oc kanban [--board X] complete/unblock` forms; not the guarantee.
+    - Bash(*kanban*complete*)
+    - Bash(*kanban*unblock*)
     - Bash(*kanban_db*)
     - kanban_unblock
     # Destructive git — never without a human.
-    - Bash(*push --force*)
-    - Bash(*push -f*)
-    - Bash(*reset --hard*)
-    - Bash(*rm -rf*)
-    - Bash(*git clean -fdx*)
+    - Bash(*push*--force*)
+    - Bash(*push*-f *)
+    - Bash(*reset*--hard*)
+    - Bash(*rm*-rf*)
+    - Bash(*rm *-r *-f*)
+    - Bash(*git clean*-fd*)
   ask: []
 
 tools:

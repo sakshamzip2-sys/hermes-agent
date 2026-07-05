@@ -18,13 +18,18 @@ set -euo pipefail
 
 # Resolve kanban.default_assignee from the effective config (preferred: the real config
 # loader, which honours HERMES_HOME; fallback: read the home's config.yaml directly).
-default_assignee="$(python3 - <<'PY'
-import os, sys
+# FAIL CLOSED: if NEITHER path can read the config, we cannot prove the gate is safe, so
+# we refuse rather than silently reporting "OK". The probe prints "<status>\t<value>"
+# where status is OK (config was actually read) or UNKNOWN (could not determine).
+probe="$(python3 - <<'PY'
+import os
+loaded = False
 val = ""
 try:
     from hermes_cli.config import load_config
     cfg = load_config() or {}
     val = ((cfg.get("kanban") or {}).get("default_assignee") or "")
+    loaded = True
 except Exception:
     try:
         import yaml, pathlib
@@ -33,11 +38,21 @@ except Exception:
         if p.exists():
             d = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
             val = ((d.get("kanban") or {}).get("default_assignee") or "")
+        loaded = True   # a missing config file is a valid "unset" reading
     except Exception:
-        val = ""
-sys.stdout.write(str(val).strip())
+        loaded = False
+print(("OK" if loaded else "UNKNOWN") + "\t" + str(val).strip())
 PY
 )"
+status="${probe%%$'\t'*}"
+default_assignee="${probe#*$'\t'}"
+
+if [ "$status" != "OK" ]; then
+  echo "eng_preflight: REFUSE — could not read the config to check kanban.default_assignee" >&2
+  echo "  (neither hermes_cli.config nor a PyYAML fallback was available). Failing CLOSED:" >&2
+  echo "  the human deploy gate cannot be proven safe, so board creation is blocked." >&2
+  exit 4
+fi
 
 if [ -n "$default_assignee" ]; then
   echo "eng_preflight: REFUSE — kanban.default_assignee is set to '${default_assignee}'." >&2

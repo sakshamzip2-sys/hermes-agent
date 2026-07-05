@@ -1878,6 +1878,39 @@ def _worker_run_id_for(task_id: str) -> Optional[int]:
         return None
 
 
+def _worker_gate_violation(conn, task_id: str) -> Optional[str]:
+    """Refuse when a spawned WORKER tries to complete/unblock an UNASSIGNED task that is
+    not its own.
+
+    An agent worker is spawned with ``HERMES_KANBAN_TASK`` set to its own task id; a
+    human shell has no such env var. An unassigned task is, by construction, a routing
+    placeholder or a human gate (e.g. the engineering pipeline's deploy-approval card),
+    never a worker's own work — so a worker acting on one is always illegitimate. This
+    is the CLI-layer half of the engineering human-deploy gate: the structural
+    spawn-skip stops a worker being *scheduled* onto the card, and this stops a
+    prompt-injected or confused worker from *shelling* ``oc kanban complete`` /
+    ``unblock`` past it (a substring permission-deny glob is trivially evaded — double
+    space, ``--board`` between the words, etc. — so the gate cannot rest on it alone).
+    Returns a refusal message, or ``None`` when the action is allowed.
+    """
+    own = os.environ.get("HERMES_KANBAN_TASK") or ""
+    if not own or task_id == own:
+        return None  # not a worker, or acting on its own task — allowed
+    try:
+        task = kb.get_task(conn, task_id)
+    except Exception:
+        return None  # unknown id: let the normal handler report it
+    if task is None:
+        return None
+    if (getattr(task, "assignee", "") or "").strip():
+        return None  # assigned tasks keep their existing behaviour
+    return (
+        f"refusing: worker {own!r} may not complete/unblock the unassigned task "
+        f"{task_id!r} — unassigned cards are human gates or routing placeholders. "
+        f"Complete it from a human shell (no HERMES_KANBAN_TASK set)."
+    )
+
+
 def _cmd_complete(args: argparse.Namespace) -> int:
     """Mark one or more tasks done. Supports a single id or a list."""
     ids = list(args.task_ids or [])
@@ -1909,6 +1942,11 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     failed: list[str] = []
     with kb.connect_closing() as conn:
         for tid in ids:
+            violation = _worker_gate_violation(conn, tid)
+            if violation:
+                failed.append(tid)
+                print(f"kanban: {violation}", file=sys.stderr)
+                continue
             if not kb.complete_task(
                 conn, tid,
                 result=args.result,
@@ -2022,6 +2060,11 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     failed: list[str] = []
     with kb.connect_closing() as conn:
         for tid in ids:
+            violation = _worker_gate_violation(conn, tid)
+            if violation:
+                failed.append(tid)
+                print(f"kanban: {violation}", file=sys.stderr)
+                continue
             if reason:
                 kb.add_comment(conn, tid, author, f"UNBLOCK: {reason}")
             if not kb.unblock_task(conn, tid):

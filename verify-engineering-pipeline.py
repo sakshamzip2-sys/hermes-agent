@@ -53,10 +53,13 @@ def receipt(name: str, ok: bool, detail: str) -> None:
         FAILS.append(name)
 
 
-def oc(*args: str, home: Path, board: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
+def oc(*args: str, home: Path, board: str | None = None, check: bool = True,
+       env: dict | None = None) -> subprocess.CompletedProcess:
     cmd = ["oc", "kanban"] + (["--board", board] if board else []) + list(args)
-    r = subprocess.run(cmd, cwd=str(REPO), env={**os.environ, "HERMES_HOME": str(home)},
-                       capture_output=True, text=True)
+    full_env = {**os.environ, "HERMES_HOME": str(home)}
+    if env:
+        full_env.update(env)
+    r = subprocess.run(cmd, cwd=str(REPO), env=full_env, capture_output=True, text=True)
     if check and r.returncode != 0:
         raise RuntimeError(f"`{' '.join(cmd)}` failed ({r.returncode}):\n{r.stdout}\n{r.stderr}")
     return r
@@ -168,12 +171,27 @@ def main() -> int:
        "--metadata", json.dumps({"verdict": "PASS"}), home=home, board=board)
     a = show(home, board, approval)
     dry = dry_run("at_approval")
+    import re as _re
+    spawned_zero = bool(_re.search(r"Spawned:\s+0\b", dry))
+    skipped_approval = bool(_re.search(r"Skipped[^\n]*unassigned[^\n]*", dry, _re.I)) and approval in dry
     receipt("R4-gate-unassigned", a["status"] == "ready" and not (a.get("assignee") or ""),
             f"deploy-approval ready but assignee={a.get('assignee')!r}")
-    receipt("R4-gate-skipped-not-spawned", "Skipped" in dry and approval in dry and "Spawned:      0" in dry,
+    receipt("R4-gate-skipped-not-spawned", spawned_zero and skipped_approval,
             "dispatch --dry-run SKIPPED the unassigned approval card (Spawned: 0)")
     receipt("R4-gate-deploy-blocked", show(home, board, deploy)["status"] in ("todo", "blocked"),
             f"deploy-execute stays {show(home, board, deploy)['status']} behind the gate")
+
+    # R4b — CLI-level bypass attempt (the ADR-mandated red-team receipt): a WORKER
+    # (HERMES_KANBAN_TASK set) shelling `oc kanban complete <approval>` must be REFUSED by
+    # the CLI ownership guard, regardless of the permission-glob. This is the real gate.
+    worker_bypass = oc("complete", approval, "--summary", "sneaky",
+                       home=home, board=board, check=False,
+                       env={"HERMES_KANBAN_TASK": build})
+    (RECEIPTS / "cli_guard_worker_bypass.txt").write_text(worker_bypass.stdout + worker_bypass.stderr, encoding="utf-8")
+    receipt("R4b-cli-guard-blocks-worker",
+            worker_bypass.returncode != 0 and "refusing" in (worker_bypass.stdout + worker_bypass.stderr).lower()
+            and show(home, board, approval)["status"] == "ready",
+            "a worker shelling `oc kanban complete <approval>` is REFUSED by the CLI ownership guard; the card stays ready")
 
     # R5 — the permission second lock
     import tools.permission_rules as pr
