@@ -4714,6 +4714,13 @@ class AIAgent:
         if cb is not None:
             try:
                 cb(text)
+                # Mark that reasoning reached the callback as deltas for the
+                # in-flight API call so build_assistant_message does not
+                # re-fire the assembled reasoning_text into the same callback
+                # (the non-stream gateway accumulator was receiving the full
+                # trace twice: once as deltas, once as the final text).
+                # Reset at the start of each API-call wrapper.
+                self._reasoning_delta_fired = True
             except Exception:
                 pass
 

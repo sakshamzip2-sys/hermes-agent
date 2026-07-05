@@ -185,6 +185,9 @@ def interruptible_api_call(agent, api_kwargs: dict):
     the main retry loop can try again with backoff / credential rotation /
     provider fallback.
     """
+    # New API call — no reasoning deltas delivered yet for this response.
+    # (See build_assistant_message: a set flag suppresses the final re-fire.)
+    agent._reasoning_delta_fired = False
     result = {"response": None, "error": None}
     request_client_holder = {"client": None, "owner_tid": None}
     request_client_lock = threading.Lock()
@@ -912,7 +915,20 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
         # (gateway, batch, quiet) still get reasoning.
         # Any reasoning that wasn't shown during streaming is caught by the
         # CLI post-response display fallback (cli.py _reasoning_shown_this_turn).
-        if not agent.stream_delta_callback and not agent._stream_callback:
+        #
+        # _reasoning_delta_fired guards the non-stream-caller path: the agent
+        # still streams from the provider internally, so path (a) fires even
+        # with no stream_delta_callback. Re-firing the assembled text here
+        # sent the gateway's non-stream reasoning accumulator the whole trace
+        # TWICE (deltas + final), duplicating reasoning_content in the HTTP
+        # response. The flag resets at each API-call wrapper entry, so calls
+        # whose reasoning never streamed (true non-stream responses) still
+        # get this final fire.
+        if (
+            not agent.stream_delta_callback
+            and not agent._stream_callback
+            and not getattr(agent, "_reasoning_delta_fired", False)
+        ):
             try:
                 agent.reasoning_callback(reasoning_text)
             except Exception:
@@ -1816,6 +1832,10 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
     """
     if agent._interrupt_requested:
         raise InterruptedError("Agent interrupted before streaming API call")
+
+    # New API call — no reasoning deltas delivered yet for this response.
+    # (See build_assistant_message: a set flag suppresses the final re-fire.)
+    agent._reasoning_delta_fired = False
 
     if agent.api_mode == "codex_responses":
         # Codex streams internally via _run_codex_stream. The main dispatch
