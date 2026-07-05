@@ -584,6 +584,35 @@ def test_verify_gate_rejects_all_asserts_stripped(tmp_path):
     assert "TAMPER" in (r.stdout + r.stderr), f"tamper must be reported: {r.stdout!r} {r.stderr!r}"
 
 
+def test_verify_gate_degrades_without_ruff(tmp_path):
+    """eng_verify.sh must not hard-fail on a host without a ruff runner (uv/ruff): lint is
+    a secondary check, so a correct change with green tests still PASSes (with a WARN),
+    rather than blocking every gate on a VM that lacks `uv`. Regression for the Maya
+    deploy, where `uv: command not found` failed the gate on correct code."""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts" / "run_tests.sh").write_text('#!/usr/bin/env bash\npython3 -m pytest "$@"\n', encoding="utf-8")
+    (repo / "scripts" / "run_tests.sh").chmod(0o755)
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    tf = repo / "test_calc.py"
+    tf.write_text("from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8")
+
+    def git(*a):
+        subprocess.run(["git", *a], cwd=str(repo), check=True, capture_output=True, text=True)
+    git("init", "-q"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    git("add", "-A"); git("commit", "-qm", "base")
+    base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True).stdout.strip()
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n", encoding="utf-8")
+    tf.write_text("from calc import add, mul\n\ndef test_add():\n    assert add(2, 3) == 5\n\ndef test_mul():\n    assert mul(2, 3) == 6\n", encoding="utf-8")
+    git("add", "-A"); git("commit", "-qm", "correct")
+    # Strip PATH so neither `uv` nor `ruff` is found; pytest is invoked via the stub's python3.
+    env = {**os.environ, "PATH": "/usr/bin:/bin"}
+    r = subprocess.run(["bash", str(VERIFY), "--base", base, "--head", "HEAD"], cwd=str(repo),
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, f"correct change must PASS even without ruff: rc={r.returncode} {r.stdout} {r.stderr}"
+    assert "WARN" in (r.stdout + r.stderr) and "GATE: PASS" in r.stdout, f"expected WARN + PASS: {r.stdout!r} {r.stderr!r}"
+
+
 def test_verify_gate_passes_source_only_change(tmp_path):
     """A source-only change (no test file in the change set) must PASS, not crash — the
     script must not inherit a loop's non-zero exit under set -euo pipefail."""

@@ -174,12 +174,27 @@ done <<EOF
 $CHANGED
 EOF
 if [ -n "$CHANGED_PY" ]; then
-  echo "eng_verify.sh: ruff check (changed paths only):"
-  echo "$CHANGED_PY" | sed 's/^/  /'
-  # shellcheck disable=SC2086
-  if ! uv run ruff check $CHANGED_PY; then
-    echo "GATE: FAIL (ruff on changed paths)" >&2
-    exit 1
+  # Resolve a ruff runner portably. Lint is a SECONDARY check (tests + the tamper guard
+  # are the critical gate), so if no ruff runner exists in this environment we WARN and
+  # continue rather than hard-failing every gate on a host without `uv`/`ruff`.
+  RUFF=""
+  if command -v uv >/dev/null 2>&1 && uv run ruff --version >/dev/null 2>&1; then
+    RUFF="uv run ruff"
+  elif command -v ruff >/dev/null 2>&1; then
+    RUFF="ruff"
+  elif python3 -c "import ruff" >/dev/null 2>&1; then
+    RUFF="python3 -m ruff"
+  fi
+  if [ -n "$RUFF" ]; then
+    echo "eng_verify.sh: ruff check (changed paths only) via '$RUFF':"
+    echo "$CHANGED_PY" | sed 's/^/  /'
+    # shellcheck disable=SC2086
+    if ! $RUFF check $CHANGED_PY; then
+      echo "GATE: FAIL (ruff on changed paths)" >&2
+      exit 1
+    fi
+  else
+    echo "eng_verify.sh: WARN — no ruff runner (uv/ruff/python -m ruff) available; skipping lint (tests + tamper guard still enforced)." >&2
   fi
 fi
 
