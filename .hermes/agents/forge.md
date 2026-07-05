@@ -6,7 +6,7 @@ featured: true
 status: active
 schema_version: 1
 toolsets: [file, terminal, code_execution, lsp, memory, skills]
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 permission_mode: plan
 memory: user
 effort: high

@@ -6,7 +6,7 @@ description: Independent security reviewer for the engineering pipeline. Checks 
 status: active
 schema_version: 1
 toolsets: [file]
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 permission_mode: plan
 memory: project
 ---
