@@ -81,12 +81,24 @@ Every bound is a real engine column or config key (proven by
    `oc kanban complete <approval-id> --summary 'approved by <name>'` from a shell **outside
    any agent membrane**.
 2. **CLI ownership guard (code-enforced) + permission denies (defense-in-depth)** — a
-   worker (`HERMES_KANBAN_TASK` set) is refused at the CLI layer from completing/unblocking
-   any *unassigned* card that isn't its own (`hermes_cli/kanban.py` `_worker_gate_violation`),
-   so the gate holds no matter how the command is spelled. On top of that both membranes
-   `deny` `Bash(*kanban*complete*)`, `Bash(*kanban*unblock*)`, the `kanban_unblock` tool,
-   and destructive git — best-effort against the realistic shell forms (a substring glob
-   cannot fully sandbox a shell, so it is not the guarantee).
+   worker (`HERMES_KANBAN_TASK` set) is refused at the CLI layer (`hermes_cli/kanban.py`
+   `_worker_gate_violation`) from advancing the gate via ANY state-changing verb —
+   `complete`, `unblock`, `assign`, `reassign` of the unassigned approval card, OR
+   `promote` of the deploy card that is gated behind it (the guard walks the parent chain
+   for an unassigned, not-done ancestor). It holds regardless of command spelling and
+   allows the coordinator/human (no `HERMES_KANBAN_TASK`). On top of that both membranes
+   `deny` `Bash(*kanban*complete*)`, `Bash(*kanban*unblock*)`, and the `kanban_unblock`
+   tool, plus destructive git — best-effort against the realistic shell forms.
+
+   **Honest boundary (do not oversell the gate):** these guards stop a *confused or
+   content-prompt-injected* worker that acts through the documented CLI/tool contract. A
+   *fully hostile* worker with an arbitrary shell on the same box can still bypass any
+   software gate — it can write the SQLite kanban DB directly (`sqlite3 kanban.db "UPDATE
+   …"`) or strip its own `HERMES_KANBAN_TASK` to masquerade as a human. Closing that is an
+   **OS-isolation** problem, not a software one: run the pre-deploy workers under a uid
+   that cannot write the board DB or read the `engineering-ops` `.env`, or isolate the ops
+   membrane in its own container/VM. The software gate is defense-in-depth on top of that,
+   not a substitute for it.
 3. **Credentials** — production secrets live only in the `engineering-ops` `.env`, so they
    are not in the pre-deploy workers' process env, and the engineering membrane denies
    reads of `*/.hermes/profiles/*.env*`. This is env-scope + deny, **not** a filesystem

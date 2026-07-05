@@ -1633,6 +1633,10 @@ def _cmd_show(args: argparse.Namespace) -> int:
 def _cmd_assign(args: argparse.Namespace) -> int:
     profile = None if args.profile.lower() in {"none", "-", "null"} else args.profile
     with kb.connect_closing() as conn:
+        violation = _worker_gate_violation(conn, args.task_id, verb="assign")
+        if violation:
+            print(f"kanban: {violation}", file=sys.stderr)
+            return 1
         ok = kb.assign_task(conn, args.task_id, profile)
     if not ok:
         print(f"no such task: {args.task_id}", file=sys.stderr)
@@ -1660,6 +1664,10 @@ def _cmd_reclaim(args: argparse.Namespace) -> int:
 def _cmd_reassign(args: argparse.Namespace) -> int:
     profile = None if args.profile.lower() in {"none", "-", "null"} else args.profile
     with kb.connect_closing() as conn:
+        violation = _worker_gate_violation(conn, args.task_id, verb="reassign")
+        if violation:
+            print(f"kanban: {violation}", file=sys.stderr)
+            return 1
         ok = kb.reassign_task(
             conn, args.task_id, profile,
             reclaim_first=bool(getattr(args, "reclaim", False)),
@@ -1878,19 +1886,52 @@ def _worker_run_id_for(task_id: str) -> Optional[int]:
         return None
 
 
-def _worker_gate_violation(conn, task_id: str) -> Optional[str]:
-    """Refuse when a spawned WORKER tries to complete/unblock an UNASSIGNED task that is
-    not its own.
+def _gate_ancestor(conn, task_id: str, _depth: int = 0) -> Optional[str]:
+    """Return the id of an UNASSIGNED, not-done ancestor of ``task_id`` (a human gate the
+    card is sitting behind), or ``None``. Bounded walk up the parent links."""
+    if _depth > 64:
+        return None
+    try:
+        parents = kb.parent_ids(conn, task_id)
+    except Exception:
+        return None
+    for pid in parents:
+        try:
+            p = kb.get_task(conn, pid)
+        except Exception:
+            continue
+        if p is None:
+            continue
+        assigned = bool((getattr(p, "assignee", "") or "").strip())
+        done = (getattr(p, "status", "") or "") in ("done", "archived")
+        if not assigned and not done:
+            return pid
+        hit = _gate_ancestor(conn, pid, _depth + 1)
+        if hit:
+            return hit
+    return None
+
+
+def _worker_gate_violation(conn, task_id: str, verb: str = "act on") -> Optional[str]:
+    """Refuse when a spawned WORKER tries to advance a card it does not own that is (or
+    is gated behind) a human gate.
 
     An agent worker is spawned with ``HERMES_KANBAN_TASK`` set to its own task id; a
-    human shell has no such env var. An unassigned task is, by construction, a routing
-    placeholder or a human gate (e.g. the engineering pipeline's deploy-approval card),
-    never a worker's own work — so a worker acting on one is always illegitimate. This
-    is the CLI-layer half of the engineering human-deploy gate: the structural
-    spawn-skip stops a worker being *scheduled* onto the card, and this stops a
-    prompt-injected or confused worker from *shelling* ``oc kanban complete`` /
-    ``unblock`` past it (a substring permission-deny glob is trivially evaded — double
-    space, ``--board`` between the words, etc. — so the gate cannot rest on it alone).
+    human shell has no such env var. This is the CLI-layer lock on the engineering
+    human-deploy gate. It refuses a worker (via ANY state-advancing verb — complete,
+    unblock, promote, assign, reassign) from:
+      (1) acting on an UNASSIGNED card that is not its own — unassigned cards are human
+          gates or routing placeholders (e.g. completing/assigning the deploy-approval
+          card); OR
+      (2) advancing a card whose parent chain contains an unassigned, not-done card —
+          i.e. force-promoting the deploy-execute card past the unfinished approval gate.
+
+    The permission-deny globs are best-effort only (a substring glob is trivially evaded
+    — double space, ``--board`` between the words, ``sqlite3``), so this engine-level
+    guard is the real CLI-contract lock. It does NOT (and cannot) stop a fully hostile
+    worker that writes the SQLite DB directly or strips its own ``HERMES_KANBAN_TASK`` —
+    that is an OS-isolation boundary (separate uid / DB file perms / the deploy creds in
+    a membrane the worker's uid cannot read), documented in docs/engineering-agent.md.
     Returns a refusal message, or ``None`` when the action is allowed.
     """
     own = os.environ.get("HERMES_KANBAN_TASK") or ""
@@ -1902,13 +1943,20 @@ def _worker_gate_violation(conn, task_id: str) -> Optional[str]:
         return None  # unknown id: let the normal handler report it
     if task is None:
         return None
-    if (getattr(task, "assignee", "") or "").strip():
-        return None  # assigned tasks keep their existing behaviour
-    return (
-        f"refusing: worker {own!r} may not complete/unblock the unassigned task "
-        f"{task_id!r} — unassigned cards are human gates or routing placeholders. "
-        f"Complete it from a human shell (no HERMES_KANBAN_TASK set)."
-    )
+    if not (getattr(task, "assignee", "") or "").strip():
+        return (
+            f"refusing: worker {own!r} may not {verb} the unassigned task {task_id!r} — "
+            f"unassigned cards are human gates or routing placeholders. Act on it from a "
+            f"human shell (no HERMES_KANBAN_TASK set)."
+        )
+    gate = _gate_ancestor(conn, task_id)
+    if gate:
+        return (
+            f"refusing: worker {own!r} may not {verb} task {task_id!r} — it is gated "
+            f"behind the unassigned approval card {gate!r} (which no human has completed). "
+            f"The gate must be cleared from a human shell."
+        )
+    return None
 
 
 def _cmd_complete(args: argparse.Namespace) -> int:
@@ -1942,7 +1990,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     failed: list[str] = []
     with kb.connect_closing() as conn:
         for tid in ids:
-            violation = _worker_gate_violation(conn, tid)
+            violation = _worker_gate_violation(conn, tid, verb="complete")
             if violation:
                 failed.append(tid)
                 print(f"kanban: {violation}", file=sys.stderr)
@@ -2060,7 +2108,7 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     failed: list[str] = []
     with kb.connect_closing() as conn:
         for tid in ids:
-            violation = _worker_gate_violation(conn, tid)
+            violation = _worker_gate_violation(conn, tid, verb="unblock")
             if violation:
                 failed.append(tid)
                 print(f"kanban: {violation}", file=sys.stderr)
@@ -2091,6 +2139,11 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     results: list[dict[str, object]] = []
     with kb.connect_closing() as conn:
         for tid in ids:
+            violation = _worker_gate_violation(conn, tid, verb="promote")
+            if violation:
+                results.append({"task_id": tid, "promoted": False, "dry_run": bool(args.dry_run),
+                                "forced": bool(args.force), "reason": reason, "error": violation})
+                continue
             ok, err = kb.promote_task(
                 conn,
                 tid,

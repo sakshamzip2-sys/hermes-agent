@@ -193,6 +193,30 @@ def main() -> int:
             and show(home, board, approval)["status"] == "ready",
             "a worker shelling `oc kanban complete <approval>` is REFUSED by the CLI ownership guard; the card stays ready")
 
+    # R4c/R4d/R4e — the OTHER gate-bypass routes the fresh unbiased audit found: a worker
+    # must NOT be able to route around the gate via promote / assign / reassign either.
+    promote_bypass = oc("promote", deploy, "--force", home=home, board=board, check=False,
+                        env={"HERMES_KANBAN_TASK": build})
+    (RECEIPTS / "cli_guard_promote.txt").write_text(promote_bypass.stdout + promote_bypass.stderr, encoding="utf-8")
+    receipt("R4c-cli-guard-blocks-promote",
+            promote_bypass.returncode != 0 and "refusing" in (promote_bypass.stdout + promote_bypass.stderr).lower()
+            and show(home, board, deploy)["status"] in ("todo", "blocked"),
+            "a worker force-promoting deploy-execute past the gate is REFUSED (gated-ancestor guard); deploy stays blocked")
+
+    assign_bypass = oc("assign", approval, "engineering-ops", home=home, board=board, check=False,
+                       env={"HERMES_KANBAN_TASK": build})
+    (RECEIPTS / "cli_guard_assign.txt").write_text(assign_bypass.stdout + assign_bypass.stderr, encoding="utf-8")
+    receipt("R4d-cli-guard-blocks-assign",
+            assign_bypass.returncode != 0 and "refusing" in (assign_bypass.stdout + assign_bypass.stderr).lower()
+            and not (show(home, board, approval).get("assignee") or ""),
+            "a worker assigning the unassigned approval card is REFUSED; the card stays unassigned")
+
+    reassign_bypass = oc("reassign", approval, "engineering-ops", home=home, board=board, check=False,
+                         env={"HERMES_KANBAN_TASK": build})
+    receipt("R4e-cli-guard-blocks-reassign",
+            reassign_bypass.returncode != 0 and "refusing" in (reassign_bypass.stdout + reassign_bypass.stderr).lower(),
+            "a worker reassigning the unassigned approval card is REFUSED")
+
     # R5 — the permission second lock
     import tools.permission_rules as pr
     import yaml

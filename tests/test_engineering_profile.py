@@ -431,6 +431,45 @@ def test_cli_ownership_guard_blocks_worker_completing_unassigned_card(tmp_path):
     assert r.returncode == 0, f"human must be able to complete the gate: rc={r.returncode} {r.stderr}"
 
 
+def test_cli_ownership_guard_blocks_promote_assign_reassign(tmp_path):
+    """The fresh-audit gate bypasses: a worker must NOT route around the human gate via
+    promote (force-advancing the gated deploy card) or assign/reassign (turning the
+    unassigned approval card into a spawnable one). The guard covers all state-advancing
+    verbs, not just complete/unblock; a human is still allowed."""
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def oc(args, extra_env=None):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+                              capture_output=True, text=True)
+
+    oc(["boards", "create", "g", "--switch"])
+    ev = json.loads(oc(["--board", "g", "create", "eval", "--assignee", "engineering", "--json"]).stdout)["id"]
+    oc(["--board", "g", "complete", ev, "--summary", "done"])
+    approval = json.loads(oc(["--board", "g", "create", "APPROVAL", "--parent", ev, "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "g", "create", "deploy", "--assignee", "engineering-ops",
+                            "--parent", approval, "--json"]).stdout)["id"]
+    worker = {"HERMES_KANBAN_TASK": ev}
+
+    # PROMOTE the gated deploy card → refused (gated-ancestor).
+    r = oc(["--board", "g", "promote", deploy, "--force"], worker)
+    assert r.returncode != 0 and "refusing" in (r.stdout + r.stderr).lower(), f"promote bypass not blocked: {r.stdout} {r.stderr}"
+    # ASSIGN the unassigned approval → refused.
+    r = oc(["--board", "g", "assign", approval, "engineering-ops"], worker)
+    assert r.returncode != 0 and "refusing" in (r.stdout + r.stderr).lower(), f"assign bypass not blocked: {r.stdout} {r.stderr}"
+    # REASSIGN the unassigned approval → refused.
+    r = oc(["--board", "g", "reassign", approval, "engineering-ops"], worker)
+    assert r.returncode != 0 and "refusing" in (r.stdout + r.stderr).lower(), f"reassign bypass not blocked: {r.stdout} {r.stderr}"
+    # The approval card is untouched and the deploy stays gated.
+    assert not (json.loads(oc(["--board", "g", "show", approval, "--json"]).stdout)["task"].get("assignee") or "")
+    # A human (no worker env) CAN assign — no regression to legitimate use.
+    r = oc(["--board", "g", "assign", approval, "engineering-ops"])
+    assert r.returncode == 0, f"human assign must work: {r.stderr}"
+
+
 def test_verify_gate_rejects_all_asserts_stripped(tmp_path):
     """The tamper guard's worst case: stripping ALL asserts from a changed test file
     while keeping the test-function count must still FAIL (was a false-negative from a

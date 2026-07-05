@@ -126,3 +126,34 @@ An independent max-eval + godmode audit (5 fresh-context verifiers that re-ran t
 **Honestly still open (see the operator guide's known-limits and the build's final report):**
 - The end-to-end proof is *structural*: `verify-engineering-pipeline.py` drives the board with claim-free completions and `dispatch --dry-run`; it does not spawn live `claude`/`codex` (a billed action) or perform a real deploy (`eng_deploy.sh --execute` is a placeholder). The brief's DoD "the full pipeline runs end-to-end on a trivial task" therefore needs one live, billed run against a real target repo + staging deploy — a human-authorized Gate. The plan→build→verify mechanism on live CLIs is already proven separately by `verify-delegation-loop.sh`.
 - The eval-fail (≤2) and incident (≤2/component/24h) meta-loop caps are enforced by the coordinator querying the board (skill-level), backstopped by engine caps (`--failure-limit`, `dispatch --max`, daily spend), not by a dedicated engine counter — a documented v1 seam.
+
+## Post-audit amendments — round 2 (2026-07-05, fresh unbiased swarm)
+
+A second, fully independent audit swarm (fresh agents, no prior context) plus a real live
+run found more real defects. Fixed on this branch:
+
+- **The human gate had two MORE bypass routes** the first audit and the round-1 fix both
+  missed (the round-1 CLI guard covered only `complete`/`unblock`): (1) a worker could
+  `oc kanban promote <deploy-execute> --force` to advance the deploy card past the
+  unfinished approval; (2) a worker could `oc kanban assign <approval> <profile>` to turn
+  the unassigned gate card into a dispatcher-spawnable one and then self-complete it. Both
+  proven on a real board. **Fix:** `_worker_gate_violation` now covers ALL state-advancing
+  verbs (`complete`/`unblock`/`assign`/`reassign`/`promote`) and refuses a worker that
+  acts on an unassigned card not its own OR advances a card whose parent chain contains an
+  unassigned, not-done ancestor. 559 kanban tests still green; E2E receipts R4c/R4d/R4e
+  now prove promote/assign/reassign are refused; +1 unit test.
+- **Honest boundary added.** The auditor proved `sqlite3` direct DB writes and
+  `HERMES_KANBAN_TASK` stripping both evade any software guard (permission engine returns
+  `normal` for `sqlite3 kanban.db "UPDATE…"`). The operator guide now states plainly that
+  the software gate stops confused/CLI-abiding workers, and a fully hostile worker requires
+  OS-level isolation (separate uid, DB-file perms, ops creds unreadable by the worker uid).
+- **`eng_verify.sh` gated vacuously on non-`tests/` repos** (a live run caught it): fixed
+  to pytest's basename discovery; the count-based tamper guard's limit (assertion rewritten
+  to the same count) is documented as the reviewer/eval's job.
+- **Live run receipts:** the pipeline was actually run end-to-end with real `claude`
+  (plan/review/security/eval) + codex-gated→claude-write build fallback + the opus grader,
+  on a throwaway repo (~$4.65) — the DoD proof the structural E2E could not give. Negative
+  cases (wrong logic, weakened test) correctly FAIL. `eng-swarm-run/receipts/live/`.
+- **Still open (Gates):** a live run through the full gateway *dispatcher* (vs. driving the
+  stage commands directly) and a real production deploy remain unproven — both need paid
+  spend + a target; the incident self-heal is proven structurally, not from a live monitor.
