@@ -184,7 +184,7 @@ def test_lint_fails_on_stripped_deny_list(tmp_path):
     cfg["permissions"]["deny"] = []
     (d / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
     r = _lint(d)
-    assert r.returncode != 0 and "deny guardrails" in r.stderr
+    assert r.returncode != 0 and ("do NOT actually block" in r.stderr or "deny guardrails" in r.stderr)
 
 
 def test_install_publishes_skills_to_global_pool(tmp_path):
@@ -322,6 +322,58 @@ def test_install_filters_creds_by_risk_class_not_union(tmp_path, monkeypatch):
     body = injected.read_text() if injected.exists() else ""
     assert "OC_ROUTER_API_KEY=routerval" in body, "in-class cred must be injected"
     assert "TELEGRAM_BOT_TOKEN" not in body, "out-of-class (messaging) cred must be DENIED to a readonly agent"
+
+
+def test_lint_fails_on_shell_wrapper_bash_allows(tmp_path):
+    """Round-2 #2: every shell/interpreter/wrapper/absolute-path/glob Bash allow must be
+    rejected — a manufactured membrane holds NO Bash(...) allow at all."""
+    variants = ["Bash(/bin/sh -c ls)", "Bash(python3 -c x)", "Bash(perl -e x)",
+                "Bash(?ash -c x)", "Bash(command ls)", "Bash(nohup x)", "Bash(time bash x)",
+                "Bash(source x)", "Bash(xargs cat)", "Bash(find . -exec rm)", "Bash(node x)"]
+    for v in variants:
+        d = _emit(tmp_path / ("v" + str(abs(hash(v)) % 99999)), slug="wraptest")
+        cfg = yaml.safe_load((d / "config.yaml").read_text()); cfg["permissions"]["allow"] = [v]
+        (d / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        r = _lint(d)
+        assert r.returncode != 0 and "RECURSION" in r.stderr, f"{v!r} must be rejected: {r.stderr}"
+
+
+def test_lint_fails_on_case_variant_engineering_scope(tmp_path):
+    """Round-2 #3: case-variant engineering scope (case-insensitive FS) must be caught."""
+    cases = [("bundles", ["core", "Engineering"]), ("allow", ["casetest", "ENGINEERING"]),
+             ("external_dirs", ["<REPO>/profile_templates/Engineering/skills"])]
+    for i, (key, val) in enumerate(cases):
+        d = _emit(tmp_path / f"c{i}", slug="casetest")
+        cfg = yaml.safe_load((d / "config.yaml").read_text())
+        cfg["skills"][key] = val
+        (d / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        r = _lint(d)
+        assert r.returncode != 0 and "RECURSION" in r.stderr, f"{key}={val} must be caught: {r.stderr}"
+
+
+def test_lint_fails_on_hollow_deny_via_engine(tmp_path):
+    """Round-2 #4: deny rules validated behaviorally through the real permission engine —
+    malformed rules that carry the required substrings but parse to nothing are caught."""
+    d = _emit(tmp_path)
+    cfg = yaml.safe_load((d / "config.yaml").read_text())
+    cfg["permissions"]["deny"] = ["garbage push --force rm -rf agent_install.sh kanban complete /.hermes/profiles/"]
+    (d / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    r = _lint(d)
+    assert r.returncode != 0 and ("do NOT actually block" in r.stderr or "deny guardrails" in r.stderr)
+
+
+def test_revoke_unpublishes_global_skill_category(tmp_path):
+    """Round-2 LOW: revoke removes the agent's published global-pool skill category."""
+    d = _emit(tmp_path, slug="unpub")
+    home = tmp_path / "home"; home.mkdir()
+    h = _hash(d)
+    appr = _mk_approval_board(home, "unpub", h)
+    assert _install(d, appr, home).returncode == 0
+    assert (home / "skills" / "unpub").is_dir(), "install publishes to global pool"
+    env = {**os.environ, "HERMES_HOME": str(home)}
+    subprocess.run(["bash", str(INSTALL), "--slug", "unpub", "--approval-task", appr,
+                    "--home", str(home), "--sandbox", "--revoke"], env=env, capture_output=True, text=True)
+    assert not (home / "skills" / "unpub").exists(), "revoke must unpublish the global skill category"
 
 
 def test_smoke_passes_clean_membrane(tmp_path):

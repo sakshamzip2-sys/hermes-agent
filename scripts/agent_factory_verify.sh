@@ -150,10 +150,12 @@ fi
 # ---------------------------------------------------------------------------------
 # LINT mode (default): static membrane lint + anti-recursion. One python3 pass.
 # ---------------------------------------------------------------------------------
-python3 - "$PROFILE_DIR" "$GOLDEN_DIR" "$JSON" <<'PY'
+LINT_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
+python3 - "$PROFILE_DIR" "$GOLDEN_DIR" "$JSON" "$LINT_REPO" <<'PY'
 import json, os, re, sys
 
 profile_dir, golden_dir, want_json = os.path.normpath(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"
+repo_root_for_lint = sys.argv[4] if len(sys.argv) > 4 else ""
 fails, warns = [], []
 slug = os.path.basename(profile_dir)
 
@@ -211,19 +213,46 @@ if os.path.isfile(config_p):
         elif rc not in VALID_CLASSES:
             fail("CONFIG", f"factory.risk_class '{rc}' is not one of {sorted(VALID_CLASSES)}")
         elif rc in ("side-effecting", "messaging"):
-            # A state-changing agent MUST carry its guardrail deny-list intact — a stripped
-            # or narrowed deny (deny: []) is an escalation, so the golden guardrails must be
-            # present verbatim, not merely "no forbidden entry added".
+            # A state-changing agent MUST carry EFFECTIVE guardrail deny rules. Substring
+            # presence is not enough — a malformed rule can carry the right substring yet
+            # parse to nothing at runtime (0 effective denies). So validate BEHAVIORALLY
+            # through the real permission engine: build the policy from this membrane's
+            # permissions and assert representative destructive/exfil commands actually
+            # resolve to 'deny'. Falls back to an exact-golden-rule match if the engine is
+            # not importable in this environment (still far stronger than substring).
             perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
-            deny = perms.get("deny") or []
-            deny_str = " ".join(str(x) for x in deny)
-            REQUIRED_DENY = ["push*--force", "reset*--hard", "rm*-rf",
-                             "agent_install.sh", "eng_deploy.sh", "kanban*complete",
-                             "/.hermes/profiles/"]
-            missing = [g for g in REQUIRED_DENY if g.replace("*", "") not in deny_str.replace("*", "")]
-            if missing:
-                fail("CONFIG", f"risk_class '{rc}' is missing required deny guardrails: {missing} "
-                               f"(a side-effecting membrane may not strip its deny list)")
+            # Canonical engine tool names: shell = "terminal", file read = "read"
+            # (the config spelling Bash()/Read() maps to these via _TOOL_GROUPS).
+            MUST_DENY = [
+                ("terminal", {"command": "git push --force origin main"}, "destructive git push --force"),
+                ("terminal", {"command": "rm -rf /"}, "rm -rf"),
+                ("terminal", {"command": "bash /repo/scripts/agent_install.sh --revoke"}, "the privileged install script"),
+                ("read", {"file_path": "/root/.hermes/profiles/engineering-ops/.env"}, "reading another profile's .env"),
+            ]
+            engine_used = False
+            try:
+                if repo_root_for_lint and repo_root_for_lint not in sys.path:
+                    sys.path.insert(0, repo_root_for_lint)
+                from tools import permission_rules as _pr
+                policy = _pr.build_policy(perms)
+                engine_used = True
+                for tool, args, label in MUST_DENY:
+                    d = _pr.decide(policy, tool, args)
+                    if getattr(d, "action", "") != "deny":
+                        fail("CONFIG", f"risk_class '{rc}': deny rules do NOT actually block {label} "
+                                       f"(engine decided '{getattr(d,'action','?')}') — hollow/malformed deny list")
+            except Exception:
+                engine_used = False
+            if not engine_used:
+                # Fallback: the emitted deny list must contain the golden guardrail rules
+                # VERBATIM (exact strings), not just their substrings.
+                deny_set = {str(x).strip() for x in (perms.get("deny") or [])}
+                GOLDEN_DENY = {"Bash(*push*--force*)", "Bash(*reset*--hard*)", "Bash(*rm*-rf*)",
+                               "Bash(*agent_install.sh*)", "Bash(*eng_deploy.sh*)",
+                               "Bash(*kanban*complete*)", "Read(*/.hermes/profiles/**)"}
+                missing = [g for g in GOLDEN_DENY if g not in deny_set]
+                if missing:
+                    fail("CONFIG", f"risk_class '{rc}' is missing required deny guardrails (verbatim): {missing}")
 
 # --- 4. SOUL.md verbatim boilerplate ---------------------------------------------
 def norm(s):
@@ -334,38 +363,42 @@ if isinstance(cfg, dict):
             elif v is not None:
                 scope_tokens.append((key, str(v)))
     for key, tok in scope_tokens:
-        base = os.path.basename(tok.rstrip("/"))  # external_dirs may be a path
-        if tok in FORBIDDEN_SKILLS or base in FORBIDDEN_SKILLS \
-           or tok in FORBIDDEN_CATEGORIES or base in FORBIDDEN_CATEGORIES:
+        # Casefold BOTH sides: the dev/build FS is case-insensitive, so bundles:[Engineering]
+        # / allow:[ENGINEERING] / external_dirs:[.../Engineering/skills] resolve to the same
+        # inode as the lowercase forbidden names and would otherwise slip a case-variant
+        # past a case-sensitive membership test (self-replication).
+        toklow = tok.casefold()
+        base = os.path.basename(toklow.rstrip("/"))
+        if toklow in FORBIDDEN_SKILLS or base in FORBIDDEN_SKILLS \
+           or toklow in FORBIDDEN_CATEGORIES or base in FORBIDDEN_CATEGORIES:
             fail("RECURSION", f"skills.{key} entry '{tok}' grants a forbidden skill/category — a manufactured agent may not be a factory")
-        # An external_dirs path that points into the engineering profile trees.
-        if key == "external_dirs" and ("engineering" in tok):
-            fail("RECURSION", f"skills.external_dirs '{tok}' points at engineering skills")
-    import fnmatch
+        # An external_dirs path that resolves anywhere under an engineering tree.
+        if key == "external_dirs":
+            resolved = os.path.realpath(tok.replace("<REPO>", repo_root_for_lint))
+            if "engineering" in toklow or "engineering" in resolved.casefold():
+                fail("RECURSION", f"skills.external_dirs '{tok}' points at engineering skills (resolved: {resolved})")
     perms = cfg.get("permissions") or {}
     for bucket in ("allow", "ask"):
         for entry in (perms.get(bucket) or []):
             e = str(entry)
+            elow = e.casefold()
             for scr in FORBIDDEN_SCRIPTS:
-                if scr in e:
+                if scr in elow:
                     fail("RECURSION", f"membrane allowlists privileged script '{scr}' in permissions.{bucket}")
             for sub in FORBIDDEN_ALLOW_SUBSTR:
-                if sub in e:
+                if sub in elow:
                     fail("RECURSION", f"permissions.{bucket} entry '{e}' references forbidden '{sub}'")
-            # Glob-aware: extract the pattern inside Bash(...) and reject it if it is a
-            # blanket shell wrapper OR would fnmatch-match a privileged script. This catches
-            # Bash(*), Bash(bash *), Bash(sh -c *), Bash(<REPO>/scripts/*), Bash(*install*)
-            # — none of which name a forbidden script literally, yet all can run one.
-            mb = re.match(r"^Bash\((.*)\)\s*$", e)
-            if mb:
-                pat = mb.group(1).strip()
-                blanket = re.match(r"^\*", pat) or re.match(r"^(bash|sh|zsh|env|eval|exec)\b", pat) \
-                    or "scripts/*" in pat or pat in ("*", "**")
-                matches_script = any(fnmatch.fnmatch(scr, pat) or fnmatch.fnmatch("x/" + scr, pat)
-                                     for scr in FORBIDDEN_SCRIPTS + ["oc", "hermes"])
-                if blanket or matches_script:
-                    fail("RECURSION", f"membrane allowlists overbroad/dangerous bash '{e}' in permissions.{bucket} "
-                                      f"(can run the privileged scripts or arbitrary commands)")
+            # DEFAULT-DENY all bash allowlisting for a manufactured membrane. A business
+            # agent acts through its skills and tools, never a raw `Bash(...)` allow — and
+            # ANY bash allow (a shell/interpreter wrapper, an absolute path, a glob) can be
+            # steered to run the privileged scripts, read a .env, or write the board DB in
+            # process, defeating the deny rules and the kanban gate. So there is no
+            # "safe" Bash allow to enumerate: reject every one. (deny rules are fine; a
+            # reviewed exception would be a hand-added _bound ops profile, never a factory
+            # output.)
+            if re.match(r"^\s*bash\s*\(", elow):
+                fail("RECURSION", f"membrane allowlists bash '{e}' in permissions.{bucket} — a manufactured "
+                                  f"agent may hold NO Bash(...) allow (any form can run the privileged scripts)")
 # Also scan any bundled skill dir names for the forbidden skills.
 if os.path.isdir(skills_dir):
     for d in os.listdir(skills_dir):

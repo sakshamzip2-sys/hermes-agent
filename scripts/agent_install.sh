@@ -181,6 +181,21 @@ stamp() { date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown; }
 
 # --- REVOKE -----------------------------------------------------------------------
 if [ "$ACTION" = "revoke" ]; then
+  # Unpublish the global-pool skill categories this agent published at install (LOW gap:
+  # an orphaned seed skill left in the global pool after revoke). The categories are the
+  # membrane's own skill dirs; only remove a global category that matches (so we never
+  # delete a category another agent shares — the default category == slug is exclusive).
+  if [ -d "$PROFILES_DIR/$SLUG/skills" ]; then
+    for cat_dir in "$PROFILES_DIR/$SLUG"/skills/*/; do
+      [ -d "$cat_dir" ] || continue
+      cat_name="$(basename "$cat_dir")"
+      # Only unpublish if the global category is exactly this agent's (name == slug or a
+      # slug-prefixed category), never a shared vertical category.
+      case "$cat_name" in
+        "$SLUG"|"$SLUG"-*) rm -rf "$HOME_DIR/skills/$cat_name" 2>/dev/null; echo "agent_install.sh: unpublished global skill category '$cat_name'" ;;
+      esac
+    done
+  fi
   rm -rf "$PROFILES_DIR/$SLUG" "$AGENT_PROFILES_DIR/$SLUG" "$AGENTS_DIR/$SLUG.md"
   python3 - "$MANIFEST" "$SLUG" <<'PY' 2>/dev/null || true
 import json, os, sys
