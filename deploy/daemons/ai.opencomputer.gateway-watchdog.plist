@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Gateway health watchdog.
+
+  ai.opencomputer.gateway's launchd KeepAlive only restarts the process on
+  crash/exit. It has been observed staying alive and even answering /health
+  while every real chat-completion call failed (stale in-process import of
+  agent.display.build_tool_label after certain restarts) -- a hang launchd
+  cannot see. This runs gateway-watchdog.sh every 3 minutes, which does a
+  real (cheap) completion call and kickstarts the gateway after 2 consecutive
+  failures.
+
+  Install:
+    cp ai.opencomputer.gateway-watchdog.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.opencomputer.gateway-watchdog.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.opencomputer.gateway-watchdog</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/saksham/Vscode/OpenComputerV2/OpenComputerV2/deploy/gateway-watchdog.sh</string>
+    </array>
+
+    <key>StartInterval</key>
+    <integer>180</integer>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/saksham/Library/Logs/opencomputer/gateway-watchdog.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/saksham/Library/Logs/opencomputer/gateway-watchdog.err.log</string>
+</dict>
+</plist>
