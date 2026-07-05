@@ -639,7 +639,7 @@ base_url = [l.split('=',1)[1].strip() for l in env.splitlines() if l.startswith(
 
 r = requests.post(f"{base_url}/v1/chat/completions",
     headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-    json={"model": "claude-sonnet-4-6", "messages": [...], "max_tokens": 300, "temperature": 0.8})
+    json={"model": "claude-sonnet-5", "messages": [...], "max_tokens": 300, "temperature": 0.8})
 ```
 
 **Context budget (~2400 tokens total):**

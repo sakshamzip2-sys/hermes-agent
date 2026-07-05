@@ -66,7 +66,7 @@ import os,sys,yaml
 path=sys.argv[1]; key=os.environ["CLIENT_KEY"]
 c=yaml.safe_load(open(path)); m=c["model"]
 m["provider"]="custom"; m["base_url"]="http://127.0.0.1:8090/v1"; m["api_key"]=key
-m["api_mode"]="chat_completions"; m["default"]="claude-opus-4-8"; m["max_tokens"]=32000
+m["api_mode"]="chat_completions"; m["default"]="claude-sonnet-5"; m["max_tokens"]=32000
 yaml.safe_dump(c,open(path,"w"),sort_keys=False,default_flow_style=False,allow_unicode=True)
 print("[wire] gateway config → local oc-router")
 PY

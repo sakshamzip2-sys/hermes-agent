@@ -27,7 +27,7 @@
 # ~/.hermes/profiles/coding/config.yaml (like the default ~/.hermes/config.yaml does),
 # or run the profile through the gateway/web UI, which already has the key.
 model:
-  default: claude-sonnet-4-6
+  default: claude-sonnet-5
   provider: custom
   base_url: https://router.tryopencomputer.com/v1
   api_mode: chat_completions
@@ -45,3 +45,9 @@ personalities:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

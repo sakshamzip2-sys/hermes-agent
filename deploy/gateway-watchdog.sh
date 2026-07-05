@@ -24,7 +24,7 @@ check_ok() {
     -X POST "$GATEWAY_URL/v1/chat/completions" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer $API_KEY" \
-    -d '{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"reply with just: ok"}],"stream":false,"max_tokens":10}' \
+    -d '{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"reply with just: ok"}],"stream":false,"max_tokens":10}' \
     2>/dev/null)
   [ "$resp" = "200" ]
 }

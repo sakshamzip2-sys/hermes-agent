@@ -52,8 +52,8 @@ if yaml is not None:
     m["api_key"] = tok
     m["api_mode"] = "anthropic_messages"
     # Default to a current real Anthropic id (the picker overrides per-request).
-    if str(m.get("default","")).strip() in ("", "claude-opus-4-6"):
-        m["default"] = "claude-opus-4-8"
+    if str(m.get("default","")).strip() in ("", "claude-opus-4-6", "claude-opus-4-8"):
+        m["default"] = "claude-sonnet-5"
     prov = cfg.setdefault("providers", {}).setdefault("anthropic", {})
     prov["api_key"] = tok
     prov["base_url"] = "https://api.anthropic.com"

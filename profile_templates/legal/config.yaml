@@ -2,7 +2,7 @@
 # Compliance-heavy work where the boundaries in SOUL.md (no legal advice, conservative
 # on privilege, never skip a safety gate) must be followed exactly, so this profile runs
 # on a strong Claude model. The native CLI counterpart of the id 9 gallery agent.
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 
 personalities:
   drafting: "Drafting mode: produce a complete first-pass draft (review, memo, screen, or letter) clearly marked DRAFT for attorney review. Never imply it is final, filed, sent, or legal advice."
@@ -24,3 +24,9 @@ skills:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

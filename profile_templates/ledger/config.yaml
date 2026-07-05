@@ -5,7 +5,7 @@
 # /personality. This profile is the base for the richer finance agent (see
 # agents-mission: clone anthropics/financial-services and adapt its plugins into
 # this profile's skills; gate all paid data connectors behind human approval).
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 
 personalities:
   brainstorm: "Brainstorm mode: explore alternative metrics, models, and framings before committing to one analysis."
@@ -27,3 +27,9 @@ skills:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

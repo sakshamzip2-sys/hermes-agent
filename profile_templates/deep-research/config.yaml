@@ -1,7 +1,7 @@
 # Deep Research profile
 # A strong lead model for synthesis. Delegation subagents stay cheap via the
 # global delegation.model setting, so the lead can afford to be capable.
-model: claude-opus-4-8
+model: claude-sonnet-5
 
 personalities:
   brainstorm: "Brainstorm mode: widen the perspective set and surface more angles before narrowing."
@@ -21,3 +21,9 @@ skills:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

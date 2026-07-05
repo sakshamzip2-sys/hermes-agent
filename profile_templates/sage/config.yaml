@@ -1,10 +1,11 @@
 # Sage (strategy partner) profile config.
 #
 # SOUL.md holds the durable identity. Strategy is the role that most rewards
-# strong, instruction-faithful reasoning, so it gets the strongest model. If it
+# strong, instruction-faithful reasoning, so it gets the standard specialized-agent
+# model. If it
 # ever drifts from a restriction, switch models rather than lengthening SOUL.md.
 # Personalities are temporary per-session overlays via /personality.
-model: claude-opus-4-8
+model: claude-sonnet-5
 
 personalities:
   brainstorm: "Brainstorm mode: widen the option space first; generate many distinct strategies before judging any. Defer the recommendation."
@@ -24,3 +25,9 @@ skills:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

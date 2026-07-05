@@ -29,7 +29,7 @@ def setup(subparser) -> None:
     p_run.add_argument("--profiles", default=None,
                        help="Comma-separated available profiles (default: the roster)")
     p_run.add_argument("--board", default="default", help="Kanban board to assign cards to")
-    p_run.add_argument("--model", default="claude-sonnet-4-6", help="Brain model")
+    p_run.add_argument("--model", default="claude-sonnet-5", help="Brain model")
     p_run.add_argument("--no-assign", action="store_true",
                        help="Plan only; do not create Kanban cards")
 

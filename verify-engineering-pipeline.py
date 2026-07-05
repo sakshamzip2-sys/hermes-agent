@@ -105,7 +105,7 @@ def main() -> int:
                    cwd=str(REPO), capture_output=True, text=True, check=True)
 
     # R1
-    (home / "config.yaml").write_text("model: claude-sonnet-4-6\n", encoding="utf-8")
+    (home / "config.yaml").write_text("model: claude-sonnet-5\n", encoding="utf-8")
     pf = subprocess.run(["bash", str(REPO / "scripts" / "eng_preflight.sh")],
                         cwd=str(REPO), env={**os.environ, "HERMES_HOME": str(home)},
                         capture_output=True, text=True)

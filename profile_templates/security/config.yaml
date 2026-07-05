@@ -14,7 +14,7 @@
 # prefer the installer so external_dirs + the approvals gate are wired.
 
 # Security work demands a precise, instruction-faithful model.
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 
 personalities:
   dfir: "DFIR mode: build a defensible timeline, preserve chain of custody, record hashes/IOCs, and state confidence per finding. Never fabricate an artifact."
@@ -100,3 +100,9 @@ permissions:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

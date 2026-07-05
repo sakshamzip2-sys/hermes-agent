@@ -31,7 +31,7 @@ from . import caps, decompose, router
 LLMCall = Callable[[str], str]
 
 
-def gateway_llm(model: str = "claude-sonnet-4-6", *, gateway: Optional[str] = None,
+def gateway_llm(model: str = "claude-sonnet-5", *, gateway: Optional[str] = None,
                 token: Optional[str] = None, max_tokens: int = 700) -> LLMCall:
     """Build a model-agnostic llm callable backed by the gateway chat-completions
     endpoint (which routes any configured model). Returns the raw assistant text."""

@@ -7,7 +7,7 @@
 # (ported from the OpenComputer "Maya" sales agent VM) live under skills/.
 # External and paid connectors (Unipile, Bolna, messaging channels, CRM
 # webhooks) are gated; see CONNECTORS.md.
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 
 personalities:
   prospecting: "Prospecting mode: research and score leads against the ICP, enrich profiles, and draft a qualified, reasoned shortlist. Score with a reason, not just a number. Never send anything; you build the list for human review."
@@ -29,3 +29,9 @@ skills:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

@@ -9,7 +9,7 @@
 # Bump to claude-opus-4-8 for the hardest work; sonnet is the high-throughput
 # default. If the profile ever ignores a restriction, switch to a more
 # instruction-faithful model rather than lengthening SOUL.md.
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 
 personalities:
   brainstorm: "Brainstorm mode: explore options freely and defer judgement. Propose several distinct approaches with trade-offs before converging. Relax brevity; think out loud."
@@ -31,3 +31,9 @@ skills:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

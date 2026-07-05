@@ -4,7 +4,7 @@
 # mis-routes claude-* to the anthropic endpoint). No api key is committed here; ops
 # injects OC_ROUTER_API_KEY / ANTHROPIC_AUTH_TOKEN at install time from its own .env.
 model:
-  default: claude-sonnet-4-6
+  default: claude-sonnet-5
   provider: custom
   base_url: https://router.tryopencomputer.com/v1
   api_mode: chat_completions
@@ -25,3 +25,9 @@ skills:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

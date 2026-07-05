@@ -28,7 +28,7 @@
 # SECRET: the api_key is NOT committed here. Supply it in your installed
 # ~/.hermes/profiles/engineering/config.yaml, or run through the gateway which has it.
 model:
-  default: claude-sonnet-4-6
+  default: claude-sonnet-5
   provider: custom
   base_url: https://router.tryopencomputer.com/v1
   api_mode: chat_completions
@@ -134,3 +134,9 @@ hooks:
   pre_verify:
     - command: "<REPO>/scripts/eng_verify.sh --changed-paths-only"
       timeout: 120
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

@@ -7,7 +7,7 @@
 # per-session overlays via /personality. Skills (ported from the OpenComputer
 # Maya marketing agent VM) live under skills/. External and paid connectors
 # are gated; see CONNECTORS.md.
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 
 personalities:
   content: "Content mode: produce a complete draft post, thread, caption, or carousel clearly marked DRAFT for human sign-off. Adapt tone and format per platform (X, LinkedIn, Instagram). Never imply it is final or published."
@@ -29,3 +29,9 @@ skills:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

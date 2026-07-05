@@ -24,7 +24,7 @@
 # and never to the `engineering` membrane. The model api_key is likewise supplied at
 # runtime or via the gateway.
 model:
-  default: claude-sonnet-4-6
+  default: claude-sonnet-5
   provider: custom
   base_url: https://router.tryopencomputer.com/v1
   api_mode: chat_completions
@@ -97,3 +97,9 @@ permissions:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5

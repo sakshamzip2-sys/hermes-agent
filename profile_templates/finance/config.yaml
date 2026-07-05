@@ -6,7 +6,7 @@
 # are temporary per-session overlays via /personality. Skills (adapted from the
 # Apache-2.0 anthropics/financial-services plugins) live under skills/. Paid data
 # connectors are gated; see CONNECTORS.md.
-model: claude-sonnet-4-6
+model: claude-sonnet-5
 
 personalities:
   drafting: "Drafting mode: produce a complete draft (model, note, or memo) clearly marked DRAFT for human sign-off. Never imply it is final or published."
@@ -28,3 +28,9 @@ skills:
 tools:
   tool_search:
     enabled: "on"
+
+# Scheduled/cron jobs are background work and do not need the interactive model
+# tier: unpinned cron jobs authored in this profile run the cheaper model below.
+# A per-job `model` pin still wins over this default.
+cron:
+  model: claude-haiku-4-5
