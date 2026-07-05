@@ -281,7 +281,29 @@ def _normalize_job_record(job: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _secure_dir(path: Path):
-    """Set directory to owner-only access (0700). No-op on Windows."""
+    """Set directory to owner-only access (0700). No-op on Windows.
+
+    SECURITY: refuses to chmod through a symlink. ``OUTPUT_DIR``'s per-job
+    subdirs (see ``_job_output_dir``) are named by a job id that persists
+    across job create/delete, and this runs every tick — if something with
+    write access to ``OUTPUT_DIR`` (a compromised skill, a lower-trust
+    profile sharing the same parent, etc.) ever plants a symlink at a job's
+    output dir name pointing at an external directory, a naive
+    ``os.chmod`` would silently chmod that external target to 0700. This is
+    the same vulnerability class fixed in ``hermes_cli/config.py``'s
+    ``_secure_dir``/``_chown_to_hermes_uid`` (a follow-up security audit
+    flagged that one; hardening this sibling for consistency, even though
+    there's no accompanying chown here so the impact is narrower — a
+    permissions change, not an ownership handoff).
+    """
+    if os.path.islink(path):
+        logger.warning(
+            "Refusing to chmod %s — it is a symlink, not a real directory. "
+            "This can happen if an untrusted process planted it; leaving "
+            "permissions/target untouched.",
+            path,
+        )
+        return
     try:
         os.chmod(path, 0o700)
     except (OSError, NotImplementedError):

@@ -129,6 +129,53 @@ class TestSecureHelpers(unittest.TestCase):
         from cron.jobs import _secure_dir
         _secure_dir(Path("/nonexistent/path"))  # Should not raise
 
+    def test_secure_dir_does_not_chmod_through_symlink(self):
+        """Symlink-follow chmod hardening (sibling of the fix in
+        hermes_cli/config.py's _secure_dir/_chown_to_hermes_uid). A symlink
+        planted at a per-job output dir name must not get its chmod applied
+        to whatever external directory it points at."""
+        from cron.jobs import _secure_dir
+
+        tmpdir = Path(tempfile.mkdtemp())
+        try:
+            external_target = tmpdir / "external_sensitive_dir"
+            external_target.mkdir()
+            os.chmod(external_target, 0o755)
+            before_mode = stat.S_IMODE(os.stat(external_target).st_mode)
+
+            attacker_symlink = tmpdir / "output" / "some-job-id"
+            attacker_symlink.parent.mkdir(parents=True)
+            attacker_symlink.symlink_to(external_target)
+
+            _secure_dir(attacker_symlink)
+
+            after_mode = stat.S_IMODE(os.stat(external_target).st_mode)
+            self.assertEqual(before_mode, after_mode,
+                              "external target's mode must be untouched")
+            self.assertTrue(attacker_symlink.is_symlink(),
+                             "the symlink itself should be left alone too")
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_secure_dir_real_directory_still_secured(self):
+        """Guard rail: the symlink defense must not break the normal case."""
+        from cron.jobs import _secure_dir
+
+        tmpdir = Path(tempfile.mkdtemp())
+        try:
+            d = tmpdir / "real_output_dir"
+            d.mkdir(mode=0o755)
+            os.chmod(d, 0o755)
+
+            _secure_dir(d)
+
+            self.assertFalse(d.is_symlink())
+            self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
