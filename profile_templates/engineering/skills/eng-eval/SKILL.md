@@ -39,10 +39,15 @@ below), not on the card.
    terminal(command="scripts/eng_verify.sh --spec SPEC.md --base <base> --head HEAD",
    workdir="<repo>", timeout=300)
 
-   `eng_verify.sh` (a) hash-freezes the test files and REJECTS if the diff weakened or
-   deleted a test, and (b) runs the targeted tests + changed-path ruff gate. It is the
-   deterministic, model-independent pass/fail on tampering and the repo's own checks.
-   Read its real exit code and output.
+   `eng_verify.sh` (a) REJECTS structural test tampering — a deleted test file, or a
+   DROP in the test-function or assert COUNT of a changed test file — and (b) runs the
+   changed test files (recognized as `test_*.py`/`*_test.py` anywhere, pytest's
+   convention) + changed-path ruff. It is the deterministic, model-independent gate on
+   tampering-by-count and red tests. It does NOT catch semantic gaming where a test
+   keeps the same count but its assertion is rewritten to match broken code — that is
+   YOUR job and the reviewer's (step 2c below and the review stage): read the diff and
+   REJECT a test whose expected value was changed to accommodate a wrong implementation.
+   Read the gate's real exit code and output.
 
 2b. **Run the planner's ACCEPTANCE CRITERIA commands yourself.** `eng_verify.sh` does
    NOT execute the SPEC's acceptance commands (arbitrary commands parsed from a
@@ -55,6 +60,12 @@ below), not on the card.
 
    A criterion is MET only if its command exits 0. Any non-zero is a FAIL. Never accept a
    criterion on the build's say-so; run it.
+
+2c. **Read the test diff for semantic gaming.** The deterministic gate cannot see an
+   assertion rewritten to match broken behavior (the count is unchanged and the test
+   passes). YOU must: for every changed test, check that its assertions still encode the
+   INTENDED behavior from the spec, not the implementation's actual (possibly wrong)
+   output. A test whose expected value was changed to accommodate the code is a REJECT.
 
 3. **Fill the acceptance-criteria matrix and judge on a DIFFERENT model.** Give the
    spec, the diff, and the real gate output to a fresh Claude on a different model than

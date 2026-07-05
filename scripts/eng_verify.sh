@@ -77,7 +77,17 @@ echo "$CHANGED" | sed 's/^/  /'
 [ -n "$SPEC" ] && echo "  (spec: $SPEC)"
 
 # --- 1. Test-tamper guard ----------------------------------------------------------
-is_test_file() { case "$1" in tests/*|*/tests/*) case "$1" in *test_*.py|*_test.py) return 0;; esac;; esac; return 1; }
+# Match pytest's DEFAULT discovery convention — a file named test_*.py or *_test.py
+# ANYWHERE in the tree — not only files under a tests/ directory. The tests/-only form
+# silently skipped the tamper guard AND the targeted-test run on any target repo that
+# keeps its tests at the root or beside the code (pytest's common layout), making the
+# gate pass vacuously on a broken change. Matching by basename fixes that.
+is_test_file() {
+  case "${1##*/}" in
+    test_*.py|*_test.py) return 0 ;;
+  esac
+  return 1
+}
 
 count_in_ref() { # count_in_ref <ref> <path> <pattern> ; ref="WT" means working tree
   # Always print exactly ONE integer. `grep -c` already prints 0 on no match and

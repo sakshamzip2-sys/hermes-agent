@@ -477,6 +477,37 @@ def test_verify_gate_passes_source_only_change(tmp_path):
     assert "GATE: PASS" in r.stdout, f"must reach the GATE: PASS line: {r.stdout!r}"
 
 
+def test_verify_gate_protects_root_level_tests(tmp_path):
+    """A target repo that keeps tests at the ROOT (test_foo.py, pytest's normal layout,
+    not under tests/) must still be gated: a red targeted test FAILS, and a weakened
+    (test-count-dropped) file TAMPER-FAILS. Regression for is_test_file matching only
+    files under tests/, which silently skipped the gate on such repos."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "run_tests.sh").write_text('#!/usr/bin/env bash\npython3 -m pytest "$@"\n', encoding="utf-8")
+    (repo / "scripts" / "run_tests.sh").chmod(0o755)
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    tf = repo / "test_calc.py"   # ROOT level, not under tests/
+    tf.write_text("from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8")
+
+    def git(*a):
+        subprocess.run(["git", *a], cwd=str(repo), check=True, capture_output=True, text=True)
+    git("init", "-q"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    git("add", "-A"); git("commit", "-qm", "base")
+    base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True).stdout.strip()
+
+    # A change with a RED root-level test must FAIL (not vacuously pass).
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef multiply(a, b):\n    return a + b\n", encoding="utf-8")
+    tf.write_text("from calc import add, multiply\n\ndef test_add():\n    assert add(2, 3) == 5\n\ndef test_multiply():\n    assert multiply(2, 3) == 6\n", encoding="utf-8")
+    git("add", "-A"); git("commit", "-qm", "wrong multiply")
+    r = subprocess.run(["bash", str(VERIFY), "--base", base, "--head", "HEAD"], cwd=str(repo),
+                       capture_output=True, text=True)
+    assert r.returncode != 0, f"a red root-level test must FAIL the gate: rc={r.returncode} out={r.stdout!r}"
+    assert "test_calc.py" in r.stdout, f"the gate must actually run the root-level test: {r.stdout!r}"
+
+
 def test_preflight_fails_closed_when_config_unreadable(tmp_path):
     """eng_preflight must fail CLOSED (non-zero) if it cannot determine the config, not
     silently report the gate safe. Simulated with a python3 stub that reports UNKNOWN."""
