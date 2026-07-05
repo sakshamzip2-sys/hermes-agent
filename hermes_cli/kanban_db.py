@@ -7691,6 +7691,11 @@ def _worker_privilege_drop(profile_arg, kanban_cfg=None):
     """
     if _IS_WINDOWS:
         return None
+    try:
+        is_root = (os.geteuid() == 0)
+    except AttributeError:  # pragma: no cover - non-POSIX
+        return None
+    config_load_failed = False
     if kanban_cfg is None:
         try:
             from hermes_cli.config import load_config
@@ -7698,15 +7703,22 @@ def _worker_privilege_drop(profile_arg, kanban_cfg=None):
             kanban_cfg = (load_config().get("kanban") or {})
         except Exception:
             kanban_cfg = {}
+            config_load_failed = True
+    # FAIL CLOSED on a root dispatcher that could not read the config: we cannot know
+    # whether this profile was supposed to be dropped, and silently spawning a
+    # possibly-untrusted worker as root is exactly the isolation hole. Refuse the spawn
+    # (a broken config.yaml is a visible operator problem, not a reason to run untrusted
+    # code as root). A non-root dispatcher can't drop anyway, so config errors are moot there.
+    if is_root and config_load_failed:
+        raise RuntimeError(
+            "kanban worker isolation: could not load config to determine worker_uid_map; "
+            "refusing to spawn as root (fail-closed). Fix config.yaml or unset the map."
+        )
     uid_map = (kanban_cfg or {}).get("worker_uid_map") or {}
     if not isinstance(uid_map, dict) or profile_arg not in uid_map:
         return None
     username = str(uid_map[profile_arg] or "").strip()
     if not username:
-        return None
-    try:
-        is_root = (os.geteuid() == 0)
-    except AttributeError:  # pragma: no cover - non-POSIX
         return None
     if not is_root:
         _log.warning(
@@ -7726,6 +7738,44 @@ def _worker_privilege_drop(profile_arg, kanban_cfg=None):
             f"does not exist; refusing to spawn without the intended isolation"
         )
     return (pw.pw_uid, pw.pw_gid, username)
+
+
+def _chown_worker_tree_safely(workspace, log_dir, drop_uid, drop_gid):
+    """chown a dropped worker's workspace + log dir to it, SYMLINK-SAFE.
+
+    The workspace is an attacker-influenceable git worktree — the untrusted build
+    worker writes into it and its workspace persists across re-spawns. A naive
+    ``os.chown`` FOLLOWS symlinks (``follow_symlinks=True`` by default), so a symlink
+    the worker planted (e.g. ``notes.txt -> /root/.hermes/profiles/engineering-ops/.env``
+    or ``-> /root/.ssh/authorized_keys``) would make this ROOT loop chown that external
+    target to the low-priv uid — turning the isolation mechanism into a local root
+    escalation primitive (found by fresh security review). Defenses, all applied here:
+      * ``os.walk(followlinks=False)`` — never descend into a symlinked directory;
+      * skip any entry that is itself a symlink (``os.path.islink``);
+      * ``os.chown(..., follow_symlinks=False)`` — operate on the link, never its target;
+      * realpath-containment — never touch anything that resolves outside the workspace.
+    """
+    def _safe_chown(path):
+        try:
+            if os.path.islink(path):
+                return  # never chown through / into a symlink
+            os.chown(path, drop_uid, drop_gid, follow_symlinks=False)
+        except (OSError, NotImplementedError):
+            pass
+
+    if log_dir and os.path.isdir(log_dir) and not os.path.islink(log_dir):
+        _safe_chown(log_dir)
+    if workspace and os.path.isdir(workspace) and not os.path.islink(workspace):
+        ws_real = os.path.realpath(workspace)
+        for _root, _dirs, _files in os.walk(workspace, followlinks=False):
+            # Prune any dir that resolves outside the workspace root (belt-and-suspenders
+            # with the per-entry symlink skips).
+            if not os.path.realpath(_root).startswith(ws_real):
+                _dirs[:] = []
+                continue
+            _safe_chown(_root)
+            for _n in _files:
+                _safe_chown(os.path.join(_root, _n))
 
 
 def _default_spawn(
@@ -7883,23 +7933,8 @@ def _default_spawn(
     if drop is not None:
         drop_uid, drop_gid, drop_user = drop
         # The dropped child must own/write its own workspace + log dir (it no
-        # longer runs as root). chown them to the target uid; the ops
-        # credentials it must NOT read stay root:600 and are untouched here.
-        try:
-            os.chown(log_dir, drop_uid, drop_gid)
-        except OSError:
-            pass
-        if workspace and os.path.isdir(workspace):
-            for _root, _dirs, _files in os.walk(workspace):
-                try:
-                    os.chown(_root, drop_uid, drop_gid)
-                except OSError:
-                    pass
-                for _n in _files:
-                    try:
-                        os.chown(os.path.join(_root, _n), drop_uid, drop_gid)
-                    except OSError:
-                        pass
+        # longer runs as root). This chown is symlink-safe (see helper docstring).
+        _chown_worker_tree_safely(workspace, log_dir, drop_uid, drop_gid)
         popen_priv_kwargs = {"user": drop_uid, "group": drop_gid}
         try:
             import grp  # supplementary groups: only the target user's own

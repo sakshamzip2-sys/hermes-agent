@@ -7,6 +7,7 @@ a child requires root + a second account (exercised on the VM, not in CI).
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,3 +61,63 @@ def test_mapped_profile_non_root_returns_none_with_warning():
 def test_empty_or_malformed_map_is_safe():
     for bad in (None, [], "ocworker", {"engineering": ""}, {"engineering": None}):
         assert kb._worker_privilege_drop("engineering", kanban_cfg={"worker_uid_map": bad}) is None
+
+
+# --------------------------------------------------------------------------- #
+# Security regressions from the fresh review of commit 0d694e223
+# --------------------------------------------------------------------------- #
+
+def test_config_load_failure_fails_closed_as_root():
+    """FIX #1: if config can't be read AND the dispatcher is root, refuse to spawn
+    (never silently run a would-be-mapped untrusted worker as root)."""
+    with mock.patch.object(kb.os, "geteuid", return_value=0), \
+         mock.patch("hermes_cli.config.load_config", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError, match="fail-closed"):
+            kb._worker_privilege_drop("engineering", kanban_cfg=None)
+
+
+def test_config_load_failure_non_root_is_moot():
+    """A non-root dispatcher can't drop anyway, so a config error is a no-drop, not a crash."""
+    with mock.patch.object(kb.os, "geteuid", return_value=1000), \
+         mock.patch("hermes_cli.config.load_config", side_effect=RuntimeError("boom")):
+        assert kb._worker_privilege_drop("engineering", kanban_cfg=None) is None
+
+
+def test_chown_tree_skips_symlink_to_external_target(tmp_path):
+    """FIX #3 (CRITICAL): a symlink planted in the worker's workspace must NEVER be
+    chowned-through to its external target. This is the isolation-bypass / local-root-
+    escalation the fresh review found. We record every path os.chown is asked to touch
+    and assert (a) the external target is never among them and (b) follow_symlinks=False."""
+    ws = tmp_path / "ws"; ws.mkdir()
+    (ws / "real.txt").write_text("ok")
+    external = tmp_path / "SENSITIVE_root_owned"; external.write_text("secret")
+    (ws / "evil").symlink_to(external)          # symlinked file -> outside
+    (ws / "evildir").symlink_to(tmp_path / "elsewhere")  # symlinked dir -> outside
+    log_dir = tmp_path / "logs"; log_dir.mkdir()
+
+    chowned = []
+    def fake_chown(path, uid, gid, follow_symlinks=True):
+        # The real vuln is follow_symlinks defaulting True; assert we always pass False.
+        assert follow_symlinks is False, f"chown on {path} must pass follow_symlinks=False"
+        chowned.append(os.path.realpath(path))
+    with mock.patch.object(kb.os, "chown", side_effect=fake_chown):
+        kb._chown_worker_tree_safely(str(ws), str(log_dir), 2000, 2000)
+
+    ext_real = os.path.realpath(external)
+    assert ext_real not in chowned, "the external symlink target must NEVER be chowned"
+    assert os.path.realpath(str(ws / "evil")) not in chowned, "the symlink itself is skipped"
+    # the real file inside the workspace IS chowned (the mechanism still works)
+    assert os.path.realpath(str(ws / "real.txt")) in chowned
+
+
+def test_chown_tree_never_escapes_workspace_root(tmp_path):
+    """Defense in depth: even a symlinked directory must not let the walk escape the ws root."""
+    ws = tmp_path / "ws"; ws.mkdir()
+    outside = tmp_path / "outside"; outside.mkdir()
+    (outside / "root_file").write_text("x")
+    (ws / "escape").symlink_to(outside)
+    chowned = []
+    with mock.patch.object(kb.os, "chown",
+                           side_effect=lambda p, u, g, follow_symlinks=True: chowned.append(os.path.realpath(p))):
+        kb._chown_worker_tree_safely(str(ws), str(tmp_path / "nolog"), 2000, 2000)
+    assert os.path.realpath(str(outside / "root_file")) not in chowned
