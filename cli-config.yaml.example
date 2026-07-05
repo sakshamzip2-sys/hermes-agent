@@ -139,6 +139,15 @@ model:
 #         stale_timeout_seconds: 1800  # Longer non-stream stale timeout for slow large-context turns
 
 # =============================================================================
+# Cron / Scheduled Jobs
+# =============================================================================
+# Scheduled jobs are background work and can be tiered onto a cheaper model
+# than the interactive default. Resolution for a job with no per-job pin:
+# cron.model > model.default. A per-job `model` pin always wins over both.
+# cron:
+#   model: "claude-haiku-4-5"   # default model for unpinned agent cron jobs
+
+# =============================================================================
 # OpenRouter Provider Routing (only applies when using OpenRouter)
 # =============================================================================
 # Control how requests are routed across providers on OpenRouter.

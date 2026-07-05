@@ -2617,6 +2617,12 @@ DEFAULT_CONFIG = {
     },
 
     "cron": {
+        # Default MODEL for unpinned agent cron jobs (cost tiering). Scheduled
+        # jobs are background work and can run a cheaper model than the
+        # interactive default: set e.g. "claude-haiku-4-5". Empty string = no
+        # cron-scoped default (unpinned jobs follow ``model.default``). A
+        # per-job ``model`` pin always wins over this.
+        "model": "",
         # Active cron SCHEDULER provider (Axis B — the trigger that decides
         # WHEN a due job fires). Empty string = the built-in in-process 60s
         # ticker (default). Name an installed provider (plugins/cron_providers/<name>/ or

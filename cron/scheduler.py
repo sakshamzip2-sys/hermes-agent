@@ -2587,7 +2587,18 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 # clobbers an already-resolved env value with ``None``.
                 _model_cfg = _cfg.get("model") or {}
                 if not job.get("model"):
-                    if isinstance(_model_cfg, str):
+                    # Cron-scoped default (config.yaml ``cron.model``): scheduled
+                    # jobs are background work and may be tiered onto a cheaper
+                    # model than the profile's interactive default. Precedence
+                    # for an unpinned job: cron.model > model.default. A per-job
+                    # ``model`` pin always wins over both.
+                    _cron_cfg = _cfg.get("cron") or {}
+                    _cron_model = (
+                        _cron_cfg.get("model") if isinstance(_cron_cfg, dict) else None
+                    )
+                    if isinstance(_cron_model, str) and _cron_model.strip():
+                        model = _cron_model.strip()
+                    elif isinstance(_model_cfg, str):
                         model = _model_cfg
                     elif isinstance(_model_cfg, dict):
                         # Mirror the CLI/oneshot resolution: prefer ``default``,
@@ -2605,7 +2616,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 f"Cron job '{job_name}' has no model configured "
                 f"(job.model={job.get('model')!r}, "
                 f"HERMES_MODEL={os.getenv('HERMES_MODEL', '')!r}, "
-                "config.yaml model.default missing or empty). "
+                "config.yaml cron.model and model.default missing or empty). "
                 f"Set a per-job model via "
                 f"`cronjob action=update job_id={job_id} model=<name>` or set a "
                 "default with `oc model <name>`."

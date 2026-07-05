@@ -1014,7 +1014,7 @@ Important safety rule: cron-run sessions should not recursively schedule more cr
             },
             "model": {
                 "type": "object",
-                "description": "Optional per-job model override. If provider is omitted, the current main provider is pinned at creation time so the job stays stable.",
+                "description": "Optional per-job model override. Usually OMIT this: unpinned jobs follow the config-driven cron default (config.yaml cron.model, the cheaper background tier) or the profile default. Pin only when a specific job genuinely needs a stronger model. If provider is omitted, the current main provider is pinned at creation time so the job stays stable.",
                 "properties": {
                     "provider": {
                         "type": "string",
