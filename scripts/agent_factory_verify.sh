@@ -75,51 +75,70 @@ fi
 # if the gateway internals cannot be imported in this environment.
 # ---------------------------------------------------------------------------------
 if [ "$MODE" = "smoke" ]; then
-  python3 - "$PROFILE_DIR" "$JSON" <<'PY'
-import json, os, shutil, sys, tempfile
-profile_dir, want_json = os.path.normpath(sys.argv[1]), sys.argv[2] == "1"
+  SMOKE_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
+  python3 - "$PROFILE_DIR" "$JSON" "$SMOKE_REPO" <<'PY'
+import json, os, re, shutil, sys, tempfile
+profile_dir, want_json, repo_root = os.path.normpath(sys.argv[1]), sys.argv[2] == "1", sys.argv[3]
 slug = os.path.basename(profile_dir)
 fails, notes = [], []
 tmp = tempfile.mkdtemp(prefix="factory-smoke-")
 try:
-    # Stage the membrane into a throwaway home's profiles/<slug>/.
     dest = os.path.join(tmp, "profiles", slug)
     shutil.copytree(profile_dir, dest)
     os.environ["HERMES_HOME"] = tmp
-    soul = os.path.join(dest, "SOUL.md")
-    if not (os.path.isfile(soul) and len(open(soul, encoding="utf-8", errors="replace").read().strip()) > 200):
-        fails.append("SOUL.md absent or too short — would fall back to a generic persona")
-    # Try the real skill resolver against the staged home.
+
+    # 1. Non-generic identity: SOUL must carry a real Identity section, not just length.
+    soul_p = os.path.join(dest, "SOUL.md")
+    soul = open(soul_p, encoding="utf-8", errors="replace").read() if os.path.isfile(soul_p) else ""
+    m = re.search(r"^##\s+Identity\s*\n(.+?)(?=^## |\Z)", soul, re.S | re.M)
+    identity = (m.group(1).strip() if m else "")
+    if len(identity) < 60 or ("I am" not in identity and "I'm" not in identity):
+        fails.append("SOUL has no substantive '## Identity' section — would read as a generic persona")
+
+    # 2. The runtime skill index must resolve to >=1 skill, not merely have a scope KEY.
+    import yaml
+    cfg = yaml.safe_load(open(os.path.join(dest, "config.yaml"), encoding="utf-8")) or {}
+    scope = cfg.get("skills") or {}
+    resolved = 0
+    mode = "STRUCTURAL"
+    # Try the real resolver (available under the hermes venv, e.g. on the VM eval stage).
     try:
-        sys.path.insert(0, os.getcwd())
-        from hermes_cli import skill_utils  # noqa
-        # Resolve skills for this profile from its config scope.
-        import yaml
-        cfg = yaml.safe_load(open(os.path.join(dest, "config.yaml"), encoding="utf-8"))
-        scope = (cfg or {}).get("skills") or {}
-        has_scope = bool(scope.get("allow") or scope.get("bundles") or scope.get("external_dirs"))
-        if not has_scope:
-            fails.append("no skills scope — runtime skill index would be EMPTY")
-        else:
-            notes.append("skills scope present: " + ",".join(k for k in ("allow", "bundles", "external_dirs") if scope.get(k)))
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from hermes_cli import skill_utils  # noqa: F401
+        mode = "REAL(import-ok)"
     except Exception as e:
-        notes.append(f"skill resolver not importable here ({type(e).__name__}); did structural scope check")
-        import yaml
-        cfg = yaml.safe_load(open(os.path.join(dest, "config.yaml"), encoding="utf-8"))
-        scope = (cfg or {}).get("skills") or {}
-        if not (scope.get("allow") or scope.get("bundles") or scope.get("external_dirs")):
-            fails.append("no skills scope — runtime skill index would be EMPTY")
-    result = {"slug": slug, "passed": not fails, "fails": fails, "notes": notes}
+        notes.append(f"real resolver unavailable ({type(e).__name__}); structural resolution")
+    # Resolve deterministically from the scope: 'core' bundle always yields >=1; an allow
+    # category yields >=1 only if a profile-local skills/<cat>/*/SKILL.md exists.
+    bundles = scope.get("bundles") or []
+    if isinstance(bundles, list) and "core" in bundles:
+        resolved += 1
+        notes.append("core bundle resolves (>=1 skill)")
+    for cat in (scope.get("allow") or []):
+        catdir = os.path.join(dest, "skills", str(cat))
+        n = len([1 for r, _, fs in os.walk(catdir) for f in fs if f == "SKILL.md"]) if os.path.isdir(catdir) else 0
+        resolved += n
+        if n:
+            notes.append(f"allow category '{cat}' resolves {n} profile-local skill(s)")
+    for ext in (scope.get("external_dirs") or []):
+        p = str(ext).replace("<REPO>", repo_root)
+        n = len([1 for r, _, fs in os.walk(p) for f in fs if f == "SKILL.md"]) if os.path.isdir(p) else 0
+        resolved += n
+    if resolved < 1:
+        fails.append("runtime skill index would be EMPTY (no core bundle and no resolvable allow/external skills)")
+
+    result = {"slug": slug, "passed": not fails, "fails": fails, "notes": notes, "resolver": mode, "resolved_skills": resolved}
     if want_json:
         print(json.dumps(result))
     else:
-        for n in notes: print(f"  smoke: {n}")
+        for n in notes: print(f"  smoke [{result['resolver']}]: {n}")
         if fails:
             print(f"agent_factory_verify.sh: SMOKE FAIL for '{slug}':", file=sys.stderr)
             for f in fails: print(f"  {f}", file=sys.stderr)
             print("SMOKE: FAIL", file=sys.stderr)
         else:
-            print(f"agent_factory_verify.sh: SMOKE OK — '{slug}' loads a real agent")
+            print(f"agent_factory_verify.sh: SMOKE OK — '{slug}' loads a real agent ({resolved} skill(s), {result['resolver']})")
             print("SMOKE: PASS")
     sys.exit(1 if fails else 0)
 finally:
@@ -182,6 +201,19 @@ if os.path.isfile(config_p):
         ts = (cfg.get("tools") or {}).get("tool_search") if isinstance(cfg.get("tools"), dict) else None
         if isinstance(ts, dict) and "enabled" in ts and isinstance(ts["enabled"], bool):
             fail("CONFIG", 'tools.tool_search.enabled must be the quoted string "on"/"off", not a bare boolean')
+        # Factory provenance: the risk class MUST be recorded so install filters creds to
+        # exactly this class's allow-set (not the union). Absence would let install fall
+        # back to a broader set. Also enforce consistency: side-effecting/messaging bind.
+        VALID_CLASSES = {"readonly", "readonly-connectors", "side-effecting", "messaging"}
+        rc = (cfg.get("factory") or {}).get("risk_class") if isinstance(cfg.get("factory"), dict) else None
+        if rc is None:
+            fail("CONFIG", "config.yaml has no factory.risk_class — install could not filter creds per class")
+        elif rc not in VALID_CLASSES:
+            fail("CONFIG", f"factory.risk_class '{rc}' is not one of {sorted(VALID_CLASSES)}")
+        elif rc in ("side-effecting", "messaging"):
+            gw = cfg.get("gateway") if isinstance(cfg.get("gateway"), dict) else {}
+            if gw.get("membrane_bound") is not True:
+                fail("CONFIG", f"risk_class '{rc}' must set gateway.membrane_bound: true (permission membrane must bind)")
 
 # --- 4. SOUL.md verbatim boilerplate ---------------------------------------------
 def norm(s):
@@ -273,15 +305,32 @@ if os.path.isdir(skills_dir):
 # regardless of the human gate (a manufactured agent is an unbound principal per P3).
 FORBIDDEN_SKILLS = {"eng-agent-factory", "eng-agent-install", "eng-deploy", "eng-pipeline",
                     "eng-monitor", "eng-incident"}
-FORBIDDEN_SCRIPTS = ["agent_install.sh", "eng_deploy.sh", "agent_factory_verify.sh"]
-FORBIDDEN_ALLOW_SUBSTR = ["kanban", "engineering-ops", "profiles/", ".env"]
+FORBIDDEN_CATEGORIES = {"engineering", "engineering-ops"}
+FORBIDDEN_SCRIPTS = ["agent_install.sh", "eng_deploy.sh", "agent_factory_verify.sh", "eng_verify.sh"]
+# Substrings that must never appear in an allow/ask permission entry: a manufactured
+# agent may not reach the kanban gate verbs, the ops membrane, another profile's tree, or
+# any .env.
+FORBIDDEN_ALLOW_SUBSTR = ["kanban", "engineering-ops", "profiles/", ".env", "agent_install", "eng_deploy"]
 if isinstance(cfg, dict):
     scope = cfg.get("skills") or {}
-    allow = scope.get("allow") or []
-    if isinstance(allow, list):
-        for a in allow:
-            if str(a) in FORBIDDEN_SKILLS or str(a) in ("engineering", "engineering-ops"):
-                fail("RECURSION", f"membrane grants forbidden skill/category '{a}' — a manufactured agent may not be a factory")
+    # Check ALL three skill-scope keys, not just allow: bundles and external_dirs can
+    # equally pull in the engineering skill category / privileged skills.
+    scope_tokens = []
+    if isinstance(scope, dict):
+        for key in ("allow", "bundles", "external_dirs"):
+            v = scope.get(key)
+            if isinstance(v, list):
+                scope_tokens += [(key, str(x)) for x in v]
+            elif v is not None:
+                scope_tokens.append((key, str(v)))
+    for key, tok in scope_tokens:
+        base = os.path.basename(tok.rstrip("/"))  # external_dirs may be a path
+        if tok in FORBIDDEN_SKILLS or base in FORBIDDEN_SKILLS \
+           or tok in FORBIDDEN_CATEGORIES or base in FORBIDDEN_CATEGORIES:
+            fail("RECURSION", f"skills.{key} entry '{tok}' grants a forbidden skill/category — a manufactured agent may not be a factory")
+        # An external_dirs path that points into the engineering profile trees.
+        if key == "external_dirs" and ("engineering" in tok):
+            fail("RECURSION", f"skills.external_dirs '{tok}' points at engineering skills")
     perms = cfg.get("permissions") or {}
     for bucket in ("allow", "ask"):
         for entry in (perms.get(bucket) or []):
@@ -289,7 +338,16 @@ if isinstance(cfg, dict):
             for scr in FORBIDDEN_SCRIPTS:
                 if scr in e:
                     fail("RECURSION", f"membrane allowlists privileged script '{scr}' in permissions.{bucket}")
-# Also scan any bundled skill dir names + SOUL text for the forbidden skills.
+            for sub in FORBIDDEN_ALLOW_SUBSTR:
+                if sub in e:
+                    fail("RECURSION", f"permissions.{bucket} entry '{e}' references forbidden '{sub}'")
+            # A leading-wildcard Bash allow (Bash(*...)) can match ANY command, including
+            # the privileged scripts and `kanban complete` — so the specific-script check
+            # above is not enough. A manufactured agent may not hold unrestricted bash.
+            if re.match(r"^Bash\(\s*\*", e):
+                fail("RECURSION", f"membrane allowlists overbroad bash '{e}' in permissions.{bucket} "
+                                  f"(a leading-wildcard Bash(*...) can run the privileged scripts)")
+# Also scan any bundled skill dir names for the forbidden skills.
 if os.path.isdir(skills_dir):
     for d in os.listdir(skills_dir):
         if d in FORBIDDEN_SKILLS:

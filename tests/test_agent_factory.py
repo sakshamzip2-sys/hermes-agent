@@ -57,6 +57,7 @@ bundled workflow when one fits before improvising.
 # --------------------------------------------------------------------------- #
 
 def _emit(out_root: Path, slug: str = "support-ops", risk: str = "side-effecting") -> Path:
+    out_root.mkdir(parents=True, exist_ok=True)
     persona = out_root / "persona.md"
     persona.write_text(PERSONA, encoding="utf-8")
     r = subprocess.run(
@@ -144,6 +145,39 @@ def test_lint_fails_on_forbidden_script_allowlist(tmp_path):
     assert r.returncode != 0 and "RECURSION" in r.stderr
 
 
+def test_lint_fails_on_recursion_via_bundles(tmp_path):
+    """F4: a forbidden category reachable via skills.bundles (not just skills.allow)."""
+    d = _emit(tmp_path)
+    cfg = (d / "config.yaml").read_text().replace(
+        "  bundles:\n    - core", "  bundles:\n    - core\n    - engineering")
+    (d / "config.yaml").write_text(cfg, encoding="utf-8")
+    r = _lint(d)
+    assert r.returncode != 0 and "RECURSION" in r.stderr
+
+
+def test_lint_fails_on_forbidden_allow_substring(tmp_path):
+    """F6: a permission allow entry that reaches the kanban gate verbs must be rejected
+    (the FORBIDDEN_ALLOW_SUBSTR list must actually be enforced, not dead code)."""
+    d = _emit(tmp_path)
+    cfg = (d / "config.yaml").read_text().replace(
+        "  allow: []", "  allow:\n    - Bash(oc kanban complete foo)")
+    (d / "config.yaml").write_text(cfg, encoding="utf-8")
+    r = _lint(d)
+    assert r.returncode != 0 and "RECURSION" in r.stderr
+
+
+def test_install_rejects_substring_slug_approval(tmp_path):
+    """F5: an approval minted for slug 'support-ops' must NOT authorize installing the
+    substring slug 'support' (exact AGENT-MINT title binding, not a substring match)."""
+    d = _emit(tmp_path, slug="support")
+    home = tmp_path / "home"; home.mkdir()
+    h = _hash(d)
+    # Approval names the LONGER slug 'support-ops' (which contains 'support'), same hash.
+    appr = _mk_approval_board(home, "support-ops", h)
+    r = _install(d, appr, home, extra=["--slug", "support"])
+    assert r.returncode == 77, f"substring slug must be refused (exit 77): rc={r.returncode} {r.stdout} {r.stderr}"
+
+
 def test_lint_fails_on_underscore_slug(tmp_path):
     d = _emit(tmp_path)
     bad = d.parent / "bad_slug"
@@ -185,11 +219,93 @@ def test_lint_fails_on_symlink_in_artifact(tmp_path):
     assert r.returncode != 0 and "SYMLINK" in r.stderr
 
 
+def test_lint_fails_on_overbroad_bash_allow(tmp_path):
+    """F1: a leading-wildcard Bash(*...) allow can run the privileged scripts, so the
+    anti-recursion lint must reject it even though it names no forbidden script literally."""
+    d = _emit(tmp_path)
+    cfg = (d / "config.yaml").read_text().replace("  allow: []", "  allow:\n    - Bash(*)")
+    (d / "config.yaml").write_text(cfg, encoding="utf-8")
+    r = _lint(d)
+    assert r.returncode != 0 and "RECURSION" in r.stderr
+
+
+def test_lint_requires_recorded_risk_class(tmp_path):
+    """F2: install filters creds by the membrane's OWN risk class, so the class must be
+    recorded machine-readably; a missing/invalid class fails the lint."""
+    d = _emit(tmp_path)
+    cfg = re.sub(r"factory:\n  risk_class: .*", "", (d / "config.yaml").read_text())
+    (d / "config.yaml").write_text(cfg, encoding="utf-8")
+    r = _lint(d)
+    assert r.returncode != 0 and "risk_class" in r.stderr
+
+    d2 = _emit(tmp_path / "b", slug="badclass")
+    cfg2 = (d2 / "config.yaml").read_text().replace("risk_class: side-effecting", "risk_class: godmode")
+    (d2 / "config.yaml").write_text(cfg2, encoding="utf-8")
+    r2 = _lint(d2)
+    assert r2.returncode != 0 and "risk_class" in r2.stderr
+
+
+def test_install_filters_creds_by_risk_class_not_union(tmp_path, monkeypatch):
+    """F2 behavior: a readonly agent that requests a messaging-only token is DENIED it,
+    even though the token exists in ops .env — install uses THIS class's allow-set, never
+    the union of all classes."""
+    # A readonly membrane requesting both an in-class and an out-of-class cred.
+    d = _emit(tmp_path, slug="research-only", risk="readonly")
+    (d / "CREDENTIALS.md").write_text(
+        (d / "CREDENTIALS.md").read_text() + "\n${OC_ROUTER_API_KEY} ${TELEGRAM_BOT_TOKEN}\n", encoding="utf-8")
+    h = _hash(d)
+
+    # A prod home with OS isolation satisfied so cred injection actually runs (non-sandbox).
+    fake_home = tmp_path / "fh"
+    ops = fake_home / ".hermes" / "profiles" / "engineering-ops"
+    ops.mkdir(parents=True)
+    (ops / ".ops-sentinel").write_text("x"); (ops / ".ops-sentinel").chmod(0o400)
+    (ops / ".env").write_text("OC_ROUTER_API_KEY=routerval\nTELEGRAM_BOT_TOKEN=telegramval\n")
+    (ops / ".env").chmod(0o600)
+    home = fake_home / ".hermes"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("HERMES_GATEWAY_UID", str(os.getuid() + 1))  # a DISTINCT uid
+    appr = _mk_approval_board(home, "research-only", h)
+    env = {**os.environ, "HERMES_HOME": str(home), "HOME": str(fake_home),
+           "HERMES_GATEWAY_UID": str(os.getuid() + 1)}
+    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", appr,
+                        "--home", str(home), "--repo", str(REPO)],  # NON-sandbox
+                       env=env, capture_output=True, text=True)
+    assert r.returncode == 0, f"prod install with isolation should succeed: rc={r.returncode} {r.stdout} {r.stderr}"
+    injected = (home / "profiles" / "research-only" / ".env")
+    body = injected.read_text() if injected.exists() else ""
+    assert "OC_ROUTER_API_KEY=routerval" in body, "in-class cred must be injected"
+    assert "TELEGRAM_BOT_TOKEN" not in body, "out-of-class (messaging) cred must be DENIED to a readonly agent"
+
+
 def test_smoke_passes_clean_membrane(tmp_path):
     d = _emit(tmp_path)
     r = subprocess.run(["bash", str(VERIFY), "--smoke", "--profile-dir", str(d)],
                        capture_output=True, text=True)
     assert r.returncode == 0 and "SMOKE: PASS" in r.stdout, f"{r.stdout}\n{r.stderr}"
+
+
+def test_smoke_fails_on_empty_skill_index(tmp_path):
+    """F3: --smoke must actually FAIL a membrane whose runtime skill index would resolve to
+    nothing (no core bundle, no profile-local skills) — not silently pass a dead scope."""
+    d = _emit(tmp_path)
+    cfg = (d / "config.yaml").read_text().replace("  bundles:\n    - core", "  bundles: []")
+    (d / "config.yaml").write_text(cfg, encoding="utf-8")
+    import shutil as _sh
+    _sh.rmtree(d / "skills")
+    r = subprocess.run(["bash", str(VERIFY), "--smoke", "--profile-dir", str(d)],
+                       capture_output=True, text=True)
+    assert r.returncode != 0 and "EMPTY" in r.stderr, f"empty index must SMOKE FAIL: {r.stdout}\n{r.stderr}"
+
+
+def test_smoke_fails_on_generic_identity(tmp_path):
+    """A persona with no real Identity section reads as a generic agent — smoke must fail."""
+    d = _emit(tmp_path)
+    soul = re.sub(r"## Identity.*?## Boundary", "## Boundary", (d / "SOUL.md").read_text(), flags=re.S)
+    (d / "SOUL.md").write_text(soul, encoding="utf-8")
+    r = subprocess.run(["bash", str(VERIFY), "--smoke", "--profile-dir", str(d)],
+                       capture_output=True, text=True)
+    assert r.returncode != 0 and "Identity" in r.stderr, f"generic identity must SMOKE FAIL: {r.stdout}\n{r.stderr}"
 
 
 # --------------------------------------------------------------------------- #

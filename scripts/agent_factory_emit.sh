@@ -73,6 +73,11 @@ mkdir -p "$DEST/memories" "$DEST/skills/$CATEGORY/$SLUG-intro"
     messaging)           cat "$GOLDEN/config-fragments/side-effecting.yaml"
                          cat "$GOLDEN/config-fragments/messaging.yaml" ;;
   esac
+  # Factory provenance: record the risk class MACHINE-READABLY so agent_install.sh
+  # filters injectable credentials to exactly THIS class's factory-keys.yaml allow-set
+  # (never the union). The lint gate verifies this field is present + valid.
+  printf '\n# Factory provenance (read by agent_install.sh for per-class credential filtering).\n'
+  printf 'factory:\n  risk_class: %s\n' "$RISK"
 } > "$DEST/config.yaml"
 
 # --- SOUL.md = persona (LLM) + verbatim golden boilerplate ------------------------

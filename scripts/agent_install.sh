@@ -90,13 +90,13 @@ status = (getattr(card, "status", "") or "")
 assignee = (getattr(card, "assignee", "") or "").strip()
 if status != "done" or assignee:
     print("NOT_APPROVED"); sys.exit(0)
-# Body/title must name this slug and a sha256 hash.
+# The approval must be the canonical AGENT-MINT title binding THIS slug (exact, not a
+# substring) to a sha256 hash: "AGENT-MINT APPROVAL: <slug> @ sha256:<64hex>". An exact
+# match stops an approval for slug 'support' from authorizing an install of 'sup'.
 text = " ".join(str(getattr(card, f, "") or "") for f in ("title", "body", "summary"))
-if slug not in text:
-    print("SLUG_MISMATCH"); sys.exit(0)
-m = re.search(r"sha256:([0-9a-f]{64})", text)
+m = re.search(r"AGENT-MINT APPROVAL:\s*" + re.escape(slug) + r"\s*@\s*sha256:([0-9a-f]{64})\b", text)
 if not m:
-    print("NO_HASH"); sys.exit(0)
+    print("SLUG_HASH_MISMATCH"); sys.exit(0)
 # If we are a worker, the approval must be our DIRECT parent.
 if worker_task:
     try:
@@ -252,16 +252,24 @@ if [ "$SANDBOX" -eq 0 ]; then
   ops_env="$DEFAULT_HOME/profiles/engineering-ops/.env"
   keys_yaml="$REPO/profile_templates/engineering-ops/factory-keys.yaml"
   creds_md="$PROFILES_DIR/$SLUG/CREDENTIALS.md"
+  cfg_yaml="$PROFILES_DIR/$SLUG/config.yaml"
   if [ -f "$creds_md" ] && [ -f "$ops_env" ] && [ -f "$keys_yaml" ]; then
-    python3 - "$creds_md" "$ops_env" "$keys_yaml" "$PROFILES_DIR/$SLUG/.env" <<'PY'
+    python3 - "$creds_md" "$ops_env" "$keys_yaml" "$PROFILES_DIR/$SLUG/.env" "$cfg_yaml" <<'PY'
 import os, re, sys
-creds_md, ops_env, keys_yaml, dest_env = sys.argv[1:5]
+creds_md, ops_env, keys_yaml, dest_env, cfg_yaml = sys.argv[1:6]
 requested = set(re.findall(r"\$\{([A-Z0-9_]+)\}", open(creds_md, encoding="utf-8", errors="replace").read()))
+# The membrane's OWN risk class decides the allow-set — NOT the union of all classes.
+# A missing/invalid class injects NOTHING (fail-closed): a support agent can never be
+# handed a messaging or infra credential it did not earn by its class.
+risk_class = None
+allow = set()
 try:
     import yaml
-    allow = set()
-    for v in (yaml.safe_load(open(keys_yaml)) or {}).values():
-        if isinstance(v, list): allow.update(v)
+    cfg = yaml.safe_load(open(cfg_yaml, encoding="utf-8")) or {}
+    risk_class = ((cfg.get("factory") or {}).get("risk_class"))
+    keys = yaml.safe_load(open(keys_yaml)) or {}
+    if risk_class in keys and isinstance(keys[risk_class], list):
+        allow = set(keys[risk_class])
 except Exception:
     allow = set()
 ops_vals = {}
@@ -275,7 +283,7 @@ with open(dest_env, "a", encoding="utf-8") as f:
     for k in inject:
         f.write(f"{k}={ops_vals[k]}\n")
 os.chmod(dest_env, 0o600)
-print(f"agent_install.sh: injected {len(inject)} allowlisted cred name(s); denied {len(denied)} out-of-class request(s).")
+print(f"agent_install.sh: risk_class={risk_class!r}; injected {len(inject)} in-class cred name(s); denied {len(denied)} out-of-class request(s).")
 PY
   fi
 fi
