@@ -1821,6 +1821,11 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
 
 def _cmd_link(args: argparse.Namespace) -> int:
     with kb.connect_closing() as conn:
+        for tid in (args.parent_id, args.child_id):
+            violation = _worker_gate_violation(conn, tid, verb="re-link")
+            if violation:
+                print(f"kanban: {violation}", file=sys.stderr)
+                return 1
         kb.link_tasks(conn, args.parent_id, args.child_id)
     print(f"Linked {args.parent_id} -> {args.child_id}")
     return 0
@@ -1828,6 +1833,13 @@ def _cmd_link(args: argparse.Namespace) -> int:
 
 def _cmd_unlink(args: argparse.Namespace) -> int:
     with kb.connect_closing() as conn:
+        # A worker must not dismantle the gate by unlinking the deploy card from its
+        # unassigned approval parent (which makes deploy 'ready' immediately).
+        for tid in (args.parent_id, args.child_id):
+            violation = _worker_gate_violation(conn, tid, verb="unlink")
+            if violation:
+                print(f"kanban: {violation}", file=sys.stderr)
+                return 1
         ok = kb.unlink_tasks(conn, args.parent_id, args.child_id)
     if not ok:
         print(f"No such link: {args.parent_id} -> {args.child_id}", file=sys.stderr)
@@ -2081,6 +2093,11 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     failed: list[str] = []
     with kb.connect_closing() as conn:
         for tid in ids:
+            violation = _worker_gate_violation(conn, tid, verb="schedule")
+            if violation:
+                failed.append(tid)
+                print(f"kanban: {violation}", file=sys.stderr)
+                continue
             if reason:
                 kb.add_comment(conn, tid, author, f"SCHEDULED: {reason}")
             if not kb.schedule_task(

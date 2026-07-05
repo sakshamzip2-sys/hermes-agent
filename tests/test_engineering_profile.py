@@ -463,6 +463,13 @@ def test_cli_ownership_guard_blocks_promote_assign_reassign(tmp_path):
     # REASSIGN the unassigned approval → refused.
     r = oc(["--board", "g", "reassign", approval, "engineering-ops"], worker)
     assert r.returncode != 0 and "refusing" in (r.stdout + r.stderr).lower(), f"reassign bypass not blocked: {r.stdout} {r.stderr}"
+    # UNLINK the deploy from its approval parent (would make deploy ready) → refused.
+    r = oc(["--board", "g", "unlink", approval, deploy], worker)
+    assert r.returncode != 0 and "refusing" in (r.stdout + r.stderr).lower(), f"unlink bypass not blocked: {r.stdout} {r.stderr}"
+    assert json.loads(oc(["--board", "g", "show", deploy, "--json"]).stdout)["task"]["status"] in ("todo", "blocked"), "deploy must stay gated after unlink attempt"
+    # SCHEDULE the gated deploy → refused.
+    r = oc(["--board", "g", "schedule", deploy], worker)
+    assert r.returncode != 0 and "refusing" in (r.stdout + r.stderr).lower(), f"schedule bypass not blocked: {r.stdout} {r.stderr}"
     # The approval card is untouched and the deploy stays gated.
     assert not (json.loads(oc(["--board", "g", "show", approval, "--json"]).stdout)["task"].get("assignee") or "")
     # A human (no worker env) CAN assign — no regression to legitimate use.
