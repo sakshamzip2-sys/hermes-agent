@@ -8031,6 +8031,20 @@ def _default_spawn(
             ]
         except Exception:
             pass
+        # Point HOME at the drop user's own home. Popen(user=...) does NOT relogin,
+        # so HOME would otherwise stay the dispatcher's (root's) — and the worker's
+        # tools (claude/codex read + refresh their creds under $HOME/.claude,
+        # $HOME/.codex, which the low-priv uid cannot write). The drop user's home
+        # holds its OWN copy of those creds (writable by it), so the untrusted worker
+        # can run its tools without ever touching root's home or another profile's
+        # secrets. Fail-safe: only set it if the home dir actually exists.
+        try:
+            import pwd as _pwd
+            _home = _pwd.getpwnam(drop_user).pw_dir
+            if _home and os.path.isdir(_home):
+                env["HOME"] = _home
+        except Exception:
+            pass
 
     # Use append so a re-run on unblock appends rather than overwrites.
     # O_NOFOLLOW: log_dir is a re-spawnable, previously-dropped-privilege

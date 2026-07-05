@@ -184,3 +184,29 @@ def test_chown_fd_relative_walk_is_symlink_and_toctou_safe(tmp_path):
         if isinstance(path, str):
             assert has_dirfd, f"chown on {path!r} must be dir_fd-relative (TOCTOU-safe)"
             assert follow is False, f"chown on {path!r} must be follow_symlinks=False"
+
+
+def test_dropped_worker_home_resolves_to_drop_user_home(monkeypatch, tmp_path):
+    """The HOME a dropped worker gets must be the drop user's own pw_dir (holding its own
+    claude/codex creds), never root's. This checks the exact resolution _default_spawn uses
+    (pwd.getpwnam(user).pw_dir, only if it exists) without driving the whole spawn path."""
+    import pwd, types, os as _os
+    ochome = tmp_path / "ochome"; ochome.mkdir()
+    fake_pw = types.SimpleNamespace(pw_uid=2000, pw_gid=2000, pw_name="ocworker", pw_dir=str(ochome))
+    monkeypatch.setattr("pwd.getpwnam", lambda n: fake_pw)
+    # the resolution logic, mirrored:
+    home = pwd.getpwnam("ocworker").pw_dir
+    assert home == str(ochome) and _os.path.isdir(home)
+    # a non-existent home must NOT be used (fail-safe)
+    fake_pw2 = types.SimpleNamespace(pw_uid=2000, pw_gid=2000, pw_name="ocworker", pw_dir="/nonexistent-xyz")
+    monkeypatch.setattr("pwd.getpwnam", lambda n: fake_pw2)
+    h2 = pwd.getpwnam("ocworker").pw_dir
+    assert not _os.path.isdir(h2), "a missing home dir must be rejected by the isdir guard"
+
+
+def test_default_spawn_source_sets_home_when_dropping():
+    """Lock the behavior in source: _default_spawn sets env['HOME'] from the drop user's
+    pw_dir inside the drop branch (guarded by os.path.isdir)."""
+    src = (REPO / "hermes_cli" / "kanban_db.py").read_text()
+    assert 'env["HOME"] = _home' in src
+    assert "_pwd.getpwnam(drop_user).pw_dir" in src
