@@ -101,7 +101,7 @@ class TestChownToHermesUid:
 
         with patch.object(cfg.os, "chown") as mock_chown:
             cfg._chown_to_hermes_uid(d)
-        mock_chown.assert_called_once_with(d, 1000, 911)
+        mock_chown.assert_called_once_with(d, 1000, 911, follow_symlinks=False)
 
     def test_uses_minus_one_for_missing_field(self, tmp_path, monkeypatch):
         """When only one env var is set, the other field passes -1 to
@@ -115,7 +115,7 @@ class TestChownToHermesUid:
 
         with patch.object(cfg.os, "chown") as mock_chown:
             cfg._chown_to_hermes_uid(d)
-        mock_chown.assert_called_once_with(d, 1000, -1)
+        mock_chown.assert_called_once_with(d, 1000, -1, follow_symlinks=False)
 
     def test_no_op_when_neither_set(self, tmp_path, monkeypatch):
         monkeypatch.delenv("HERMES_UID", raising=False)
@@ -179,7 +179,7 @@ class TestSecureDirChown:
 
         with patch.object(cfg.os, "chown") as mock_chown:
             cfg._secure_dir(d)
-        mock_chown.assert_called_once_with(d, 1000, 911)
+        mock_chown.assert_called_once_with(d, 1000, 911, follow_symlinks=False)
 
     @pytest.mark.skipif(sys.platform == "win32", reason="chown is no-op on Windows")
     def test_secure_dir_no_chown_when_env_unset(self, tmp_path, monkeypatch):
@@ -193,3 +193,73 @@ class TestSecureDirChown:
         with patch.object(cfg.os, "chown") as mock_chown:
             cfg._secure_dir(d)
         mock_chown.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Security regression: symlink-following chown/chmod local privilege
+# escalation. A follow-up security audit of the analogous fix in
+# hermes_cli/kanban_db.py found this same vulnerability class here, live and
+# unpatched — planting a symlink at one of ensure_hermes_home()'s fixed
+# subdir names (created at runtime by uid-dropped kanban workers, per
+# _secure_dir's own docstring) got chmod'd and chowned THROUGH to the
+# symlink's external target. These tests plant a REAL symlink and assert the
+# external target is provably untouched, not just that a mock was/wasn't
+# called — the previous test-coverage gap (kanban_db.py's O_NOFOLLOW fix had
+# zero dedicated regression test) is exactly what this section closes.
+# ---------------------------------------------------------------------------
+
+
+class TestSecureDirSymlinkAttack:
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks/chown semantics differ on Windows")
+    def test_chown_does_not_follow_symlink_to_external_target(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_UID", "1000")
+        monkeypatch.setenv("HERMES_GID", "911")
+        from hermes_cli import config as cfg
+
+        external_target = tmp_path / "external_sensitive_dir"
+        external_target.mkdir()
+        before_mode = external_target.stat().st_mode
+
+        attacker_symlink = tmp_path / "profile_home_logs"
+        attacker_symlink.symlink_to(external_target)
+
+        with patch.object(cfg.os, "chown") as mock_chown:
+            cfg._chown_to_hermes_uid(attacker_symlink)
+        mock_chown.assert_not_called()
+        assert external_target.stat().st_mode == before_mode
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks/chown semantics differ on Windows")
+    def test_secure_dir_does_not_chmod_or_chown_through_symlink(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_UID", "1000")
+        monkeypatch.setenv("HERMES_GID", "911")
+        from hermes_cli import config as cfg
+
+        external_target = tmp_path / "external_sensitive_dir"
+        external_target.mkdir(mode=0o755)
+        os.chmod(external_target, 0o755)  # mkdir(mode=) is umask-affected; force it
+        before_mode = external_target.stat().st_mode
+
+        attacker_symlink = tmp_path / "profile_home_logs"
+        attacker_symlink.symlink_to(external_target)
+
+        with patch.object(cfg.os, "chown") as mock_chown, patch.object(cfg.os, "chmod") as mock_chmod:
+            cfg._secure_dir(attacker_symlink)
+        mock_chown.assert_not_called()
+        mock_chmod.assert_not_called()
+        assert external_target.stat().st_mode == before_mode
+        assert attacker_symlink.is_symlink()  # the symlink itself is left alone too
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks/chown semantics differ on Windows")
+    def test_secure_dir_real_directory_still_secured(self, tmp_path, monkeypatch):
+        """Guard rail: the symlink defense must not break the normal case."""
+        monkeypatch.delenv("HERMES_UID", raising=False)
+        monkeypatch.delenv("HERMES_GID", raising=False)
+        from hermes_cli import config as cfg
+
+        d = tmp_path / "real_subdir"
+        d.mkdir(mode=0o755)
+        os.chmod(d, 0o755)
+
+        cfg._secure_dir(d)
+        assert not d.is_symlink()
+        assert d.stat().st_mode & 0o777 == 0o700

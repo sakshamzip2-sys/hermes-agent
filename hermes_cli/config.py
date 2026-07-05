@@ -721,11 +721,34 @@ def _chown_to_hermes_uid(path) -> None:
       - Either env var is unset/invalid
       - The current process isn't root (chown will EPERM — silently ignored)
       - On Windows (chown semantics don't apply)
+      - ``path`` is itself a symlink (see security note below)
 
     Used by :func:`_secure_dir` to keep ownership consistent across all
     directories created by :func:`ensure_hermes_home` on Docker deployments.
     See #34107.
+
+    SECURITY: these subdirs are, per the docstring on :func:`_secure_dir`,
+    created at runtime by uid-dropped kanban workers — an untrusted process.
+    A naive path-based ``os.chown`` FOLLOWS symlinks by default, so a worker
+    that plants a symlink at one of the fixed subdir names (e.g.
+    ``profiles/<name>/logs -> /root/.ssh``) would make this root-run helper
+    chown that external target to the low-priv worker uid: the same
+    symlink-follow chown local-privilege-escalation primitive fixed in
+    ``hermes_cli/kanban_db.py``'s log-file open (found by a follow-up
+    security audit of that fix — this is the sibling it flagged). Guarded
+    here the same way ``_chown_worker_tree_safely`` guards its walk: skip
+    entirely if the path is already a symlink, and pass
+    ``follow_symlinks=False`` on the chown itself as defense-in-depth against
+    a symlink swapped in between the check and the call.
     """
+    if os.path.islink(path):
+        logger.warning(
+            "Refusing to chown %s to HERMES_UID/HERMES_GID — it is a symlink, "
+            "not a real directory. This can happen if an untrusted process "
+            "planted it; leaving ownership/target untouched.",
+            path,
+        )
+        return
     uid, gid = _resolve_hermes_uid_gid()
     if uid is None and gid is None:
         return
@@ -735,6 +758,7 @@ def _chown_to_hermes_uid(path) -> None:
             path,
             uid if uid is not None else -1,
             gid if gid is not None else -1,
+            follow_symlinks=False,
         )
     except (OSError, AttributeError, NotImplementedError):
         # OSError covers EPERM (not running as root) and ENOENT (race),
@@ -760,8 +784,25 @@ def _secure_dir(path):
     vars are set (#34107 — Docker deployments need this so profile subdirs
     created at runtime by kanban workers don't land as root:root and block
     subsequent uid-mapped workers).
+
+    SECURITY: ``path`` may be a symlink an untrusted kanban worker planted in
+    its own profile home before this ever runs (``ensure_hermes_home()`` is
+    re-entered on every gateway restart / CLI invocation / task respawn, and
+    ``mkdir(..., exist_ok=True)`` silently accepts a pre-existing symlink in
+    place of a real directory). Bail out before ``chmod`` too, not just
+    ``chown`` — chmod-ing through a symlink to an attacker-chosen external
+    directory is its own tampering primitive, and there is nothing useful
+    left to secure once we know ``path`` isn't the real directory anyway.
     """
     if is_managed():
+        return
+    if os.path.islink(path):
+        logger.warning(
+            "Refusing to chmod %s — it is a symlink, not a real directory. "
+            "This can happen if an untrusted process planted it; leaving "
+            "permissions/target untouched.",
+            path,
+        )
         return
     try:
         mode_str = os.environ.get("HERMES_HOME_MODE", "").strip()
@@ -7024,7 +7065,6 @@ def load_env() -> Dict[str, str]:
     menu paint on top of the OAuth-refresh slowness. The mtime check
     invalidates the cache when the user edits .env mid-process.
     """
-    global _env_cache
     env_path = get_env_path()
 
     try:
@@ -7036,38 +7076,45 @@ def load_env() -> Dict[str, str]:
     except Exception:
         cache_key = None
 
-    if cache_key is not None and _env_cache is not None:
-        cached_key, cached_vars = _env_cache
-        if cached_key == cache_key:
-            return dict(cached_vars)
+    # This is called from many concurrently-running request-handling threads
+    # (terminal tool env injection, cron, CLI). Without a lock, two threads
+    # racing the cache-miss branch each open+read the file independently
+    # (wasteful but harmless), but the real hazard is the read-check-then-act
+    # on the shared ``_env_cache`` global itself, which is unsynchronized
+    # elsewhere in the process. Serialize the whole read-or-populate sequence.
+    with _env_cache_lock:
+        if cache_key is not None and _env_cache is not None:
+            cached_key, cached_vars = _env_cache
+            if cached_key == cache_key:
+                return dict(cached_vars)
 
-    env_vars: Dict[str, str] = {}
+        env_vars: Dict[str, str] = {}
 
-    if env_path.exists():
-        # On Windows, open() defaults to the system locale (cp1252) which can
-        # fail on UTF-8 .env files. Always use explicit UTF-8; tolerate BOM
-        # via utf-8-sig since users may edit .env in Notepad which adds one.
-        open_kw = {"encoding": "utf-8-sig", "errors": "replace"}
-        with open(env_path, **open_kw) as f:
-            raw_lines = f.readlines()
-        # Sanitize before parsing: split concatenated lines & drop stale
-        # placeholders so corrupted .env files don't produce invalid tokens.
-        lines = _sanitize_env_lines(raw_lines)
-        for line in lines:
-            line = line.strip()
-            if line and not line.startswith('#') and '=' in line:
-                # Strip the bash-compatible ``export `` prefix so lines like
-                # ``export API_KEY=...`` parse as ``API_KEY`` rather than being
-                # stored under the wrong key ``"export API_KEY"`` (#6659).
-                if line.startswith('export '):
-                    line = line[7:]
-                key, _, value = line.partition('=')
-                env_vars[key.strip()] = _parse_env_value(value)
+        if env_path.exists():
+            # On Windows, open() defaults to the system locale (cp1252) which can
+            # fail on UTF-8 .env files. Always use explicit UTF-8; tolerate BOM
+            # via utf-8-sig since users may edit .env in Notepad which adds one.
+            open_kw = {"encoding": "utf-8-sig", "errors": "replace"}
+            with open(env_path, **open_kw) as f:
+                raw_lines = f.readlines()
+            # Sanitize before parsing: split concatenated lines & drop stale
+            # placeholders so corrupted .env files don't produce invalid tokens.
+            lines = _sanitize_env_lines(raw_lines)
+            for line in lines:
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    # Strip the bash-compatible ``export `` prefix so lines like
+                    # ``export API_KEY=...`` parse as ``API_KEY`` rather than being
+                    # stored under the wrong key ``"export API_KEY"`` (#6659).
+                    if line.startswith('export '):
+                        line = line[7:]
+                    key, _, value = line.partition('=')
+                    env_vars[key.strip()] = _parse_env_value(value)
 
-    if cache_key is not None:
-        _env_cache = (cache_key, dict(env_vars))
+        if cache_key is not None:
+            globals()["_env_cache"] = (cache_key, dict(env_vars))
 
-    return env_vars
+        return env_vars
 
 
 # Module-level memo for load_env(), keyed on (path, mtime, size).
@@ -7076,6 +7123,12 @@ def load_env() -> Dict[str, str]:
 # (set_env_value, save_env, etc.) without relying on filesystem mtime
 # resolution.
 _env_cache: Optional[Tuple[Tuple[str, Optional[float], Optional[int]], Dict[str, str]]] = None
+
+# Guards read-check-then-populate access to ``_env_cache`` above. load_env()
+# is called concurrently from many request-handling threads (terminal tool
+# env injection per tool call, cron, CLI); without this, concurrent cache
+# misses race on the shared global with no synchronization at all.
+_env_cache_lock = threading.Lock()
 
 
 def invalidate_env_cache() -> None:
@@ -7086,8 +7139,8 @@ def invalidate_env_cache() -> None:
     filesystems with coarse mtime resolution. Reads invalidate naturally
     via the mtime/size check.
     """
-    global _env_cache
-    _env_cache = None
+    with _env_cache_lock:
+        globals()["_env_cache"] = None
 
 
 _STRUCTURED_VALUE_MARKERS = ("://", "?", "&")
