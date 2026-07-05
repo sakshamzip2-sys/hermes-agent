@@ -94,15 +94,17 @@ line. The script injects credentials by name only; keep it that way.
   `agent-profiles/<slug>/SOUL.md` and the pre-written `profiles/<slug>/config.yaml`
   lazily on the first request, so a readonly/readonly-connectors agent is usable at
   once.
-- **Restart REQUIRED** — (a) **messaging adapters**: a messaging-class agent's chat
+- **Restart REQUIRED** — **messaging adapters**: a messaging-class agent's chat
   platform adapter only starts when the gateway boots, so the agent cannot receive
-  messages until a restart; (b) **full-membrane `_bound` binding of a NEWLY
-  side-effecting agent**: the gateway's membrane-binding set (hardcoded
-  {security, engineering, engineering-ops} UNION installed profiles with
-  `gateway.membrane_bound: true`) is what isolates the profile's home, and the
-  `membrane_bound: true` flag in the newly installed config needs the gateway to
-  re-read it — until then the new agent is not membrane-bound. Note this in your
-  handoff; the restart itself is an operator action, not yours.
+  messages until a restart. Note this in your handoff; the restart itself is an operator
+  action, not yours.
+- **Note on `membrane_bound`:** manufactured business agents are deliberately NOT
+  membrane-bound (binding would repoint their skill home and drop the global `core`
+  bundle), so no restart is needed for permission binding — their deny guardrails enforce
+  on the CLI path, and the install already published their skill category into the global
+  pool for the gateway path. `gateway.membrane_bound` remains an opt-in mechanism for
+  self-contained ops profiles only; if you ever install one, its binding needs a gateway
+  re-read (restart).
 
 ## Update / revoke (same gate, fresh proof)
 
