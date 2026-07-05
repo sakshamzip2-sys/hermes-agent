@@ -30,6 +30,7 @@ APPROVAL_TASK=""
 HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
 REPO=""
 SANDBOX=0
+ACCEPT_SHARED_UID=0
 SLUG=""
 
 while [ $# -gt 0 ]; do
@@ -40,6 +41,13 @@ while [ $# -gt 0 ]; do
     --repo) REPO="${2:-}"; shift 2 ;;
     --slug) SLUG="${2:-}"; shift 2 ;;
     --sandbox) SANDBOX=1; shift ;;
+    # Explicit operator override for a SINGLE-UID host (like a personal root VM) where the
+    # OS-isolation preflight (distinct ops uid) can never be satisfied. It installs into the
+    # DEFAULT production home and waives ONLY the exit-79 isolation check — the human-approval
+    # gate (77), the content-hash binding (78), and the lint re-check are ALL still enforced.
+    # The operator is affirming that on this box every profile already shares one uid (the
+    # documented residual), so software isolation adds nothing here. NOT for a multi-tenant host.
+    --accept-shared-uid-risk) ACCEPT_SHARED_UID=1; shift ;;
     --update) ACTION="update"; shift ;;
     --revoke) ACTION="revoke"; shift ;;
     -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -156,11 +164,20 @@ else
     isolation_ok=0
   fi
   if [ "$isolation_ok" -ne 1 ]; then
-    echo "agent_install.sh: REFUSE — OS-isolation preflight failed (Gate 1). A production install requires a" >&2
-    echo "  separate ops uid the gateway cannot read. Provision it, or run a --sandbox install for testing." >&2
-    exit 79
+    if [ "$ACCEPT_SHARED_UID" -eq 1 ]; then
+      echo "agent_install.sh: WARNING — OS-isolation preflight NOT satisfied, but --accept-shared-uid-risk" >&2
+      echo "  was given. Installing into the production home on a SINGLE-UID host. The human-approval gate," >&2
+      echo "  hash binding, and lint are still enforced; the RESIDUAL is that a fully hostile process sharing" >&2
+      echo "  this uid could bypass software gates (true of every profile on this box). NOT for multi-tenant hosts." >&2
+    else
+      echo "agent_install.sh: REFUSE — OS-isolation preflight failed (Gate 1). A production install requires a" >&2
+      echo "  separate ops uid the gateway cannot read. Provision it, run --sandbox for testing, or (single-uid" >&2
+      echo "  host only) pass --accept-shared-uid-risk to install into the production home anyway." >&2
+      exit 79
+    fi
+  else
+    echo "agent_install.sh: OS-isolation preflight passed."
   fi
-  echo "agent_install.sh: OS-isolation preflight passed."
 fi
 
 # --- LINT RE-CHECK (fail-closed) --------------------------------------------------

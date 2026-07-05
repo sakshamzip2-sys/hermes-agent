@@ -657,6 +657,35 @@ def test_monitor_reports_missing_install(tmp_path):
     assert r.returncode == 91 and "MISSING" in r.stderr
 
 
+def test_accept_shared_uid_installs_to_default_home_but_keeps_gates(tmp_path, monkeypatch):
+    """Single-uid production path: --accept-shared-uid-risk waives ONLY the exit-79 OS-isolation
+    preflight (which a single-root-uid box like the Maya VM can never satisfy), while the
+    human-approval (77), hash-binding (78), and lint gates all still enforce."""
+    fake_home = tmp_path / "fh"
+    (fake_home / ".hermes").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    home = fake_home / ".hermes"
+    d = _emit(tmp_path, slug="uidprobe")
+    h = _hash(d)
+    appr = _mk_approval_board(home, "uidprobe", h)
+    env = {**os.environ, "HERMES_HOME": str(home), "HOME": str(fake_home)}
+    # Without the override: non-sandbox install into the default home w/o isolation -> 79.
+    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", appr,
+                        "--home", str(home), "--repo", str(REPO)], env=env, capture_output=True, text=True)
+    assert r.returncode == 79, f"no override must exit 79: {r.returncode} {r.stderr}"
+    # With the override: installs, with a loud warning.
+    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", appr,
+                        "--home", str(home), "--repo", str(REPO), "--accept-shared-uid-risk"],
+                       env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and "INSTALL: OK" in r.stdout and "WARNING" in r.stderr
+    assert (home / "profiles" / "uidprobe" / "SOUL.md").is_file()
+    # The override does NOT waive the human gate: a bad approval still 77.
+    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", "nope",
+                        "--home", str(home), "--repo", str(REPO), "--accept-shared-uid-risk"],
+                       env=env, capture_output=True, text=True)
+    assert r.returncode == 77, f"override must still enforce the human gate: {r.returncode}"
+
+
 def test_revoke_preserves_other_agents_manifest(tmp_path):
     """S1: revoking one agent must not drop another agent's manifest entry, and a corrupt
     manifest must be backed up, not silently wiped."""
