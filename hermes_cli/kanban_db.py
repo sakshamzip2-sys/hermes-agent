@@ -7750,51 +7750,120 @@ def _worker_privilege_drop(profile_arg, kanban_cfg=None):
 
 
 def _chown_worker_tree_safely(workspace, log_dir, drop_uid, drop_gid):
-    """chown a dropped worker's workspace + log dir to it, SYMLINK-SAFE.
+    """chown a dropped worker's workspace + log dir to it, TOCTOU- and symlink-SAFE.
 
-    The workspace is an attacker-influenceable git worktree — the untrusted build
-    worker writes into it and its workspace persists across re-spawns. A naive
-    ``os.chown`` FOLLOWS symlinks (``follow_symlinks=True`` by default), so a symlink
-    the worker planted (e.g. ``notes.txt -> /root/.hermes/profiles/engineering-ops/.env``
-    or ``-> /root/.ssh/authorized_keys``) would make this ROOT loop chown that external
-    target to the low-priv uid — turning the isolation mechanism into a local root
-    escalation primitive (found by fresh security review). Defenses, all applied here:
-      * ``os.walk(followlinks=False)`` — never descend into a symlinked directory;
-      * skip any entry that is itself a symlink (``os.path.islink``);
-      * ``os.chown(..., follow_symlinks=False)`` — operate on the link, never its target;
-      * realpath-containment — never touch anything that resolves outside the workspace.
+    The workspace is an attacker-influenceable git worktree — the untrusted worker writes
+    into it and it persists across re-spawns. A naive path-based ``os.chown`` FOLLOWS
+    symlinks by default, so a planted symlink (e.g.
+    ``notes.txt -> /root/.hermes/profiles/engineering-ops/.env`` or
+    ``-> /root/.ssh/authorized_keys``) would make this ROOT loop chown that external target
+    to the low-priv uid — a local root-escalation primitive. Even ``follow_symlinks=False``
+    only protects the FINAL component, leaving an intermediate-directory TOCTOU race.
+
+    This walk is fd-relative and therefore immune to both: every directory is opened with
+    ``O_NOFOLLOW | O_DIRECTORY`` and every stat/open/chown is performed *relative to that
+    open fd* (``dir_fd=``), so a component swapped after the open still refers to the
+    original pinned inode. Refusals: symlinks (skipped, never followed), regular files with
+    ``st_nlink > 1`` (a possible hardlink to an external inode — belt-and-suspenders atop
+    Linux ``fs.protected_hardlinks=1``), and any dir that is itself a symlink at open time
+    (``O_NOFOLLOW`` makes the open fail with ELOOP). Falls back to a path-based
+    symlink-safe walk only if fd-relative ops are unsupported on this platform.
     """
-    def _safe_chown(path):
+    import stat as _stat
+
+    fd_ok = (
+        os.chown in os.supports_dir_fd
+        and os.open in os.supports_dir_fd
+        and os.lstat in os.supports_dir_fd
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+    )
+
+    def _chown_entry(name, dir_fd):
+        # chown a single entry (file or dir) relative to its parent's open fd, never
+        # following a symlink and never touching a multiply-linked inode.
         try:
-            st = os.lstat(path)  # lstat: never follows a symlink
-            import stat as _stat
+            st = os.lstat(name, dir_fd=dir_fd)
             if _stat.S_ISLNK(st.st_mode):
-                return  # never chown through / into a symlink
-            # A regular file with >1 hardlink shares its inode with another directory
-            # entry — possibly a hardlink the worker planted to a file OUTSIDE the
-            # workspace; chowning it would change that shared inode's owner. Linux's
-            # default fs.protected_hardlinks=1 already forbids a low-priv worker
-            # hardlinking a root-owned file, but skip nlink>1 as defense-in-depth (a
-            # fresh worktree file / log legitimately has nlink==1).
+                return
+            if _stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                return
+            os.chown(name, drop_uid, drop_gid, dir_fd=dir_fd, follow_symlinks=False)
+        except (OSError, NotImplementedError):
+            pass
+
+    def _walk_fd(dir_fd, depth=0):
+        if depth > 64:  # runaway guard
+            return
+        try:
+            names = os.listdir(dir_fd)
+        except OSError:
+            return
+        for name in names:
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+            if _stat.S_ISLNK(st.st_mode):
+                continue  # never chown or descend a symlink
+            if _stat.S_ISDIR(st.st_mode):
+                _chown_entry(name, dir_fd)
+                try:
+                    sub = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=dir_fd)
+                except OSError:
+                    continue  # O_NOFOLLOW -> a raced symlink fails to open; safe
+                try:
+                    _walk_fd(sub, depth + 1)
+                finally:
+                    os.close(sub)
+            elif _stat.S_ISREG(st.st_mode):
+                _chown_entry(name, dir_fd)
+
+    def _chown_root_and_walk(base):
+        if not base or not os.path.isdir(base) or os.path.islink(base):
+            return
+        try:
+            fd = os.open(base, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+        except OSError:
+            return  # base itself is a symlink or vanished -> skip
+        try:
+            try:
+                os.chown(fd, drop_uid, drop_gid)  # fchown the root dir via its own fd
+            except (OSError, TypeError):
+                pass
+            _walk_fd(fd)
+        finally:
+            os.close(fd)
+
+    if fd_ok:
+        _chown_root_and_walk(log_dir)
+        _chown_root_and_walk(workspace)
+        return
+
+    # Fallback (rare: platform without fd-relative chown/open). Path-based but still
+    # symlink-safe + hardlink-safe + realpath-contained; the intermediate-TOCTOU residual
+    # only applies here and only against a live racer.
+    def _safe_chown_path(path):
+        try:
+            st = os.lstat(path)
+            if _stat.S_ISLNK(st.st_mode):
+                return
             if _stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
                 return
             os.chown(path, drop_uid, drop_gid, follow_symlinks=False)
         except (OSError, NotImplementedError):
             pass
 
-    if log_dir and os.path.isdir(log_dir) and not os.path.islink(log_dir):
-        _safe_chown(log_dir)
-    if workspace and os.path.isdir(workspace) and not os.path.islink(workspace):
-        ws_real = os.path.realpath(workspace)
-        for _root, _dirs, _files in os.walk(workspace, followlinks=False):
-            # Prune any dir that resolves outside the workspace root (belt-and-suspenders
-            # with the per-entry symlink skips).
-            if not os.path.realpath(_root).startswith(ws_real):
-                _dirs[:] = []
-                continue
-            _safe_chown(_root)
-            for _n in _files:
-                _safe_chown(os.path.join(_root, _n))
+    for base in (log_dir, workspace):
+        if base and os.path.isdir(base) and not os.path.islink(base):
+            base_real = os.path.realpath(base)
+            _safe_chown_path(base)
+            for _root, _dirs, _files in os.walk(base, followlinks=False):
+                if not os.path.realpath(_root).startswith(base_real):
+                    _dirs[:] = []
+                    continue
+                for _n in _files:
+                    _safe_chown_path(os.path.join(_root, _n))
 
 
 def _default_spawn(

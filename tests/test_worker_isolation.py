@@ -150,3 +150,37 @@ def test_empty_map_value_fails_closed_as_root():
     # non-root: still a no-drop (can't drop anyway), not a crash
     with mock.patch.object(kb.os, "geteuid", return_value=1000):
         assert kb._worker_privilege_drop("engineering", kanban_cfg={"worker_uid_map": {"engineering": ""}}) is None
+
+
+def test_chown_fd_relative_walk_is_symlink_and_toctou_safe(tmp_path):
+    """Exercise the REAL fd-relative walk (not the fallback): force fd_ok=True, spy os.chown,
+    and confirm every chown is fd-relative (dir_fd set or fchown of the root), symlinks are
+    never touched or descended, and no external target is reached. This is the TOCTOU-hard
+    path the fresh review asked for and that the mocked tests otherwise skip."""
+    ws = tmp_path / "ws"; (ws / "sub").mkdir(parents=True)
+    (ws / "real.txt").write_text("a")
+    (ws / "sub" / "nested.txt").write_text("b")
+    external = tmp_path / "EXTERNAL"; external.write_text("secret")
+    (ws / "evil").symlink_to(external)             # symlink file -> outside
+    (ws / "evildir").symlink_to(tmp_path / "x")    # symlink dir -> outside
+
+    calls = []  # (name_or_fd, dir_fd_present, follow_symlinks)
+    def spy(path, uid, gid, *, dir_fd=None, follow_symlinks=True):
+        calls.append((path, dir_fd is not None, follow_symlinks))
+
+    class _AllContains:
+        def __contains__(self, _): return True   # force fd_ok = True
+
+    with mock.patch.object(kb.os, "chown", side_effect=spy), \
+         mock.patch.object(kb.os, "supports_dir_fd", _AllContains()):
+        kb._chown_worker_tree_safely(str(ws), None, 2000, 2000)
+
+    names = [c[0] for c in calls]
+    assert "real.txt" in names and "nested.txt" in names, "real files chowned via fd-relative name"
+    assert "evil" not in names and "evildir" not in names, "symlinks never chowned"
+    assert "EXTERNAL" not in names and str(external) not in names, "external target never reached"
+    # every file/dir chown (name is a str) must be fd-relative; the root fchown uses an int fd.
+    for path, has_dirfd, follow in calls:
+        if isinstance(path, str):
+            assert has_dirfd, f"chown on {path!r} must be dir_fd-relative (TOCTOU-safe)"
+            assert follow is False, f"chown on {path!r} must be follow_symlinks=False"
