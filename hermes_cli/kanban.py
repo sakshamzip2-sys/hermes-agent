@@ -1952,26 +1952,35 @@ def _worker_gate_violation(conn, task_id: str, verb: str = "act on") -> Optional
     own = os.environ.get("HERMES_KANBAN_TASK") or ""
     if not own or task_id == own:
         return None  # not a worker, or acting on its own task — allowed
+    # A worker is narrowly scoped to its OWN task (mirrors the tool-path guard
+    # tools/kanban_tools.py `_enforce_worker_task_ownership`): it may not mutate ANY
+    # foreign card. This is what makes the human deploy gate hold — it stops not only the
+    # obvious "complete the unassigned approval" but also the forge chain (create an
+    # assigned card, complete it, unassign it to fabricate the done+unassigned approval
+    # ancestor eng_deploy.sh trusts). Orchestrators / humans (no HERMES_KANBAN_TASK) are
+    # exempt — routing legitimately touches other cards. Cross-task hand-offs go through
+    # kanban_comment / kanban_create, never a direct mutation of a sibling.
     try:
         task = kb.get_task(conn, task_id)
     except Exception:
         return None  # unknown id: let the normal handler report it
     if task is None:
         return None
-    if not (getattr(task, "assignee", "") or "").strip():
-        return (
-            f"refusing: worker {own!r} may not {verb} the unassigned task {task_id!r} — "
-            f"unassigned cards are human gates or routing placeholders. Act on it from a "
-            f"human shell (no HERMES_KANBAN_TASK set)."
-        )
     gate = _gate_ancestor(conn, task_id)
-    if gate:
-        return (
-            f"refusing: worker {own!r} may not {verb} task {task_id!r} — it is gated "
-            f"behind the unassigned approval card {gate!r} (which no human has completed). "
-            f"The gate must be cleared from a human shell."
+    unassigned = not (getattr(task, "assignee", "") or "").strip()
+    if unassigned:
+        detail = (
+            "unassigned cards are human gates or routing placeholders"
         )
-    return None
+    elif gate:
+        detail = f"it is gated behind the unassigned approval card {gate!r}"
+    else:
+        detail = "workers are scoped to their own task"
+    return (
+        f"refusing: worker {own!r} may not {verb} the foreign task {task_id!r} — {detail}. "
+        f"Act on it from a human shell (no HERMES_KANBAN_TASK), or use kanban_comment / "
+        f"kanban_create for cross-task work."
+    )
 
 
 def _cmd_complete(args: argparse.Namespace) -> int:
