@@ -709,6 +709,40 @@ def test_lint_fails_on_forged_membrane_bound(tmp_path):
     assert r.returncode != 0 and "membrane_bound" in r.stderr
 
 
+def test_lint_fails_on_non_mapping_permissions(tmp_path):
+    """max-eval residual 1: permissions as a list/scalar must fail cleanly, not crash."""
+    d = _emit(tmp_path)
+    cfg = yaml.safe_load((d / "config.yaml").read_text())
+    cfg["permissions"] = ["Read(**)"]  # a list, not a mapping
+    (d / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    r = _lint(d)
+    assert r.returncode != 0 and "permissions must be a mapping" in r.stderr
+    assert "Traceback" not in r.stderr and "AttributeError" not in r.stderr
+
+
+def test_lint_fails_on_broad_read_glob_reaching_env(tmp_path):
+    """max-eval residual 2: a broad Read glob that would grant reading any profile .env
+    (Read(**), Read(/**), Read(~/**)) is a credential-exfil vector — reject it even though
+    it contains no literal '.env'/'profiles/' substring."""
+    for g in ["Read(**)", "Read(/**)", "Read(~/**)", "Read(/root/**)"]:
+        d = _emit(tmp_path / ("g" + str(abs(hash(g)) % 99999)), slug="readtest", risk="readonly")
+        cfg = yaml.safe_load((d / "config.yaml").read_text())
+        cfg.setdefault("permissions", {})["allow"] = [g]
+        (d / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        r = _lint(d)
+        assert r.returncode != 0 and "RECURSION" in r.stderr, f"allow=[{g}] must be caught: {r.stderr}"
+
+
+def test_lint_allows_a_narrow_read(tmp_path):
+    """No false positive: a narrow project-scoped read is fine."""
+    d = _emit(tmp_path, risk="readonly")
+    cfg = yaml.safe_load((d / "config.yaml").read_text())
+    cfg.setdefault("permissions", {})["allow"] = ["Read(./data/**)"]
+    (d / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    r = _lint(d)
+    assert r.returncode == 0, f"a narrow read must pass: {r.stdout}\n{r.stderr}"
+
+
 def test_golden_boilerplate_matches_shipped_membranes():
     legal_soul = (REPO / "profile_templates" / "legal" / "SOUL.md").read_text().replace("\r\n", "\n")
     for name in ("using-your-skills.md", "self-evolution-loop.md"):

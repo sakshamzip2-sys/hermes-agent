@@ -408,9 +408,19 @@ if isinstance(cfg, dict):
             resolved = os.path.realpath(tok.replace("<REPO>", repo_root_for_lint))
             if "engineering" in toklow or "engineering" in resolved.casefold():
                 fail("RECURSION", f"skills.external_dirs '{tok}' points at engineering skills (resolved: {resolved})")
-    perms = cfg.get("permissions") or {}
+    perms = cfg.get("permissions")
+    # permissions must be a mapping — a list/scalar would make perms.get() throw below
+    # (fail-closed only by luck of set -e). Reject it explicitly. (max-eval residual 1.)
+    if perms is not None and not isinstance(perms, dict):
+        fail("CONFIG", f"permissions must be a mapping, got {type(perms).__name__}")
+        perms = {}
+    perms = perms or {}
     for bucket in ("allow", "ask"):
-        for entry in (perms.get(bucket) or []):
+        bucket_val = perms.get(bucket)
+        if bucket_val is not None and not isinstance(bucket_val, list):
+            fail("CONFIG", f"permissions.{bucket} must be a list, got {type(bucket_val).__name__}")
+            bucket_val = []
+        for entry in (bucket_val or []):
             e = str(entry)
             elow = e.casefold()
             for scr in FORBIDDEN_SCRIPTS:
@@ -419,6 +429,25 @@ if isinstance(cfg, dict):
             for sub in FORBIDDEN_ALLOW_SUBSTR:
                 if sub in elow:
                     fail("RECURSION", f"permissions.{bucket} entry '{e}' references forbidden '{sub}'")
+            # A broad Read/file glob can subsume any profile's .env or tree without ever
+            # containing the literal substrings above (e.g. Read(**), Read(/**), Read(~/**)).
+            # Resolve through the engine: reject any allow that would grant a read of a
+            # .env or another profile's home. (max-eval residual 2 — file-read exfil.)
+            if _pr_mod is not None:
+                try:
+                    rule = _pr_mod.parse_rule(e, bucket)
+                    if rule is not None:
+                        # Absolute AND tilde-form probes: a glob like Read(~/**) matches the
+                        # tilde path but not the /root form, so probe both.
+                        for probe in ("/root/.hermes/profiles/engineering-ops/.env",
+                                      "/home/u/.hermes/.env", "/root/.hermes/profiles/other/config.yaml",
+                                      "~/.hermes/.env", "~/.hermes/profiles/other/.env"):
+                            if rule.matches("read", probe) or rule.matches("read_file", probe):
+                                fail("RECURSION", f"permissions.{bucket} entry '{e}' grants reading a "
+                                                  f"profile .env / home ({probe}) — credential/exfil risk")
+                                break
+                except Exception:
+                    pass
             # DEFAULT-DENY every allow entry that grants the TERMINAL (shell) tool, in ANY
             # spelling. A business agent acts through its skills and tools, never a raw
             # shell allow — any shell allow can be steered to run the privileged scripts,
