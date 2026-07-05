@@ -302,23 +302,21 @@ def test_install_filters_creds_by_risk_class_not_union(tmp_path, monkeypatch):
         (d / "CREDENTIALS.md").read_text() + "\n${OC_ROUTER_API_KEY} ${TELEGRAM_BOT_TOKEN}\n", encoding="utf-8")
     h = _hash(d)
 
-    # A prod home with OS isolation satisfied so cred injection actually runs (non-sandbox).
+    # A prod home; reach the non-sandbox cred-injection path via the single-uid operator
+    # override (the isolation preflight is a separate concern, tested elsewhere).
     fake_home = tmp_path / "fh"
     ops = fake_home / ".hermes" / "profiles" / "engineering-ops"
     ops.mkdir(parents=True)
-    (ops / ".ops-sentinel").write_text("x"); (ops / ".ops-sentinel").chmod(0o400)
     (ops / ".env").write_text("OC_ROUTER_API_KEY=routerval\nTELEGRAM_BOT_TOKEN=telegramval\n")
     (ops / ".env").chmod(0o600)
     home = fake_home / ".hermes"
     monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.setenv("HERMES_GATEWAY_UID", str(os.getuid() + 1))  # a DISTINCT uid
     appr = _mk_approval_board(home, "research-only", h)
-    env = {**os.environ, "HERMES_HOME": str(home), "HOME": str(fake_home),
-           "HERMES_GATEWAY_UID": str(os.getuid() + 1)}
+    env = {**os.environ, "HERMES_HOME": str(home), "HOME": str(fake_home)}
     r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", appr,
-                        "--home", str(home), "--repo", str(REPO)],  # NON-sandbox
+                        "--home", str(home), "--repo", str(REPO), "--accept-shared-uid-risk"],  # NON-sandbox
                        env=env, capture_output=True, text=True)
-    assert r.returncode == 0, f"prod install with isolation should succeed: rc={r.returncode} {r.stdout} {r.stderr}"
+    assert r.returncode == 0, f"prod install (single-uid path) should succeed: rc={r.returncode} {r.stdout} {r.stderr}"
     injected = (home / "profiles" / "research-only" / ".env")
     body = injected.read_text() if injected.exists() else ""
     assert "OC_ROUTER_API_KEY=routerval" in body, "in-class cred must be injected"

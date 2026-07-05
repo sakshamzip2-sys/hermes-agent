@@ -7665,6 +7665,69 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
         return None
 
 
+def _worker_privilege_drop(profile_arg, kanban_cfg=None):
+    """Resolve the ``(uid, gid, username)`` to spawn a worker under, or ``None``.
+
+    Real OS isolation for the agent factory (ADR-0002 Gate 1): an operator maps
+    UNTRUSTED stage profiles (which run claude/codex on arbitrary manufactured
+    personas — the attack surface) to a low-privilege system user in
+    ``config.yaml``::
+
+        kanban:
+          worker_uid_map:
+            engineering: ocworker      # stage workers drop to this uid
+            # engineering-ops omitted  => stays as the (root) dispatcher uid
+
+    A mapped profile's worker is then spawned under that uid via ``Popen(user=…)``,
+    so it CANNOT read another profile's ``.env`` or the ops production credentials
+    (which stay root:600). This is what makes ``HERMES_GATEWAY_UID`` a real boundary
+    rather than a bare assertion. Unmapped profiles (the default, empty map) keep
+    the dispatcher's uid — byte-for-byte the historical behavior.
+
+    POSIX-only, and only when the dispatcher runs as root (only root can setuid a
+    child). Fail-CLOSED on a mapped-but-missing user (a misconfiguration must not
+    silently spawn the untrusted worker as root); a non-root dispatcher (dev/test)
+    logs and returns ``None`` since it structurally cannot drop.
+    """
+    if _IS_WINDOWS:
+        return None
+    if kanban_cfg is None:
+        try:
+            from hermes_cli.config import load_config
+
+            kanban_cfg = (load_config().get("kanban") or {})
+        except Exception:
+            kanban_cfg = {}
+    uid_map = (kanban_cfg or {}).get("worker_uid_map") or {}
+    if not isinstance(uid_map, dict) or profile_arg not in uid_map:
+        return None
+    username = str(uid_map[profile_arg] or "").strip()
+    if not username:
+        return None
+    try:
+        is_root = (os.geteuid() == 0)
+    except AttributeError:  # pragma: no cover - non-POSIX
+        return None
+    if not is_root:
+        _log.warning(
+            "kanban worker_uid_map maps %r -> %r but the dispatcher is not root "
+            "(euid=%s); cannot drop privileges, worker runs unchanged.",
+            profile_arg, username, os.geteuid(),
+        )
+        return None
+    import pwd
+    try:
+        pw = pwd.getpwnam(username)
+    except KeyError:
+        # Fail CLOSED: the operator asked for isolation on this profile; spawning it
+        # as root would silently defeat that. Refuse so the misconfig is visible.
+        raise RuntimeError(
+            f"kanban worker_uid_map: user {username!r} (for profile {profile_arg!r}) "
+            f"does not exist; refusing to spawn without the intended isolation"
+        )
+    return (pw.pw_uid, pw.pw_gid, username)
+
+
 def _default_spawn(
     task: Task,
     workspace: str,
@@ -7811,8 +7874,48 @@ def _default_spawn(
     rotate_bytes, backup_count = worker_log_rotation_config()
     _rotate_worker_log(log_path, rotate_bytes, backup_count)
 
+    # OS-isolation (ADR-0002 Gate 1): drop an untrusted stage worker to a
+    # low-privilege uid if the operator mapped its profile in
+    # kanban.worker_uid_map. Resolved BEFORE opening the log so a fail-closed
+    # misconfiguration (mapped user missing) never spawns the worker at all.
+    drop = _worker_privilege_drop(profile_arg)
+    popen_priv_kwargs: dict = {}
+    if drop is not None:
+        drop_uid, drop_gid, drop_user = drop
+        # The dropped child must own/write its own workspace + log dir (it no
+        # longer runs as root). chown them to the target uid; the ops
+        # credentials it must NOT read stay root:600 and are untouched here.
+        try:
+            os.chown(log_dir, drop_uid, drop_gid)
+        except OSError:
+            pass
+        if workspace and os.path.isdir(workspace):
+            for _root, _dirs, _files in os.walk(workspace):
+                try:
+                    os.chown(_root, drop_uid, drop_gid)
+                except OSError:
+                    pass
+                for _n in _files:
+                    try:
+                        os.chown(os.path.join(_root, _n), drop_uid, drop_gid)
+                    except OSError:
+                        pass
+        popen_priv_kwargs = {"user": drop_uid, "group": drop_gid}
+        try:
+            import grp  # supplementary groups: only the target user's own
+            popen_priv_kwargs["extra_groups"] = [
+                g.gr_gid for g in grp.getgrall() if drop_user in g.gr_mem
+            ]
+        except Exception:
+            pass
+
     # Use 'a' so a re-run on unblock appends rather than overwrites.
     log_f = open(log_path, "ab")
+    if drop is not None:
+        try:
+            os.chown(log_path, drop[0], drop[1])
+        except OSError:
+            pass
     try:
         proc = subprocess.Popen(  # noqa: S603 -- argv is a fixed list built above
             cmd,
@@ -7823,6 +7926,7 @@ def _default_spawn(
             env=env,
             start_new_session=True,
             creationflags=subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
+            **popen_priv_kwargs,
         )
     except FileNotFoundError:
         log_f.close()

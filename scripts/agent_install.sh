@@ -163,6 +163,31 @@ else
     echo "  isolation: gateway uid not declared distinct from ops uid (set HERMES_GATEWAY_UID to a different uid)" >&2
     isolation_ok=0
   fi
+  # The mechanism must be REAL, not a bare HERMES_GATEWAY_UID assertion: the base config
+  # must map the untrusted stage profile(s) to a low-priv uid via kanban.worker_uid_map,
+  # and that uid must be the declared gateway-worker uid. Without this, workers still run
+  # as root and the "isolation" is cosmetic (the recon finding this preflight now closes).
+  base_cfg="$DEFAULT_HOME/config.yaml"
+  mapped_uid="$(python3 - "$base_cfg" "$gw_uid" <<'PY' 2>/dev/null || echo ERR
+import sys
+try:
+    import yaml, pwd
+    cfg = yaml.safe_load(open(sys.argv[1])) or {}
+    m = ((cfg.get("kanban") or {}).get("worker_uid_map") or {})
+    if not isinstance(m, dict) or "engineering" not in m:
+        print("UNMAPPED"); raise SystemExit
+    u = str(m["engineering"]).strip()
+    print(str(pwd.getpwnam(u).pw_uid))
+except SystemExit:
+    pass
+except Exception:
+    print("ERR")
+PY
+)"
+  if [ "$mapped_uid" != "$gw_uid" ]; then
+    echo "  isolation: base config kanban.worker_uid_map does not map 'engineering' to the gateway-worker uid ($gw_uid); the drop is not active (got: ${mapped_uid})" >&2
+    isolation_ok=0
+  fi
   if [ "$isolation_ok" -ne 1 ]; then
     if [ "$ACCEPT_SHARED_UID" -eq 1 ]; then
       echo "agent_install.sh: WARNING — OS-isolation preflight NOT satisfied, but --accept-shared-uid-risk" >&2
