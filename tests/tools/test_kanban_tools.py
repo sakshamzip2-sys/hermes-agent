@@ -1238,7 +1238,7 @@ def test_create_rejects_non_list_skills(worker_env):
     assert json.loads(out).get("error")
 
 
-def test_link_happy_path(worker_env):
+def test_link_happy_path(worker_env, monkeypatch):
     from hermes_cli import kanban_db as kb
     conn = kb.connect()
     try:
@@ -1247,6 +1247,13 @@ def test_link_happy_path(worker_env):
     finally:
         conn.close()
     from tools import kanban_tools as kt
+    # Linking board structure is an orchestrator/coordinator operation. A WORKER
+    # (HERMES_KANBAN_TASK set) may not relink foreign cards — that would let a pre-deploy
+    # worker re-parent a rogue deploy card under the human-approval gate. It is refused:
+    worker_out = json.loads(kt._handle_link({"parent_id": a, "child_id": b}))
+    assert "error" in worker_out and "scoped" in worker_out["error"], worker_out
+    # In an orchestrator context (no HERMES_KANBAN_TASK) the same link succeeds.
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     out = kt._handle_link({"parent_id": a, "child_id": b})
     d = json.loads(out)
     assert d["ok"] is True

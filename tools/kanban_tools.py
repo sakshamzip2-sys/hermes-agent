@@ -891,6 +891,14 @@ def _handle_create(args: dict, **kw) -> str:
         return tool_error(
             f"parents must be a list of task ids, got {type(parents).__name__}"
         )
+    # A worker may only parent a NEW card under its OWN task (mirrors the CLI guard). This
+    # stops a pre-deploy worker injecting a rogue engineering-ops deploy card under the
+    # foreign human-approval card to ride the human's approval. Orchestrators (no
+    # HERMES_KANBAN_TASK) are exempt and own pipeline/incident-chain creation.
+    for _pid in parents:
+        _own_err = _enforce_worker_task_ownership(str(_pid))
+        if _own_err:
+            return _own_err
     board = args.get("board")
     try:
         kb, conn = _connect(board=board)
@@ -1083,6 +1091,12 @@ def _handle_link(args: dict, **kw) -> str:
     child_id = args.get("child_id")
     if not parent_id or not child_id:
         return tool_error("both parent_id and child_id are required")
+    # A worker may only relink edges touching its OWN card (mirrors the CLI guard): it may
+    # not re-parent a foreign card under a forged approval, nor dismantle a gate edge.
+    for _tid in (parent_id, child_id):
+        _own_err = _enforce_worker_task_ownership(str(_tid))
+        if _own_err:
+            return _own_err
     board = args.get("board")
     try:
         kb, conn = _connect(board=board)
