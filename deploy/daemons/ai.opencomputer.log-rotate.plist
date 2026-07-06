@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Daily size-based rotation for ~/Library/Logs/opencomputer/*.log.
+  See deploy/rotate-gateway-logs.sh for the copy-truncate rationale.
+
+  Install:
+    cp ai.opencomputer.log-rotate.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.opencomputer.log-rotate.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.opencomputer.log-rotate</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/saksham/Vscode/OpenComputerV2/OpenComputerV2/deploy/rotate-gateway-logs.sh</string>
+    </array>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>3</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
+
+    <!-- Also rotate on load so an oversized log never waits a day. -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/saksham/Library/Logs/opencomputer/log-rotate.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/saksham/Library/Logs/opencomputer/log-rotate.err.log</string>
+</dict>
+</plist>
