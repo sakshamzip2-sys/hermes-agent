@@ -1,12 +1,12 @@
 # Agent Workflow
 
-This project uses Hermes as the orchestrator and Linear as the visible engineering memory.
+This project uses Hermes as the orchestrator and Linear as the engineering source of truth.
 
 ## Source Of Truth
 
-Linear is the human-visible source of truth for goals, issues, status, blockers, acceptance criteria, and final verification.
+Linear is the source of truth for goals, issues, dispatch state, worker ownership, blockers, acceptance criteria, and final verification.
 
-Hermes Kanban is still the dispatcher queue. Create Kanban cards from Linear issues and include the Linear issue id or URL in every Kanban card body.
+Hermes Kanban is legacy state. Do not create new Kanban execution cards for Linear-orchestrated work. If a legacy Kanban board is present, treat it as read-only migration evidence until the work has been represented in Linear.
 
 Do not start execution from memory alone. Read the current Linear issue, linked handoffs, AGENTS.md, and repo-specific docs first.
 
@@ -14,11 +14,10 @@ Do not start execution from memory alone. Read the current Linear issue, linked 
 
 1. Move one Linear issue to In Progress.
 2. Comment the plan, worker/profile, model, repo path, and expected output.
-3. Create or update the mirrored Hermes Kanban card.
-4. Spawn the right worker: Hermes for orchestration, Claude Code for planning/architecture, Codex for implementation, OpenClaw where requested, or `swe-oc` for external SWE work.
-5. Update Linear before and after worker handoffs.
-6. Run or record verification.
-7. Move the issue Done only after acceptance criteria and verification evidence are complete.
+3. Spawn the right worker from the Linear issue URL: Hermes for orchestration, Claude Code for planning/architecture, Codex for implementation, OpenClaw where requested, or `swe-oc` for external SWE work.
+4. Update Linear before and after worker handoffs.
+5. Run or record verification.
+6. Move the issue Done only after acceptance criteria and verification evidence are complete.
 
 Blocked work stays visible in Linear with the exact blocker, owner, and next unblock action.
 
@@ -38,4 +37,6 @@ Do not commit secrets or `.env` files.
 
 Do not provision VMs, deploy production, run schema migrations, force-push, or spend money without explicit human approval.
 
-Deployment is a separate human approval gate. Deploy gate issues and mirrored Kanban cards remain unassigned to bots unless the human explicitly approves the action.
+Deployment is a separate human approval gate. Deploy gate issues remain unassigned to bots unless the human explicitly approves the action.
+
+Maya is the production verification target. Local Linear login or local test runs do not count as proof that Hermes is executing from Linear.

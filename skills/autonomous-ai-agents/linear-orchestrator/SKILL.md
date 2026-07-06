@@ -7,15 +7,15 @@ license: MIT
 platforms: [linux, macos, windows]
 metadata:
   opencomputer:
-    tags: [Linear, Hermes, Kanban, Claude-Code, Codex, Orchestration]
+    tags: [Linear, Hermes, Claude-Code, Codex, Orchestration]
     related_skills: [opencomputer-agent, claude-code, codex]
 ---
 
 # Linear Orchestrator
 
-Use this skill when Hermes is acting as the visible engineering orchestrator and Linear is the project memory that humans inspect.
+Use this skill when Hermes is acting as the engineering orchestrator and Linear is the execution queue that humans inspect.
 
-Hermes still owns planning, dispatch, handoff, and agent spawning. Linear owns the durable, human-readable record of what Hermes is doing. Hermes Kanban remains the execution queue until a dedicated Linear sync/mirror replaces it.
+Hermes still owns planning, handoff, and agent spawning. Linear owns durable work state, worker ownership, blockers, and verification evidence. Hermes Kanban is legacy state for this workflow; do not create new Kanban execution cards for Linear-orchestrated work.
 
 ## Required Setup
 
@@ -36,13 +36,13 @@ Before starting work, read the Linear project and issue for the current goal. If
 
 Move exactly one execution issue to In Progress before spawning Claude Code, Codex, OpenClaw, or another Hermes worker. Add a short Linear comment naming the spawned worker, profile, model, repo path, and expected output.
 
-Create Hermes Kanban cards from Linear issues, not from memory alone. Put the Linear issue identifier and URL in the Kanban card body. Keep the Linear issue as the human-visible source of status; keep Kanban as the dispatcher-visible queue.
+Pass the Linear issue identifier and URL directly to the spawned worker. Do not create a Hermes Kanban card as the dispatch artifact. If old Kanban state exists, read it only to migrate or reconcile status back into Linear.
 
-When a worker reports progress, update Linear first, then update Kanban. When a worker is blocked, move the Linear issue to Blocked or add a blocking comment with the exact external dependency, then mark the Kanban card blocked.
+When a worker reports progress, update Linear. When a worker is blocked, move the Linear issue to Blocked or add a blocking comment with the exact external dependency.
 
 Do not mark an issue Done until the acceptance criteria are verified and the code/tests/docs named in the issue are complete. Add the verification commands or manual evidence in a final Linear comment.
 
-Human deployment approval is always a separate gate. Keep deploy gate issues unassigned to bot workers unless the human explicitly approves production action. Mirrored Kanban deploy-gate cards must also remain unassigned.
+Human deployment approval is always a separate gate. Keep deploy gate issues unassigned to bot workers unless the human explicitly approves production action.
 
 ## Model Policy
 
@@ -59,13 +59,13 @@ Codex executor work uses the OpenAI/Codex path with `gpt-5.5-xhigh`. In `oc-rout
 Planning issue:
 
 1. Hermes reads the Linear issue, linked docs, AGENTS.md, and any referenced handoff.
-2. Hermes posts a plan comment and creates Kanban execution cards.
+2. Hermes posts a plan comment and selects the worker/profile from the Linear issue.
 3. Hermes spawns Claude Code for planning or architecture only when the issue asks for it.
 
 Execution issue:
 
 1. Hermes assigns/spawns Codex or `swe-oc` only after the Linear issue is In Progress.
-2. The worker gets the Linear issue URL, Kanban card id, repo path, model policy, and verification commands.
+2. The worker gets the Linear issue URL, repo path, model policy, and verification commands.
 3. The worker reports results back to Hermes, not directly to production.
 
 Review and test issue:
@@ -78,7 +78,19 @@ Monitor issue:
 
 1. Cron monitors run on Haiku.
 2. A monitor failure creates or updates a Linear issue before spawning implementation.
-3. Hermes links the production signal, root-cause note, Kanban card, and follow-up worker output in Linear.
+3. Hermes links the production signal, root-cause note, and follow-up worker output in Linear.
+
+## Maya Verification Loop
+
+Maya is the production verification target. A local Mac Linear login does not prove Hermes can use Linear on Maya.
+
+Use this deterministic loop before claiming migration progress:
+
+```bash
+scripts/linear_migration_loop/run_maya_linear_loop.sh
+```
+
+The loop must write evidence under `scripts/linear_migration_loop/runs/`, update `STATE.md`, and either pass or write `BLOCKED.md` with one of the accepted blockers.
 
 ## Current Goal Seed
 

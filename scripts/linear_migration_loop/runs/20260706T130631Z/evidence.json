@@ -1,0 +1,38 @@
+{
+  "status": "blocked",
+  "blocker": "linear_oauth_missing",
+  "timestamp": "2026-07-06T13:06:41Z",
+  "host": "oc-ebcf319a",
+  "run_id": "20260706T130631Z",
+  "goal": "Move Hermes orchestration on Maya from Kanban to Linear source-of-truth and prove a Linear-backed swarm attempt.",
+  "evidence_path": "/root/.hermes/linear-loop/runs/20260706T130631Z/evidence.json",
+  "hermes_home": "/root/.hermes",
+  "commands": [
+    {
+      "cmd": [
+        "oc",
+        "mcp",
+        "test",
+        "linear"
+      ],
+      "returncode": 0,
+      "duration_seconds": 1.333,
+      "output": "  Bitwarden Secrets Manager: secrets.bitwarden.enabled is true but BWS_ACCESS_TOKEN is not set.  Run `oc secrets bitwarden setup`.\n\n  Testing 'linear'...\n  Transport: HTTP → https://mcp.linear.app/mcp\n  Auth: OAuth 2.1 PKCE\n  ✗ Connection failed (20ms): MCP OAuth for 'linear': non-interactive environment and no cached tokens found. Run `oc mcp login linear` interactively first to complete initial authorization.\n"
+    }
+  ],
+  "created_issues": [],
+  "worker_results": [],
+  "used_kanban": false,
+  "linear_mcp_connected": false,
+  "next_action": "Run `ssh -tt root@100.124.164.84 'HERMES_HOME_MODE=0710 oc mcp login linear'`, complete OAuth, then rerun this loop.",
+  "verifier_checks": {
+    "maya_host": true,
+    "linear_mcp_connected": false,
+    "linear_graphql": false,
+    "linear_issues": false,
+    "workers_sourced_from_linear": false,
+    "no_kanban_execution": true,
+    "worker_terminal": false,
+    "state_written": true
+  }
+}
