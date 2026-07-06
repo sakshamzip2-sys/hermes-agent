@@ -22,7 +22,7 @@ def test_forge_slug_applies_manifest_toolsets_and_model():
     ts, model = APIServerAdapter._apply_agent_def("forge", list(AVAIL), "default-model", None)
     assert "file" in ts and "terminal" in ts and "code_execution" in ts and "lsp" in ts
     assert "browser" not in ts  # forge did not grant browser -> intersected out
-    assert model == "claude-sonnet-4-6"  # manifest model honored
+    assert model == "claude-sonnet-5"  # manifest model honored
 
 
 def test_picker_model_override_beats_manifest():

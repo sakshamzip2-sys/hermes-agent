@@ -28,7 +28,7 @@ def test_forge_is_a_real_coder_definition():
     # persona. 'file' covers read/write/patch/grep; 'code_execution' runs code.
     for ts in ("file", "code_execution", "terminal", "lsp"):
         assert ts in (d.toolsets or []), f"forge missing toolset {ts}"
-    assert d.model == "claude-sonnet-4-6"
+    assert d.model == "claude-sonnet-5"
     assert d.permission_mode == "plan"
     assert d.max_iterations == 12  # the verify-loop turn budget
     assert d.memory == "user"
@@ -97,7 +97,7 @@ def test_resolve_overrides_for_forge():
     ov = resolve_agent_overrides("forge", dirs=[AGENTS_DIR])
     assert ov is not None
     assert "file" in ov["toolsets"] and "code_execution" in ov["toolsets"]
-    assert ov["model"] == "claude-sonnet-4-6"
+    assert ov["model"] == "claude-sonnet-5"
     assert ov["permission_mode"] == "plan"
     assert ov["max_iterations"] == 12
     assert ov["status"] == "active"
