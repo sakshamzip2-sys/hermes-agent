@@ -1380,18 +1380,19 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
     # the PRAGMA explicitly so it is observable and survives future wrapper
     # changes. Parameter binding is not supported for PRAGMA assignments.
     conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-    # Owner-only perms on kanban.db + WAL/SHM (holds task titles/descriptions).
+    # Perms on kanban.db + WAL/SHM (holds task titles/descriptions). Default:
+    # owner-only 0600. Under OS-isolation (kanban.worker_uid_map) a mapped
+    # low-priv worker must read/write its board db, so instead of 0600 we set
+    # 0660 + chgrp to the worker's group. These run on EVERY connect (incl. the
+    # dispatcher's 60s tick); taking one branch OR the other — never 0600 then
+    # 0660 — keeps the file from ever flashing owner-only mid-connect, which a
+    # separate worker process could otherwise hit. No-op-safe (best effort).
     try:
-        from hermes_state import tighten_db_permissions
-        tighten_db_permissions(path)
-        # OS-isolation: tighten_db_permissions just chmodded the db to 0600 (it
-        # runs on EVERY connect, incl. the dispatcher's 60s tick). When a
-        # low-priv worker is mapped via kanban.worker_uid_map it must still
-        # read/write its board db — so re-grant its group rw here, right after
-        # the tighten, so the grant is DURABLE across every re-tighten rather
-        # than a one-shot that the next dispatcher connect collapses. No-op when
-        # isolation is not configured.
-        _relax_kanban_perms_for_isolation(path)
+        if _kanban_worker_group_gid() is None:
+            from hermes_state import tighten_db_permissions
+            tighten_db_permissions(path)
+        else:
+            _relax_kanban_perms_for_isolation(path)
     except Exception:
         pass
     return conn
