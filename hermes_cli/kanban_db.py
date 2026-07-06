@@ -8079,6 +8079,19 @@ def _default_spawn(
         # The dropped child must own/write its own workspace + log dir (it no
         # longer runs as root). This chown is symlink-safe (see helper docstring).
         _chown_worker_tree_safely(workspace, log_dir, drop_uid, drop_gid)
+        # The dropped child must also open THIS board's kanban.db to read its task
+        # and post its completion. That db is created by sqlite at mode 0600, so
+        # its ACL mask is born ``---`` and any named grant is #effective:--- (even
+        # a board created earlier by create_board can be re-collapsed by a later
+        # 0600 db (re)touch). Re-assert the effective mask here — the guaranteed
+        # chokepoint, since this only runs when a worker is actually being dropped
+        # and the board is known. No-op for the default board (its db lives at the
+        # top-level root home, outside board_dir, and is not worker-isolatable).
+        if board:
+            try:
+                _grant_worker_uid_board_access(board_dir(board))
+            except Exception as _acl_exc:  # pragma: no cover - defensive
+                _log.warning("board ACL grant before drop failed for %s: %s", board, _acl_exc)
         popen_priv_kwargs = {"user": drop_uid, "group": drop_gid}
         try:
             import grp  # supplementary groups: only the target user's own
