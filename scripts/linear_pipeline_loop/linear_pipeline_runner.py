@@ -227,6 +227,20 @@ def create_comment(registry: Any, *, issue_id: str, body: str) -> dict[str, Any]
     return {"save_comment": response, "list_comments": comments}
 
 
+def set_issue_state(registry: Any, issue: dict[str, Any], state: str, details: dict[str, Any]) -> dict[str, Any]:
+    issue_id = issue.get("identifier") or issue.get("id")
+    response = mcp_call(registry, "mcp_linear_save_issue", {"id": issue_id, "state": state})
+    details.setdefault("linear_status_updates", []).append(
+        {
+            "issue": issue_id,
+            "role": issue.get("role"),
+            "state": state,
+            "response": response,
+        }
+    )
+    return response
+
+
 def parse_config(path: Path) -> dict[str, Any]:
     if yaml is None:
         raise RuntimeError("PyYAML is unavailable")
@@ -699,6 +713,7 @@ def main() -> int:
             issue_id=root_issue["identifier"] or root_issue["id"],
             body=f"Pipeline loop `{args.run_id}` started on Maya. The run is Linear sourced and does not dispatch via Hermes Kanban.",
         )
+        set_issue_state(registry, root_issue, "In Progress", details)
         details["linear_mcp_rw"] = True
 
         specs = [
@@ -725,13 +740,18 @@ def main() -> int:
             )
             if blocker or not issue:
                 return block(args, blocker or "linear_mcp_failed", details, "Inspect Linear MCP save_issue response and rerun.", registry, root_issue)
-            details["created_issues"].append({"role": role, **issue})
+            tracked_issue = {"role": role, **issue}
+            details["created_issues"].append(tracked_issue)
+            set_issue_state(registry, tracked_issue, "Todo", details)
 
+        viewer_issue = stage_issue(details["created_issues"], "linear_viewer")
+        set_issue_state(registry, viewer_issue, "In Progress", details)
         viewer = install_linear_viewer(details)
         details["linear_viewer"] = viewer
-        create_comment(registry, issue_id=stage_issue(details["created_issues"], "linear_viewer")["identifier"], body=f"Linear viewer stage:\n\n```json\n{json.dumps(viewer, indent=2)[:4000]}\n```")
+        create_comment(registry, issue_id=viewer_issue["identifier"], body=f"Linear viewer stage:\n\n```json\n{json.dumps(viewer, indent=2)[:4000]}\n```")
         if not viewer.get("ok"):
-            return block(args, "linear_viewer_failed", details, "Inspect VNC/noVNC/Chrome service state on Maya.", registry, stage_issue(details["created_issues"], "linear_viewer"))
+            return block(args, "linear_viewer_failed", details, "Inspect VNC/noVNC/Chrome service state on Maya.", registry, viewer_issue)
+        set_issue_state(registry, viewer_issue, "Done", details)
 
         model_policy = check_model_policy(hermes_home)
         details["model_policy"] = model_policy
@@ -740,6 +760,7 @@ def main() -> int:
             return block(args, "model_policy_failed", details, "Fix Maya model policy in /root/.hermes live profile configs, then rerun.", registry, root_issue)
 
         planner_issue = stage_issue(details["created_issues"], "planner")
+        set_issue_state(registry, planner_issue, "In Progress", details)
         planner_prompt = (
             "Plan the pipeline stage from Linear only. Do not use tools. "
             "Return JSON with marker PLANNER_OK, the linear_issue_id, architecture_plan, execution_handoff, and test_handoff. "
@@ -752,24 +773,30 @@ def main() -> int:
         create_comment(registry, issue_id=planner_issue["identifier"], body=f"Planner result:\n\n```json\n{json.dumps(planner, indent=2)[:6000]}\n```")
         if planner.get("outcome") != "completed":
             return block(args, planner.get("blocker") or "planner_failed", details, "Restore Claude Code router auth/capacity on Maya, then rerun.", registry, planner_issue)
+        set_issue_state(registry, planner_issue, "Done", details)
 
         orchestrator_issue = stage_issue(details["created_issues"], "orchestrator")
+        set_issue_state(registry, orchestrator_issue, "In Progress", details)
         orchestrator = run_hermes_stage(orchestrator_issue, planner, args.goal)
         details["stage_results"]["orchestrator"] = orchestrator
         details["commands"].append(orchestrator)
         create_comment(registry, issue_id=orchestrator_issue["identifier"], body=f"Hermes orchestrator result:\n\n```json\n{json.dumps(orchestrator, indent=2)[:6000]}\n```")
         if orchestrator.get("outcome") != "completed":
             return block(args, "hermes_orchestrator_failed", details, "Inspect Hermes CLI/router output and rerun.", registry, orchestrator_issue)
+        set_issue_state(registry, orchestrator_issue, "Done", details)
 
         codex_issue = stage_issue(details["created_issues"], "codex_executor")
+        set_issue_state(registry, codex_issue, "In Progress", details)
         codex = run_codex_stage(codex_issue, orchestrator, args.goal, args.run_id)
         details["stage_results"]["codex_executor"] = codex
         details["commands"].append(codex)
         create_comment(registry, issue_id=codex_issue["identifier"], body=f"Codex executor result:\n\n```json\n{json.dumps(codex, indent=2)[:6000]}\n```")
         if codex.get("outcome") != "completed":
             return block(args, codex.get("blocker") or "codex_execution_failed", details, "Fix Codex auth/model-effort routing on Maya, then rerun.", registry, codex_issue)
+        set_issue_state(registry, codex_issue, "Done", details)
 
         tester_issue = stage_issue(details["created_issues"], "tester")
+        set_issue_state(registry, tester_issue, "In Progress", details)
         tester_prompt = (
             "Verify only the Codex executor proof from Linear context. Do not use tools. "
             "The harness runs the production gateway smoke separately after this tester stage; do not require pipeline_smoke.py, Linear REST credentials, or BWS_ACCESS_TOKEN. "
@@ -784,16 +811,20 @@ def main() -> int:
         create_comment(registry, issue_id=tester_issue["identifier"], body=f"Tester result:\n\n```json\n{json.dumps(tester, indent=2)[:6000]}\n```")
         if tester.get("outcome") != "completed":
             return block(args, tester.get("blocker") or "tester_failed", details, "Restore Claude Code router auth/capacity on Maya, then rerun.", registry, tester_issue)
+        set_issue_state(registry, tester_issue, "Done", details)
 
         promotion_issue = stage_issue(details["created_issues"], "production_promotion")
+        set_issue_state(registry, promotion_issue, "In Progress", details)
         promotion = run_promotion_stage()
         details["stage_results"]["production_promotion"] = promotion
         details["commands"].extend(promotion.get("commands") or [])
         create_comment(registry, issue_id=promotion_issue["identifier"], body=f"Production gateway smoke:\n\n```json\n{json.dumps(promotion, indent=2)[:6000]}\n```")
         if promotion.get("outcome") != "completed":
             return block(args, "promotion_failed", details, "Inspect hermes-gateway.service and /health on Maya.", registry, promotion_issue)
+        set_issue_state(registry, promotion_issue, "Done", details)
 
         monitor_issue = stage_issue(details["created_issues"], "monitor")
+        set_issue_state(registry, monitor_issue, "In Progress", details)
         monitor = run_monitor_stage()
         details["stage_results"]["monitor"] = monitor
         for probe in monitor.get("probes") or []:
@@ -802,12 +833,14 @@ def main() -> int:
         create_comment(registry, issue_id=monitor_issue["identifier"], body=f"Monitor feedback:\n\n```json\n{json.dumps(monitor, indent=2)[:6000]}\n```")
         if monitor.get("outcome") != "completed":
             return block(args, "monitor_failed", details, "Inspect gateway logs and create a Linear incident issue.", registry, monitor_issue)
+        set_issue_state(registry, monitor_issue, "Done", details)
 
         create_comment(
             registry,
             issue_id=root_issue["identifier"] or root_issue["id"],
             body=f"Pipeline loop `{args.run_id}` passed on Maya. Linear is the visible source of truth for this run.",
         )
+        set_issue_state(registry, root_issue, "Done", details)
     except Exception as exc:
         issue = root_issue if root_issue else None
         return block(args, "linear_mcp_failed", {**details, "linear_mcp_error": redact(str(exc))}, "Inspect the runner exception and Linear MCP schema on Maya, then rerun.", registry, issue)
