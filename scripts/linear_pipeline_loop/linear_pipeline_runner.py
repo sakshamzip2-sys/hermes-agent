@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+"""Run one Maya-local Linear-visible orchestration pipeline iteration.
+
+The loop is intentionally Linear sourced. Legacy Kanban remains installed in
+OpenComputer, but this runner never creates or dispatches Kanban work.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+try:
+    import yaml
+except Exception:  # pragma: no cover - runner reports this as model policy failure.
+    yaml = None  # type: ignore[assignment]
+
+
+BLOCKER_NONE = ""
+LINEAR_BOARD_URL = "https://linear.app/opencomputer/team/OPE/active"
+KANBAN_TOOL_DENY = (
+    "kanban_show,kanban_list,kanban_complete,kanban_block,kanban_heartbeat,"
+    "kanban_comment,kanban_create,kanban_unblock,kanban_link"
+)
+
+
+def utc_ts() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def redact(text: str) -> str:
+    text = re.sub(r"Bearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", text)
+    text = re.sub(r"(api[_-]?key|access_token|refresh_token|password|secret)['\"]?\s*[:=]\s*['\"][^'\"\n]+", r"\1=[REDACTED]", text, flags=re.I)
+    text = re.sub(r"sk-[A-Za-z0-9_-]{16,}", "sk-[REDACTED]", text)
+    return text
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    timeout: int = 90,
+    env: dict[str, str] | None = None,
+    cwd: str | None = None,
+    output_limit: int = 8000,
+) -> dict[str, Any]:
+    started = time.time()
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    try:
+        proc = subprocess.run(
+            cmd,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            env=merged_env,
+            cwd=cwd,
+            check=False,
+        )
+        return {
+            "cmd": cmd,
+            "returncode": proc.returncode,
+            "duration_seconds": round(time.time() - started, 3),
+            "output": redact(compact_output(proc.stdout, output_limit=output_limit)),
+        }
+    except subprocess.TimeoutExpired as exc:
+        output = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        return {
+            "cmd": cmd,
+            "returncode": 124,
+            "duration_seconds": round(time.time() - started, 3),
+            "output": redact(compact_output(output, output_limit=output_limit) + "\n[TIMEOUT]"),
+        }
+    except OSError as exc:
+        return {
+            "cmd": cmd,
+            "returncode": 127,
+            "duration_seconds": round(time.time() - started, 3),
+            "output": redact(f"[OSERROR] {exc}"),
+        }
+
+
+def compact_output(text: str, *, output_limit: int) -> str:
+    if len(text) <= output_limit:
+        return text
+    head = text[: min(5000, output_limit // 2)]
+    tail = text[-max(1000, output_limit - len(head)) :]
+    return f"{head}\n...[truncated {len(text) - len(head) - len(tail)} chars]...\n{tail}"
+
+
+def evidence_block(status: str, blocker: str, details: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": status,
+        "blocker": blocker,
+        "timestamp": utc_ts(),
+        "host": os.uname().nodename,
+        **details,
+    }
+
+
+def write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def token_path(hermes_home: Path) -> Path:
+    return hermes_home / "mcp-tokens" / "linear.json"
+
+
+def load_linear_token(hermes_home: Path) -> tuple[str | None, str | None]:
+    path = token_path(hermes_home)
+    if not path.exists():
+        return None, "linear_oauth_missing"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, "linear_oauth_invalid"
+    token = str(data.get("access_token") or "").strip()
+    if not token:
+        return None, "linear_oauth_invalid"
+    return token, None
+
+
+def register_linear_mcp():
+    from hermes_cli.config import load_config
+    from tools.mcp_tool import register_mcp_servers, shutdown_mcp_servers
+    from tools.registry import registry
+
+    cfg = load_config()
+    linear = (cfg.get("mcp_servers") or {}).get("linear")
+    if not linear:
+        raise RuntimeError("Linear MCP server is missing from config")
+    register_mcp_servers({"linear": linear})
+    return registry, shutdown_mcp_servers
+
+
+def decode_mcp_result(raw: Any) -> dict[str, Any]:
+    data = raw
+    if isinstance(data, str):
+        data = json.loads(data)
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(str(data["error"]))
+    result = data.get("result", data) if isinstance(data, dict) else data
+    if isinstance(result, str):
+        try:
+            parsed = json.loads(result)
+        except json.JSONDecodeError:
+            return {"text": result}
+        return parsed if isinstance(parsed, dict) else {"result": parsed}
+    return result if isinstance(result, dict) else {"result": result}
+
+
+def mcp_call(registry: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    raw = registry.dispatch(name, args)
+    return decode_mcp_result(raw)
+
+
+def find_issue(payload: Any) -> dict[str, Any] | None:
+    if isinstance(payload, dict):
+        if payload.get("id") and (payload.get("identifier") or payload.get("url") or payload.get("title")):
+            return {
+                "id": payload.get("id"),
+                "identifier": payload.get("identifier") or payload.get("id"),
+                "url": payload.get("url") or "",
+                "title": payload.get("title") or "",
+            }
+        for value in payload.values():
+            found = find_issue(value)
+            if found:
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = find_issue(item)
+            if found:
+                return found
+    return None
+
+
+def choose_team(registry: Any, requested_key: str | None) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
+    response = mcp_call(registry, "mcp_linear_list_teams", {"limit": 50})
+    teams = response.get("teams") or response.get("nodes") or []
+    if not teams:
+        return None, "linear_mcp_failed", {"error": "No Linear teams visible to MCP token", "response": response}
+    if requested_key:
+        wanted = requested_key.casefold()
+        for team in teams:
+            fields = [team.get("key"), team.get("name"), team.get("id"), team.get("identifier")]
+            if any(str(field or "").casefold() == wanted for field in fields):
+                return team, None, {"teams_seen": len(teams), "selected": team, "matched_requested": True}
+        if len(teams) != 1:
+            return None, "linear_mcp_failed", {"error": f"LINEAR_TEAM_KEY={requested_key!r} not found", "teams_seen": len(teams), "teams": teams}
+        return teams[0], None, {"teams_seen": len(teams), "selected": teams[0], "matched_requested": False, "requested": requested_key}
+    return teams[0], None, {"teams_seen": len(teams), "selected": teams[0]}
+
+
+def create_issue(
+    registry: Any,
+    *,
+    team_id: str,
+    title: str,
+    description: str,
+    parent_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
+    args: dict[str, Any] = {"team": team_id, "title": title, "description": description}
+    if parent_id:
+        args["parentId"] = parent_id
+    response = mcp_call(registry, "mcp_linear_save_issue", args)
+    issue = find_issue(response)
+    if not issue:
+        return None, "linear_mcp_failed", response
+    readback = mcp_call(registry, "mcp_linear_get_issue", {"id": issue["identifier"] or issue["id"]})
+    readback_issue = find_issue(readback) or issue
+    return readback_issue, None, {"save_issue": response, "get_issue": readback}
+
+
+def create_comment(registry: Any, *, issue_id: str, body: str) -> dict[str, Any]:
+    response = mcp_call(registry, "mcp_linear_save_comment", {"issueId": issue_id, "body": body})
+    comments = mcp_call(registry, "mcp_linear_list_comments", {"issueId": issue_id, "limit": 25})
+    return {"save_comment": response, "list_comments": comments}
+
+
+def parse_config(path: Path) -> dict[str, Any]:
+    if yaml is None:
+        raise RuntimeError("PyYAML is unavailable")
+    if not path.exists():
+        return {}
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return data if isinstance(data, dict) else {}
+
+
+def check_model_policy(hermes_home: Path) -> dict[str, Any]:
+    cfg = parse_config(hermes_home / "config.yaml")
+    model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+    cron = cfg.get("cron") if isinstance(cfg.get("cron"), dict) else {}
+    rows: list[dict[str, Any]] = []
+    ok = True
+    if model.get("default") != "claude-sonnet-5":
+        ok = False
+    if cron.get("model") != "claude-haiku-4-5":
+        ok = False
+    for profile_name in ("swe-oc", "swe-oc-ops"):
+        path = hermes_home / "profiles" / profile_name / "config.yaml"
+        profile_cfg = parse_config(path)
+        profile_model = profile_cfg.get("model") if isinstance(profile_cfg.get("model"), dict) else {}
+        profile_agent = profile_cfg.get("agent") if isinstance(profile_cfg.get("agent"), dict) else {}
+        row = {
+            "profile": profile_name,
+            "path": str(path),
+            "exists": path.exists(),
+            "model_default": profile_model.get("default"),
+            "agent_reasoning_effort": profile_agent.get("reasoning_effort"),
+        }
+        if row["model_default"] != "claude-opus-4-8" or row["agent_reasoning_effort"] != "xhigh":
+            ok = False
+        rows.append(row)
+    return {
+        "ok": ok,
+        "root_model_default": model.get("default"),
+        "cron_model": cron.get("model"),
+        "profiles": rows,
+    }
+
+
+def install_linear_viewer(details: dict[str, Any]) -> dict[str, Any]:
+    dropin_dir = Path("/etc/systemd/system/hermes-opencli-browser.service.d")
+    dropin_dir.mkdir(parents=True, exist_ok=True)
+    # Systemd drop-ins apply in lexical order. Use a late name so this URL
+    # wins over older no-restore/persistence overrides.
+    old_dropin = dropin_dir / "linear-start-url.conf"
+    old_dropin.unlink(missing_ok=True)
+    dropin = dropin_dir / "zz-linear-start-url.conf"
+    chrome = Path("/root/.agent-browser/browsers/chrome-150.0.7871.24/chrome")
+    unit = (
+        "[Service]\n"
+        "ExecStart=\n"
+        "ExecStart=/root/.agent-browser/browsers/chrome-150.0.7871.24/chrome "
+        "--no-sandbox --no-first-run --no-default-browser-check "
+        "--disable-features=PrivacySandboxSettings4 "
+        "--user-data-dir=/root/.hermes/opencli-chrome-profile "
+        "--load-extension=/root/.hermes/opencli-extension "
+        "--disable-extensions-except=/root/.hermes/opencli-extension "
+        f"{LINEAR_BOARD_URL}\n"
+    )
+    dropin.write_text(unit, encoding="utf-8")
+    cmds = [
+        run_cmd(["systemctl", "daemon-reload"], timeout=30),
+        run_cmd(["systemctl", "enable", "tigervncserver@:1.service"], timeout=30),
+        run_cmd(["systemctl", "enable", "noVNC.service"], timeout=30),
+        run_cmd(["systemctl", "enable", "hermes-opencli-browser.service"], timeout=30),
+        run_cmd(["systemctl", "restart", "tigervncserver@:1.service"], timeout=60),
+        run_cmd(["systemctl", "restart", "noVNC.service"], timeout=60),
+        run_cmd(["systemctl", "restart", "hermes-opencli-browser.service"], timeout=60),
+    ]
+    details.setdefault("commands", []).extend(cmds)
+    status_cmds = [
+        run_cmd(["systemctl", "is-active", "tigervncserver@:1.service"], timeout=15),
+        run_cmd(["systemctl", "is-active", "noVNC.service"], timeout=15),
+        run_cmd(["systemctl", "is-active", "hermes-opencli-browser.service"], timeout=15),
+        run_cmd(["pgrep", "-af", str(chrome)], timeout=15),
+    ]
+    details.setdefault("commands", []).extend(status_cmds)
+    active = all((cmd.get("returncode") == 0 and "active" in cmd.get("output", "")) for cmd in status_cmds[:3])
+    chrome_mentions_linear = LINEAR_BOARD_URL in (status_cmds[-1].get("output") or "")
+    return {
+        "ok": active and chrome_mentions_linear,
+        "dropin": str(dropin),
+        "board_url": LINEAR_BOARD_URL,
+        "services_active": active,
+        "chrome_mentions_linear": chrome_mentions_linear,
+    }
+
+
+def claude_env_from_config(hermes_home: Path) -> dict[str, str]:
+    cfg = parse_config(hermes_home / "config.yaml")
+    model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+    env: dict[str, str] = {}
+    key = str(model.get("api_key") or "").strip()
+    base = str(model.get("base_url") or "").strip().rstrip("/")
+    if key:
+        env["ANTHROPIC_API_KEY"] = key
+    if base:
+        env["ANTHROPIC_BASE_URL"] = base[:-3] if base.endswith("/v1") else base
+    return env
+
+
+def stage_issue(created: list[dict[str, Any]], role: str) -> dict[str, Any]:
+    for issue in created:
+        if issue.get("role") == role:
+            return issue
+    raise KeyError(role)
+
+
+def run_claude_stage(hermes_home: Path, role: str, issue: dict[str, Any], prompt: str, marker: str) -> dict[str, Any]:
+    cmd = [
+        "timeout",
+        "180",
+        "claude",
+        "-p",
+        prompt,
+        "--output-format",
+        "json",
+        "--model",
+        "sonnet",
+    ]
+    result = run_cmd(cmd, timeout=200, env=claude_env_from_config(hermes_home), output_limit=12000)
+    output = result.get("output", "")
+    result["final_text"] = extract_json_field(output, "result")[:5000]
+    if result.get("returncode") != 0:
+        result["outcome"] = "blocked"
+        result["blocker"] = "claude_code_auth" if "401" in output or "403" in output or "subscription" in output.lower() else f"{role}_failed"
+    elif marker not in output or (issue.get("identifier") and issue["identifier"] not in output):
+        result["outcome"] = "blocked"
+        result["blocker"] = f"{role}_failed"
+    elif role == "tester" and not re.search(r'"pass_fail"\s*:\s*"pass"', result.get("final_text", "") + output):
+        result["outcome"] = "blocked"
+        result["blocker"] = "tester_failed"
+        result["reason"] = "Tester did not report pass_fail=pass"
+    elif role == "tester" and re.search(r'"status"\s*:\s*"blocked"|blocked_for_execution|stages_blocked', result.get("final_text", "") + output):
+        result["outcome"] = "blocked"
+        result["blocker"] = "tester_failed"
+        result["reason"] = "Tester reported a blocked status"
+    else:
+        result["outcome"] = "completed"
+        result["blocker"] = BLOCKER_NONE
+    return result
+
+
+def extract_json_field(text: str, field: str) -> str:
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return ""
+    try:
+        payload = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return ""
+    value = payload.get(field)
+    return value if isinstance(value, str) else ""
+
+
+def run_hermes_stage(issue: dict[str, Any], planner_result: dict[str, Any], goal: str) -> dict[str, Any]:
+    prompt = (
+        "You are Hermes orchestrator. Work from this Linear issue and the planner handoff only. "
+        "Do not use tools for this smoke stage. Return JSON with marker HERMES_ORCHESTRATOR_OK, "
+        f"linear_issue_id {issue.get('identifier')}, codex_handoff, and test_handoff. "
+        "The upstream planner completed with marker PLANNER_OK and its full plan is already written to Linear. "
+        f"Goal: {goal}"
+    )
+    cmd = [
+        "timeout",
+        "240",
+        "oc",
+        "--output-format",
+        "json",
+        "--max-turns",
+        "1",
+        "--disallowed-tools",
+        KANBAN_TOOL_DENY,
+        "-z",
+        prompt,
+    ]
+    result = run_cmd(
+        cmd,
+        timeout=260,
+        env={
+            "HERMES_HOME_MODE": "0710",
+            "OTEL_SDK_DISABLED": "true",
+            "GRPC_ENABLE_FORK_SUPPORT": "0",
+            "NO_COLOR": "1",
+            "TERM": "dumb",
+        },
+        output_limit=14000,
+    )
+    output = result.get("output", "")
+    semantic_ok = (
+        '"failed": false' in output
+        and "HERMES_ORCHESTRATOR_OK" in output
+        and bool(issue.get("identifier") and issue["identifier"] in output)
+    )
+    if result.get("returncode") != 0 and semantic_ok:
+        result["outcome"] = "completed"
+        result["blocker"] = BLOCKER_NONE
+        result["post_output_abort"] = True
+        result["post_output_abort_note"] = "Hermes CLI produced a valid final_response, then exited nonzero during process cleanup."
+    elif result.get("returncode") != 0:
+        result["outcome"] = "blocked"
+        result["blocker"] = "hermes_orchestrator_failed"
+    elif not semantic_ok:
+        result["outcome"] = "blocked"
+        result["blocker"] = "hermes_orchestrator_failed"
+    else:
+        result["outcome"] = "completed"
+        result["blocker"] = BLOCKER_NONE
+    return result
+
+
+def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: str, run_id: str) -> dict[str, Any]:
+    loop_dir = Path("/root/.hermes/linear-pipeline-loop")
+    run_dir = loop_dir / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    out_file = str(run_dir / "codex-last-message.txt")
+    artifact_file = run_dir / "codex_execution_artifact.json"
+    prompt = (
+        "Work from this Linear issue and Hermes handoff. This is a scoped VM proof stage. "
+        f"You may write exactly one file: {artifact_file}. Do not write anywhere else. "
+        "Create that file as valid JSON with marker CODEX_EXECUTOR_OK, linear_issue_id, stage_outcome=\"passed\", "
+        "implementation_summary, and evidence. Then return the same JSON as your final answer. "
+        f"Linear issue: {issue.get('identifier')} {issue.get('url')}\n"
+        f"Goal: {goal}\n"
+        f"Hermes output: {hermes_result.get('output', '')[:4000]}"
+    )
+    cmd = [
+        "timeout",
+        "240",
+        "codex",
+        "-a",
+        "never",
+        "exec",
+        "--cd",
+        str(loop_dir),
+        "--sandbox",
+        "workspace-write",
+        "--skip-git-repo-check",
+        "-m",
+        "gpt-5.5",
+        "-c",
+        "model_reasoning_effort=\"xhigh\"",
+        "-o",
+        out_file,
+        prompt,
+    ]
+    result = run_cmd(cmd, timeout=260, output_limit=12000)
+    try:
+        final = Path(out_file).read_text(encoding="utf-8")[:4000]
+    except OSError:
+        final = ""
+    try:
+        artifact = artifact_file.read_text(encoding="utf-8")[:4000]
+    except OSError:
+        artifact = ""
+    result["last_message"] = redact(final)
+    result["artifact_path"] = str(artifact_file)
+    result["artifact"] = redact(artifact)
+    output = result.get("output", "")
+    session_match = re.search(r"session id:\s*([0-9a-f-]{36})", output, re.I)
+    result["session_id"] = session_match.group(1) if session_match else ""
+    result["session_monitored"] = bool(result["session_id"] and final.strip())
+    if result.get("returncode") != 0:
+        result["outcome"] = "blocked"
+        result["blocker"] = "codex_auth" if "not supported" in output or "401" in output or "403" in output else "codex_execution_failed"
+    elif "reasoning effort: xhigh" not in output:
+        result["outcome"] = "blocked"
+        result["blocker"] = "codex_execution_failed"
+        result["reason"] = "Codex did not report xhigh reasoning effort"
+    elif not result["session_monitored"]:
+        result["outcome"] = "blocked"
+        result["blocker"] = "codex_session_unmonitored"
+    elif "CODEX_EXECUTOR_OK" not in output + final + artifact or (issue.get("identifier") and issue["identifier"] not in output + final + artifact):
+        result["outcome"] = "blocked"
+        result["blocker"] = "codex_execution_failed"
+    elif not re.search(r'"stage_outcome"\s*:\s*"passed"', final + artifact):
+        result["outcome"] = "blocked"
+        result["blocker"] = "codex_execution_failed"
+        result["reason"] = "Codex did not report a passed stage_outcome"
+    else:
+        result["outcome"] = "completed"
+        result["blocker"] = BLOCKER_NONE
+    return result
+
+
+def run_promotion_stage() -> dict[str, Any]:
+    commands = [
+        run_cmd(["systemctl", "restart", "hermes-gateway.service"], timeout=90),
+        run_cmd(["systemctl", "is-active", "hermes-gateway.service"], timeout=30),
+        run_cmd(["curl", "-fsS", "http://127.0.0.1:8642/health"], timeout=30),
+    ]
+    ok = (
+        commands[0].get("returncode") == 0
+        and commands[1].get("returncode") == 0
+        and "active" in commands[1].get("output", "")
+        and commands[2].get("returncode") == 0
+        and '"status"' in commands[2].get("output", "")
+    )
+    return {"outcome": "completed" if ok else "blocked", "blocker": BLOCKER_NONE if ok else "promotion_failed", "commands": commands}
+
+
+def run_monitor_stage() -> dict[str, Any]:
+    probes: list[dict[str, Any]] = []
+    for _ in range(3):
+        active = run_cmd(["systemctl", "is-active", "hermes-gateway.service"], timeout=20)
+        health = run_cmd(["curl", "-fsS", "http://127.0.0.1:8642/health"], timeout=20)
+        probes.append({"active": active, "health": health})
+        time.sleep(2)
+    ok = all(
+        probe["active"].get("returncode") == 0
+        and "active" in probe["active"].get("output", "")
+        and probe["health"].get("returncode") == 0
+        and '"status"' in probe["health"].get("output", "")
+        for probe in probes
+    )
+    return {"outcome": "completed" if ok else "blocked", "blocker": BLOCKER_NONE if ok else "monitor_failed", "probes": probes}
+
+
+def write_state(path: Path, evidence: dict[str, Any]) -> None:
+    latest = evidence.get("evidence_path", "unknown")
+    checks = evidence.get("verifier_checks", {})
+    passed = sum(1 for ok in checks.values() if ok)
+    total = len(checks) or 14
+    state = [
+        "# Maya Linear Pipeline Loop State",
+        "",
+        f"status: {evidence.get('status')}",
+        f"blocker: {evidence.get('blocker') or 'none'}",
+        f"latest_run: {evidence.get('run_id')}",
+        f"latest_evidence: {latest}",
+        f"champion_metric: {passed}/{total} verifier checks passing",
+        f"updated_at: {utc_ts()}",
+        "",
+        "## Next Action",
+        "",
+    ]
+    if evidence.get("status") == "pass":
+        state.append("Pipeline proved end to end on Maya; keep Linear as the visible orchestration board.")
+    else:
+        state.append(str(evidence.get("next_action") or "Fix the blocker and rerun the loop."))
+    path.write_text("\n".join(state) + "\n", encoding="utf-8")
+
+
+def finalize(args: argparse.Namespace, evidence: dict[str, Any]) -> None:
+    commands = json.dumps(evidence.get("commands") or [])
+    no_kanban = not re.search(r"\boc\s+kanban\b|kanban\.db|/kanban/boards/", commands)
+    stage_results = evidence.get("stage_results") or {}
+    checks = {
+        "maya_host": bool(evidence.get("host")),
+        "linear_mcp_connected": bool(evidence.get("linear_mcp_connected")),
+        "linear_mcp_rw": bool(evidence.get("linear_mcp_rw")) or bool(evidence.get("linear_comments")),
+        "linear_issues": len(evidence.get("created_issues") or []) >= 7,
+        "linear_viewer": bool((evidence.get("linear_viewer") or {}).get("ok")),
+        "model_policy": bool((evidence.get("model_policy") or {}).get("ok")),
+        "claude_planner": (stage_results.get("planner") or {}).get("outcome") == "completed",
+        "hermes_orchestrator": (stage_results.get("orchestrator") or {}).get("outcome") == "completed",
+        "codex_executor_xhigh": (stage_results.get("codex_executor") or {}).get("outcome") == "completed",
+        "codex_session_monitored": bool((stage_results.get("codex_executor") or {}).get("session_monitored")),
+        "claude_tester": (stage_results.get("tester") or {}).get("outcome") == "completed",
+        "production_promotion": (stage_results.get("production_promotion") or {}).get("outcome") == "completed",
+        "monitor_feedback": (stage_results.get("monitor") or {}).get("outcome") == "completed",
+        "no_kanban_dispatch": no_kanban,
+        "state_written": True,
+    }
+    evidence["verifier_checks"] = checks
+    evidence_path = Path(args.evidence)
+    write_json(evidence_path, evidence)
+    write_state(Path(args.state), evidence)
+    if evidence.get("status") != "pass":
+        blocked = Path(args.state).with_name("BLOCKED.md")
+        blocked.write_text(
+            "# Maya Linear Pipeline Blocked\n\n"
+            f"run_id: {args.run_id}\n"
+            f"blocker: {evidence.get('blocker')}\n"
+            f"evidence: {evidence_path}\n\n"
+            f"next_action: {evidence.get('next_action')}\n",
+            encoding="utf-8",
+        )
+
+
+def block(args: argparse.Namespace, blocker: str, details: dict[str, Any], next_action: str, registry: Any | None = None, issue: dict[str, Any] | None = None) -> int:
+    evidence = evidence_block("blocked", blocker, {**details, "next_action": next_action})
+    if registry is not None and issue is not None:
+        try:
+            create_comment(
+                registry,
+                issue_id=issue["identifier"] or issue["id"],
+                body=f"Pipeline blocked in run `{args.run_id}`.\n\nBlocker: `{blocker}`\n\nNext action: {next_action}",
+            )
+            evidence["linear_mcp_rw"] = True
+        except Exception as exc:
+            evidence.setdefault("linear_comment_errors", []).append(redact(str(exc)))
+    finalize(args, evidence)
+    return 2
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--goal", required=True)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--state", required=True)
+    parser.add_argument("--evidence", required=True)
+    parser.add_argument("--team-key", default=os.environ.get("LINEAR_TEAM_KEY", "OPE"))
+    args = parser.parse_args()
+
+    hermes_home = Path(os.environ.get("HERMES_HOME", "/root/.hermes"))
+    evidence_path = Path(args.evidence)
+    details: dict[str, Any] = {
+        "run_id": args.run_id,
+        "goal": args.goal,
+        "evidence_path": str(evidence_path),
+        "hermes_home": str(hermes_home),
+        "commands": [],
+        "created_issues": [],
+        "stage_results": {},
+        "used_kanban": False,
+    }
+
+    mcp_test = run_cmd(["oc", "mcp", "test", "linear"], timeout=60, env={"HERMES_HOME_MODE": "0710"})
+    details["commands"].append(mcp_test)
+    mcp_ok = "Connected" in mcp_test.get("output", "") and "Tools discovered" in mcp_test.get("output", "")
+    details["linear_mcp_connected"] = mcp_ok
+
+    _, token_blocker = load_linear_token(hermes_home)
+    if token_blocker:
+        return block(args, token_blocker, details, "Run Maya Linear MCP OAuth login, then rerun this loop.")
+
+    shutdown_mcp_servers = None
+    registry = None
+    root_issue: dict[str, Any] | None = None
+    try:
+        registry, shutdown_mcp_servers = register_linear_mcp()
+        team, blocker, team_response = choose_team(registry, args.team_key or None)
+        details["linear_team_probe"] = team_response
+        if blocker or not team:
+            return block(args, blocker or "linear_mcp_failed", details, "Set LINEAR_TEAM_KEY to a visible Linear team key or clear it.", registry)
+        details["linear_team"] = {"id": team.get("id"), "name": team.get("name"), "key": team.get("key")}
+
+        root_issue, blocker, response = create_issue(
+            registry,
+            team_id=team["id"],
+            title=f"[Pipeline Root] Maya Linear orchestration {args.run_id}",
+            description=(
+                f"Goal: {args.goal}\n\n"
+                f"Run: `{args.run_id}`\n\n"
+                "This is the Linear source-of-truth root for the Maya planner -> Hermes -> Codex -> tester -> production smoke -> monitor loop."
+            ),
+        )
+        details["root_issue_create"] = response
+        if blocker or not root_issue:
+            return block(args, blocker or "linear_mcp_failed", details, "Inspect Linear MCP save_issue response and rerun.", registry)
+        details["created_issues"].append({"role": "root", **root_issue})
+        create_comment(
+            registry,
+            issue_id=root_issue["identifier"] or root_issue["id"],
+            body=f"Pipeline loop `{args.run_id}` started on Maya. The run is Linear sourced and does not dispatch via Hermes Kanban.",
+        )
+        details["linear_mcp_rw"] = True
+
+        specs = [
+            ("planner", "Claude Code planner"),
+            ("orchestrator", "Hermes orchestrator"),
+            ("codex_executor", "Codex executor xhigh"),
+            ("tester", "Claude Code tester"),
+            ("production_promotion", "Maya production gateway smoke"),
+            ("monitor", "Monitor feedback loop"),
+            ("linear_viewer", "Maya VNC Linear board"),
+        ]
+        for role, title in specs:
+            issue, blocker, response = create_issue(
+                registry,
+                team_id=team["id"],
+                parent_id=root_issue["id"],
+                title=f"[Pipeline {role}] {title} {args.run_id}",
+                description=(
+                    f"Root issue: {root_issue.get('identifier')} {root_issue.get('url')}\n"
+                    f"Run: `{args.run_id}`\n"
+                    f"Goal: {args.goal}\n\n"
+                    "Execute this stage from Linear-visible state. Do not dispatch through Hermes Kanban."
+                ),
+            )
+            if blocker or not issue:
+                return block(args, blocker or "linear_mcp_failed", details, "Inspect Linear MCP save_issue response and rerun.", registry, root_issue)
+            details["created_issues"].append({"role": role, **issue})
+
+        viewer = install_linear_viewer(details)
+        details["linear_viewer"] = viewer
+        create_comment(registry, issue_id=stage_issue(details["created_issues"], "linear_viewer")["identifier"], body=f"Linear viewer stage:\n\n```json\n{json.dumps(viewer, indent=2)[:4000]}\n```")
+        if not viewer.get("ok"):
+            return block(args, "linear_viewer_failed", details, "Inspect VNC/noVNC/Chrome service state on Maya.", registry, stage_issue(details["created_issues"], "linear_viewer"))
+
+        model_policy = check_model_policy(hermes_home)
+        details["model_policy"] = model_policy
+        create_comment(registry, issue_id=root_issue["identifier"] or root_issue["id"], body=f"Model policy gate:\n\n```json\n{json.dumps(model_policy, indent=2)[:4000]}\n```")
+        if not model_policy.get("ok"):
+            return block(args, "model_policy_failed", details, "Fix Maya model policy in /root/.hermes live profile configs, then rerun.", registry, root_issue)
+
+        planner_issue = stage_issue(details["created_issues"], "planner")
+        planner_prompt = (
+            "Plan the pipeline stage from Linear only. Do not use tools. "
+            "Return JSON with marker PLANNER_OK, the linear_issue_id, architecture_plan, execution_handoff, and test_handoff. "
+            f"Linear issue: {planner_issue.get('identifier')} {planner_issue.get('url')}\n"
+            f"Goal: {args.goal}"
+        )
+        planner = run_claude_stage(hermes_home, "planner", planner_issue, planner_prompt, "PLANNER_OK")
+        details["stage_results"]["planner"] = planner
+        details["commands"].append(planner)
+        create_comment(registry, issue_id=planner_issue["identifier"], body=f"Planner result:\n\n```json\n{json.dumps(planner, indent=2)[:6000]}\n```")
+        if planner.get("outcome") != "completed":
+            return block(args, planner.get("blocker") or "planner_failed", details, "Restore Claude Code router auth/capacity on Maya, then rerun.", registry, planner_issue)
+
+        orchestrator_issue = stage_issue(details["created_issues"], "orchestrator")
+        orchestrator = run_hermes_stage(orchestrator_issue, planner, args.goal)
+        details["stage_results"]["orchestrator"] = orchestrator
+        details["commands"].append(orchestrator)
+        create_comment(registry, issue_id=orchestrator_issue["identifier"], body=f"Hermes orchestrator result:\n\n```json\n{json.dumps(orchestrator, indent=2)[:6000]}\n```")
+        if orchestrator.get("outcome") != "completed":
+            return block(args, "hermes_orchestrator_failed", details, "Inspect Hermes CLI/router output and rerun.", registry, orchestrator_issue)
+
+        codex_issue = stage_issue(details["created_issues"], "codex_executor")
+        codex = run_codex_stage(codex_issue, orchestrator, args.goal, args.run_id)
+        details["stage_results"]["codex_executor"] = codex
+        details["commands"].append(codex)
+        create_comment(registry, issue_id=codex_issue["identifier"], body=f"Codex executor result:\n\n```json\n{json.dumps(codex, indent=2)[:6000]}\n```")
+        if codex.get("outcome") != "completed":
+            return block(args, codex.get("blocker") or "codex_execution_failed", details, "Fix Codex auth/model-effort routing on Maya, then rerun.", registry, codex_issue)
+
+        tester_issue = stage_issue(details["created_issues"], "tester")
+        tester_prompt = (
+            "Verify only the Codex executor proof from Linear context. Do not use tools. "
+            "The harness runs the production gateway smoke separately after this tester stage; do not require pipeline_smoke.py, Linear REST credentials, or BWS_ACCESS_TOKEN. "
+            "Return JSON with marker TESTER_OK, linear_issue_id, pass_fail=\"pass\" only if the Codex output includes CODEX_EXECUTOR_OK, the Codex issue id, a monitored session id, and stage_outcome=\"passed\". "
+            "Return pass_fail=\"fail\" with blockers if those Codex proof checks fail. "
+            f"Linear issue: {tester_issue.get('identifier')} {tester_issue.get('url')}\n"
+            f"Codex output: {codex.get('output', '')[:3000]}\n{codex.get('last_message', '')[:3000]}\n{codex.get('artifact', '')[:3000]}"
+        )
+        tester = run_claude_stage(hermes_home, "tester", tester_issue, tester_prompt, "TESTER_OK")
+        details["stage_results"]["tester"] = tester
+        details["commands"].append(tester)
+        create_comment(registry, issue_id=tester_issue["identifier"], body=f"Tester result:\n\n```json\n{json.dumps(tester, indent=2)[:6000]}\n```")
+        if tester.get("outcome") != "completed":
+            return block(args, tester.get("blocker") or "tester_failed", details, "Restore Claude Code router auth/capacity on Maya, then rerun.", registry, tester_issue)
+
+        promotion_issue = stage_issue(details["created_issues"], "production_promotion")
+        promotion = run_promotion_stage()
+        details["stage_results"]["production_promotion"] = promotion
+        details["commands"].extend(promotion.get("commands") or [])
+        create_comment(registry, issue_id=promotion_issue["identifier"], body=f"Production gateway smoke:\n\n```json\n{json.dumps(promotion, indent=2)[:6000]}\n```")
+        if promotion.get("outcome") != "completed":
+            return block(args, "promotion_failed", details, "Inspect hermes-gateway.service and /health on Maya.", registry, promotion_issue)
+
+        monitor_issue = stage_issue(details["created_issues"], "monitor")
+        monitor = run_monitor_stage()
+        details["stage_results"]["monitor"] = monitor
+        for probe in monitor.get("probes") or []:
+            details["commands"].append(probe["active"])
+            details["commands"].append(probe["health"])
+        create_comment(registry, issue_id=monitor_issue["identifier"], body=f"Monitor feedback:\n\n```json\n{json.dumps(monitor, indent=2)[:6000]}\n```")
+        if monitor.get("outcome") != "completed":
+            return block(args, "monitor_failed", details, "Inspect gateway logs and create a Linear incident issue.", registry, monitor_issue)
+
+        create_comment(
+            registry,
+            issue_id=root_issue["identifier"] or root_issue["id"],
+            body=f"Pipeline loop `{args.run_id}` passed on Maya. Linear is the visible source of truth for this run.",
+        )
+    except Exception as exc:
+        issue = root_issue if root_issue else None
+        return block(args, "linear_mcp_failed", {**details, "linear_mcp_error": redact(str(exc))}, "Inspect the runner exception and Linear MCP schema on Maya, then rerun.", registry, issue)
+    finally:
+        if shutdown_mcp_servers is not None:
+            try:
+                shutdown_mcp_servers()
+            except Exception:
+                pass
+
+    evidence = evidence_block("pass", BLOCKER_NONE, {**details, "next_action": "Pipeline proved end to end on Maya; keep Linear board open on the VNC desktop."})
+    finalize(args, evidence)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -25,6 +25,8 @@ Blocked work stays visible in Linear with the exact blocker, owner, and next unb
 
 For every major task, start one or more brand-new Codex sessions instead of doing the entire task in the current long-running thread. Use fresh Codex worker sessions for implementation slices and a separate fresh Codex verifier session for review whenever the task changes code, production config, or orchestration behavior. Link each new Codex session from the Linear issue, and bring back only the summary, evidence, and blockers needed by Hermes.
 
+Every spawned Codex session must be monitored end to end. Record its thread/session id in Linear, poll it until it is completed or blocked, read its final answer, and post the exact status, evidence, and any blocker back to the parent Linear issue. A parent task is not done while one of its Codex child sessions is still running, unread, or unlinked.
+
 Small tactical edits, quick diagnostics, and follow-up verification can stay in the current session when creating a new Codex session would add more coordination cost than value.
 
 ## Model Policy
@@ -46,3 +48,5 @@ Do not provision VMs, deploy production, run schema migrations, force-push, or s
 Deployment is a separate human approval gate. Deploy gate issues remain unassigned to bots unless the human explicitly approves the action.
 
 Maya is the production verification target. Local Linear login or local test runs do not count as proof that Hermes is executing from Linear.
+
+Keep Maya's VNC browser pointed at the Linear active board for visible human supervision of the orchestrator loop. Linear must show the current root issue, worker handoffs, blockers, verification comments, and monitor feedback for production loop runs.
