@@ -1,0 +1,88 @@
+"""Regression tests for the DURABLE kanban-db group-access under OS-isolation.
+
+Root cause these lock in: `_sqlite_connect` calls `tighten_db_permissions`, which
+chmods the board db to 0600 on EVERY connect (dispatcher ticks every 60s). A
+one-shot ACL grant is collapsed within a tick. `_relax_kanban_perms_for_isolation`
+runs right after each tighten and re-grants the worker group rw, so the grant is
+durable. When no worker_uid_map is set it must be a strict no-op (no chown/chmod).
+"""
+
+import sys
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from hermes_cli import kanban_db
+
+
+def _reset_cache():
+    kanban_db._KANBAN_WORKER_GID_CACHE = None
+
+
+def test_no_map_gid_is_none_and_relax_is_noop(monkeypatch):
+    _reset_cache()
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"kanban": {}}, raising=False)
+    assert kanban_db._kanban_worker_group_gid() is None
+    with mock.patch("os.chown") as chown, mock.patch("pathlib.Path.chmod") as chmod:
+        kanban_db._relax_kanban_perms_for_isolation("/root/.hermes/kanban/boards/eng-1/kanban.db")
+    chown.assert_not_called()
+    chmod.assert_not_called()
+
+
+def test_mapped_user_resolves_gid_and_relaxes_db_and_board_dir(tmp_path, monkeypatch):
+    _reset_cache()
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config",
+        lambda: {"kanban": {"worker_uid_map": {"engineering": "ocworker"}}},
+        raising=False,
+    )
+    fake_pw = mock.Mock(pw_gid=987)
+    monkeypatch.setattr("pwd.getpwnam", lambda u: fake_pw, raising=False)
+    assert kanban_db._kanban_worker_group_gid() == 987
+
+    # a real per-board layout: <tmp>/kanban/boards/eng-1/kanban.db
+    board = tmp_path / "kanban" / "boards" / "eng-1"
+    board.mkdir(parents=True)
+    db = board / "kanban.db"
+    db.write_bytes(b"x")
+    (board / "kanban.db-wal").write_bytes(b"y")
+
+    chowned, chmodded = [], []
+    monkeypatch.setattr("os.chown", lambda p, u, g: chowned.append((str(p), u, g)))
+    monkeypatch.setattr(Path, "chmod", lambda self, m: chmodded.append((str(self), oct(m))))
+
+    kanban_db._relax_kanban_perms_for_isolation(str(db))
+
+    # board dir chowned to gid 987 + setgid 2770; db + existing wal chowned + 0660
+    assert (str(board), -1, 987) in chowned
+    assert any(p == str(board) and m == oct(0o2770) for p, m in chmodded)
+    assert (str(db), -1, 987) in chowned
+    assert any(p == str(db) and m == oct(0o660) for p, m in chmodded)
+    # the missing -shm sidecar is skipped (does not exist), never chmodded
+    assert not any(p.endswith("-shm") for p, _ in chmodded)
+
+
+def test_default_board_parent_home_is_never_relaxed(tmp_path, monkeypatch):
+    """The default board's db lives directly in HERMES_HOME; its parent must NOT
+    be group-opened (only …/kanban/boards/<slug>/ dirs are)."""
+    _reset_cache()
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config",
+        lambda: {"kanban": {"worker_uid_map": {"engineering": "ocworker"}}},
+        raising=False,
+    )
+    monkeypatch.setattr("pwd.getpwnam", lambda u: mock.Mock(pw_gid=987), raising=False)
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    db = home / "kanban.db"
+    db.write_bytes(b"x")
+
+    chowned = []
+    monkeypatch.setattr("os.chown", lambda p, u, g: chowned.append(str(p)))
+    monkeypatch.setattr(Path, "chmod", lambda self, m: None)
+
+    kanban_db._relax_kanban_perms_for_isolation(str(db))
+    # the db file itself may be relaxed, but the HOME parent dir must NOT be chowned
+    assert str(home) not in chowned

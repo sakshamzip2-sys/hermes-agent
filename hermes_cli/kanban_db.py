@@ -1384,9 +1384,83 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
     try:
         from hermes_state import tighten_db_permissions
         tighten_db_permissions(path)
+        # OS-isolation: tighten_db_permissions just chmodded the db to 0600 (it
+        # runs on EVERY connect, incl. the dispatcher's 60s tick). When a
+        # low-priv worker is mapped via kanban.worker_uid_map it must still
+        # read/write its board db — so re-grant its group rw here, right after
+        # the tighten, so the grant is DURABLE across every re-tighten rather
+        # than a one-shot that the next dispatcher connect collapses. No-op when
+        # isolation is not configured.
+        _relax_kanban_perms_for_isolation(path)
     except Exception:
         pass
     return conn
+
+
+# Resolved once per process: the gid a board db must be group-owned by so an
+# isolated (kanban.worker_uid_map) low-priv worker can reach it, or None when no
+# isolation is configured. Activating/altering isolation restarts the gateway, so
+# a one-shot per-process cache is correct; short-lived CLI procs recompute anyway.
+_KANBAN_WORKER_GID_CACHE: Optional[int] = None
+
+
+def _kanban_worker_group_gid() -> Optional[int]:
+    global _KANBAN_WORKER_GID_CACHE
+    if _KANBAN_WORKER_GID_CACHE is not None:
+        return None if _KANBAN_WORKER_GID_CACHE < 0 else _KANBAN_WORKER_GID_CACHE
+    gid = -1
+    if not _IS_WINDOWS:
+        try:
+            from hermes_cli.config import load_config
+
+            uid_map = ((load_config().get("kanban") or {}).get("worker_uid_map") or {})
+            users = [str(v).strip() for v in uid_map.values() if str(v or "").strip()]
+            if users:
+                import pwd
+                # All mapped workers are expected to share one board-access group
+                # (the common single-`ocworker` case). The first mapped user's
+                # primary group is that shared group.
+                gid = pwd.getpwnam(users[0]).pw_gid
+        except Exception:
+            gid = -1
+    _KANBAN_WORKER_GID_CACHE = gid
+    return None if gid < 0 else gid
+
+
+def _relax_kanban_perms_for_isolation(path) -> None:
+    """Re-grant the isolated worker's group rw on a board db + WAL/SHM (and, for a
+    real per-board dir, group-write + setgid on the dir so the worker can create
+    the sidecars). Undoes the 0600 that ``tighten_db_permissions`` just applied,
+    but only when ``kanban.worker_uid_map`` is configured. Best-effort: a non-root
+    caller (the worker itself) simply fails the chmod/chown and reads via the group
+    grant that root's connects maintain. Scope guard: the parent dir is only
+    relaxed for ``kanban/boards/<slug>/`` — NEVER the top-level home (the default
+    board's db lives directly in HERMES_HOME and its parent must stay private)."""
+    gid = _kanban_worker_group_gid()
+    if gid is None:
+        return
+    from pathlib import Path as _Path
+
+    p = _Path(path)
+    parent = p.parent
+    # Only a genuine per-board directory (…/kanban/boards/<slug>/) gets dir-level
+    # group access; the default board's parent is HERMES_HOME itself — leave it.
+    if parent.name and parent.parent.name == "boards":
+        try:
+            os.chown(str(parent), -1, gid)
+            # setgid (02) so worker-created -wal/-shm inherit the board group.
+            parent.chmod(0o2770)
+        except OSError:
+            pass
+    base = str(path)
+    for candidate in (base, f"{base}-wal", f"{base}-shm"):
+        try:
+            c = _Path(candidate)
+            if c.exists():
+                os.chown(candidate, -1, gid)  # group only; owner stays root
+                c.chmod(0o660)
+        except OSError:
+            pass
 
 
 @contextlib.contextmanager
