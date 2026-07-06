@@ -12,6 +12,38 @@ LOCAL_EVIDENCE="$LOCAL_RUN_DIR/evidence.json"
 REMOTE_EVIDENCE="$REMOTE_DIR/runs/$RUN_ID/evidence.json"
 REMOTE_STATE="$REMOTE_DIR/STATE.md"
 LOCAL_GOAL="$LOCAL_RUN_DIR/goal.txt"
+FORCE="${FORCE:-0}"
+
+state_is_green() {
+  [[ -f "$LOOP_DIR/STATE.md" ]] || return 1
+  local latest_evidence
+  latest_evidence="$(python3 - "$LOOP_DIR/STATE.md" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+if not (re.search(r"^status:\s*pass\s*$", text, re.M) and re.search(r"champion_metric:\s*15/15\b", text)):
+    raise SystemExit(1)
+match = re.search(r"^latest_evidence:\s*(.+?)\s*$", text, re.M)
+if not match:
+    raise SystemExit(1)
+print(match.group(1))
+PY
+)"
+  [[ -n "$latest_evidence" && -f "$latest_evidence" ]] || return 1
+  "$LOOP_DIR/verify_maya_linear_pipeline_loop.sh" "$latest_evidence" >/dev/null 2>&1
+}
+
+evidence_is_green() {
+  "$LOOP_DIR/verify_maya_linear_pipeline_loop.sh" "$LOCAL_EVIDENCE" >/dev/null 2>&1
+}
+
+if [[ "$FORCE" != "1" ]] && state_is_green; then
+  rm -f "$LOOP_DIR/BLOCKED.md"
+  echo "Loop already PASS according to $LOOP_DIR/STATE.md; set FORCE=1 to rerun on Maya."
+  exit 0
+fi
 
 mkdir -p "$LOCAL_RUN_DIR"
 printf '%s\n' "$GOAL" >"$LOCAL_GOAL"
@@ -36,6 +68,11 @@ set -e
 scp -q "$MAYA_HOST:$REMOTE_EVIDENCE" "$LOCAL_EVIDENCE" 2>/dev/null || true
 scp -q "$MAYA_HOST:$REMOTE_STATE" "$LOOP_DIR/STATE.md" 2>/dev/null || true
 scp -q "$MAYA_HOST:$REMOTE_DIR/BLOCKED.md" "$LOOP_DIR/BLOCKED.md" 2>/dev/null || true
+
+if [[ -f "$LOCAL_EVIDENCE" ]] && evidence_is_green; then
+  rm -f "$LOOP_DIR/BLOCKED.md"
+  ssh -o BatchMode=yes "$MAYA_HOST" "rm -f '$REMOTE_DIR/BLOCKED.md'" >/dev/null 2>&1 || true
+fi
 
 if [[ ! -f "$LOCAL_EVIDENCE" ]]; then
   echo "Remote runner did not produce evidence. Remote stdout:" >&2
@@ -62,12 +99,19 @@ data = json.loads(evidence_path.read_text())
 checks = data.get("verifier_checks") or {}
 passed = sum(1 for ok in checks.values() if ok)
 total = len(checks) or 14
+status = data.get("status")
+blocker = data.get("blocker") or "none"
+next_action = str(data.get("next_action") or "Review evidence and rerun.")
+if verify_rc != "0":
+    status = "blocked"
+    blocker = "local_verifier_failed"
+    next_action = "Fix the runner/evidence mismatch reported by verify_maya_linear_pipeline_loop.sh, then rerun."
 state_path.write_text(
     "\n".join([
         "# Maya Linear Pipeline Loop State",
         "",
-        f"status: {data.get('status')}",
-        f"blocker: {data.get('blocker') or 'none'}",
+        f"status: {status}",
+        f"blocker: {blocker}",
         f"latest_run: {run_id}",
         f"latest_evidence: {evidence_path}",
         f"remote_rc: {remote_rc}",
@@ -76,7 +120,7 @@ state_path.write_text(
         "",
         "## Next Action",
         "",
-        str(data.get("next_action") or "Review evidence and rerun."),
+        next_action,
     ]) + "\n",
     encoding="utf-8",
 )

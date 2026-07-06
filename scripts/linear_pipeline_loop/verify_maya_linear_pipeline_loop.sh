@@ -63,10 +63,11 @@ if data.get("status") == "pass":
     codex_text = json.dumps(codex)
     if "reasoning effort: xhigh" not in codex_text or "CODEX_EXECUTOR_OK" not in codex_text:
         violations.append("pass status but Codex xhigh/marker evidence is missing")
-    tester_text = json.dumps(stage_results.get("tester") or {})
-    if not re.search(r'"pass_fail"\\s*:\\s*"pass"', tester_text):
+    tester = stage_results.get("tester") or {}
+    tester_text = str(tester.get("final_text") or "") + "\n" + str(tester.get("output") or "")
+    if not re.search(r'"pass_fail"\s*:\s*"pass"', tester_text):
         violations.append("pass status but tester pass_fail=pass evidence is missing")
-    if re.search(r'"status"\\s*:\\s*"blocked"|blocked_for_execution|stages_blocked', tester_text):
+    if re.search(r'"status"\s*:\s*"blocked"|blocked_for_execution|stages_blocked', tester_text):
         violations.append("pass status but tester reported a blocked state")
 else:
     allowed = {
