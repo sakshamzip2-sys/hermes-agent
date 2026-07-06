@@ -102,6 +102,13 @@ total = len(checks) or 14
 status = data.get("status")
 blocker = data.get("blocker") or "none"
 next_action = str(data.get("next_action") or "Review evidence and rerun.")
+if remote_rc != "0":
+    # HIGH-2: never persist a durable pass when the remote oc run exited nonzero.
+    # This is exactly what previously let a crashed run (rc -6) be written as a
+    # 15/15 pass and then short-circuit every future run via state_is_green().
+    status = "blocked"
+    blocker = "remote_nonzero_exit"
+    next_action = "The remote oc run exited nonzero; do not treat as pass. Root-cause before rerun."
 if verify_rc != "0":
     status = "blocked"
     blocker = "local_verifier_failed"

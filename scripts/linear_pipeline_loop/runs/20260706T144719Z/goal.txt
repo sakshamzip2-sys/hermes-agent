@@ -1,1 +1,0 @@
-Prove Maya Linear-visible orchestration pipeline from Claude planner to Hermes to Codex xhigh to Claude tester to production smoke and monitor feedback.

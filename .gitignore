@@ -166,3 +166,10 @@ infographic/
 
 # Local wheel-build artifact (uv build / setuptools bdist)
 build/
+
+# Maya Linear pipeline loop run evidence — transient per-run logs (command
+# output, remote/verify stdout). Non-deterministic; they capture internal infra
+# (Tailscale IPs, /root/.hermes layout) and, once BWS_ACCESS_TOKEN is set, can
+# capture secret material via unredacted subprocess output. Never a code
+# artifact — keep them out of git. (security review MED-1/MED-3)
+scripts/linear_pipeline_loop/runs/
