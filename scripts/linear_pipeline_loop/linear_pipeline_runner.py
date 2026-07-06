@@ -529,7 +529,13 @@ def run_promotion_stage() -> dict[str, Any]:
         and commands[2].get("returncode") == 0
         and '"status"' in commands[2].get("output", "")
     )
-    return {"outcome": "completed" if ok else "blocked", "blocker": BLOCKER_NONE if ok else "promotion_failed", "commands": commands}
+    return {
+        "outcome": "completed" if ok else "blocked",
+        "blocker": BLOCKER_NONE if ok else "promotion_failed",
+        "commands": commands,
+        "operator_policy": "Codex may execute human-approved deploy or rollback playbooks, but this proof stage uses a bounded deterministic gateway smoke.",
+        "approval_policy": "Codex is never the deploy approver or the only production verifier.",
+    }
 
 
 def run_monitor_stage() -> dict[str, Any]:
@@ -546,7 +552,12 @@ def run_monitor_stage() -> dict[str, Any]:
         and '"status"' in probe["health"].get("output", "")
         for probe in probes
     )
-    return {"outcome": "completed" if ok else "blocked", "blocker": BLOCKER_NONE if ok else "monitor_failed", "probes": probes}
+    return {
+        "outcome": "completed" if ok else "blocked",
+        "blocker": BLOCKER_NONE if ok else "monitor_failed",
+        "probes": probes,
+        "operator_policy": "Always-on monitoring is deterministic or cheap-model triage. Codex is spawned only for bounded alert remediation.",
+    }
 
 
 def write_state(path: Path, evidence: dict[str, Any]) -> None:
@@ -695,8 +706,8 @@ def main() -> int:
             ("orchestrator", "Hermes orchestrator"),
             ("codex_executor", "Codex executor xhigh"),
             ("tester", "Claude Code tester"),
-            ("production_promotion", "Maya production gateway smoke"),
-            ("monitor", "Monitor feedback loop"),
+            ("production_promotion", "Human-gated production smoke; Codex deploy operator only after approval"),
+            ("monitor", "Deterministic monitor feedback; Codex remediation only after alert"),
             ("linear_viewer", "Maya VNC Linear board"),
         ]
         for role, title in specs:

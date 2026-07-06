@@ -14,10 +14,11 @@ The loop passes only when all checks are true:
 7. Hermes orchestrator stage succeeds from the Linear handoff.
 8. Codex executor stage succeeds with `gpt-5.5` and `reasoning effort: xhigh`.
 9. Claude Code tester stage succeeds through the configured router.
-10. Maya gateway restart/smoke succeeds.
-11. Monitor probes succeed and write feedback to Linear.
+10. Maya gateway restart/smoke succeeds under the deploy gate. Codex may execute an approved deploy or rollback playbook, but human approval and independent verification are required.
+11. Monitor probes succeed and write feedback to Linear. Monitoring is deterministic or cheap-model triage, not a persistent Codex session.
 12. Command evidence contains no Kanban dispatch commands.
 13. Every Codex session spawned by the run has a captured session id, final message, and terminal outcome in evidence.
+14. Codex is never the approval authority or sole production verifier. Monitor-triggered Codex work must be a bounded remediation session linked to a Linear issue.
 
 Allowed blocked states:
 

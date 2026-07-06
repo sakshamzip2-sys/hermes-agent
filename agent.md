@@ -14,12 +14,22 @@ Do not start execution from memory alone. Read the current Linear issue, linked 
 
 1. Move one Linear issue to In Progress.
 2. Comment the plan, worker/profile, model, repo path, and expected output.
-3. Spawn the right worker from the Linear issue URL: Hermes for orchestration, Claude Code for planning/architecture, Codex for implementation, OpenClaw where requested, or `swe-oc` for external SWE work.
+3. Spawn the right worker from the Linear issue URL: Hermes for orchestration, Claude Code for planning/architecture/security review, Codex for bounded implementation and human-approved deploy/rollback execution, OpenClaw where requested, or `swe-oc` for external SWE work.
 4. Update Linear before and after worker handoffs.
 5. Run or record verification.
 6. Move the issue Done only after acceptance criteria and verification evidence are complete.
 
 Blocked work stays visible in Linear with the exact blocker, owner, and next unblock action.
+
+## Worker Role Split
+
+Hermes owns orchestration: reading Linear, sequencing worker handoffs, enforcing gates, and keeping the parent issue honest.
+
+Claude Code owns judgment-heavy work: architecture, planning, threat/security review, test strategy, acceptance review, and final checks that require reasoning about whether the work should proceed.
+
+Codex owns bounded execution: implementation slices, mechanical repo edits, terminal-heavy diagnostics, and production deploy or rollback playbook execution only after a human-approved Linear deploy gate names the exact target and command/runbook. Codex must not approve its own deploy, weaken acceptance criteria, or be the only verifier of production impact.
+
+Constant monitoring is not a long-running Codex job. Use deterministic probes, cron/systemd timers, and cheap monitor triage for always-on checks. When a monitor opens an incident or remediation issue, Codex can be spawned as a bounded executor to gather logs, apply an approved fix, run an approved rollback, or collect evidence.
 
 ## Codex Session Routing
 
@@ -46,6 +56,8 @@ Do not commit secrets or `.env` files.
 Do not provision VMs, deploy production, run schema migrations, force-push, or spend money without explicit human approval.
 
 Deployment is a separate human approval gate. Deploy gate issues remain unassigned to bots unless the human explicitly approves the action.
+
+After approval, Codex may execute the deploy or rollback playbook as the bounded operator. Claude Code or the deterministic verifier must still perform independent readiness and post-deploy checks.
 
 Maya is the production verification target. Local Linear login or local test runs do not count as proof that Hermes is executing from Linear.
 
