@@ -737,7 +737,63 @@ def create_board(
     )
     # Touch the DB so list_boards() sees it immediately.
     init_db(board=normed)
+    # When OS-isolation is configured (kanban.worker_uid_map maps a profile to a
+    # low-priv uid), a dropped worker must still open THIS board's kanban.db to
+    # read its task and write completions. SQLite creates the db + init.lock at
+    # mode 0600, which — even under a directory default ACL — is born with an ACL
+    # ``mask::---`` (the mask derives from the create-mode group bits), so a named
+    # ``u:ocworker:rwx`` entry is #effective:---. Re-assert the mask here, at
+    # board-creation time (dispatcher/root context), so mapped workers can reach
+    # the board they were dispatched to. No-op when no map is set.
+    _grant_worker_uid_board_access(board_dir(normed))
     return meta
+
+
+def _grant_worker_uid_board_access(board_path: "Path") -> None:
+    """Grant every configured ``worker_uid_map`` user rwX on a board tree.
+
+    POSIX-only, best-effort. Reads ``kanban.worker_uid_map`` from config; for each
+    mapped username, applies a recursive access ACL (rwX) plus a matching mask and
+    a default ACL so files created later in the board (workspaces, logs, the db's
+    ``-wal``/``-shm`` sidecars) inherit an EFFECTIVE grant. Without the explicit
+    ``m::rwX`` the sqlite-0600 db file's mask stays ``---`` and the named entry is
+    inert — this is the one step that makes real worker isolation compatible with
+    the root-owned kanban db. Silently returns when the map is empty, ``setfacl``
+    is unavailable, or we are not on POSIX.
+    """
+    if _IS_WINDOWS:
+        return
+    try:
+        from hermes_cli.config import load_config
+
+        uid_map = ((load_config().get("kanban") or {}).get("worker_uid_map") or {})
+    except Exception:
+        return
+    users = {str(v).strip() for v in uid_map.values() if str(v or "").strip()}
+    if not users:
+        return
+    import shutil
+    import subprocess
+
+    if not shutil.which("setfacl"):
+        _log.warning(
+            "kanban worker_uid_map is set but `setfacl` is unavailable; board %s "
+            "will not be reachable by dropped workers (install the `acl` package).",
+            board_path,
+        )
+        return
+    for user in users:
+        spec_access = f"u:{user}:rwX,m::rwX"
+        spec_default = f"d:u:{user}:rwX,d:m::rwX"
+        for args in (["-R", "-m", spec_access], ["-R", "-m", spec_default]):
+            try:
+                subprocess.run(
+                    ["setfacl", *args, str(board_path)],
+                    check=False,
+                    capture_output=True,
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                _log.warning("setfacl on board %s for %s failed: %s", board_path, user, exc)
 
 
 def list_boards(*, include_archived: bool = True) -> list[dict]:
