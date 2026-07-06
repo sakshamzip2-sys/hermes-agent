@@ -26,7 +26,7 @@ if data.get("status") == "pass":
     required = [
         "maya_host",
         "linear_mcp_connected",
-        "linear_graphql",
+        "linear_mcp_rw",
         "linear_issues",
         "workers_sourced_from_linear",
         "no_kanban_execution",
@@ -40,9 +40,11 @@ else:
     allowed = {
         "linear_oauth_missing",
         "linear_oauth_invalid",
-        "linear_graphql_failed",
+        "linear_mcp_failed",
         "router_capacity",
         "worker_profile_auth",
+        "worker_timeout",
+        "worker_execution_failed",
     }
     if data.get("blocker") not in allowed:
         violations.append(f"blocked with unsupported blocker: {data.get('blocker')}")

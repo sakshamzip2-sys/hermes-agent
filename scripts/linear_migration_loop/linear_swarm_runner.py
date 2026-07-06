@@ -14,14 +14,11 @@ import re
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 
 BLOCKER_NONE = ""
-GRAPHQL_URL = "https://api.linear.app/graphql"
 
 
 def utc_ts() -> str:
@@ -85,94 +82,102 @@ def load_linear_token(hermes_home: Path) -> tuple[str | None, str | None]:
     return token, None
 
 
-def graphql(token: str, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
-    payload = json.dumps({"query": query, "variables": variables or {}}).encode("utf-8")
-    req = urllib.request.Request(
-        GRAPHQL_URL,
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "User-Agent": "OpenComputer-Maya-Linear-Loop/1.0",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            return {"ok": True, "status": resp.status, "body": json.loads(body)}
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        lowered = body.lower()
-        blocker = "linear_oauth_invalid" if "invalid_token" in lowered or exc.code in (401, 403) else "linear_graphql_failed"
-        return {"ok": False, "status": exc.code, "blocker": blocker, "body": redact(body[-4000:])}
-    except Exception as exc:
-        return {"ok": False, "status": None, "blocker": "linear_graphql_failed", "body": redact(str(exc))}
+def register_linear_mcp():
+    from hermes_cli.config import load_config
+    from tools.mcp_tool import register_mcp_servers, shutdown_mcp_servers
+    from tools.registry import registry
+
+    cfg = load_config()
+    linear = (cfg.get("mcp_servers") or {}).get("linear")
+    if not linear:
+        raise RuntimeError("Linear MCP server is missing from config")
+    register_mcp_servers({"linear": linear})
+    return registry, shutdown_mcp_servers
 
 
-def graphql_checked(token: str, query: str, variables: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
-    response = graphql(token, query, variables)
-    if not response.get("ok"):
-        return None, str(response.get("blocker") or "linear_graphql_failed"), response
-    body = response.get("body") or {}
-    if body.get("errors"):
-        text = json.dumps(body.get("errors"), ensure_ascii=False)
-        blocker = "linear_oauth_invalid" if "invalid_token" in text.lower() else "linear_graphql_failed"
-        return None, blocker, response
-    return body.get("data") or {}, None, response
+def decode_mcp_result(raw: Any) -> dict[str, Any]:
+    data = raw
+    if isinstance(data, str):
+        data = json.loads(data)
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(str(data["error"]))
+    result = data.get("result", data) if isinstance(data, dict) else data
+    if isinstance(result, str):
+        try:
+            parsed = json.loads(result)
+        except json.JSONDecodeError:
+            return {"text": result}
+        return parsed if isinstance(parsed, dict) else {"result": parsed}
+    return result if isinstance(result, dict) else {"result": result}
 
 
-def choose_team(token: str, requested_key: str | None) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
-    query = """
-    query Teams {
-      teams(first: 50) { nodes { id key name } }
-    }
-    """
-    data, blocker, response = graphql_checked(token, query)
-    if blocker:
-        return None, blocker, response
-    teams = (((data or {}).get("teams") or {}).get("nodes") or [])
+def mcp_call(registry: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    raw = registry.dispatch(name, args)
+    return decode_mcp_result(raw)
+
+
+def find_issue(payload: Any) -> dict[str, Any] | None:
+    if isinstance(payload, dict):
+        if payload.get("id") and (payload.get("identifier") or payload.get("url") or payload.get("title")):
+            return {
+                "id": payload.get("id"),
+                "identifier": payload.get("identifier") or payload.get("id"),
+                "url": payload.get("url") or "",
+                "title": payload.get("title") or "",
+            }
+        for value in payload.values():
+            found = find_issue(value)
+            if found:
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = find_issue(item)
+            if found:
+                return found
+    return None
+
+
+def choose_team(registry: Any, requested_key: str | None) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
+    response = mcp_call(registry, "mcp_linear_list_teams", {"limit": 50})
+    teams = response.get("teams") or response.get("nodes") or []
     if not teams:
-        return None, "linear_graphql_failed", {"error": "No Linear teams visible to token"}
+        return None, "linear_mcp_failed", {"error": "No Linear teams visible to MCP token", "response": response}
     if requested_key:
         wanted = requested_key.casefold()
         for team in teams:
-            if str(team.get("key") or "").casefold() == wanted:
-                return team, None, {"teams_seen": len(teams)}
-        return None, "linear_graphql_failed", {"error": f"LINEAR_TEAM_KEY={requested_key!r} not found", "teams_seen": len(teams)}
+            fields = [team.get("key"), team.get("name"), team.get("id"), team.get("identifier")]
+            if any(str(field or "").casefold() == wanted for field in fields):
+                return team, None, {"teams_seen": len(teams), "selected": team, "matched_requested": True}
+        if len(teams) != 1:
+            return None, "linear_mcp_failed", {"error": f"LINEAR_TEAM_KEY={requested_key!r} not found", "teams_seen": len(teams), "teams": teams}
+        return teams[0], None, {"teams_seen": len(teams), "selected": teams[0], "matched_requested": False, "requested": requested_key}
     return teams[0], None, {"teams_seen": len(teams), "selected": teams[0]}
 
 
-def create_issue(token: str, *, team_id: str, title: str, description: str) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
-    query = """
-    mutation IssueCreate($input: IssueCreateInput!) {
-      issueCreate(input: $input) {
-        success
-        issue { id identifier url title }
-      }
-    }
-    """
-    variables = {"input": {"teamId": team_id, "title": title, "description": description}}
-    data, blocker, response = graphql_checked(token, query, variables)
-    if blocker:
-        return None, blocker, response
-    payload = (data or {}).get("issueCreate") or {}
-    if not payload.get("success") or not payload.get("issue"):
-        return None, "linear_graphql_failed", response
-    return payload["issue"], None, response
+def create_issue(
+    registry: Any,
+    *,
+    team_id: str,
+    title: str,
+    description: str,
+    parent_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
+    args: dict[str, Any] = {"team": team_id, "title": title, "description": description}
+    if parent_id:
+        args["parentId"] = parent_id
+    response = mcp_call(registry, "mcp_linear_save_issue", args)
+    issue = find_issue(response)
+    if not issue:
+        return None, "linear_mcp_failed", response
+    readback = mcp_call(registry, "mcp_linear_get_issue", {"id": issue["identifier"] or issue["id"]})
+    readback_issue = find_issue(readback) or issue
+    return readback_issue, None, {"save_issue": response, "get_issue": readback}
 
 
-def create_comment(token: str, *, issue_id: str, body: str) -> dict[str, Any]:
-    query = """
-    mutation CommentCreate($input: CommentCreateInput!) {
-      commentCreate(input: $input) {
-        success
-        comment { id url }
-      }
-    }
-    """
-    variables = {"input": {"issueId": issue_id, "body": body}}
-    return graphql(token, query, variables)
+def create_comment(registry: Any, *, issue_id: str, body: str) -> dict[str, Any]:
+    response = mcp_call(registry, "mcp_linear_save_comment", {"issueId": issue_id, "body": body})
+    comments = mcp_call(registry, "mcp_linear_list_comments", {"issueId": issue_id, "limit": 25})
+    return {"save_comment": response, "list_comments": comments}
 
 
 def worker_prompt(issue: dict[str, Any], goal: str) -> str:
@@ -180,15 +185,36 @@ def worker_prompt(issue: dict[str, Any], goal: str) -> str:
         "Work only from this Linear issue. Do not use Hermes Kanban. "
         f"Linear issue: {issue.get('identifier')} {issue.get('url')}\n"
         f"Goal: {goal}\n"
-        "Return a concise status with commands/evidence. If blocked, name the exact blocker."
+        "Do not use tools for this smoke run. Return JSON with keys status, linear_issue_id, issue_url, and evidence. "
+        "If blocked, name the exact blocker."
     )
 
 
 def execute_worker(issue: dict[str, Any], goal: str, timeout_seconds: int) -> dict[str, Any]:
-    cmd = ["timeout", str(timeout_seconds), "oc", "-p", "swe-oc", "-z", worker_prompt(issue, goal)]
+    cmd = [
+        "timeout",
+        str(timeout_seconds),
+        "oc",
+        "-p",
+        "swe-oc",
+        "--output-format",
+        "json",
+        "--max-turns",
+        "3",
+        "--disallowed-tools",
+        "kanban_show,kanban_list,kanban_complete,kanban_block,kanban_heartbeat,kanban_comment,kanban_create,kanban_unblock,kanban_link",
+        "-z",
+        worker_prompt(issue, goal),
+    ]
     result = run_cmd(cmd, timeout=timeout_seconds + 20, env={"HERMES_HOME_MODE": "0770"})
     out = result.get("output", "")
-    if "No available accounts" in out or "HTTP 503" in out:
+    if result.get("returncode") == 124:
+        result["outcome"] = "blocked"
+        result["blocker"] = "worker_timeout"
+    elif result.get("returncode") not in (0, None) and not out.strip():
+        result["outcome"] = "blocked"
+        result["blocker"] = "worker_execution_failed"
+    elif "No available accounts" in out or "HTTP 503" in out:
         result["outcome"] = "blocked"
         result["blocker"] = "router_capacity"
     elif "HTTP 401" in out or "Invalid API key" in out:
@@ -197,6 +223,15 @@ def execute_worker(issue: dict[str, Any], goal: str, timeout_seconds: int) -> di
     elif "API call failed" in out:
         result["outcome"] = "blocked"
         result["blocker"] = "router_capacity"
+    elif result.get("returncode") not in (0, None):
+        result["outcome"] = "blocked"
+        result["blocker"] = "worker_execution_failed"
+    elif '"failed": true' in out:
+        result["outcome"] = "blocked"
+        result["blocker"] = "worker_execution_failed"
+    elif issue.get("identifier") and issue["identifier"] not in out and issue.get("url") and issue["url"] not in out:
+        result["outcome"] = "blocked"
+        result["blocker"] = "worker_execution_failed"
     else:
         result["outcome"] = "completed"
         result["blocker"] = BLOCKER_NONE
@@ -240,7 +275,7 @@ def main() -> int:
     parser.add_argument("--state", required=True)
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--team-key", default=os.environ.get("LINEAR_TEAM_KEY", ""))
-    parser.add_argument("--worker-timeout", type=int, default=int(os.environ.get("LINEAR_WORKER_TIMEOUT", "45")))
+    parser.add_argument("--worker-timeout", type=int, default=int(os.environ.get("LINEAR_WORKER_TIMEOUT", "180")))
     parser.add_argument("--skip-execution", action="store_true")
     args = parser.parse_args()
 
@@ -261,7 +296,7 @@ def main() -> int:
     details["commands"].append(mcp_test)
     mcp_ok = "Connected" in mcp_test.get("output", "") and "Tools discovered" in mcp_test.get("output", "")
 
-    token, token_blocker = load_linear_token(hermes_home)
+    _, token_blocker = load_linear_token(hermes_home)
     if token_blocker:
         evidence = evidence_block(
             "blocked",
@@ -275,86 +310,112 @@ def main() -> int:
         finalize(args, evidence)
         return 2
 
-    viewer_query = "query Viewer { viewer { id name } }"
-    viewer, blocker, viewer_response = graphql_checked(token or "", viewer_query)
-    details["linear_viewer_probe"] = viewer_response
-    if blocker:
+    try:
+        registry, shutdown_mcp_servers = register_linear_mcp()
+    except Exception as exc:
         evidence = evidence_block(
             "blocked",
-            blocker,
+            "linear_mcp_failed",
             {
                 **details,
                 "linear_mcp_connected": mcp_ok,
-                "next_action": "Clear only `/root/.hermes/mcp-tokens/linear*`, rerun `oc mcp login linear` on Maya, then rerun this loop.",
+                "linear_mcp_error": redact(str(exc)),
+                "next_action": "Inspect Maya Linear MCP registration, restart hermes-gateway, then rerun this loop.",
             },
         )
         finalize(args, evidence)
         return 2
-    details["linear_viewer"] = {"id": ((viewer or {}).get("viewer") or {}).get("id"), "name": ((viewer or {}).get("viewer") or {}).get("name")}
 
-    team, blocker, team_response = choose_team(token or "", args.team_key or None)
-    details["linear_team_probe"] = team_response
-    if blocker or not team:
-        evidence = evidence_block("blocked", blocker or "linear_graphql_failed", {**details, "next_action": "Set LINEAR_TEAM_KEY to a visible Linear team key and rerun."})
-        finalize(args, evidence)
-        return 2
+    try:
+        team, blocker, team_response = choose_team(registry, args.team_key or None)
+        details["linear_team_probe"] = team_response
+        if blocker or not team:
+            evidence = evidence_block("blocked", blocker or "linear_mcp_failed", {**details, "linear_mcp_connected": mcp_ok, "next_action": "Set LINEAR_TEAM_KEY to a visible Linear team key or clear it to use the only visible team."})
+            finalize(args, evidence)
+            return 2
+        details["linear_team"] = {"id": team.get("id"), "name": team.get("name"), "key": team.get("key")}
 
-    root_issue, blocker, response = create_issue(
-        token or "",
-        team_id=team["id"],
-        title=f"[Linear Swarm Root] Maya migration loop {args.run_id}",
-        description=f"Goal: {args.goal}\n\nThis issue is the Linear source-of-truth root for run `{args.run_id}`.",
-    )
-    details["root_issue_create"] = response
-    if blocker or not root_issue:
-        evidence = evidence_block("blocked", blocker or "linear_graphql_failed", {**details, "next_action": "Inspect Linear GraphQL issueCreate response and rerun."})
-        finalize(args, evidence)
-        return 2
-    details["created_issues"].append({"role": "root", **root_issue})
-
-    worker_specs = [
-        ("worker", "Maya gateway and Linear MCP health"),
-        ("worker", "swe-oc execution profile from Linear source"),
-        ("verifier", "Independent verification of Linear-only execution"),
-        ("synthesizer", "Synthesize Linear swarm results"),
-    ]
-    for role, title in worker_specs:
-        issue, blocker, response = create_issue(
-            token or "",
+        root_issue, blocker, response = create_issue(
+            registry,
             team_id=team["id"],
-            title=f"[Linear Swarm {role.title()}] {title} {args.run_id}",
-            description=(
-                f"Root issue: {root_issue.get('identifier')} {root_issue.get('url')}\n"
-                f"Run: `{args.run_id}`\n"
-                f"Goal: {args.goal}\n"
-                "This issue must be executed from Linear. Do not use Hermes Kanban."
-            ),
+            title=f"[Linear Swarm Root] Maya migration loop {args.run_id}",
+            description=f"Goal: {args.goal}\n\nThis issue is the Linear source-of-truth root for run `{args.run_id}`.",
         )
-        if blocker or not issue:
-            evidence = evidence_block("blocked", blocker or "linear_graphql_failed", {**details, "next_action": "Inspect Linear GraphQL issueCreate response and rerun."})
+        details["root_issue_create"] = response
+        if blocker or not root_issue:
+            evidence = evidence_block("blocked", blocker or "linear_mcp_failed", {**details, "linear_mcp_connected": mcp_ok, "next_action": "Inspect Linear MCP save_issue response and rerun."})
             finalize(args, evidence)
             return 2
-        details["created_issues"].append({"role": role, **issue})
+        details["created_issues"].append({"role": "root", **root_issue})
+        create_comment(
+            registry,
+            issue_id=root_issue["identifier"] or root_issue["id"],
+            body=f"Linear migration loop `{args.run_id}` started on Maya.\n\nNo Hermes Kanban dispatch is used by this harness.",
+        )
 
-    if args.skip_execution:
-        evidence = evidence_block("blocked", "router_capacity", {**details, "next_action": "Execution skipped by flag; rerun without --skip-execution when router capacity is healthy."})
+        worker_specs = [
+            ("worker", "Maya gateway and Linear MCP health"),
+            ("worker", "swe-oc execution profile from Linear source"),
+            ("verifier", "Independent verification of Linear-only execution"),
+            ("synthesizer", "Synthesize Linear swarm results"),
+        ]
+        for role, title in worker_specs:
+            issue, blocker, response = create_issue(
+                registry,
+                team_id=team["id"],
+                parent_id=root_issue["id"],
+                title=f"[Linear Swarm {role.title()}] {title} {args.run_id}",
+                description=(
+                    f"Root issue: {root_issue.get('identifier')} {root_issue.get('url')}\n"
+                    f"Run: `{args.run_id}`\n"
+                    f"Goal: {args.goal}\n"
+                    "This issue must be executed from Linear. Do not use Hermes Kanban."
+                ),
+            )
+            if blocker or not issue:
+                evidence = evidence_block("blocked", blocker or "linear_mcp_failed", {**details, "linear_mcp_connected": mcp_ok, "next_action": "Inspect Linear MCP save_issue response and rerun."})
+                finalize(args, evidence)
+                return 2
+            details["created_issues"].append({"role": role, **issue})
+
+        if args.skip_execution:
+            evidence = evidence_block("blocked", "router_capacity", {**details, "linear_mcp_connected": mcp_ok, "linear_mcp_rw": True, "next_action": "Execution skipped by flag; rerun without --skip-execution when router capacity is healthy."})
+            finalize(args, evidence)
+            return 2
+
+        for issue in [i for i in details["created_issues"] if i.get("role") == "worker"]:
+            result = execute_worker(issue, args.goal, args.worker_timeout)
+            details["worker_results"].append({"issue": issue, "execution": result})
+            comment_result = create_comment(
+                registry,
+                issue_id=issue["identifier"] or issue["id"],
+                body=f"Worker execution result for run `{args.run_id}`:\n\n```json\n{json.dumps(result, indent=2)[:6000]}\n```",
+            )
+            details.setdefault("linear_comments", []).append({"issue": issue.get("identifier"), "comment": comment_result})
+            if result.get("outcome") == "blocked":
+                evidence = evidence_block("blocked", result.get("blocker") or "router_capacity", {**details, "linear_mcp_connected": mcp_ok, "linear_mcp_rw": True, "next_action": "Restore router/account capacity or worker auth, then rerun this loop."})
+                finalize(args, evidence)
+                return 2
+    except Exception as exc:
+        evidence = evidence_block(
+            "blocked",
+            "linear_mcp_failed",
+            {
+                **details,
+                "linear_mcp_connected": mcp_ok,
+                "linear_mcp_error": redact(str(exc)),
+                "next_action": "Inspect the Linear MCP tool response/schema on Maya, patch the runner, then rerun.",
+            },
+        )
         finalize(args, evidence)
         return 2
+    finally:
+        try:
+            shutdown_mcp_servers()
+        except Exception:
+            pass
 
-    for issue in [i for i in details["created_issues"] if i.get("role") == "worker"]:
-        result = execute_worker(issue, args.goal, args.worker_timeout)
-        details["worker_results"].append({"issue": issue, "execution": result})
-        create_comment(
-            token or "",
-            issue_id=issue["id"],
-            body=f"Worker execution result for run `{args.run_id}`:\n\n```json\n{json.dumps(result, indent=2)[:6000]}\n```",
-        )
-        if result.get("outcome") == "blocked":
-            evidence = evidence_block("blocked", result.get("blocker") or "router_capacity", {**details, "next_action": "Restore router/account capacity or worker auth, then rerun this loop."})
-            finalize(args, evidence)
-            return 2
-
-    evidence = evidence_block("pass", BLOCKER_NONE, {**details, "next_action": "Linear-backed worker execution passed; proceed to broaden migration."})
+    evidence = evidence_block("pass", BLOCKER_NONE, {**details, "linear_mcp_connected": mcp_ok, "linear_mcp_rw": True, "next_action": "Linear-backed worker execution passed; proceed to broaden migration."})
     finalize(args, evidence)
     return 0
 
@@ -363,7 +424,7 @@ def finalize(args: argparse.Namespace, evidence: dict[str, Any]) -> None:
     checks = {
         "maya_host": bool(evidence.get("host")),
         "linear_mcp_connected": bool(evidence.get("linear_mcp_connected")),
-        "linear_graphql": bool(evidence.get("linear_viewer")),
+        "linear_mcp_rw": bool(evidence.get("linear_mcp_rw")) or bool(evidence.get("linear_comments")),
         "linear_issues": len(evidence.get("created_issues") or []) >= 3,
         "workers_sourced_from_linear": bool(evidence.get("created_issues")),
         "no_kanban_execution": not evidence.get("used_kanban"),

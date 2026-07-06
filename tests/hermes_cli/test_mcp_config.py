@@ -575,6 +575,46 @@ class TestProbeEnvResolution:
         assert tools == [("do_thing", "a tool")]
         assert seen["config"]["headers"]["Authorization"] == "Bearer jwt-token-xyz"
 
+    def test_probe_uses_configured_connect_timeout(self, monkeypatch):
+        """Default probes must honor mcp_servers.<name>.connect_timeout."""
+        import asyncio
+        import hermes_cli.mcp_config as mc
+
+        seen = {}
+
+        class _FakeTool:
+            name = "do_thing"
+            description = "a tool"
+
+        class _FakeServer:
+            _tools = [_FakeTool()]
+
+            async def shutdown(self):
+                return None
+
+        async def _fake_connect(name, config):
+            seen["connect_timeout_config"] = config.get("connect_timeout")
+            return _FakeServer()
+
+        def _fake_run(coro, timeout=30):
+            seen["runner_timeout"] = timeout
+            return asyncio.run(coro)
+
+        monkeypatch.setattr("tools.mcp_tool._ensure_mcp_loop", lambda: None)
+        monkeypatch.setattr("tools.mcp_tool._stop_mcp_loop_if_idle", lambda: None)
+        monkeypatch.setattr("tools.mcp_tool._connect_server", _fake_connect)
+        monkeypatch.setattr("tools.mcp_tool._run_on_mcp_loop", _fake_run)
+
+        tools = mc._probe_single_server("linear", {
+            "url": "https://mcp.linear.app/mcp",
+            "auth": "oauth",
+            "connect_timeout": 240,
+        })
+
+        assert tools == [("do_thing", "a tool")]
+        assert seen["connect_timeout_config"] == 240
+        assert seen["runner_timeout"] == 250
+
 
 class TestStripBearerPrefix:
     """Pasted tokens that already include ``Bearer `` would otherwise produce

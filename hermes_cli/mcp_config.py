@@ -270,6 +270,13 @@ def _probe_single_server(
     )
 
     config = _resolve_mcp_server_config(config)
+    if connect_timeout == 30:
+        try:
+            configured_timeout = float(config.get("connect_timeout", connect_timeout))
+            if configured_timeout > 0:
+                connect_timeout = configured_timeout
+        except (TypeError, ValueError):
+            pass
 
     _ensure_mcp_loop()
 

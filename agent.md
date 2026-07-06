@@ -21,6 +21,12 @@ Do not start execution from memory alone. Read the current Linear issue, linked 
 
 Blocked work stays visible in Linear with the exact blocker, owner, and next unblock action.
 
+## Codex Session Routing
+
+For every major task, start one or more brand-new Codex sessions instead of doing the entire task in the current long-running thread. Use fresh Codex worker sessions for implementation slices and a separate fresh Codex verifier session for review whenever the task changes code, production config, or orchestration behavior. Link each new Codex session from the Linear issue, and bring back only the summary, evidence, and blockers needed by Hermes.
+
+Small tactical edits, quick diagnostics, and follow-up verification can stay in the current session when creating a new Codex session would add more coordination cost than value.
+
 ## Model Policy
 
 Default Hermes and ordinary Claude Code agents use `claude-sonnet-5`.
