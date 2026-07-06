@@ -796,6 +796,56 @@ def _grant_worker_uid_board_access(board_path: "Path") -> None:
                 _log.warning("setfacl on board %s for %s failed: %s", board_path, user, exc)
 
 
+def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: str) -> None:
+    """Grant one dropped worker user rwX on its own named profile home.
+
+    Worker OS-isolation runs the task process as a low-privilege uid while the
+    profile directory stays root-owned. The worker must still read that
+    profile's `.env` and write its own state.db/sessions/logs, so the dispatcher
+    reasserts the named-user ACL immediately before spawn. Scope is deliberately
+    limited to named profiles under ``.../profiles/<name>``; the default root
+    profile is too broad to ACL-open as a side effect of a worker map.
+    """
+    if _IS_WINDOWS or not profile_home or not username:
+        return
+    profile_path = Path(profile_home)
+    try:
+        resolved = profile_path.resolve(strict=False)
+    except OSError:
+        resolved = profile_path
+    if resolved.parent.name != "profiles" or not profile_path.is_dir():
+        _log.warning(
+            "kanban worker isolation: refusing to ACL-open non-profile home %s for %s",
+            profile_home,
+            username,
+        )
+        return
+    if not shutil.which("setfacl"):
+        _log.warning(
+            "kanban worker_uid_map is set but `setfacl` is unavailable; profile %s "
+            "will not be writable by dropped worker %s.",
+            profile_home,
+            username,
+        )
+        return
+    spec_access = f"u:{username}:rwX,m::rwX"
+    spec_default = f"d:u:{username}:rwX,d:m::rwX"
+    for args in (["-R", "-m", spec_access], ["-R", "-m", spec_default]):
+        try:
+            subprocess.run(
+                ["setfacl", *args, str(profile_path)],
+                check=False,
+                capture_output=True,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            _log.warning(
+                "setfacl on worker profile %s for %s failed: %s",
+                profile_home,
+                username,
+                exc,
+            )
+
+
 def list_boards(*, include_archived: bool = True) -> list[dict]:
     """Enumerate all boards that exist on disk.
 
@@ -8167,6 +8217,14 @@ def _default_spawn(
                 _grant_worker_uid_board_access(board_dir(board))
             except Exception as _acl_exc:  # pragma: no cover - defensive
                 _log.warning("board ACL grant before drop failed for %s: %s", board, _acl_exc)
+        # The gateway commonly runs with HERMES_HOME_MODE=0710 so platform
+        # daemons can traverse homes without listing them. A dropped worker that
+        # re-enters ensure_hermes_home() with that mode collapses its named-user
+        # ACL mask to --x, making its own state.db/sessions effectively
+        # read-only. Reassert the profile ACL and override only the child env to
+        # a worker-safe mask-preserving mode.
+        _grant_dropped_worker_profile_access(env.get("HERMES_HOME"), drop_user)
+        env["HERMES_HOME_MODE"] = "0770"
         popen_priv_kwargs = {"user": drop_uid, "group": drop_gid}
         try:
             import grp  # supplementary groups: only the target user's own

@@ -2952,6 +2952,62 @@ class TestSharedBoardPaths:
         assert env["HERMES_KANBAN_TASK"] == "t_dispatch_env"
         assert env["HERMES_KANBAN_BRANCH"] == "wt/t_dispatch_env"
 
+    def test_dropped_worker_spawn_preserves_profile_acl_mask(
+        self, tmp_path, monkeypatch
+    ):
+        default_home = tmp_path / ".hermes"
+        profile_home = default_home / "profiles" / "coder"
+        profile_home.mkdir(parents=True)
+        self._set_home(monkeypatch, tmp_path, default_home)
+        monkeypatch.setenv("HERMES_HOME_MODE", "0710")
+
+        captured = {}
+
+        class _FakePopen:
+            def __init__(self, cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = kwargs.get("env", {})
+                captured["popen_kwargs"] = kwargs
+                self.pid = 4242
+
+        def fake_profile_acl(home, username):
+            captured["profile_acl"] = (home, username)
+
+        monkeypatch.setattr("subprocess.Popen", _FakePopen)
+        monkeypatch.setattr(
+            kb,
+            "_worker_privilege_drop",
+            lambda profile_arg: (2000, 2000, "ocworker"),
+        )
+        monkeypatch.setattr(kb, "_chown_worker_tree_safely", lambda *args: None)
+        monkeypatch.setattr(kb, "_grant_dropped_worker_profile_access", fake_profile_acl)
+
+        task = kb.Task(
+            id="t_drop_env",
+            title="x",
+            body=None,
+            assignee="coder",
+            status="ready",
+            priority=0,
+            created_by=None,
+            created_at=0,
+            started_at=None,
+            completed_at=None,
+            workspace_kind="scratch",
+            workspace_path=str(tmp_path / "ws"),
+            claim_lock=None,
+            claim_expires=None,
+            tenant=None,
+        )
+        kb._default_spawn(task, str(tmp_path / "ws"))
+
+        env = captured["env"]
+        assert env["HERMES_HOME"] == str(profile_home)
+        assert env["HERMES_HOME_MODE"] == "0770"
+        assert captured["profile_acl"] == (str(profile_home), "ocworker")
+        assert captured["popen_kwargs"]["user"] == 2000
+        assert captured["popen_kwargs"]["group"] == 2000
+
 
 # ---------------------------------------------------------------------------
 # latest_summary / latest_summaries — surface task_runs.summary handoffs
