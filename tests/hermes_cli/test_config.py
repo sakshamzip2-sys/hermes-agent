@@ -105,6 +105,34 @@ class TestEnsureHermesHome:
                 ensure_hermes_home()
         assert not profile_home.exists()
 
+    def test_worker_uid_map_preserves_home_traversal_acl(self, tmp_path, monkeypatch):
+        home = tmp_path / ".hermes"
+        home.mkdir()
+        (home / "config.yaml").write_text(
+            "kanban:\n  worker_uid_map:\n    swe-oc: ocworker\n",
+            encoding="utf-8",
+        )
+        calls = []
+        monkeypatch.setattr(
+            "hermes_cli.config.shutil.which",
+            lambda name: "/usr/bin/setfacl" if name == "setfacl" else None,
+        )
+
+        def fake_run(args, **kwargs):
+            calls.append([str(a) for a in args])
+            return type("Result", (), {"returncode": 0})()
+
+        monkeypatch.setattr("hermes_cli.config.subprocess.run", fake_run)
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(home)}, clear=False):
+            ensure_hermes_home()
+
+        spec = "u:ocworker:--x,m::--x"
+        targets = [c[-1] for c in calls if c[:3] == ["setfacl", "-m", spec]]
+        assert str(home) in targets
+        assert str(home.parent) in targets
+        assert "/" not in targets
+
 
 class TestLoadConfigDefaults:
     def test_returns_defaults_when_no_file(self, tmp_path):

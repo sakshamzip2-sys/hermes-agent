@@ -816,6 +816,66 @@ def _secure_dir(path):
     _chown_to_hermes_uid(path)
 
 
+def _worker_uid_map_users_from_raw_config(home: Path) -> Set[str]:
+    """Read mapped kanban worker users without recursing through load_config()."""
+    config_path = home / "config.yaml"
+    try:
+        with config_path.open("r", encoding="utf-8") as f:
+            data = fast_safe_load(f) or {}
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    kanban = data.get("kanban") or {}
+    if not isinstance(kanban, dict):
+        return set()
+    uid_map = kanban.get("worker_uid_map") or {}
+    if not isinstance(uid_map, dict):
+        return set()
+    return {str(user).strip() for user in uid_map.values() if str(user or "").strip()}
+
+
+def _reassert_worker_home_traversal_acls(home: Path) -> None:
+    """Keep root ``ensure_hermes_home`` chmods from disabling mapped workers.
+
+    ``chmod 0700`` resets the POSIX ACL mask to ``---``. On Maya that made an
+    existing ``u:ocworker:--x`` entry ineffective after any root CLI invocation,
+    so dispatcher-spawned workers could no longer traverse into their profile or
+    board. Re-assert only execute traversal on the shared home chain, and only
+    when the operator configured ``kanban.worker_uid_map`` in that raw home.
+    """
+    if _IS_WINDOWS or is_managed():
+        return
+    users = _worker_uid_map_users_from_raw_config(home)
+    if not users or not shutil.which("setfacl"):
+        return
+    targets: list[Path] = []
+    for target in (home, home.parent):
+        if target == target.parent:
+            continue
+        try:
+            if target.exists():
+                targets.append(target)
+        except OSError:
+            pass
+    for user in users:
+        spec = f"u:{user}:--x,m::--x"
+        for target in reversed(targets):
+            try:
+                subprocess.run(
+                    ["setfacl", "-m", spec, str(target)],
+                    check=False,
+                    capture_output=True,
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning(
+                    "setfacl traversal grant on HERMES_HOME parent %s for %s failed: %s",
+                    target,
+                    user,
+                    exc,
+                )
+
+
 def _is_container() -> bool:
     """Detect if we're running inside a Docker/Podman/LXC container.
 
@@ -906,6 +966,7 @@ def ensure_hermes_home():
     else:
         home.mkdir(parents=True, exist_ok=True)
         _secure_dir(home)
+        _reassert_worker_home_traversal_acls(home)
         for subdir in (
             "cron", "sessions", "logs", "logs/curator", "memories",
             "pairing", "hooks", "image_cache", "audio_cache", "skills",
