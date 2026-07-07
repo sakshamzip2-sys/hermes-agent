@@ -149,8 +149,12 @@ if [ "$SANDBOX" -eq 1 ]; then
   fi
   echo "agent_install.sh: SANDBOX MODE — OS-isolation preflight SKIPPED, NO prod creds injected, home=$HOME_DIR (NOT production)."
 else
-  ops_sentinel="$DEFAULT_HOME/profiles/engineering-ops/.ops-sentinel"
-  ops_env="$DEFAULT_HOME/profiles/engineering-ops/.env"
+  ops_profile="${HERMES_ENGINEERING_OPS_PROFILE:-engineering-ops}"
+  if [ "$ops_profile" = "engineering-ops" ] && [ ! -d "$DEFAULT_HOME/profiles/$ops_profile" ] && [ -d "$DEFAULT_HOME/profiles/swe-oc-ops" ]; then
+    ops_profile="swe-oc-ops"
+  fi
+  ops_sentinel="$DEFAULT_HOME/profiles/$ops_profile/.ops-sentinel"
+  ops_env="$DEFAULT_HOME/profiles/$ops_profile/.env"
   gw_uid="${HERMES_GATEWAY_UID:-}"
   me="$(id -u)"
   isolation_ok=1
@@ -352,7 +356,11 @@ echo "agent_install.sh: wrote manifest -> $AGENTS_DIR/$SLUG.md + .factory-manife
 # installed profile .env (0600). Names come from CREDENTIALS.md; the allow-set from
 # factory-keys.yaml. Values are never printed.
 if [ "$SANDBOX" -eq 0 ]; then
-  ops_env="$DEFAULT_HOME/profiles/engineering-ops/.env"
+  ops_profile="${HERMES_ENGINEERING_OPS_PROFILE:-engineering-ops}"
+  if [ "$ops_profile" = "engineering-ops" ] && [ ! -d "$DEFAULT_HOME/profiles/$ops_profile" ] && [ -d "$DEFAULT_HOME/profiles/swe-oc-ops" ]; then
+    ops_profile="swe-oc-ops"
+  fi
+  ops_env="$DEFAULT_HOME/profiles/$ops_profile/.env"
   keys_yaml="$REPO/profile_templates/engineering-ops/factory-keys.yaml"
   creds_md="$PROFILES_DIR/$SLUG/CREDENTIALS.md"
   cfg_yaml="$PROFILES_DIR/$SLUG/config.yaml"

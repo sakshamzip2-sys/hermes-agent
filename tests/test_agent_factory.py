@@ -696,8 +696,9 @@ def test_accept_shared_uid_installs_to_default_home_but_keeps_gates(tmp_path, mo
 
 
 def test_prod_install_accepts_swe_oc_stage_profile_alias(tmp_path, monkeypatch):
-    """Maya names the engineering stage profile `swe-oc`; prod OS-isolation must accept
-    that alias instead of requiring only the local template name `engineering`."""
+    """Maya names the stage/ops profiles `swe-oc`/`swe-oc-ops`; prod
+    OS-isolation must accept those aliases instead of requiring only the local template
+    names `engineering`/`engineering-ops`."""
     fake_home = tmp_path / "fh"
     (fake_home / ".hermes").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(fake_home))
@@ -706,7 +707,7 @@ def test_prod_install_accepts_swe_oc_stage_profile_alias(tmp_path, monkeypatch):
     h = _hash(d)
     appr = _mk_approval_board(home, "mayaalias", h)
 
-    ops = home / "profiles" / "engineering-ops"
+    ops = home / "profiles" / "swe-oc-ops"
     ops.mkdir(parents=True)
     (ops / ".ops-sentinel").write_text("ops uid isolated\n", encoding="utf-8")
     ops_env = ops / ".env"
