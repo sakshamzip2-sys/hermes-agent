@@ -610,6 +610,40 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
     return result
 
 
+def run_tester_swarm_stage(hermes_home: Path, issue: dict[str, Any], codex_result: dict[str, Any], goal: str, n_agents: int = 3) -> dict[str, Any]:
+    """P3: QA-swarm tester. Fans out N independent Claude QA agents; each GENERATES its own
+    test dataset / test_cases (correctness, adversarial, and an A/B regression dimension) from
+    the Codex proof, evaluates them, and votes. Passes only on a majority (grader-diverse).
+    """
+    codex_out = f"{codex_result.get('output', '')[:2500]}\n{codex_result.get('artifact', '')[:2500]}"
+    dimensions = ["correctness + edge-case dataset", "adversarial / negative dataset", "A/B regression comparison dataset (baseline vs candidate)"]
+    agents: list[dict[str, Any]] = []
+    votes: list[bool] = []
+    for k in range(n_agents):
+        dim = dimensions[k % len(dimensions)]
+        prompt = (
+            f"You are QA-swarm agent {k + 1}/{n_agents}. Independently GENERATE your own test dataset / "
+            f"test_cases for the '{dim}' dimension from the Codex proof, evaluate them, and vote. Do not use "
+            "tools. Return JSON with marker QA_SWARM_OK, linear_issue_id, generated_test_cases (a list), "
+            "ab_test (baseline-vs-candidate note), and vote=\"pass\" or vote=\"fail\". "
+            f"Linear issue: {issue.get('identifier')}\nGoal: {goal}\nCodex proof: {codex_out}"
+        )
+        r = run_claude_stage(hermes_home, "qa_swarm", issue, prompt, "QA_SWARM_OK")
+        r["dimension"] = dim
+        agents.append(r)
+        votes.append(r.get("outcome") == "completed" and bool(re.search(r'"vote"\s*:\s*"pass"', r.get("final_text", "") + r.get("output", ""))))
+    passes = sum(1 for v in votes if v)
+    result: dict[str, Any] = {"agents": agents, "votes": votes, "passes": passes, "n_agents": n_agents}
+    if passes >= (n_agents // 2 + 1):
+        result["outcome"] = "completed"
+        result["blocker"] = BLOCKER_NONE
+    else:
+        result["outcome"] = "blocked"
+        result["blocker"] = "qa_swarm_failed"
+        result["reason"] = f"QA swarm majority-fail: {passes}/{n_agents} agents voted pass"
+    return result
+
+
 def run_promotion_stage() -> dict[str, Any]:
     # SAFETY (HIGH-1): never restart the live tenant gateway from a proof/CI
     # stage — that is a customer outage. A real deploy+restart is a separate,
@@ -803,6 +837,7 @@ def main() -> int:
             ("orchestrator", "Hermes orchestrator"),
             ("codex_executor", "Codex executor xhigh"),
             ("tester", "Claude Code tester"),
+            ("qa_swarm", "QA swarm - dataset-generating A/B test agents"),
             ("production_promotion", "Human-gated production smoke; Codex deploy operator only after approval"),
             ("monitor", "Deterministic monitor feedback; Codex remediation only after alert"),
             ("linear_viewer", "Maya VNC Linear board"),
@@ -918,6 +953,16 @@ def main() -> int:
                 if hop >= MAX_HOPS - 1:
                     return block(args, tester.get("blocker") or "tester_failed", details, f"Tester still failing after {MAX_HOPS} Codex<->tester hops; human review required.", registry, tester_issue)
                 create_comment(registry, issue_id=codex_issue["identifier"], body=f"Recursive loop: tester found gaps at hop {hop}; re-dispatching Codex to fix.")
+
+            qa_swarm_issue = stage_issue(details["created_issues"], "qa_swarm")
+            set_issue_state(registry, qa_swarm_issue, "In Progress", details)
+            qa_swarm = run_tester_swarm_stage(hermes_home, qa_swarm_issue, codex, args.goal)
+            details["stage_results"]["qa_swarm"] = qa_swarm
+            details["commands"].append(qa_swarm)
+            create_comment(registry, issue_id=qa_swarm_issue["identifier"], body=f"QA swarm result:\n\n```json\n{json.dumps(qa_swarm, indent=2)[:6000]}\n```")
+            if qa_swarm.get("outcome") != "completed":
+                return block(args, qa_swarm.get("blocker") or "qa_swarm_failed", details, "QA swarm majority-failed; inspect generated datasets and Codex proof.", registry, qa_swarm_issue)
+            set_issue_state(registry, qa_swarm_issue, "Done", details)
 
             promotion_issue = stage_issue(details["created_issues"], "production_promotion")
             set_issue_state(registry, promotion_issue, "In Progress", details)
