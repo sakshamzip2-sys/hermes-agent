@@ -661,6 +661,68 @@ def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
         f"deploy must proceed after human approval + signed token: rc={r.returncode} {r.stdout} {r.stderr}")
 
 
+
+def test_eng_deploy_signer_utility_mints_token_accepted_by_deploy_gate(tmp_path):
+    """The human approval token format has a real offline signing utility.
+
+    The test key is throwaway; production keeps the private key outside Codex and
+    feeds only the signed token plus public key into the deploy gate.
+    """
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    home = tmp_path / "home"
+    home.mkdir()
+    subprocess.run(["sh", str(REPO / "scripts" / "install_profiles.sh"), str(home / "profiles")],
+                   cwd=str(REPO), capture_output=True, text=True, check=True)
+
+    def oc(args):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+                              capture_output=True, text=True)
+
+    key = Ed25519PrivateKey.generate()
+    private_key = tmp_path / "human-approval-key.pem"
+    private_key.write_bytes(key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ))
+
+    oc(["boards", "create", "signer", "--switch"])
+    approval = json.loads(oc(["--board", "signer", "create", "APPROVAL", "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "signer", "create", "deploy", "--assignee", "engineering-ops",
+                            "--skill", "eng-deploy", "--parent", approval, "--json"]).stdout)["id"]
+    oc(["--board", "signer", "complete", approval, "--summary", "approved by human"])
+
+    signed = subprocess.run([
+        sys.executable, str(REPO / "scripts" / "eng_deploy_sign_approval.py"),
+        "--private-key", str(private_key),
+        "--branch", "b",
+        "--commit", "c",
+        "--deploy-task", deploy,
+        "--approval-task", approval,
+        "--ttl-seconds", "300",
+        "--nonce", "test-nonce",
+        "--json",
+    ], cwd=str(REPO), capture_output=True, text=True)
+    assert signed.returncode == 0, f"signer failed: {signed.stdout} {signed.stderr}"
+    material = json.loads(signed.stdout)
+
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        "HERMES_KANBAN_BOARD": "signer",
+        "HERMES_KANBAN_TASK": deploy,
+        "ENG_DEPLOY_APPROVAL_TOKEN": material["token"],
+        "ENG_DEPLOY_APPROVAL_PUBLIC_KEY": material["public_key"],
+    }
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c"],
+                       cwd=str(REPO), env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and "signed approval" in (r.stdout + r.stderr).lower(), (
+        f"signed token from utility must authorize approved dry-run: rc={r.returncode} {r.stdout} {r.stderr}"
+    )
+
 def test_eng_deploy_refuses_sqlite_forged_and_env_stripped_approval(tmp_path):
     """Deploy approval must fail closed against the two HIGH-3 forge paths.
 
