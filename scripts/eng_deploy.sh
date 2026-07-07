@@ -15,7 +15,7 @@
 # Never echo a credential here. Prod secrets live in the engineering-ops profile .env and
 # must be consumed by the real deploy command, never printed.
 #
-# Usage: eng_deploy.sh --branch <branch> --commit <sha> [--target <name>] [--wheel <path>] [--deploy-task <id>] [--approval-task <id>] [--execute]
+# Usage: eng_deploy.sh --branch <branch> --commit <sha> [--target <name>] [--wheel <path>] [--deploy-task <id>] [--approval-task <id>] [--approval-token <token>] [--execute]
 set -euo pipefail
 
 BRANCH=""
@@ -25,6 +25,9 @@ WHEEL="${ENG_DEPLOY_WHEEL:-}"
 EXECUTE=0
 APPROVAL_TASK=""
 DEPLOY_TASK="${HERMES_KANBAN_TASK:-}"
+APPROVAL_TOKEN="${ENG_DEPLOY_APPROVAL_TOKEN:-}"
+APPROVAL_PUBLIC_KEY="${ENG_DEPLOY_APPROVAL_PUBLIC_KEY:-}"
+APPROVAL_PUBLIC_KEY_FILE="${ENG_DEPLOY_APPROVAL_PUBLIC_KEY_FILE:-}"
 MAYA_HOST="${ENG_DEPLOY_MAYA_HOST:-root@100.124.164.84}"
 MAYA_SERVICE="${ENG_DEPLOY_MAYA_SERVICE:-hermes-gateway.service}"
 MAYA_HEALTH_URL="${ENG_DEPLOY_MAYA_HEALTH_URL:-http://127.0.0.1:8642/health}"
@@ -36,6 +39,7 @@ while [ $# -gt 0 ]; do
     --target) TARGET="${2:-}"; shift 2 ;;
     --wheel) WHEEL="${2:-}"; shift 2 ;;
     --approval-task) APPROVAL_TASK="${2:-}"; shift 2 ;;
+    --approval-token) APPROVAL_TOKEN="${2:-}"; shift 2 ;;
     --deploy-task|--task-id) DEPLOY_TASK="${2:-}"; shift 2 ;;
     --execute) EXECUTE=1; shift ;;
     -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -119,7 +123,7 @@ if explicit:
         card = kb.get_task(conn, explicit)
     except Exception:
         card = None
-    print("APPROVED" if is_human_done(card) else "NOT_APPROVED")
+    print(f"APPROVED:{explicit}" if is_human_done(card) else "NOT_APPROVED")
 else:
     approved = []
     for pid in parents:
@@ -130,20 +134,115 @@ else:
         if is_human_done(card):
             approved.append(pid)
     if len(approved) == 1:
-        print("APPROVED")
+        print(f"APPROVED:{approved[0]}")
     elif not approved:
         print("NOT_APPROVED")
     else:
         print("AMBIGUOUS_APPROVAL")
 PY
 )"
-if [ "$approved" != "APPROVED" ]; then
-  echo "eng_deploy.sh: REFUSE — no human approval for this deploy (got: ${approved})." >&2
-  echo "  Deploy runs need a deploy task with a done+UNASSIGNED direct-parent approval card;" >&2
-  echo "  workers use HERMES_KANBAN_TASK, direct runs must pass --deploy-task <id>." >&2
+case "$approved" in
+  APPROVED:*) VERIFIED_APPROVAL_TASK="${approved#APPROVED:}" ;;
+  *)
+    echo "eng_deploy.sh: REFUSE — no human approval for this deploy (got: ${approved})." >&2
+    echo "  Deploy runs need a deploy task with a done+UNASSIGNED direct-parent approval card;" >&2
+    echo "  workers use HERMES_KANBAN_TASK, direct runs must pass --deploy-task <id>." >&2
+    exit 77
+    ;;
+esac
+
+signed_approval="$(python3 - "${APPROVAL_TOKEN}" "${APPROVAL_PUBLIC_KEY}" "${APPROVAL_PUBLIC_KEY_FILE}" "${BRANCH}" "${COMMIT}" "${DEPLOY_TASK}" "${VERIFIED_APPROVAL_TASK}" <<'PY' 2>/dev/null || echo ERROR
+import base64
+import json
+import sys
+import time
+
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+except Exception:
+    print("NO_APPROVAL_CRYPTO")
+    sys.exit(0)
+
+token, key_text, key_file, branch, commit, deploy_task, approval_task = sys.argv[1:8]
+
+def b64url_decode(value):
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+def load_public_key(text, file_name):
+    if file_name:
+        try:
+            text = open(file_name, "r", encoding="utf-8").read()
+        except Exception:
+            return None, "BAD_APPROVAL_PUBLIC_KEY"
+    text = (text or "").strip()
+    if not text:
+        return None, "NO_APPROVAL_PUBLIC_KEY"
+    try:
+        if "BEGIN PUBLIC KEY" in text:
+            key = serialization.load_pem_public_key(text.encode("utf-8"))
+            if not isinstance(key, Ed25519PublicKey):
+                return None, "BAD_APPROVAL_PUBLIC_KEY"
+            return key, None
+        raw = base64.b64decode(text, validate=True)
+        return Ed25519PublicKey.from_public_bytes(raw), None
+    except Exception:
+        return None, "BAD_APPROVAL_PUBLIC_KEY"
+
+if not token:
+    print("NO_SIGNED_APPROVAL")
+    sys.exit(0)
+parts = token.split(".")
+if len(parts) != 2:
+    print("BAD_APPROVAL_TOKEN")
+    sys.exit(0)
+payload_b64, sig_b64 = parts
+public_key, err = load_public_key(key_text, key_file)
+if err:
+    print(err)
+    sys.exit(0)
+try:
+    payload_raw = b64url_decode(payload_b64)
+    signature = b64url_decode(sig_b64)
+    public_key.verify(signature, payload_b64.encode("ascii"))
+    payload = json.loads(payload_raw.decode("utf-8"))
+except (InvalidSignature, Exception):
+    print("BAD_APPROVAL_TOKEN")
+    sys.exit(0)
+expected = {
+    "v": 1,
+    "scope": "eng-deploy-approval",
+    "branch": branch,
+    "commit": commit,
+    "deploy_task": deploy_task,
+    "approval_task": approval_task,
+}
+for key, value in expected.items():
+    if payload.get(key) != value:
+        print("APPROVAL_TOKEN_MISMATCH")
+        sys.exit(0)
+try:
+    exp = int(payload.get("exp", 0))
+except Exception:
+    print("BAD_APPROVAL_TOKEN")
+    sys.exit(0)
+if exp < int(time.time()):
+    print("APPROVAL_TOKEN_EXPIRED")
+    sys.exit(0)
+if not payload.get("nonce"):
+    print("BAD_APPROVAL_TOKEN")
+    sys.exit(0)
+print("SIGNED_APPROVAL_OK")
+PY
+)"
+if [ "$signed_approval" != "SIGNED_APPROVAL_OK" ]; then
+  echo "eng_deploy.sh: REFUSE — signed approval token invalid for this deploy (got: ${signed_approval})." >&2
+  echo "  Deploy runs need both the done+UNASSIGNED direct-parent approval card and" >&2
+  echo "  ENG_DEPLOY_APPROVAL_TOKEN signed by ENG_DEPLOY_APPROVAL_PUBLIC_KEY, bound to branch/commit/task ids." >&2
   exit 77
 fi
-echo "eng_deploy.sh: human-approval verified (done + unassigned gate card)."
+echo "eng_deploy.sh: human-approval verified (done + unassigned gate card + signed approval token)."
 
 STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
 

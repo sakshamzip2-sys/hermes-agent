@@ -31,10 +31,12 @@ Real loaders, real discovery code, real subprocess runs, real file IO, no mocks.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sqlite3
 import stat
+import time
 import subprocess
 import sys
 from pathlib import Path
@@ -76,6 +78,44 @@ def _frontmatter(md_text: str) -> dict:
     assert md_text.startswith("---"), "SKILL.md must open with YAML frontmatter"
     _, fm, _body = md_text.split("---", 2)
     return yaml.safe_load(fm)
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _signed_deploy_approval_env(
+    branch: str,
+    commit: str,
+    deploy_task: str,
+    approval_task: str,
+    *,
+    exp: int | None = None,
+) -> dict[str, str]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    payload = {
+        "v": 1,
+        "scope": "eng-deploy-approval",
+        "branch": branch,
+        "commit": commit,
+        "deploy_task": deploy_task,
+        "approval_task": approval_task,
+        "exp": exp if exp is not None else int(time.time()) + 300,
+        "nonce": "test-nonce",
+    }
+    payload_b64 = _b64url(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    sig_b64 = _b64url(key.sign(payload_b64.encode("ascii")))
+    public_raw = key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    return {
+        "ENG_DEPLOY_APPROVAL_PUBLIC_KEY": base64.b64encode(public_raw).decode("ascii"),
+        "ENG_DEPLOY_APPROVAL_TOKEN": f"{payload_b64}.{sig_b64}",
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -571,8 +611,10 @@ def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
             env.update(extra_env)
         return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env, capture_output=True, text=True)
 
-    def deploy_run(task_id):
+    def deploy_run(task_id, *, extra_env=None):
         env = {**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": "g", "HERMES_KANBAN_TASK": task_id}
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c"],
                               cwd=str(REPO), env=env, capture_output=True, text=True)
 
@@ -605,11 +647,18 @@ def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
         f"floating approval must be refused: rc={r.returncode} {r.stdout} {r.stderr}"
     )
 
-    # After a HUMAN completes the unassigned approval: proceed (dry-run, exit 0).
+    # After a HUMAN completes the unassigned approval, the deploy still needs a signed
+    # approval token bound to THIS branch/commit/deploy/approval tuple.
     oc(["--board", "g", "complete", approval, "--summary", "approved by human"])
-    r = deploy_run(deploy)
-    assert r.returncode == 0 and "verified" in (r.stdout + r.stderr).lower(), (
-        f"deploy must proceed after human approval: rc={r.returncode} {r.stdout} {r.stderr}")
+    bad_env = _signed_deploy_approval_env("b", "wrong-commit", deploy, approval)
+    r = deploy_run(deploy, extra_env=bad_env)
+    assert r.returncode == 77 and "APPROVAL_TOKEN_MISMATCH" in (r.stdout + r.stderr), (
+        f"commit-mismatched signed approval must be refused: rc={r.returncode} {r.stdout} {r.stderr}")
+
+    good_env = _signed_deploy_approval_env("b", "c", deploy, approval)
+    r = deploy_run(deploy, extra_env=good_env)
+    assert r.returncode == 0 and "signed approval" in (r.stdout + r.stderr).lower(), (
+        f"deploy must proceed after human approval + signed token: rc={r.returncode} {r.stdout} {r.stderr}")
 
 
 def test_eng_deploy_refuses_sqlite_forged_and_env_stripped_approval(tmp_path):
@@ -665,6 +714,46 @@ def test_eng_deploy_refuses_sqlite_forged_and_env_stripped_approval(tmp_path):
     r = deploy_run(deploy, include_worker_env=False)
     assert r.returncode == 77 and "NO_DEPLOY_TASK" in (r.stdout + r.stderr), (
         "env-stripped deploy invocation must fail closed without an explicit deploy task: "
+        f"rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}"
+    )
+
+
+def test_eng_deploy_refuses_sqlite_forged_completion_event_without_signed_approval(tmp_path):
+    """A direct DB writer can forge both mutable board signals; deploy still needs
+    a non-board approval anchor.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    subprocess.run(["sh", str(REPO / "scripts" / "install_profiles.sh"), str(home / "profiles")],
+                   cwd=str(REPO), capture_output=True, text=True, check=True)
+
+    def oc(args):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+                              capture_output=True, text=True)
+
+    oc(["boards", "create", "g", "--switch"])
+    ev = json.loads(oc(["--board", "g", "create", "eval", "--assignee", "engineering", "--json"]).stdout)["id"]
+    oc(["--board", "g", "complete", ev, "--summary", "eval done"])
+    approval = json.loads(oc(["--board", "g", "create", "APPROVAL", "--parent", ev, "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "g", "create", "deploy", "--assignee", "engineering-ops",
+                            "--skill", "eng-deploy", "--parent", approval, "--json"]).stdout)["id"]
+
+    db_path = home / "kanban" / "boards" / "g" / "kanban.db"
+    assert db_path.is_file(), f"expected board DB at {db_path}"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE tasks SET status='done', assignee=NULL WHERE id=?", (approval,))
+        conn.execute(
+            "INSERT INTO task_events(task_id, run_id, kind, payload, created_at) VALUES (?, NULL, 'completed', ?, 1)",
+            (approval, json.dumps({"summary": "forged event"})),
+        )
+        conn.commit()
+
+    env = {**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": "g", "HERMES_KANBAN_TASK": deploy}
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c"],
+                       cwd=str(REPO), env=env, capture_output=True, text=True)
+    assert r.returncode == 77, (
+        "forging both board row and completed event must not authorize deploy without a signed approval: "
         f"rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}"
     )
 
@@ -823,7 +912,11 @@ def test_deploy_script_dry_runs_safely_and_refuses_execute_without_target(tmp_pa
     deploy = json.loads(oc(["--board", "d", "create", "deploy", "--assignee", "engineering-ops",
                             "--parent", appr, "--json"]).stdout)["id"]
     oc(["--board", "d", "complete", appr, "--summary", "approved by human"])
-    env = {**os.environ, "HERMES_HOME": str(home)}
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        **_signed_deploy_approval_env("feat/x", "abc123", deploy, appr),
+    }
 
     # Dry-run WITH direct-parent approval: exits 0, performs no real deploy.
     r = subprocess.run(["bash", str(DEPLOY), "--branch", "feat/x", "--commit", "abc123",

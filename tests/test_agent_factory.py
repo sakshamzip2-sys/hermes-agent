@@ -17,9 +17,11 @@ plumbing is exercised on the real kanban engine with manual (claim-free) card co
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import pwd
+import time
 import re
 import subprocess
 import sys
@@ -83,6 +85,37 @@ def _hash(profile_dir: Path) -> str:
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     return r.stdout.strip()
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _signed_deploy_approval_env(branch: str, commit: str, deploy_task: str, approval_task: str) -> dict[str, str]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    payload = {
+        "v": 1,
+        "scope": "eng-deploy-approval",
+        "branch": branch,
+        "commit": commit,
+        "deploy_task": deploy_task,
+        "approval_task": approval_task,
+        "exp": int(time.time()) + 300,
+        "nonce": "test-nonce",
+    }
+    payload_b64 = _b64url(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    sig_b64 = _b64url(key.sign(payload_b64.encode("ascii")))
+    public_raw = key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    return {
+        "ENG_DEPLOY_APPROVAL_PUBLIC_KEY": base64.b64encode(public_raw).decode("ascii"),
+        "ENG_DEPLOY_APPROVAL_TOKEN": f"{payload_b64}.{sig_b64}",
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -555,7 +588,7 @@ def test_eng_deploy_proceeds_with_explicit_approval_task(tmp_path):
     deploy = json.loads(oc(["--board", "deploy-test", "create", "deploy", "--assignee", "engineering-ops",
                             "--parent", appr, "--json"]).stdout)["id"]
     oc(["--board", "deploy-test", "complete", appr, "--summary", "approved by human"])
-    env = {**os.environ, "HERMES_HOME": str(home)}
+    env = {**os.environ, "HERMES_HOME": str(home), **_signed_deploy_approval_env("b", "c", deploy, appr)}
     r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
                         "--deploy-task", deploy, "--approval-task", appr],
                        env=env, capture_output=True, text=True)
@@ -574,7 +607,7 @@ def test_eng_deploy_execute_maya_target_requires_wheel(tmp_path):
     deploy = json.loads(oc(["--board", "deploy-test", "create", "deploy", "--assignee", "engineering-ops",
                             "--parent", appr, "--json"]).stdout)["id"]
     oc(["--board", "deploy-test", "complete", appr, "--summary", "approved by human"])
-    env = {**os.environ, "HERMES_HOME": str(home)}
+    env = {**os.environ, "HERMES_HOME": str(home), **_signed_deploy_approval_env("b", "c", deploy, appr)}
 
     r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
                         "--target", "maya-hermes-wheel", "--execute",
@@ -617,6 +650,7 @@ def test_eng_deploy_execute_maya_target_uses_allowlisted_ssh_flow(tmp_path):
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "ENG_DEPLOY_MAYA_HOST": "root@100.124.164.84",
         "ENG_DEPLOY_MAYA_HEALTH_URL": "http://127.0.0.1:8642/health",
+        **_signed_deploy_approval_env("b", "c", deploy, appr),
     }
 
     r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",

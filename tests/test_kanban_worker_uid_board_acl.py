@@ -42,12 +42,21 @@ def test_mapped_user_gets_access_and_default_acls(monkeypatch):
 
     calls = [c.args[0] for c in run.call_args_list]
     assert calls, "expected setfacl to be invoked for a mapped user"
-    # every invocation targets the board path and is recursive
     for argv in calls:
         assert argv[0] == "setfacl"
+
+    board_calls = [argv for argv in calls if argv[-1] == str(board)]
+    traverse_calls = [argv for argv in calls if argv[-1] != str(board)]
+    assert board_calls, "expected recursive ACLs on the board path"
+    assert traverse_calls, "expected execute-only traversal ACLs on board parent dirs"
+
+    for argv in board_calls:
         assert "-R" in argv
-        assert str(board) == argv[-1]
-    joined = [" ".join(a) for a in calls]
+    for argv in traverse_calls:
+        assert "-R" not in argv
+        assert "u:ocworker:--x,m::--x" in argv
+
+    joined = [" ".join(a) for a in board_calls]
     # the load-bearing bit: the access ACL must carry an explicit effective mask,
     # otherwise the sqlite-0600 db file's mask stays --- and the grant is inert.
     assert any("u:ocworker:rwX" in j and "m::rwX" in j for j in joined)
