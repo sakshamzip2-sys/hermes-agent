@@ -88,7 +88,9 @@ EXACT membrane hash, and that hash exists only after eval (`kanban edit` cannot 
 an open card). Phase A at intake: plan -> eval. Phase B on eval green: YOU (the
 coordinator — no `HERMES_KANBAN_TASK`, so the worker gate guards do not bind you) mint
 approval + install + monitor with the recorded hash. Run `scripts/eng_preflight.sh`
-first and subscribe the operator to every card, exactly as in `eng-pipeline`.
+first and subscribe the operator to every card with
+`scripts/eng_subscribe_operator_channel.py --board mint-<slug>` (or the manual
+`notify-subscribe` loop), exactly as in `eng-pipeline`.
 
 Phase A (short kebab-case board `mint-<slug>`). CRITICAL board-scoping rule: run the
 WHOLE board write as ONE shell command (a single terminal call), and put `--board

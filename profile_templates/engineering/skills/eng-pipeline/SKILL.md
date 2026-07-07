@@ -114,10 +114,17 @@ MONITOR=$(oc kanban create "monitor: bounded production soak" --assignee enginee
 
 If `jq` is unavailable, parse the `id` from `--json` yourself; the shape is stable.
 
-**Immediately after creating the cards, subscribe the operator's channel to every card
-and the root** so escalation wakes (gave_up / timed_out / crashed / blocked) are never
-silent (the CLI graph writer does not auto-subscribe). `notify-subscribe` takes the
-task id positionally plus the operator's `--platform` and `--chat-id`:
+**Immediately after creating the cards, subscribe the operator's/dev Slack channel to
+every card and the root** so escalation wakes (gave_up / timed_out / crashed / blocked)
+are never silent (the CLI graph writer does not auto-subscribe). Prefer the bulk helper;
+it resolves `ENG_OPERATOR_CHAT_ID`, `SLACK_DEV_CHANNEL`, `SLACK_ENGINEERING_CHANNEL`, or
+`SLACK_HOME_CHANNEL` from the Hermes env and does not print the channel id:
+
+```
+scripts/eng_subscribe_operator_channel.py --board eng-<reqid>
+```
+
+Manual fallback:
 
 ```
 for T in $PLAN $BUILD $REVIEW $SEC $EVAL $APPROVAL $DEPLOY $MONITOR; do

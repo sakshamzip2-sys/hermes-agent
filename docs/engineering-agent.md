@@ -8,6 +8,10 @@ production deploy**; a monitor self-heals from incidents. Two profile membranes 
 up: `engineering` (coordinator + plan/build/review/security/eval) and `engineering-ops`
 (deploy + monitor — the sole holder of production credentials).
 
+Kanban is the execution queue and source of truth for workers. Linear is the
+human-visible mirror/status board; it should reflect the Kanban graph, not replace the
+dispatcher until a dedicated Linear queue adapter exists.
+
 Design + rationale: [ADR 0001](adr/0001-engineering-agent.md). Installed-capability
 receipts: [capabilities report](capabilities-report.md).
 
@@ -95,12 +99,12 @@ Every bound is a real engine column or config key (proven by
 2. **CLI ownership guard (code-enforced) + permission denies (defense-in-depth)** — a
    worker (`HERMES_KANBAN_TASK` set) is refused at the CLI layer (`hermes_cli/kanban.py`
    `_worker_gate_violation`) from advancing the gate via ANY state-changing verb —
-   `complete`, `unblock`, `assign`, `reassign` of the unassigned approval card, OR
-   `promote` of the deploy card that is gated behind it (the guard walks the parent chain
-   for an unassigned, not-done ancestor). It holds regardless of command spelling and
-   allows the coordinator/human (no `HERMES_KANBAN_TASK`). On top of that both membranes
-   `deny` `Bash(*kanban*complete*)`, `Bash(*kanban*unblock*)`, and the `kanban_unblock`
-   tool, plus destructive git — best-effort against the realistic shell forms.
+   `complete`, `unblock`, `promote`, `assign`, `reassign`, `schedule`, `link`,
+   `unlink`, `block`, `edit`, or `reclaim` against a foreign card. It holds regardless
+   of command spelling and allows the coordinator/human (no `HERMES_KANBAN_TASK`). On top
+   of that both membranes `deny` `Bash(*kanban*complete*)`,
+   `Bash(*kanban*unblock*)`, and the `kanban_unblock` tool, plus destructive git —
+   best-effort against the realistic shell forms.
 
    **Honest boundary (do not oversell the gate):** these guards stop a *confused or
    content-prompt-injected* worker that acts through the documented CLI/tool contract. A
@@ -127,10 +131,13 @@ the gate — and **fails closed (exit 4)** if it cannot read the config to check
 - **Monitor re-arm** — a conditional cron that re-soaks only when the deployed sha is newer
   than the last soak: `oc -p engineering-ops cron add ...` (see `eng-monitor`). Avoids a
   standing soak on idle production.
-- **Escalation delivery** — subscribe your operator channel to a board's cards so
-  `gave_up`/`blocked`/eval-bundle wakes reach you:
-  `oc kanban notify-subscribe <task-id> --platform <p> --chat-id <id>` (the `eng-pipeline`
-  skill does this for every card at board creation).
+- **Escalation delivery** — subscribe your operator/dev Slack channel to a board's cards
+  so `gave_up`/`blocked`/eval-bundle wakes reach you. Prefer the bulk helper:
+  `scripts/eng_subscribe_operator_channel.py --board <board>`. It resolves
+  `ENG_OPERATOR_CHAT_ID`, `SLACK_DEV_CHANNEL`, `SLACK_ENGINEERING_CHANNEL`, or
+  `SLACK_HOME_CHANNEL` from the Hermes env and writes `kanban_notify_subs` for every
+  current card without echoing the channel id. Manual fallback:
+  `oc kanban notify-subscribe <task-id> --platform <p> --chat-id <id>`.
 
 ## Reproduce the proof
 

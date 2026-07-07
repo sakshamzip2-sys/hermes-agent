@@ -542,11 +542,21 @@ def test_eng_deploy_source_has_no_skip_env_var():
 
 
 def test_eng_deploy_proceeds_with_explicit_approval_task(tmp_path):
-    """A non-worker call WITH --approval-task naming a done+unassigned card proceeds."""
+    """A non-worker call WITH --deploy-task + direct-parent approval proceeds."""
     home = tmp_path / "home"; home.mkdir()
-    appr = _mk_approval_board(home, "any", "sha256:" + "a" * 64)
+
+    def oc(args):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        return subprocess.run(["oc", "kanban", *args], env=env, capture_output=True, text=True)
+
+    oc(["boards", "create", "deploy-test", "--switch"])
+    appr = json.loads(oc(["--board", "deploy-test", "create", "APPROVAL", "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "deploy-test", "create", "deploy", "--assignee", "engineering-ops",
+                            "--parent", appr, "--json"]).stdout)["id"]
+    oc(["--board", "deploy-test", "complete", appr, "--summary", "approved by human"])
     env = {**os.environ, "HERMES_HOME": str(home)}
-    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c", "--approval-task", appr],
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+                        "--deploy-task", deploy, "--approval-task", appr],
                        env=env, capture_output=True, text=True)
     assert r.returncode == 0 and "verified" in (r.stdout + r.stderr).lower(), f"{r.stdout} {r.stderr}"
 

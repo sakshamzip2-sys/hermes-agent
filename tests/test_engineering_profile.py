@@ -477,6 +477,43 @@ def test_cli_ownership_guard_blocks_promote_assign_reassign(tmp_path):
     assert r.returncode == 0, f"human assign must work: {r.stderr}"
 
 
+def test_cli_ownership_guard_blocks_block_edit_reclaim(tmp_path):
+    """A spawned worker is scoped to its own card for every mutating recovery verb.
+
+    `block`, `edit`, and `reclaim` are operator/recovery actions; leaving them outside
+    the worker guard lets a worker interfere with siblings or repair cards it does not
+    own. The guard should refuse before the normal command-specific state check.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def oc(args, extra_env=None):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+                              capture_output=True, text=True)
+
+    oc(["boards", "create", "g", "--switch"])
+    own = json.loads(oc(["--board", "g", "create", "worker own", "--assignee", "engineering", "--json"]).stdout)["id"]
+    foreign = json.loads(oc(["--board", "g", "create", "foreign", "--assignee", "engineering-ops", "--json"]).stdout)["id"]
+    worker = {"HERMES_KANBAN_TASK": own}
+
+    for args in (
+        ["--board", "g", "block", foreign, "stop"],
+        ["--board", "g", "edit", foreign, "--result", "backfill"],
+        ["--board", "g", "reclaim", foreign],
+    ):
+        r = oc(args, worker)
+        assert r.returncode != 0 and "refusing" in (r.stdout + r.stderr).lower(), (
+            f"worker must be refused for {args}: {r.stdout} {r.stderr}"
+        )
+
+    # Control: a human/operator shell (no worker env) can still use a recovery verb.
+    r = oc(["--board", "g", "block", foreign, "operator hold"])
+    assert r.returncode == 0, f"human block must work: {r.stdout} {r.stderr}"
+
+
 def test_worker_cannot_forge_approval_via_self_unassign_or_rogue_parent(tmp_path):
     """Two convergence-audit bypasses: (1) a worker completes its OWN ancestor card then
     unassigns it to fabricate a done+unassigned 'human approval'; (2) a worker mints a
@@ -515,11 +552,12 @@ def test_worker_cannot_forge_approval_via_self_unassign_or_rogue_parent(tmp_path
     assert oc(["--board", "g", "create", "legit", "--parent", ev]).returncode == 0, "coordinator must be able to parent"
 
 
-def test_eng_deploy_requires_human_approval_ancestor(tmp_path):
+def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
     """The deterministic deploy-side backstop: eng_deploy.sh REFUSES unless the deploy
-    task has a done + UNASSIGNED approval ancestor (only a human can complete an
-    unassigned card, so that is unforgeable proof of human approval). Closes the
-    archive- and create-a-rogue-ops-card bypasses that the CLI guards structurally can't.
+    task has a done + UNASSIGNED approval direct parent (only a human can complete an
+    unassigned card, so that is unforgeable proof of human approval for this deploy).
+    Closes floating-approval, archive, and rogue-ops-card bypasses that the CLI guards
+    structurally can't.
     """
     home = tmp_path / "home"
     home.mkdir()
@@ -552,6 +590,19 @@ def test_eng_deploy_requires_human_approval_ancestor(tmp_path):
     rogue = json.loads(oc(["--board", "g", "create", "rogue", "--assignee", "engineering-ops",
                            "--skill", "eng-deploy", "--json"]).stdout)["id"]
     assert deploy_run(rogue).returncode == 77, "a rogue-minted ops deploy card must be refused"
+
+    # A standalone approved card that is not the deploy card's direct parent must not be
+    # reusable as a bearer token by an env-stripped/direct caller.
+    floating = json.loads(oc(["--board", "g", "create", "FLOATING APPROVAL", "--json"]).stdout)["id"]
+    oc(["--board", "g", "complete", floating, "--summary", "approved unrelated thing"])
+    r = subprocess.run([
+        "bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+        "--deploy-task", deploy, "--approval-task", floating,
+    ], cwd=str(REPO), env={**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": "g"},
+        capture_output=True, text=True)
+    assert r.returncode == 77 and "APPROVAL_NOT_PARENT" in (r.stdout + r.stderr), (
+        f"floating approval must be refused: rc={r.returncode} {r.stdout} {r.stderr}"
+    )
 
     # After a HUMAN completes the unassigned approval: proceed (dry-run, exit 0).
     oc(["--board", "g", "complete", approval, "--summary", "approved by human"])
@@ -697,18 +748,21 @@ def test_deploy_script_dry_runs_safely_and_refuses_execute_without_target(tmp_pa
 
     oc(["boards", "create", "d", "--switch"])
     appr = json.loads(oc(["--board", "d", "create", "APPROVAL", "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "d", "create", "deploy", "--assignee", "engineering-ops",
+                            "--parent", appr, "--json"]).stdout)["id"]
     oc(["--board", "d", "complete", appr, "--summary", "approved by human"])
     env = {**os.environ, "HERMES_HOME": str(home)}
 
-    # Dry-run WITH approval: exits 0, performs no real deploy.
+    # Dry-run WITH direct-parent approval: exits 0, performs no real deploy.
     r = subprocess.run(["bash", str(DEPLOY), "--branch", "feat/x", "--commit", "abc123",
-                        "--approval-task", appr], cwd=str(REPO), env=env, capture_output=True, text=True)
+                        "--deploy-task", deploy, "--approval-task", appr],
+                       cwd=str(REPO), env=env, capture_output=True, text=True)
     assert r.returncode == 0, f"dry-run should succeed with approval: rc={r.returncode} err={r.stderr!r}"
     assert "DRY-RUN" in r.stdout, f"must announce dry-run: {r.stdout!r}"
 
     # --execute without a wired target must refuse (non-zero), never silently 'succeed'.
     r = subprocess.run(["bash", str(DEPLOY), "--branch", "feat/x", "--commit", "abc123",
-                        "--approval-task", appr, "--execute"],
+                        "--deploy-task", deploy, "--approval-task", appr, "--execute"],
                        cwd=str(REPO), env=env, capture_output=True, text=True)
     assert r.returncode != 0, "unwired --execute must refuse, not silently pass"
 

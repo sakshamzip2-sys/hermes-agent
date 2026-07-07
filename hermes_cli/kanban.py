@@ -1675,6 +1675,10 @@ def _cmd_assign(args: argparse.Namespace) -> int:
 
 def _cmd_reclaim(args: argparse.Namespace) -> int:
     with kb.connect_closing() as conn:
+        violation = _worker_gate_violation(conn, args.task_id, verb="reclaim")
+        if violation:
+            print(f"kanban: {violation}", file=sys.stderr)
+            return 1
         ok = kb.reclaim_task(
             conn, args.task_id,
             reason=getattr(args, "reason", None),
@@ -2078,6 +2082,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             print(f"kanban: --metadata: {exc}", file=sys.stderr)
             return 2
     with kb.connect_closing() as conn:
+        violation = _worker_gate_violation(conn, args.task_id, verb="edit")
+        if violation:
+            print(f"kanban: {violation}", file=sys.stderr)
+            return 1
         if not kb.edit_completed_task_result(
             conn,
             args.task_id,
@@ -2102,6 +2110,11 @@ def _cmd_block(args: argparse.Namespace) -> int:
     failed: list[str] = []
     with kb.connect_closing() as conn:
         for tid in ids:
+            violation = _worker_gate_violation(conn, tid, verb="block")
+            if violation:
+                failed.append(tid)
+                print(f"kanban: {violation}", file=sys.stderr)
+                continue
             if reason:
                 kb.add_comment(conn, tid, author, f"BLOCKED: {reason}")
             if not kb.block_task(
