@@ -52,13 +52,12 @@ fi
 # after the gate") --------------------------------------------------------------------
 # The deploy worker verifies for ITSELF that a human approved THIS deploy task, so a
 # rogue or minted deploy card cannot deploy by pointing at some floating approval card.
-# The unforgeable CLI-abiding signal is a DIRECT PARENT card that is status=done AND
-# UNASSIGNED. Only a human can complete an unassigned card — the worker gate guard
-# (hermes_cli/kanban.py _worker_gate_violation) refuses a worker (HERMES_KANBAN_TASK set)
-# completing an unassigned card — so a done+unassigned direct parent proves a human
-# cleared this specific gate. (A worker that writes the SQLite DB directly, strips
-# HERMES_KANBAN_TASK and also forges/parents cards, or otherwise shares the board-writing
-# uid evades this — that remains the documented OS-isolation boundary.)
+# The CLI-abiding signal is a DIRECT PARENT card that is status=done AND UNASSIGNED
+# with a real Kanban `completed` event. Only a human should complete an unassigned card:
+# the worker gate guard (hermes_cli/kanban.py _worker_gate_violation) refuses a worker
+# (HERMES_KANBAN_TASK set) completing one. The completion-event backstop makes a bare
+# `UPDATE tasks SET status='done', assignee=NULL` fail closed; stronger protection against
+# arbitrary DB writers still needs a non-board approval anchor.
 #
 # FAIL-CLOSED (hardened after the agent-factory red-team, ADR-0002): this check is now
 # UNCONDITIONAL. The prior guard ran ONLY `if [ -n "${HERMES_KANBAN_TASK:-}" ]`, so any
@@ -85,12 +84,23 @@ try:
 except Exception:
     print("ERROR"); sys.exit(0)
 
+def has_completion_event(task_id):
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'completed' LIMIT 1",
+            (task_id,),
+        ).fetchone()
+    except Exception:
+        return False
+    return row is not None
+
 def is_human_done(card):
     if card is None:
         return False
     assignee = (getattr(card, "assignee", "") or "").strip()
     status = getattr(card, "status", "") or ""
-    return status == "done" and not assignee
+    task_id = getattr(card, "id", "") or ""
+    return status == "done" and not assignee and has_completion_event(task_id)
 
 try:
     deploy = kb.get_task(conn, deploy_task)

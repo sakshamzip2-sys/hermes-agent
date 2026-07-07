@@ -182,7 +182,7 @@ if [ -n "$CHANGED_PY" ]; then
     RUFF="uv run ruff"
   elif command -v ruff >/dev/null 2>&1; then
     RUFF="ruff"
-  elif python3 -c "import ruff" >/dev/null 2>&1; then
+  elif python3 -m ruff --version >/dev/null 2>&1; then
     RUFF="python3 -m ruff"
   fi
   if [ -n "$RUFF" ]; then

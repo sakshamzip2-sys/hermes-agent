@@ -86,8 +86,17 @@ def test_dropped_worker_profile_acl_opens_traversal_parents(tmp_path, monkeypatc
 
 
 def test_empty_or_malformed_map_is_safe():
-    for bad in (None, [], "ocworker", {"engineering": ""}, {"engineering": None}):
+    for bad in (None, [], "ocworker"):
         assert kb._worker_privilege_drop("engineering", kanban_cfg={"worker_uid_map": bad}) is None
+
+
+def test_explicit_empty_worker_uid_entry_fails_closed_as_root():
+    for bad in ({"engineering": ""}, {"engineering": None}):
+        with mock.patch.object(kb.os, "geteuid", return_value=0):
+            with pytest.raises(RuntimeError, match="empty/invalid"):
+                kb._worker_privilege_drop("engineering", kanban_cfg={"worker_uid_map": bad})
+        with mock.patch.object(kb.os, "geteuid", return_value=1000):
+            assert kb._worker_privilege_drop("engineering", kanban_cfg={"worker_uid_map": bad}) is None
 
 
 # --------------------------------------------------------------------------- #

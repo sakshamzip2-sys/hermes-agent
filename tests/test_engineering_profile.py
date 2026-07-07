@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -611,6 +612,62 @@ def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
         f"deploy must proceed after human approval: rc={r.returncode} {r.stdout} {r.stderr}")
 
 
+def test_eng_deploy_refuses_sqlite_forged_and_env_stripped_approval(tmp_path):
+    """Deploy approval must fail closed against the two HIGH-3 forge paths.
+
+    The deploy script cannot treat mutable board shape alone as a privileged signal:
+    a direct DB write of status='done', assignee=NULL must not look like human
+    approval. Separately, a worker that strips HERMES_KANBAN_TASK must not skip the
+    deploy-task gate and deploy as a contextless process.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    subprocess.run(["sh", str(REPO / "scripts" / "install_profiles.sh"), str(home / "profiles")],
+                   cwd=str(REPO), capture_output=True, text=True, check=True)
+
+    def oc(args, extra_env=None):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+                              capture_output=True, text=True)
+
+    def deploy_run(task_id, *, include_worker_env=True, extra_args=None):
+        env = {**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": "g"}
+        if include_worker_env:
+            env["HERMES_KANBAN_TASK"] = task_id
+        args = ["bash", str(DEPLOY), "--branch", "b", "--commit", "c"]
+        if extra_args:
+            args.extend(extra_args)
+        return subprocess.run(args, cwd=str(REPO), env=env, capture_output=True, text=True)
+
+    oc(["boards", "create", "g", "--switch"])
+    ev = json.loads(oc(["--board", "g", "create", "eval", "--assignee", "engineering", "--json"]).stdout)["id"]
+    oc(["--board", "g", "complete", ev, "--summary", "eval done"])
+    approval = json.loads(oc(["--board", "g", "create", "APPROVAL", "--parent", ev, "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "g", "create", "deploy", "--assignee", "engineering-ops",
+                            "--skill", "eng-deploy", "--parent", approval, "--json"]).stdout)["id"]
+
+    # Forge path A: write only the mutable board fields that the deploy gate used to
+    # trust. This must not be accepted as human approval.
+    db_path = home / "kanban" / "boards" / "g" / "kanban.db"
+    assert db_path.is_file(), f"expected board DB at {db_path}"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE tasks SET status='done', assignee=NULL WHERE id=?", (approval,))
+        conn.commit()
+    r = deploy_run(deploy)
+    assert r.returncode == 77, (
+        "direct SQLite status/assignee forge must not authorize deploy: "
+        f"rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}"
+    )
+
+    # Forge path B: stripping HERMES_KANBAN_TASK must not make the gate disappear.
+    r = deploy_run(deploy, include_worker_env=False)
+    assert r.returncode == 77 and "NO_DEPLOY_TASK" in (r.stdout + r.stderr), (
+        "env-stripped deploy invocation must fail closed without an explicit deploy task: "
+        f"rc={r.returncode} stdout={r.stdout!r} stderr={r.stderr!r}"
+    )
+
 def test_verify_gate_rejects_all_asserts_stripped(tmp_path):
     """The tamper guard's worst case: stripping ALL asserts from a changed test file
     while keeping the test-function count must still FAIL (was a false-negative from a
@@ -656,8 +713,23 @@ def test_verify_gate_degrades_without_ruff(tmp_path):
     (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n", encoding="utf-8")
     tf.write_text("from calc import add, mul\n\ndef test_add():\n    assert add(2, 3) == 5\n\ndef test_mul():\n    assert mul(2, 3) == 6\n", encoding="utf-8")
     git("add", "-A"); git("commit", "-qm", "correct")
-    # Strip PATH so neither `uv` nor `ruff` is found; pytest is invoked via the stub's python3.
-    env = {**os.environ, "PATH": "/usr/bin:/bin"}
+    # Mask `python3 -m ruff` even on hosts where ruff is installed globally; pytest is
+    # still delegated to the real interpreter through the wrapper.
+    bindir = tmp_path / "no_ruff_bin"
+    bindir.mkdir()
+    py = bindir / "python3"
+    py.write_text(
+        """#!/usr/bin/env bash
+if [ "$1" = "-m" ] && [ "$2" = "ruff" ]; then
+  echo "No module named ruff" >&2
+  exit 1
+fi
+exec /usr/bin/python3 "$@"
+""",
+        encoding="utf-8",
+    )
+    py.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bindir}:/usr/bin:/bin"}
     r = subprocess.run(["bash", str(VERIFY), "--base", base, "--head", "HEAD"], cwd=str(repo),
                        capture_output=True, text=True, env=env)
     assert r.returncode == 0, f"correct change must PASS even without ruff: rc={r.returncode} {r.stdout} {r.stderr}"
