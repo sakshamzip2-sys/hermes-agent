@@ -377,7 +377,7 @@ def run_claude_stage(hermes_home: Path, role: str, issue: dict[str, Any], prompt
         "--model",
         "sonnet",
     ]
-    result = run_cmd(cmd, timeout=200, env=claude_env_from_config(hermes_home), output_limit=12000)
+    result = run_cmd(cmd, timeout=200, env=claude_env_from_config(hermes_home), output_limit=12000, cwd="/root/.hermes/linear-pipeline-loop")
     output = result.get("output", "")
     result["final_text"] = extract_json_field(output, "result")[:5000]
     if result.get("returncode") != 0:
@@ -571,7 +571,7 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
         out_file,
         prompt,
     ]
-    result = run_cmd(cmd, timeout=260, output_limit=12000)
+    result = run_cmd(cmd, timeout=260, output_limit=12000, cwd="/root/.hermes/linear-pipeline-loop")
     try:
         final = Path(out_file).read_text(encoding="utf-8")[:4000]
     except OSError:
