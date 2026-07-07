@@ -828,6 +828,29 @@ def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: 
             username,
         )
         return
+    traverse_spec = f"u:{username}:--x,m::--x"
+    parents: list[Path] = []
+    cur = profile_path.parent
+    for _ in range(3):
+        if cur.exists():
+            parents.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for parent in reversed(parents):
+        try:
+            subprocess.run(
+                ["setfacl", "-m", traverse_spec, str(parent)],
+                check=False,
+                capture_output=True,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            _log.warning(
+                "setfacl traversal grant on worker profile parent %s for %s failed: %s",
+                parent,
+                username,
+                exc,
+            )
     spec_access = f"u:{username}:rwX,m::rwX"
     spec_default = f"d:u:{username}:rwX,d:m::rwX"
     for args in (["-R", "-m", spec_access], ["-R", "-m", spec_default]):

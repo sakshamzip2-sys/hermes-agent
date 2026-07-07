@@ -58,6 +58,33 @@ def test_mapped_profile_non_root_returns_none_with_warning():
         assert kb._worker_privilege_drop("engineering", kanban_cfg=cfg) is None
 
 
+def test_dropped_worker_profile_acl_opens_traversal_parents(tmp_path, monkeypatch):
+    """The mapped uid needs x on /root, /root/.hermes, and profiles before the profile
+    tree ACL matters. A rwX ACL on the leaf is inert if a parent mask makes
+    user:ocworker:--x #effective:---."""
+    profile = tmp_path / "root" / ".hermes" / "profiles" / "swe-oc"
+    profile.mkdir(parents=True)
+    calls: list[list[str]] = []
+
+    monkeypatch.setattr(kb.shutil, "which", lambda name: "/usr/bin/setfacl" if name == "setfacl" else None)
+
+    def fake_run(args, **kwargs):
+        calls.append([str(a) for a in args])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(kb.subprocess, "run", fake_run)
+
+    kb._grant_dropped_worker_profile_access(str(profile), "ocworker")
+
+    traverse_spec = "u:ocworker:--x,m::--x"
+    traverse_targets = [c[-1] for c in calls if c[:3] == ["setfacl", "-m", traverse_spec]]
+    assert str(tmp_path / "root") in traverse_targets
+    assert str(tmp_path / "root" / ".hermes") in traverse_targets
+    assert str(tmp_path / "root" / ".hermes" / "profiles") in traverse_targets
+    assert ["setfacl", "-R", "-m", "u:ocworker:rwX,m::rwX", str(profile)] in calls
+    assert ["setfacl", "-R", "-m", "d:u:ocworker:rwX,d:m::rwX", str(profile)] in calls
+
+
 def test_empty_or_malformed_map_is_safe():
     for bad in (None, [], "ocworker", {"engineering": ""}, {"engineering": None}):
         assert kb._worker_privilege_drop("engineering", kanban_cfg={"worker_uid_map": bad}) is None
