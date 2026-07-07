@@ -63,6 +63,37 @@ def test_mapped_user_resolves_gid_and_relaxes_db_and_board_dir(tmp_path, monkeyp
     assert not any(p.endswith("-shm") for p, _ in chmodded)
 
 
+def test_board_acl_opens_traversal_parents(tmp_path, monkeypatch):
+    """A rw ACL on the board DB is useless if /root/.hermes masks the mapped user to
+    #effective:---. The board ACL helper must grant x on the parent chain too."""
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config",
+        lambda: {"kanban": {"worker_uid_map": {"swe-oc": "ocworker"}}},
+        raising=False,
+    )
+    board = tmp_path / "root" / ".hermes" / "kanban" / "boards" / "orchestration"
+    board.mkdir(parents=True)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(kanban_db.shutil, "which", lambda name: "/usr/bin/setfacl" if name == "setfacl" else None)
+
+    def fake_run(args, **kwargs):
+        calls.append([str(a) for a in args])
+        return mock.Mock(returncode=0)
+
+    monkeypatch.setattr(kanban_db.subprocess, "run", fake_run)
+
+    kanban_db._grant_worker_uid_board_access(board)
+
+    traverse_spec = "u:ocworker:--x,m::--x"
+    traverse_targets = [c[-1] for c in calls if c[:3] == ["setfacl", "-m", traverse_spec]]
+    assert str(tmp_path / "root") in traverse_targets
+    assert str(tmp_path / "root" / ".hermes") in traverse_targets
+    assert str(tmp_path / "root" / ".hermes" / "kanban") in traverse_targets
+    assert str(tmp_path / "root" / ".hermes" / "kanban" / "boards") in traverse_targets
+    assert ["setfacl", "-R", "-m", "u:ocworker:rwX,m::rwX", str(board)] in calls
+    assert ["setfacl", "-R", "-m", "d:u:ocworker:rwX,d:m::rwX", str(board)] in calls
+
+
 def test_default_board_parent_home_is_never_relaxed(tmp_path, monkeypatch):
     """The default board's db lives directly in HERMES_HOME; its parent must NOT
     be group-opened (only …/kanban/boards/<slug>/ dirs are)."""

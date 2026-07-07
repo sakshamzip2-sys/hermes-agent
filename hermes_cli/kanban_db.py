@@ -783,6 +783,24 @@ def _grant_worker_uid_board_access(board_path: "Path") -> None:
         )
         return
     for user in users:
+        traverse_spec = f"u:{user}:--x,m::--x"
+        parents: list[Path] = []
+        cur = board_path.parent
+        for _ in range(4):
+            if cur.exists():
+                parents.append(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        for parent in reversed(parents):
+            try:
+                subprocess.run(
+                    ["setfacl", "-m", traverse_spec, str(parent)],
+                    check=False,
+                    capture_output=True,
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                _log.warning("setfacl traversal grant on board parent %s for %s failed: %s", parent, user, exc)
         spec_access = f"u:{user}:rwX,m::rwX"
         spec_default = f"d:u:{user}:rwX,d:m::rwX"
         for args in (["-R", "-m", spec_access], ["-R", "-m", spec_default]):
