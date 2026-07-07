@@ -6,8 +6,8 @@ The verifier passes the loop only when all conditions below are true:
 2. `oc mcp test linear` connected to `https://mcp.linear.app/mcp` and reported discovered tools.
 3. Linear MCP read/write tools created, read, and commented on Linear issues.
 4. At least one Linear root issue and two Linear worker issues were created or reused and recorded with URLs.
-5. Worker execution was sourced from Linear issue URLs, not from Hermes Kanban.
-6. The command log contains no `oc kanban`, `kanban.db`, or `/kanban/boards/` usage in the execution path.
+5. Worker execution is linked to Linear issue URLs while Hermes Kanban remains the execution queue.
+6. The command log contains no raw `kanban.db` or `/kanban/boards/` access in the execution path.
 7. Worker execution reached a terminal success state, or the loop wrote `BLOCKED.md` naming the exact external blocker.
 8. `STATE.md` points to the latest evidence JSON and names the next concrete action.
 

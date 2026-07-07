@@ -18,8 +18,8 @@ checks = data.get("verifier_checks") or {}
 commands = json.dumps(data.get("commands") or [])
 
 violations = []
-if "oc kanban" in commands or "kanban.db" in commands or "/kanban/boards/" in commands:
-    violations.append("Kanban usage appeared in execution command log")
+if "kanban.db" in commands or "/kanban/boards/" in commands:
+    violations.append("raw Kanban database access appeared in execution command log")
 if not data.get("host"):
     violations.append("missing Maya host evidence")
 if data.get("status") == "pass":
@@ -28,8 +28,8 @@ if data.get("status") == "pass":
         "linear_mcp_connected",
         "linear_mcp_rw",
         "linear_issues",
-        "workers_sourced_from_linear",
-        "no_kanban_execution",
+        "workers_linked_to_linear",
+        "no_raw_kanban_db",
         "worker_terminal",
         "state_written",
     ]

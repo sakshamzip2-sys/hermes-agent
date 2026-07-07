@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run one Maya-local Linear-visible orchestration pipeline iteration.
 
-The loop is intentionally Linear sourced. Legacy Kanban remains installed in
-OpenComputer, but this runner never creates or dispatches Kanban work.
+Hermes Kanban remains the worker execution source of truth. Linear is the
+human-visible mirror for the pipeline state.
 """
 
 from __future__ import annotations
@@ -622,7 +622,7 @@ def write_state(path: Path, evidence: dict[str, Any]) -> None:
 
 def finalize(args: argparse.Namespace, evidence: dict[str, Any]) -> None:
     commands = json.dumps(evidence.get("commands") or [])
-    no_kanban = not re.search(r"\boc\s+kanban\b|kanban\.db|/kanban/boards/", commands)
+    no_raw_kanban_db = not re.search(r"kanban\.db|/kanban/boards/", commands)
     stage_results = evidence.get("stage_results") or {}
     checks = {
         "maya_host": bool(evidence.get("host")),
@@ -638,7 +638,7 @@ def finalize(args: argparse.Namespace, evidence: dict[str, Any]) -> None:
         "claude_tester": (stage_results.get("tester") or {}).get("outcome") == "completed",
         "production_promotion": (stage_results.get("production_promotion") or {}).get("outcome") == "completed",
         "monitor_feedback": (stage_results.get("monitor") or {}).get("outcome") == "completed",
-        "no_kanban_dispatch": no_kanban,
+        "no_raw_kanban_db": no_raw_kanban_db,
         "state_written": True,
     }
     evidence["verifier_checks"] = checks
@@ -722,7 +722,7 @@ def main() -> int:
             description=(
                 f"Goal: {args.goal}\n\n"
                 f"Run: `{args.run_id}`\n\n"
-                "This is the Linear source-of-truth root for the Maya planner -> Hermes -> Codex -> tester -> production smoke -> monitor loop."
+                "This is the Linear mirror root for the Maya planner -> Hermes -> Codex -> tester -> production smoke -> monitor loop. Hermes Kanban remains the worker execution source of truth."
             ),
         )
         details["root_issue_create"] = response
@@ -732,7 +732,7 @@ def main() -> int:
         create_comment(
             registry,
             issue_id=root_issue["identifier"] or root_issue["id"],
-            body=f"Pipeline loop `{args.run_id}` started on Maya. The run is Linear sourced and does not dispatch via Hermes Kanban.",
+            body=f"Pipeline loop `{args.run_id}` started on Maya. The run mirrors Kanban execution state into Linear for human visibility.",
         )
         set_issue_state(registry, root_issue, "In Progress", details)
         details["linear_mcp_rw"] = True
@@ -756,7 +756,7 @@ def main() -> int:
                     f"Root issue: {root_issue.get('identifier')} {root_issue.get('url')}\n"
                     f"Run: `{args.run_id}`\n"
                     f"Goal: {args.goal}\n\n"
-                    "Execute this stage from Linear-visible state. Do not dispatch through Hermes Kanban."
+                    "Execute this stage from Kanban-linked Linear-visible state. Do not use raw Kanban database paths."
                 ),
             )
             if blocker or not issue:

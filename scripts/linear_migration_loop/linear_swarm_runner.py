@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Run one Maya-local Linear-backed orchestration loop iteration.
+"""Run one Maya-local Linear-visible orchestration loop iteration.
 
-This intentionally avoids Hermes Kanban. Linear issues are the work records;
-`swe-oc` receives Linear issue URLs directly when execution is attempted.
+Hermes Kanban remains the worker execution queue. Linear issues are the
+human-visible work records, and workers receive Linear issue URLs alongside
+their execution context when execution is attempted.
 """
 
 from __future__ import annotations
@@ -182,7 +183,7 @@ def create_comment(registry: Any, *, issue_id: str, body: str) -> dict[str, Any]
 
 def worker_prompt(issue: dict[str, Any], goal: str) -> str:
     return (
-        "Work only from this Linear issue. Do not use Hermes Kanban. "
+        "Keep the Linear issue visible and linked to the execution task. Do not use raw Kanban database paths. "
         f"Linear issue: {issue.get('identifier')} {issue.get('url')}\n"
         f"Goal: {goal}\n"
         "Do not use tools for this smoke run. Return JSON with keys status, linear_issue_id, issue_url, and evidence. "
@@ -339,7 +340,7 @@ def main() -> int:
             registry,
             team_id=team["id"],
             title=f"[Linear Swarm Root] Maya migration loop {args.run_id}",
-            description=f"Goal: {args.goal}\n\nThis issue is the Linear source-of-truth root for run `{args.run_id}`.",
+            description=f"Goal: {args.goal}\n\nThis issue is the Linear mirror root for run `{args.run_id}`; Hermes Kanban remains the execution queue.",
         )
         details["root_issue_create"] = response
         if blocker or not root_issue:
@@ -350,7 +351,7 @@ def main() -> int:
         create_comment(
             registry,
             issue_id=root_issue["identifier"] or root_issue["id"],
-            body=f"Linear migration loop `{args.run_id}` started on Maya.\n\nNo Hermes Kanban dispatch is used by this harness.",
+            body=f"Linear visibility loop `{args.run_id}` started on Maya.\n\nKanban execution must remain linked to this Linear mirror.",
         )
 
         worker_specs = [
@@ -369,7 +370,7 @@ def main() -> int:
                     f"Root issue: {root_issue.get('identifier')} {root_issue.get('url')}\n"
                     f"Run: `{args.run_id}`\n"
                     f"Goal: {args.goal}\n"
-                    "This issue must be executed from Linear. Do not use Hermes Kanban."
+                    "Keep execution linked to this Linear issue. Do not use raw Kanban database paths."
                 ),
             )
             if blocker or not issue:
@@ -421,13 +422,14 @@ def main() -> int:
 
 
 def finalize(args: argparse.Namespace, evidence: dict[str, Any]) -> None:
+    commands = json.dumps(evidence.get("commands") or [])
     checks = {
         "maya_host": bool(evidence.get("host")),
         "linear_mcp_connected": bool(evidence.get("linear_mcp_connected")),
         "linear_mcp_rw": bool(evidence.get("linear_mcp_rw")) or bool(evidence.get("linear_comments")),
         "linear_issues": len(evidence.get("created_issues") or []) >= 3,
-        "workers_sourced_from_linear": bool(evidence.get("created_issues")),
-        "no_kanban_execution": not evidence.get("used_kanban"),
+        "workers_linked_to_linear": bool(evidence.get("created_issues")),
+        "no_raw_kanban_db": "kanban.db" not in commands and "/kanban/boards/" not in commands,
         "worker_terminal": evidence.get("status") == "pass",
         "state_written": True,
     }

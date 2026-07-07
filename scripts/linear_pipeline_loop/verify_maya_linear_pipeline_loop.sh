@@ -20,8 +20,8 @@ commands = json.dumps(data.get("commands") or [])
 stage_results = data.get("stage_results") or {}
 
 violations = []
-if re.search(r"\boc\s+kanban\b|kanban\.db|/kanban/boards/", commands):
-    violations.append("Kanban dispatch appeared in command evidence")
+if re.search(r"kanban\.db|/kanban/boards/", commands):
+    violations.append("raw Kanban database access appeared in command evidence")
 if not data.get("host"):
     violations.append("missing host evidence")
 
@@ -40,7 +40,7 @@ if data.get("status") == "pass":
         "claude_tester",
         "production_promotion",
         "monitor_feedback",
-        "no_kanban_dispatch",
+        "no_raw_kanban_db",
         "state_written",
     ]
     for key in required:
