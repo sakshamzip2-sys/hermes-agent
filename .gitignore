@@ -9,6 +9,7 @@ __pycache__/
 .vscode/
 .claude/
 .env
+.op.env
 .env.local
 .env.development.local
 .env.test.local

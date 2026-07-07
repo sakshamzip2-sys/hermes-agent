@@ -13,6 +13,7 @@ This module provides:
 """
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -32,6 +33,10 @@ from typing import Dict, Any, Optional, List, Tuple, Set
 from hermes_cli.secret_prompt import masked_secret_prompt
 
 logger = logging.getLogger(__name__)
+
+# Process-lifetime dedupe for custom provider normalization warnings.
+# Tests clear this cache directly to keep warning assertions independent.
+_PROVIDER_NORMALIZE_WARNED: set[tuple[Any, ...]] = set()
 
 # Track which (config_path, mtime_ns, size) tuples we've already warned about
 # so concurrent CLI/gateway loads of a broken config.yaml don't spam stderr
@@ -224,13 +229,14 @@ _LAST_EXPANDED_CONFIG_BY_PATH: Dict[str, Any] = {}
 # produces a fresh inode, so stat() sees a new mtime_ns and the next
 # load repopulates automatically — no explicit invalidation hook.
 # Cached tuple is (user_mtime_ns, user_size, managed_mtime_ns, managed_size,
-# merged_value) — the managed-file signature is folded in so editing the
-# managed-scope config.yaml invalidates the cache (see managed_scope).
-_LOAD_CONFIG_CACHE: Dict[str, Tuple[int, int, int, int, Dict[str, Any]]] = {}
+# env_signature, merged_value) — the managed-file signature is folded in so
+# editing the managed-scope config.yaml invalidates the cache (see managed_scope),
+# and the env signature prevents ${VAR} expansion from going stale in-process.
+_LOAD_CONFIG_CACHE: Dict[str, Tuple[int, int, int, int, Tuple[Tuple[str, Optional[str]], ...], Dict[str, Any]]] = {}
 # (path, mtime_ns, size) -> cached raw yaml dict. Same pattern as
 # _LOAD_CONFIG_CACHE but for read_raw_config() — used when callers want
 # the user's on-disk values without defaults merged in.
-_RAW_CONFIG_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+_RAW_CONFIG_CACHE: Dict[str, Tuple[int, int, str, Dict[str, Any]]] = {}
 # Serializes all config read/write paths. libyaml's C extension is not
 # thread-safe for concurrent safe_load() on the same file, and multiple
 # tool threads (approval.py, browser_tool.py, setup flows) hit
@@ -1469,6 +1475,7 @@ DEFAULT_CONFIG = {
                                       # Default False matches historical behavior; set to
                                       # True if you'd rather pause than silently lose
                                       # context turns when your aux model is flaky.
+        "codex_app_server_auto": "native",  # Native Codex app-server compression bridge mode.
         "codex_gpt55_autoraise": True,  # When True, gpt-5.5 on the ChatGPT Codex OAuth
                                       # route raises its compaction trigger to 85% (vs the
                                       # global `threshold` above). Codex hard-caps gpt-5.5
@@ -1800,7 +1807,7 @@ DEFAULT_CONFIG = {
         # dashboard. Set false to suppress the hint.
         "tui_agents_nudge": True,
         "bell_on_complete": True,
-        "show_reasoning": False,
+        "show_reasoning": True,
         # When reasoning display is on, the post-response "Reasoning" recap box
         # collapses long thinking to the first 10 lines. Set true to print the
         # complete thinking text uncollapsed (live streaming is always full).
@@ -4680,6 +4687,53 @@ def get_missing_skill_config_vars() -> List[Dict[str, Any]]:
     return missing
 
 
+def _normalize_custom_provider_models(models: Any) -> Dict[str, Dict[str, Any]]:
+    """Normalize supported custom-provider model shapes to ``{id: config}``."""
+    normalized: Dict[str, Dict[str, Any]] = {}
+    seen: set[str] = set()
+
+    def _add(model_id: Any, metadata: Any = None) -> None:
+        if not isinstance(model_id, str):
+            return
+        model_id = model_id.strip()
+        if not model_id:
+            return
+        lowered = model_id.lower()
+        if lowered in seen:
+            return
+        seen.add(lowered)
+        if isinstance(metadata, dict):
+            normalized[model_id] = {
+                str(key): value
+                for key, value in metadata.items()
+                if key not in {"id", "name"}
+            }
+        else:
+            normalized[model_id] = {}
+
+    if isinstance(models, dict):
+        for model_id, model_config in models.items():
+            _add(model_id, model_config)
+        return normalized
+
+    if isinstance(models, (list, tuple)):
+        for item in models:
+            if isinstance(item, str):
+                _add(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            model_id = item.get("id")
+            if not isinstance(model_id, str) or not model_id.strip():
+                model_id = item.get("name")
+            _add(model_id, item)
+        return normalized
+
+    if isinstance(models, str):
+        _add(models)
+    return normalized
+
+
 def _normalize_custom_provider_entry(
     entry: Any,
     *,
@@ -4707,26 +4761,34 @@ def _normalize_custom_provider_entry(
         entry["key_env"] = entry["api_key_env"]
     _KNOWN_KEYS = {
         "name", "api", "url", "base_url", "api_key", "key_env", "api_key_env",
-        "api_mode", "transport", "model", "default_model", "models",
+        "api_mode", "transport", "provider", "model", "default_model", "models",
         "context_length", "rate_limit_delay",
         "request_timeout_seconds", "stale_timeout_seconds",
         "discover_models", "extra_body", "extra_headers",
         "ssl_ca_cert", "ssl_verify",
     }
+    warning_provider_key = provider_key or "?"
     for camel, snake in _CAMEL_ALIASES.items():
         if camel in entry and snake not in entry:
-            logger.warning(
-                "providers.%s: camelCase key '%s' auto-mapped to '%s' "
-                "(use snake_case to avoid this warning)",
-                provider_key or "?", camel, snake,
-            )
+            warn_key = ("camel", warning_provider_key, camel, snake)
+            if warn_key not in _PROVIDER_NORMALIZE_WARNED:
+                _PROVIDER_NORMALIZE_WARNED.add(warn_key)
+                logger.warning(
+                    "providers.%s: camelCase key '%s' auto-mapped to '%s' "
+                    "(use snake_case to avoid this warning)",
+                    warning_provider_key, camel, snake,
+                )
             entry[snake] = entry[camel]
     unknown = set(entry.keys()) - _KNOWN_KEYS - set(_CAMEL_ALIASES.keys())
     if unknown:
-        logger.warning(
-            "providers.%s: unknown config keys ignored: %s",
-            provider_key or "?", ", ".join(sorted(unknown)),
-        )
+        unknown_tuple = tuple(sorted(unknown))
+        warn_key = ("unknown", warning_provider_key, unknown_tuple)
+        if warn_key not in _PROVIDER_NORMALIZE_WARNED:
+            _PROVIDER_NORMALIZE_WARNED.add(warn_key)
+            logger.warning(
+                "providers.%s: unknown config keys ignored: %s",
+                warning_provider_key, ", ".join(unknown_tuple),
+            )
 
     from urllib.parse import urlparse
 
@@ -4790,17 +4852,9 @@ def _normalize_custom_provider_entry(
     if isinstance(model_name, str) and model_name.strip():
         normalized["model"] = model_name.strip()
 
-    models = entry.get("models")
-    if isinstance(models, dict) and models:
-        normalized["models"] = models
-    elif isinstance(models, list) and models:
-        # Hand-edited configs (and older OpenComputer versions) write ``models`` as
-        # a plain list of model ids. Preserve them by converting to the dict
-        # shape downstream code expects; otherwise normalize silently drops
-        # the list and /model shows the provider with (0) models.
-        normalized["models"] = {
-            str(m): {} for m in models if isinstance(m, str) and m.strip()
-        }
+    normalized_models = _normalize_custom_provider_models(entry.get("models"))
+    if normalized_models:
+        normalized["models"] = normalized_models
 
     context_length = entry.get("context_length")
     if isinstance(context_length, int) and context_length > 0:
@@ -6292,6 +6346,25 @@ def _expand_env_vars(obj):
     return obj
 
 
+def _collect_env_var_refs(obj: Any) -> Set[str]:
+    """Collect ${VAR} names whose current values affect config expansion."""
+    refs: Set[str] = set()
+    if isinstance(obj, str):
+        refs.update(re.findall(r"\${([^}]+)}", obj))
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            refs.update(_collect_env_var_refs(value))
+    elif isinstance(obj, list):
+        for value in obj:
+            refs.update(_collect_env_var_refs(value))
+    return refs
+
+
+def _env_ref_signature(refs: Set[str]) -> Tuple[Tuple[str, Optional[str]], ...]:
+    """Return a stable signature for the env vars used by ${VAR} expansion."""
+    return tuple((name, os.environ.get(name)) for name in sorted(refs))
+
+
 def _items_by_unique_name(items):
     """Return a name-indexed dict only when all items have unique string names."""
     if not isinstance(items, list):
@@ -6622,26 +6695,65 @@ def read_raw_config() -> Dict[str, Any]:
         try:
             config_path = get_config_path()
             st = config_path.stat()
-            cache_key = (st.st_mtime_ns, st.st_size)
+            content = config_path.read_text(encoding="utf-8")
+            digest = hashlib.blake2b(content.encode("utf-8"), digest_size=16).hexdigest()
+            cache_key = (st.st_mtime_ns, st.st_size, digest)
         except (FileNotFoundError, OSError):
             return {}
 
         path_key = str(config_path)
         cached = _RAW_CONFIG_CACHE.get(path_key)
-        if cached is not None and cached[:2] == cache_key:
-            return copy.deepcopy(cached[2])
+        if cached is not None and cached[:3] == cache_key:
+            return copy.deepcopy(cached[3])
 
         try:
-            with open(config_path, encoding="utf-8") as f:
-                data = fast_safe_load(f) or {}
+            data = fast_safe_load(content) or {}
         except Exception as e:
             _warn_config_parse_failure(config_path, e)
             return {}
 
         if not isinstance(data, dict):
             data = {}
-        _RAW_CONFIG_CACHE[path_key] = (cache_key[0], cache_key[1], copy.deepcopy(data))
+        _RAW_CONFIG_CACHE[path_key] = (cache_key[0], cache_key[1], cache_key[2], copy.deepcopy(data))
         return data
+
+
+def require_readable_config_before_write(config_path: Optional[Path] = None) -> None:
+    """Refuse to replace an existing config.yaml that cannot be read."""
+    if config_path is None:
+        config_path = get_config_path()
+    try:
+        st = config_path.stat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(
+            f"Refusing to overwrite {config_path}: existing config.yaml cannot be accessed "
+            f"({exc}). Fix the file permissions or move it aside first."
+        ) from exc
+
+    if st.st_mode & (stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH) == 0:
+        raise RuntimeError(
+            f"Refusing to overwrite {config_path}: existing config.yaml has no read "
+            "permission bits set. Fix the file permissions or move it aside first."
+        )
+
+    try:
+        with open(config_path, "rb") as fh:
+            fh.read(1)
+    except OSError as exc:
+        raise RuntimeError(
+            f"Refusing to overwrite {config_path}: existing config.yaml cannot be read "
+            f"({exc}). Fix the file permissions or move it aside first."
+        ) from exc
+
+
+def atomic_config_write(config_path: Path, data: Any, **kwargs: Any) -> None:
+    """Fail-closed atomic write for config.yaml replacements."""
+    from utils import atomic_yaml_write
+
+    require_readable_config_before_write(config_path)
+    atomic_yaml_write(config_path, data, **kwargs)
 
 
 def load_config() -> Dict[str, Any]:
@@ -6736,6 +6848,7 @@ TERMINAL_CONFIG_ENV_MAP = {
     "docker_volumes": "TERMINAL_DOCKER_VOLUMES",
     "docker_env": "TERMINAL_DOCKER_ENV",
     "docker_mount_cwd_to_workspace": "TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE",
+    "docker_network": "TERMINAL_DOCKER_NETWORK",
     "docker_extra_args": "TERMINAL_DOCKER_EXTRA_ARGS",
     "docker_run_as_host_user": "TERMINAL_DOCKER_RUN_AS_HOST_USER",
     "docker_persist_across_processes": "TERMINAL_DOCKER_PERSIST_ACROSS_PROCESSES",
@@ -6862,7 +6975,10 @@ def _load_config_impl(*, want_deepcopy: bool) -> Dict[str, Any]:
 
         cached = _LOAD_CONFIG_CACHE.get(path_key)
         if cached is not None and cache_sig is not None and cached[:4] == cache_sig:
-            return copy.deepcopy(cached[4]) if want_deepcopy else cached[4]
+            cached_env_sig = cached[4]
+            if _env_ref_signature({name for name, _value in cached_env_sig}) == cached_env_sig:
+                cached_value = cached[5]
+                return copy.deepcopy(cached_value) if want_deepcopy else cached_value
 
         config = copy.deepcopy(DEFAULT_CONFIG)
 
@@ -6893,15 +7009,19 @@ def _load_config_impl(*, want_deepcopy: bool) -> Dict[str, Any]:
         if managed_config:
             managed_expanded = _expand_env_vars(managed_config)
             expanded = _deep_merge(expanded, managed_expanded)
+        env_refs = _collect_env_var_refs(normalized)
+        if managed_config:
+            env_refs.update(_collect_env_var_refs(managed_config))
+        env_sig = _env_ref_signature(env_refs)
         _LAST_EXPANDED_CONFIG_BY_PATH[path_key] = copy.deepcopy(expanded)
         if cache_sig is not None:
             # Cache stores a separate deepcopy so subsequent ``load_config()``
             # (deepcopy=True) callers can mutate freely without affecting the
             # cached value, and ``load_config_readonly()`` (deepcopy=False)
             # callers all see the same stable cached object. The cached tuple is
-            # (user_mtime, user_size, managed_mtime, managed_size, value).
+            # (user_mtime, user_size, managed_mtime, managed_size, env_sig, value).
             cached_copy = copy.deepcopy(expanded)
-            _LOAD_CONFIG_CACHE[path_key] = (*cache_sig, cached_copy)
+            _LOAD_CONFIG_CACHE[path_key] = (*cache_sig, env_sig, cached_copy)
             # On the readonly path return the same cached object subsequent
             # calls will see — keeps "two readonly calls return the same
             # object" invariant that callers may rely on for identity checks.
@@ -7030,6 +7150,7 @@ def save_config(
 
         ensure_hermes_home()
         config_path = get_config_path()
+        require_readable_config_before_write(config_path)
         # Compute explicit user paths BEFORE any normalisation --------
         # _normalize_max_turns_config may inject agent.max_turns from
         # DEFAULT_CONFIG; using the raw dict preserves which paths the
@@ -7084,7 +7205,7 @@ def save_config(
         if not fb_is_valid:
             parts.append(_FALLBACK_COMMENT)
 
-        atomic_yaml_write(
+        atomic_config_write(
             config_path,
             normalized,
             extra_content="".join(parts) if parts else None,
@@ -7821,7 +7942,7 @@ def show_config():
     print(color("◆ Display", Colors.CYAN, Colors.BOLD))
     display = config.get('display', {})
     print(f"  Personality:  {display.get('personality') or 'none'}")
-    print(f"  Reasoning:    {'on' if display.get('show_reasoning', False) else 'off'}")
+    print(f"  Reasoning:    {'on' if display.get('show_reasoning', True) else 'off'}")
     print(f"  Bell:         {'on' if display.get('bell_on_complete', False) else 'off'}")
     ump = display.get('user_message_preview', {}) if isinstance(display.get('user_message_preview', {}), dict) else {}
     ump_first = ump.get('first_lines', 2)
@@ -8021,6 +8142,7 @@ def set_config_value(key: str, value: str):
     # Read the raw user config (not merged with defaults) to avoid
     # dumping all default values back to the file
     config_path = get_config_path()
+    require_readable_config_before_write(config_path)
     user_config = {}
     if config_path.exists():
         try:

@@ -202,18 +202,56 @@ def test_skipped_compression_returns_messages_unchanged(tmp_path: Path) -> None:
     agent.context_compressor.compress.assert_not_called()
 
 
+def test_compression_restores_user_turn_when_compressor_drops_all_users(tmp_path: Path) -> None:
+    """Provider chat templates need at least one user message after compaction.
+
+    A plugin or future compressor can legally return a compacted context made
+    only of assistant/tool summary rows.  Before the guard in
+    ``compress_context``, that transcript went straight into the next API call;
+    LM Studio / llama.cpp Jinja templates then failed with "No user query found
+    in messages."  Preserve the last real user turn from the pre-compression
+    transcript instead of inventing a new active request.
+    """
+    db = SessionDB(db_path=tmp_path / "state.db")
+    parent_sid = "NO_USER_AFTER_COMPRESS"
+    db.create_session(parent_sid, source="cli")
+
+    agent = _build_agent_with_db(db, parent_sid)
+    agent.context_compressor.compress.side_effect = lambda *_a, **_kw: [
+        {
+            "role": "assistant",
+            "content": "[CONTEXT COMPACTION] earlier work was summarized",
+        }
+    ]
+    messages = [
+        {"role": "user", "content": "first request"},
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "please continue from here"},
+        {"role": "assistant", "content": "working"},
+    ]
+
+    compressed, _sp = agent._compress_context(messages, "sys", approx_tokens=120_000)
+
+    user_messages = [msg for msg in compressed if msg.get("role") == "user"]
+    assert user_messages == [{"role": "user", "content": "please continue from here"}]
+
+
 def test_lock_refresh_keeps_owner_live_past_initial_ttl(tmp_path: Path, monkeypatch) -> None:
     """The owning compression call must keep its lease alive while it runs."""
     real_try_acquire = SessionDB.try_acquire_compression_lock
+    parent_sid = "REFRESH_TEST"
+    owner_acquired = threading.Event()
 
     def _short_ttl(self, session_id: str, holder: str, ttl_seconds: float = 300.0) -> bool:
-        return real_try_acquire(self, session_id, holder, ttl_seconds=1.0)
+        acquired = real_try_acquire(self, session_id, holder, ttl_seconds=1.0)
+        if acquired and session_id == parent_sid and holder != "refresh_probe":
+            owner_acquired.set()
+        return acquired
 
     monkeypatch.setattr(SessionDB, "try_acquire_compression_lock", _short_ttl)
 
     db = SessionDB(db_path=tmp_path / "state.db")
 
-    parent_sid = "REFRESH_TEST"
     db.create_session(parent_sid, source="discord")
 
     agent_a = _build_agent_with_db(db, parent_sid)
@@ -235,9 +273,7 @@ def test_lock_refresh_keeps_owner_live_past_initial_ttl(tmp_path: Path, monkeypa
 
     t_a = threading.Thread(target=run, args=(agent_a,), name="refresh_owner")
     t_a.start()
-    deadline = time.time() + 2.0
-    while db.get_compression_lock_holder(parent_sid) is None and time.time() < deadline:
-        time.sleep(0.05)
+    assert owner_acquired.wait(timeout=10), "compression thread did not acquire the lock"
     assert db.get_compression_lock_holder(parent_sid) is not None
     time.sleep(1.2)
     assert db.try_acquire_compression_lock(

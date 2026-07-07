@@ -1045,7 +1045,7 @@ def refresh_anthropic_oauth_pure(refresh_token: str, *, use_json: bool = False) 
             data=data,
             headers={
                 "Content-Type": content_type,
-                "User-Agent": f"claude-code/{_get_claude_code_version()} (external, cli)",
+                "User-Agent": _OAUTH_TOKEN_USER_AGENT,
             },
             method="POST",
         )
@@ -1378,9 +1378,17 @@ _OAUTH_TOKEN_URLS = [
     "https://console.anthropic.com/v1/oauth/token",
 ]
 _OAUTH_TOKEN_URL = _OAUTH_TOKEN_URLS[0]
+# User-Agent sent on the OAuth token endpoint (login exchange + refresh).
+# Anthropic rate-limits token-endpoint requests whose UA starts with
+# ``claude-code/``. The inference path still uses the Claude Code fingerprint.
+_OAUTH_TOKEN_USER_AGENT = "axios/1.7.9"
 _OAUTH_REDIRECT_URI = "https://console.anthropic.com/oauth/code/callback"
 _OAUTH_SCOPES = "org:create_api_key user:profile user:inference"
-_HERMES_OAUTH_FILE = get_hermes_home() / ".anthropic_oauth.json"
+def _get_hermes_oauth_file() -> Path:
+    return get_hermes_home() / ".anthropic_oauth.json"
+
+
+_HERMES_OAUTH_FILE = _get_hermes_oauth_file()
 
 
 def _generate_pkce() -> tuple:
@@ -1478,8 +1486,8 @@ def run_hermes_oauth_login_pure() -> Optional[Dict[str, Any]]:
         # Anthropic migrated the OAuth token endpoint to platform.claude.com;
         # console.anthropic.com now 404s. Try the new host first, then fall
         # back to console for older deployments (mirrors the refresh path).
-        # Use the claude-code/ UA prefix: Anthropic blocks claude-cli/ on the
-        # OAuth token endpoint (returns 404 for all versions).
+        # Use the non-claude-code token-endpoint UA; inference requests keep the
+        # Claude Code fingerprint separately.
         result = None
         last_error = None
         for endpoint in _OAUTH_TOKEN_URLS:
@@ -1488,7 +1496,7 @@ def run_hermes_oauth_login_pure() -> Optional[Dict[str, Any]]:
                 data=exchange_data,
                 headers={
                     "Content-Type": "application/json",
-                    "User-Agent": f"claude-code/{_get_claude_code_version()} (external, cli)",
+                    "User-Agent": _OAUTH_TOKEN_USER_AGENT,
                 },
                 method="POST",
             )

@@ -26,6 +26,7 @@ import logging
 import os
 import sys
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from typing import Any, Optional
 
 from hermes_cli.fallback_config import get_fallback_chain
@@ -133,6 +134,7 @@ def run_oneshot(
     max_turns: Optional[int] = None,
     allowed_tools: Optional[str] = None,
     disallowed_tools: Optional[str] = None,
+    usage_file: Optional[str] = None,
 ) -> int:
     """Execute a single prompt and print only the final content block.
 
@@ -251,6 +253,7 @@ def run_oneshot(
         # (Ctrl-C / explicit sys.exit() inside the agent).
         if isinstance(failure, (KeyboardInterrupt, SystemExit)):
             raise failure
+        _write_usage_file(usage_file, {}, failure=f"{failure}")
         if output_format == "json":
             _emit_json(
                 real_stdout,
@@ -280,6 +283,8 @@ def run_oneshot(
     # An empty final response is a failure in both modes — a clean exit with no
     # output would look like success to an automation wrapper.
     failed = bool(result.get("failed")) or empty
+
+    _write_usage_file(usage_file, result, failure=str(result.get("error") or "") if failed else None)
 
     if output_format == "json":
         _emit_json(
@@ -362,6 +367,50 @@ def _build_usage(result: dict) -> Optional[dict]:
         return None
     usage = {k: result[k] for k in _USAGE_KEYS if result.get(k) is not None}
     return usage or None
+
+
+def _write_usage_file(path: Optional[str], result: dict, failure: Optional[str] = None) -> None:
+    """Best-effort JSON usage report for ``oc -z --usage-file``.
+
+    Automation should never fail just because accounting output cannot be
+    written, so every filesystem error is swallowed. Missing fields are
+    serialized as ``null`` rather than raising ``KeyError``.
+    """
+    if not path:
+        return
+
+    result = result if isinstance(result, dict) else {}
+    report_keys = (
+        "estimated_cost_usd",
+        "cost_status",
+        "cost_source",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+        "total_tokens",
+        "api_calls",
+        "model",
+        "provider",
+        "session_id",
+        "completed",
+    )
+    failed = bool(result.get("failed")) or bool(failure)
+    report = {key: result.get(key) for key in report_keys}
+    report["failed"] = failed
+    if failure:
+        report["failure"] = failure
+
+    try:
+        output_path = Path(path).expanduser()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            json.dumps(report, ensure_ascii=False, default=str) + "\n",
+            encoding="utf-8",
+        )
+    except Exception:
+        return
 
 
 def _create_session_db_for_oneshot():

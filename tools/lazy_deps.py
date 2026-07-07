@@ -71,6 +71,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import site
 import subprocess
 import sys
@@ -327,6 +328,20 @@ def _lazy_install_target() -> Optional[Path]:
     return Path(raw)
 
 
+def _has_write_permission_bit(path: Path) -> bool:
+    try:
+        return bool(path.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    except OSError:
+        return True
+
+
+def _nearest_existing_parent(path: Path) -> Path:
+    cur = path if path.exists() else path.parent
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    return cur
+
+
 def _ensure_target_ready(target: Path) -> Optional[str]:
     """Create the target dir and validate its ABI stamp.
 
@@ -339,6 +354,10 @@ def _ensure_target_ready(target: Path) -> Optional[str]:
     Returns ``None`` on success, or an error string if the directory can't
     be created / written (e.g. read-only mount, permission error).
     """
+    writable_probe = target if target.exists() else _nearest_existing_parent(target)
+    if not _has_write_permission_bit(writable_probe):
+        return f"lazy install target {target} is not writable: permission bits deny write on {writable_probe}"
+
     want = _python_abi_tag()
     stamp = target / _TARGET_STAMP_NAME
     try:
@@ -452,6 +471,22 @@ def _allow_lazy_installs() -> bool:
         return _lazy_install_target() is not None
 
     return True
+
+
+def _unsupported_feature_reason(feature: str) -> Optional[str]:
+    """Return why a lazy feature cannot work on this host, or ``None``.
+
+    This is a platform capability gate, not a security policy gate. It keeps
+    known-impossible installs out of both first-use lazy installation and the
+    ``hermes update`` lazy-refresh pass.
+    """
+    if sys.platform == "win32" and feature == "platform.matrix":
+        return (
+            "unsupported on Windows: Matrix E2EE depends on python-olm, "
+            "which has no Windows wheel and requires make + libolm to build "
+            "from sdist. Run Hermes under WSL to use Matrix on Windows."
+        )
+    return None
 
 
 def _spec_is_safe(spec: str) -> bool:
@@ -740,6 +775,10 @@ def ensure(feature: str, *, prompt: bool = True) -> None:
     if not missing:
         return
 
+    unsupported = _unsupported_feature_reason(feature)
+    if unsupported:
+        raise FeatureUnavailable(feature, missing, unsupported)
+
     # Validate every spec against the allowlist + safety regex. Belt and
     # braces — the keys-in-LAZY_DEPS check above already constrains this.
     for spec in missing:
@@ -870,13 +909,24 @@ def refresh_active_features(*, prompt: bool = False) -> dict[str, str]:
         if not missing:
             results[feature] = "current"
             continue
+
+        unsupported = _unsupported_feature_reason(feature)
+        if unsupported:
+            results[feature] = f"skipped: {unsupported}"
+            continue
+
         try:
             ensure(feature, prompt=prompt)
             results[feature] = "refreshed"
         except FeatureUnavailable as e:
-            # Distinguish "user opted out" from "install failed" so the
-            # update command can render the right message.
-            if "lazy installs disabled" in str(e) or "declined" in str(e):
+            # Distinguish "user opted out" or platform-incompatible features
+            # from install failures so the update command can render the
+            # right non-error message.
+            if (
+                "lazy installs disabled" in str(e)
+                or "declined" in str(e)
+                or e.reason.startswith("unsupported ")
+            ):
                 results[feature] = f"skipped: {e.reason}"
             else:
                 results[feature] = f"failed: {e.reason}"

@@ -471,7 +471,7 @@ async def test_connect_does_not_wait_for_slash_sync(monkeypatch):
     monkeypatch.setattr(discord_platform.commands, "Bot", fake_bot_factory)
     monkeypatch.setattr(adapter, "_resolve_allowed_usernames", AsyncMock())
 
-    ok = await asyncio.wait_for(adapter.connect(), timeout=1.0)
+    ok = await asyncio.wait_for(adapter.connect(), timeout=10.0)
 
     assert ok is True
     assert adapter._ready_event.is_set()

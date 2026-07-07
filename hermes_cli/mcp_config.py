@@ -152,7 +152,8 @@ def _replace_mcp_servers(servers: Dict[str, dict]) -> Tuple[bool, List[str]]:
 
 def _env_key_for_server(name: str) -> str:
     """Convert server name to an env-var key like ``MCP_MYSERVER_API_KEY``."""
-    return f"MCP_{name.upper().replace('-', '_')}_API_KEY"
+    normalized = re.sub(r"[^A-Z0-9]+", "_", name.upper()).strip("_")
+    return f"MCP_{normalized}_API_KEY"
 
 
 def _strip_bearer_prefix(token: str) -> str:
@@ -294,18 +295,35 @@ def _probe_single_server(
                     desc = desc[:77] + "..."
                 tools_found.append((t.name, desc))
             if details is not None:
-                # Capability probes are best-effort: servers without the
-                # capability raise, which just means "0".
-                try:
-                    result = await server.session.list_prompts()
-                    details["prompts"] = len(result.prompts)
-                except Exception:
-                    pass
-                try:
-                    result = await server.session.list_resources()
-                    details["resources"] = len(result.resources)
-                except Exception:
-                    pass
+                # Capability probes are best-effort and respect both the
+                # server-advertised capability set and config-level opt-outs.
+                # If no initialize_result is available, preserve legacy
+                # behaviour and try the optional probes.
+                init_result = getattr(server, "initialize_result", None)
+                if init_result is None:
+                    init_result = getattr(server.session, "initialize_result", None)
+                capabilities = getattr(init_result, "capabilities", None)
+                tools_cfg = config.get("tools") if isinstance(config, dict) else None
+
+                def _enabled(capability_name: str) -> bool:
+                    if isinstance(tools_cfg, dict) and tools_cfg.get(capability_name) is False:
+                        return False
+                    if capabilities is None:
+                        return True
+                    return getattr(capabilities, capability_name, None) is not None
+
+                if _enabled("prompts"):
+                    try:
+                        result = await server.session.list_prompts()
+                        details["prompts"] = len(result.prompts)
+                    except Exception:
+                        pass
+                if _enabled("resources"):
+                    try:
+                        result = await server.session.list_resources()
+                        details["resources"] = len(result.resources)
+                    except Exception:
+                        pass
         finally:
             await server.shutdown()
 
@@ -751,8 +769,17 @@ def _reauth_oauth_server(name: str, server_config: dict) -> bool:
     _info(f"Starting OAuth flow for '{name}'...")
 
     # Probe triggers the OAuth flow (browser redirect + callback capture).
+    # Give humans enough time to complete browser auth; the normal probe
+    # default is intentionally much shorter for non-interactive health checks.
+    login_timeout = 180.0
     try:
-        tools = _probe_single_server(name, server_config)
+        configured_timeout = float(server_config.get("connect_timeout", login_timeout))
+        if configured_timeout > login_timeout:
+            login_timeout = configured_timeout
+    except (TypeError, ValueError):
+        pass
+    try:
+        tools = _probe_single_server(name, server_config, connect_timeout=login_timeout)
         # A clean probe is NOT proof of authentication. Some MCP servers
         # (notably Google's official Drive server) serve initialize +
         # tools/list WITHOUT auth, so the probe lists tools even when the

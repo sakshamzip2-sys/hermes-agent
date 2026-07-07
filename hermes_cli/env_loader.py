@@ -78,9 +78,10 @@ def format_secret_source_suffix(env_var: str) -> str:
         return ""
     if source == "bitwarden":
         return " (from Bitwarden)"
+    if source == "onepassword":
+        return " (from 1Password)"
     # Generic fallback — future-proofing for additional secret sources
-    # (e.g. 1Password, HashiCorp Vault) without having to update every
-    # call site.
+    # (e.g. HashiCorp Vault) without having to update every call site.
     return f" (from {source})"
 
 
@@ -242,10 +243,28 @@ def load_hermes_dotenv(
         _load_dotenv_with_fallback(project_env_path, override=not loaded)
         loaded.append(project_env_path)
 
+    _load_op_bootstrap_env(home_path)
     _apply_external_secret_sources(home_path)
     _apply_managed_env()
 
     return loaded
+
+
+def _load_op_bootstrap_env(home_path: Path) -> None:
+    """Load the 1Password service-account bootstrap token from ``.op.env``.
+
+    ``~/.hermes/.env`` may contain user-facing credentials and ``op://``
+    references, but headless cron/systemd contexts need a separate gitignored
+    file for the token that lets the ``op`` CLI resolve those references.  This
+    file is intentionally narrow and never overrides a token already supplied by
+    the parent environment or a systemd ``EnvironmentFile``.
+    """
+    if os.environ.get("OP_SERVICE_ACCOUNT_TOKEN"):
+        return
+    op_env = home_path / ".op.env"
+    if not op_env.exists():
+        return
+    _load_dotenv_with_fallback(op_env, override=False)
 
 
 def _apply_managed_env() -> None:
@@ -281,21 +300,16 @@ def _apply_managed_env() -> None:
 
 
 def _apply_external_secret_sources(home_path: Path) -> None:
-    """Pull secrets from external sources (currently Bitwarden) into env.
+    """Pull configured external secret sources into ``os.environ``.
 
-    Runs AFTER dotenv loads so .env values are visible (we use them to
-    locate the access token) but BEFORE the rest of OpenComputer reads
-    ``os.environ`` for credentials.  Any failure here is logged and
-    swallowed — external secret sources must never block startup.
+    Runs AFTER dotenv loads so bootstrap/auth env vars are visible, but BEFORE
+    the rest of OpenComputer reads credentials.  The shared registry owns
+    source ordering, precedence, override semantics, and provenance for both
+    Bitwarden and 1Password.  Any failure is logged and swallowed: external
+    secret managers must never block startup.
 
-    Idempotent within a process: subsequent calls for the same
-    ``home_path`` are no-ops.  ``load_hermes_dotenv()`` runs at import
-    time from several hot modules (cli.py, hermes_cli/main.py,
-    run_agent.py, trajectory_compressor.py, ...), so without this guard
-    the Bitwarden status line would print 3-5x per CLI startup.  Use
-    ``reset_secret_source_cache()`` if you need to force a re-pull
-    (tests, future ``oc secrets bitwarden sync`` from a long-running
-    process).
+    Idempotent within a process: subsequent calls for the same ``home_path`` are
+    no-ops.  Use ``reset_secret_source_cache()`` to force a re-pull.
     """
     home_key = str(Path(home_path).resolve())
     if home_key in _APPLIED_HOMES:
@@ -306,54 +320,51 @@ def _apply_external_secret_sources(home_path: Path) -> None:
         cfg = _load_secrets_config(home_path)
     except Exception:  # noqa: BLE001 — config errors must not block startup
         return
-
-    bw_cfg = (cfg or {}).get("bitwarden") or {}
-    if not bw_cfg.get("enabled"):
+    if not isinstance(cfg, dict):
         return
 
     try:
-        from agent.secret_sources.bitwarden import apply_bitwarden_secrets
+        from agent.secret_sources.registry import apply_all
     except ImportError:
         return
 
-    result = apply_bitwarden_secrets(
-        enabled=True,
-        access_token_env=bw_cfg.get("access_token_env", "BWS_ACCESS_TOKEN"),
-        project_id=bw_cfg.get("project_id", ""),
-        override_existing=bool(bw_cfg.get("override_existing", False)),
-        cache_ttl_seconds=float(bw_cfg.get("cache_ttl_seconds", 300)),
-        auto_install=bool(bw_cfg.get("auto_install", True)),
-        server_url=str(bw_cfg.get("server_url", "") or "").strip(),
-        home_path=home_path,
-    )
+    try:
+        report = apply_all(cfg, home_path)
+    except Exception as exc:  # noqa: BLE001 — registry bugs must fail open
+        print(f"  Secret sources: {exc}", file=sys.stderr)
+        return
 
-    if result.applied:
-        # Re-run the ASCII sanitization pass: BSM values are user-supplied
-        # and might have the same copy-paste corruption as a manually
-        # edited .env (see #6843).
+    if report.applied_any:
         _sanitize_loaded_credentials()
-        # Remember where these came from so the setup / `oc model`
-        # flows can label detected credentials with "(from Bitwarden)" —
-        # otherwise users see "credentials ✓" with no hint that the value
-        # came from BSM rather than .env.
-        for name in result.applied:
-            _SECRET_SOURCES[name] = "bitwarden"
-        print(
-            f"  Bitwarden Secrets Manager: applied {len(result.applied)} "
-            f"secret{'s' if len(result.applied) != 1 else ''} "
-            f"({', '.join(sorted(result.applied))})",
-            file=sys.stderr,
-        )
-    if result.error:
-        print(
-            f"  Bitwarden Secrets Manager: {result.error}",
-            file=sys.stderr,
-        )
-    for warn in result.warnings:
-        print(
-            f"  Bitwarden Secrets Manager: {warn}",
-            file=sys.stderr,
-        )
+        for name, provenance in report.provenance.items():
+            _SECRET_SOURCES[name] = provenance.source
+
+    for source_report in report.sources:
+        label = source_report.label or source_report.name
+        if source_report.applied:
+            applied = sorted(source_report.applied)
+            print(
+                f"  {label}: applied {len(applied)} "
+                f"secret{'s' if len(applied) != 1 else ''} "
+                f"({', '.join(applied)})",
+                file=sys.stderr,
+            )
+        if source_report.result.error:
+            print(f"  {label}: {source_report.result.error}", file=sys.stderr)
+        for warn in source_report.result.warnings:
+            print(f"  {label}: {warn}", file=sys.stderr)
+        for skipped in source_report.skipped_existing:
+            print(
+                f"  {label}: skipped {skipped} because it already exists",
+                file=sys.stderr,
+            )
+        for skipped in source_report.skipped_protected:
+            print(
+                f"  {label}: skipped protected bootstrap variable {skipped}",
+                file=sys.stderr,
+            )
+    for conflict in report.conflicts:
+        print(f"  Secret sources: {conflict}", file=sys.stderr)
 
 
 def _load_secrets_config(home_path: Path) -> dict:

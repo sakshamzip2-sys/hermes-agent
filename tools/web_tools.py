@@ -675,6 +675,7 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         # delegation. Sync only — every provider's search() is sync.
         _ensure_web_plugins_loaded()
         from agent.web_search_registry import (
+            _disabled_web_plugin_for,
             get_active_search_provider,
             get_provider as _wsp_get_provider,
         )
@@ -688,13 +689,19 @@ def web_search_tool(query: str, limit: int = 5) -> str:
             provider = get_active_search_provider()
 
         if provider is None:
-            response_data = {
-                "success": False,
-                "error": (
+            disabled_plugin = _disabled_web_plugin_for(capability="search")
+            if disabled_plugin:
+                error = (
+                    f"Configured web search provider plugin {disabled_plugin} "
+                    "is disabled via config. Re-enable it with "
+                    f"`hermes plugins enable {disabled_plugin}`."
+                )
+            else:
+                error = (
                     "No web search provider configured. "
                     "Run `oc tools` to set one up."
-                ),
-            }
+                )
+            response_data = {"success": False, "error": error}
         else:
             logger.info(
                 "Web search via %s: '%s' (limit: %d)",
@@ -828,6 +835,7 @@ async def web_extract_tool(
             # provider itself for the firecrawl per-URL loop).
             _ensure_web_plugins_loaded()
             from agent.web_search_registry import (
+                _disabled_web_plugin_for,
                 get_active_extract_provider,
                 get_provider as _wsp_get_provider,
             )
@@ -855,17 +863,20 @@ async def web_extract_tool(
                     )
                 provider = get_active_extract_provider()
                 if provider is None:
-                    return json.dumps(
-                        {
-                            "success": False,
-                            "error": (
-                                "No web extract provider configured. "
-                                "Set web.extract_backend to firecrawl, "
-                                "tavily, exa, or parallel."
-                            ),
-                        },
-                        ensure_ascii=False,
-                    )
+                    disabled_plugin = _disabled_web_plugin_for(capability="extract")
+                    if disabled_plugin:
+                        error = (
+                            f"Configured web extract provider plugin {disabled_plugin} "
+                            "is disabled via config. Re-enable it with "
+                            f"`hermes plugins enable {disabled_plugin}`."
+                        )
+                    else:
+                        error = (
+                            "No web extract provider configured. "
+                            "Set web.extract_backend to firecrawl, "
+                            "tavily, exa, or parallel."
+                        )
+                    return json.dumps({"success": False, "error": error}, ensure_ascii=False)
 
             logger.info(
                 "Web extract via %s: %d URL(s)", provider.name, len(safe_urls)

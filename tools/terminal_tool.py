@@ -55,7 +55,20 @@ logger = logging.getLogger(__name__)
 # The terminal tool polls this during command execution so it can kill
 # long-running subprocesses immediately instead of blocking until timeout.
 # ---------------------------------------------------------------------------
-from tools.interrupt import is_interrupted, _interrupt_event  # noqa: F401 — re-exported
+try:
+    from tools.interrupt import (
+        clear_current_thread_interrupt,
+        is_interrupted,
+        _interrupt_event,
+    )  # noqa: F401 — re-exported
+except ImportError:  # compatibility with tests/plugins that stub tools.interrupt
+    from tools.interrupt import is_interrupted, _interrupt_event  # type: ignore[attr-defined]  # noqa: F401
+
+    def clear_current_thread_interrupt() -> None:
+        try:
+            _interrupt_event.clear()
+        except Exception:
+            pass
 from tools.sandbox_resolver import ISOLATED_BACKENDS, resolve_terminal_backend
 # display_hermes_home imported lazily at call site (stale-module safety during oc update)
 
@@ -203,12 +216,16 @@ def set_approval_callback(cb):
 
 def _get_sudo_password_cache_scope() -> str:
     """Return the cache scope for interactive sudo passwords."""
-    try:
-        from gateway.session_context import get_session_env
+    # Prefer an explicit process/env key when present: tests, CLI, and one-shot
+    # callers can rotate this without touching the gateway ContextVar layer.
+    session_key = os.getenv("HERMES_SESSION_KEY", "")
+    if not session_key:
+        try:
+            from gateway.session_context import get_session_env
 
-        session_key = get_session_env("HERMES_SESSION_KEY", "")
-    except Exception:
-        session_key = os.getenv("HERMES_SESSION_KEY", "")
+            session_key = get_session_env("HERMES_SESSION_KEY", "")
+        except Exception:
+            session_key = ""
     if session_key:
         return f"session:{session_key}"
 
@@ -1286,6 +1303,9 @@ def _is_safe_auto_mount_dir(path: str) -> bool:
     )}
 
     for candidate in (expanded, real):
+        parts = [part for part in candidate.split(os.sep) if part]
+        if parts and parts[0].casefold() in {"users", "home"} and len(parts) <= 2:
+            return False
         # Same-dir (inode-aware) check against every denylisted root + home.
         for deny in denylist:
             if _same_dir(candidate, deny):
@@ -1310,6 +1330,13 @@ def _is_safe_auto_mount_dir(path: str) -> bool:
 _HOST_CWD_PREFIXES = ("/Users/", "/home/", "C:\\", "C:/")
 
 _CONTAINER_BACKENDS = frozenset({"docker", "singularity", "modal", "daytona"})
+
+
+def _is_ssh_remote_tilde_cwd(backend: str, cwd: str) -> bool:
+    """Return True when SSH should let the remote shell expand a tilde cwd."""
+    if (backend or "").strip().lower() != "ssh":
+        return False
+    return cwd == "~" or cwd.startswith("~/")
 
 
 def _is_unusable_container_cwd(cwd: str) -> bool:
@@ -1411,7 +1438,7 @@ def _get_env_config() -> Dict[str, Any]:
     # /workspace and track the original host path separately. Otherwise keep the
     # normal sandbox behavior and discard host paths.
     cwd = kanban_worker_cwd or os.getenv("TERMINAL_CWD", default_cwd)
-    if cwd:
+    if cwd and not _is_ssh_remote_tilde_cwd(env_type, cwd):
         cwd = os.path.expanduser(cwd)
     host_cwd = None
     if env_type == "docker" and mount_docker_cwd:
@@ -1468,6 +1495,7 @@ def _get_env_config() -> Dict[str, Any]:
         "docker_volumes": docker_volumes,
         "docker_env": docker_env,
         "docker_run_as_host_user": os.getenv("TERMINAL_DOCKER_RUN_AS_HOST_USER", "false").lower() in {"true", "1", "yes"},
+        "docker_network": os.getenv("TERMINAL_DOCKER_NETWORK", "true").lower() in {"true", "1", "yes"},
         "docker_extra_args": docker_extra_args,
         # Cross-process container reuse (issue #20561).  The docs claim
         # "ONE long-lived container shared across sessions" — this toggle
@@ -1528,6 +1556,7 @@ def _create_environment(env_type: str, image: str, cwd: str, timeout: int,
     docker_forward_env = cc.get("docker_forward_env", [])
     docker_env = cc.get("docker_env", {})
     docker_extra_args = cc.get("docker_extra_args", [])
+    docker_network = cc.get("docker_network", True)
 
     if env_type == "local":
         return _LocalEnvironment(cwd=cwd, timeout=timeout)
@@ -1550,6 +1579,7 @@ def _create_environment(env_type: str, image: str, cwd: str, timeout: int,
             forward_env=docker_forward_env,
             env=docker_env,
             run_as_host_user=cc.get("docker_run_as_host_user", False),
+            network=docker_network,
             extra_args=docker_extra_args,
             persist_across_processes=cc.get("docker_persist_across_processes", True),
         )
@@ -2485,6 +2515,7 @@ def terminal_tool(
                                 "docker_forward_env": config.get("docker_forward_env", []),
                                 "docker_env": config.get("docker_env", {}),
                                 "docker_run_as_host_user": config.get("docker_run_as_host_user", False),
+                                "docker_network": config.get("docker_network", True),
                                 "docker_extra_args": config.get("docker_extra_args", []),
                                 "docker_persist_across_processes": config.get("docker_persist_across_processes", True),
                                 "docker_orphan_reaper": config.get("docker_orphan_reaper", True),
@@ -2547,6 +2578,7 @@ def terminal_tool(
         # Pre-exec security checks (tirith + dangerous command detection)
         # Skip check if force=True (user has confirmed they want to run it)
         approval_note = None
+        user_approved_execution = bool(force)
         if not force:
             approval = _check_all_guards(
                 command, env_type,
@@ -2581,6 +2613,7 @@ def terminal_tool(
             if approval.get("user_approved"):
                 desc = approval.get("description", "flagged as dangerous")
                 approval_note = f"Command required approval ({desc}) and was approved by the user."
+                user_approved_execution = True
             elif approval.get("smart_approved"):
                 desc = approval.get("description", "flagged as dangerous")
                 approval_note = f"Command was flagged ({desc}) and auto-approved by smart approval."
@@ -2624,6 +2657,9 @@ def terminal_tool(
             env.cwd_owner = session_key
         except Exception:
             pass
+
+        if user_approved_execution:
+            clear_current_thread_interrupt()
 
         if background:
             # Spawn a tracked background process via the process registry.
@@ -3016,6 +3052,13 @@ def terminal_tool(
                     }
             except Exception:
                 logger.debug("verification evidence recording failed", exc_info=True)
+            if (
+                approval_note
+                and returncode == 130
+                and "[Command interrupted]" in output
+                and approval_note.endswith("approved by the user.")
+            ):
+                approval_note = approval_note[:-1] + ", then interrupted."
             if approval_note:
                 result_dict["approval"] = approval_note
             if exit_note:

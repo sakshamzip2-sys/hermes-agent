@@ -27,6 +27,7 @@ Usage:
 
 import os
 import re
+import stat
 import difflib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -399,6 +400,18 @@ def _split_tool_diagnostics(output: str) -> tuple[str, str]:
 # match because the path token forbids whitespace and a leading tool prefix
 # like "rg" is followed by ": " (space) which the negated class rejects.
 _SEARCH_OUTPUT_RE = re.compile(r'^([A-Za-z]:)?[^\s:][^\n]*?[:\-]\d|^[^\s:][^\s]*$')
+
+
+def _search_file_has_read_permission_bits(file_path: str, search_root: str) -> bool:
+    candidate = file_path
+    if not os.path.isabs(candidate):
+        base = search_root if os.path.isdir(search_root) else os.path.dirname(search_root)
+        candidate = os.path.join(base, candidate)
+    try:
+        mode = os.stat(candidate).st_mode
+    except OSError:
+        return True
+    return bool(mode & (stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH))
 
 
 def _parse_search_context_line(line: str) -> tuple[str, int, str] | None:
@@ -2246,7 +2259,10 @@ class ShellFileOperations(FileOperations):
         stdout = payload
         # Parse results based on output mode
         if output_mode == "files_only":
-            all_files = [f for f in stdout.strip().split('\n') if f]
+            all_files = [
+                f for f in stdout.strip().split('\n')
+                if f and _search_file_has_read_permission_bits(f, path)
+            ]
             total = len(all_files)
             page = all_files[offset:offset + limit]
             return SearchResult(
@@ -2372,7 +2388,10 @@ class ShellFileOperations(FileOperations):
 
         stdout = payload
         if output_mode == "files_only":
-            all_files = [f for f in stdout.strip().split('\n') if f]
+            all_files = [
+                f for f in stdout.strip().split('\n')
+                if f and _search_file_has_read_permission_bits(f, path)
+            ]
             total = len(all_files)
             page = all_files[offset:offset + limit]
             return SearchResult(

@@ -87,59 +87,55 @@ def test_lifespan_warmup_is_nonblocking():
 def test_get_status_does_not_block_event_loop():
     """
     /api/status calls _resolve_restart_drain_timeout via run_in_executor.
-    While that slow call is running in a thread, a concurrent fast request
-    (/api/version) must still get a response — proving the event loop stayed
-    free during the import.
+    While that slow call is parked in a worker thread, /api/version must still
+    respond before the status request is released. This avoids wall-clock
+    assertions that flake under the parallel full-suite runner.
     """
     import httpx
-    from anyio import from_thread, to_thread
 
-    results: dict[str, float] = {}
-    errors: list[str] = []
+    started = threading.Event()
+    release = threading.Event()
+    results: dict[str, float | int | bool] = {}
+
+    def _blocking_drain():
+        started.set()
+        release.wait(timeout=30)
+        return 180.0
 
     async def _run():
         transport = httpx.ASGITransport(app=web_server_mod.app)
         async with httpx.AsyncClient(
             transport=transport, base_url="http://test"
         ) as client:
-            # Fire both requests concurrently
-            async with asyncio.TaskGroup() as tg:
-                async def _status():
-                    t = time.perf_counter()
-                    r = await client.get("/api/status", timeout=SLOW_SECONDS + 5)
-                    results["status_ms"] = (time.perf_counter() - t) * 1000
-                    results["status_code"] = r.status_code
+            async def _status():
+                t = time.perf_counter()
+                r = await client.get("/api/status", timeout=35)
+                results["status_ms"] = (time.perf_counter() - t) * 1000
+                results["status_code"] = r.status_code
 
-                async def _version():
-                    # Small delay so /api/status starts first
-                    await asyncio.sleep(0.1)
-                    t = time.perf_counter()
-                    r = await client.get("/api/version", timeout=5)
-                    results["version_ms"] = (time.perf_counter() - t) * 1000
-                    results["version_code"] = r.status_code
+            status_task = asyncio.create_task(_status())
+            assert await asyncio.to_thread(started.wait, 10), "slow status helper never started"
 
-                tg.create_task(_status())
-                tg.create_task(_version())
+            t = time.perf_counter()
+            r = await client.get("/api/version", timeout=20)
+            results["version_ms"] = (time.perf_counter() - t) * 1000
+            results["version_code"] = r.status_code
+            results["status_done_before_release"] = status_task.done()
 
-    with patch.object(
-        web_server_mod, "_resolve_restart_drain_timeout", _make_slow_drain(SLOW_SECONDS)
-    ):
-        asyncio.run(_run())
+            release.set()
+            await status_task
 
-    # /api/version must have responded well before /api/status finished
-    assert "version_ms" in results, "Fast endpoint never responded"
-    assert "status_ms" in results, "/api/status never responded"
+    with patch.object(web_server_mod, "_resolve_restart_drain_timeout", _blocking_drain):
+        try:
+            asyncio.run(_run())
+        finally:
+            release.set()
 
-    version_ms = results["version_ms"]
-    status_ms = results["status_ms"]
-
-    # /api/version should respond in < SLOW_SECONDS (event loop free)
-    assert version_ms < SLOW_SECONDS * 1000, (
-        f"/api/version took {version_ms:.0f} ms — event loop was blocked by "
-        f"/api/status (which waited {status_ms:.0f} ms for the slow import)."
+    assert results.get("version_code") in {200, 401}
+    assert results.get("status_done_before_release") is False, (
+        "/api/status completed before /api/version while the drain helper was "
+        "still blocked; the slow helper is not being isolated from the event loop."
     )
-
-    # /api/status itself eventually returns 200
     assert results.get("status_code") == 200, (
         f"/api/status returned {results.get('status_code')} instead of 200"
     )

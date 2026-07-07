@@ -3678,13 +3678,28 @@ def _load_hermes_index() -> Optional[dict]:
         except (OSError, json.JSONDecodeError):
             pass
 
-    # Fetch from docs site
-    try:
-        resp = httpx.get(HERMES_INDEX_URL, timeout=15, follow_redirects=True)
+    def _fetch_index(headers: dict[str, str]) -> dict:
+        resp = httpx.get(
+            HERMES_INDEX_URL,
+            timeout=15,
+            follow_redirects=True,
+            headers=headers,
+        )
         if resp.status_code != 200:
-            logger.debug("OpenComputer index fetch returned %d", resp.status_code)
-            return _load_stale_index_cache()
-        data = resp.json()
+            raise httpx.HTTPStatusError(
+                f"OpenComputer index fetch returned {resp.status_code}",
+                request=resp.request,
+                response=resp,
+            )
+        return resp.json()
+
+    # Fetch from docs site. Avoid Brotli by default, and if a proxy/server still
+    # trips httpx's decoder, retry once with identity before using stale cache.
+    try:
+        try:
+            data = _fetch_index({"Accept-Encoding": "gzip"})
+        except httpx.DecodingError:
+            data = _fetch_index({"Accept-Encoding": "identity"})
     except (httpx.HTTPError, json.JSONDecodeError) as e:
         logger.debug("OpenComputer index fetch failed: %s", e)
         return _load_stale_index_cache()

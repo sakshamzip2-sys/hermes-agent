@@ -35,6 +35,8 @@ class CustomProfile(ProviderProfile):
         if reasoning_config and isinstance(reasoning_config, dict):
             _effort = (reasoning_config.get("effort") or "").strip().lower()
             _enabled = reasoning_config.get("enabled", True)
+            _model = (ctx.get("model") or "").lower()
+            _is_haiku = "haiku" in _model
             if _effort == "none" or _enabled is False:
                 # Ollama-style off switch (ignored by remote OpenAI-compat routers).
                 extra_body["think"] = False
@@ -47,20 +49,15 @@ class CustomProfile(ProviderProfile):
                 # model default (reasoning ON). Haiku is excluded because the
                 # router 400s on the effort parameter for it (it already runs
                 # with no reasoning, so OFF is the effective default anyway).
-                if ctx.get("supports_reasoning") and "haiku" not in (
-                    ctx.get("model") or ""
-                ).lower():
+                if ctx.get("supports_reasoning") and not _is_haiku:
                     top_level["reasoning_effort"] = "none"
-            elif ctx.get("supports_reasoning") and "haiku" not in (
-                ctx.get("model") or ""
-            ).lower():
-                # Remote OpenAI-compatible routers (e.g. the OpenComputer router,
-                # which proxies Anthropic/xAI) honour the OpenAI-style top-level
-                # ``reasoning_effort`` and return ``reasoning_content`` — they
-                # ignore the OpenRouter-style ``extra_body.reasoning`` object.
-                # This branch only fires when the route is known reasoning-capable
-                # (see run_agent._supports_reasoning_extra_body), so Ollama/local
-                # endpoints — which report no reasoning support — are unaffected.
+            elif _effort and not _is_haiku:
+                # Custom endpoints are OpenAI-compatible, but may not advertise
+                # model capabilities through Hermes. When the user explicitly
+                # picks an effort, pass it through as the top-level
+                # ``reasoning_effort`` field expected by GLM/ARK, Ollama Cloud,
+                # and other OpenAI-compatible reasoning APIs. If no effort is
+                # configured, omit the field and let the endpoint choose.
                 #
                 # Claude Haiku is excluded above: the router advertises it as
                 # reasoning-capable but rejects the ``reasoning_effort`` parameter
@@ -68,20 +65,7 @@ class CustomProfile(ProviderProfile):
                 # parameter"), which silently fails every Haiku request when a
                 # reasoning effort is set (the default). Skipping reasoning for
                 # Haiku makes it answer normally instead.
-                # Pass the full Anthropic effort ladder through to the router
-                # (low < medium < high < xhigh < max). ``xhigh`` and ``max`` are
-                # real levels the OpenComputer router accepts — previously both
-                # were collapsed to ``high`` here, so the prompt-bar "Extra"
-                # (xhigh) and "Max" picks silently did nothing.
-                _clamp = {
-                    "minimal": "low",
-                    "low": "low",
-                    "medium": "medium",
-                    "high": "high",
-                    "xhigh": "xhigh",
-                    "max": "max",
-                }
-                top_level["reasoning_effort"] = _clamp.get(_effort, "medium")
+                top_level["reasoning_effort"] = _effort
                 # Anthropic models require temperature == 1 whenever extended
                 # thinking is enabled (they reject any other value with HTTP
                 # 400), so force it for Claude only. Other backends behind the
@@ -90,7 +74,6 @@ class CustomProfile(ProviderProfile):
                 # ``top_level`` merges after the base temperature in
                 # _build_kwargs_from_profile, so this wins for Claude. (Haiku
                 # never reaches here, so it keeps the caller's temperature.)
-                _model = (ctx.get("model") or "").lower()
                 if any(p in _model for p in ("claude", "opus", "sonnet")):
                     top_level["temperature"] = 1
 

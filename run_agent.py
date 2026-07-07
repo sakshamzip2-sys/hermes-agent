@@ -743,6 +743,7 @@ class AIAgent:
         
         # Turn counter (added after reset_session_state was first written — #2635)
         self._user_turn_count = 0
+        self._is_user_initiated_turn = False
 
         # Context engine reset/transition (works for built-in compressor and plugins)
         self._transition_context_engine_session(
@@ -1196,7 +1197,16 @@ class AIAgent:
             )
         if not hostname:
             return False
-        return hostname == "api.githubcopilot.com" or hostname.endswith(".githubcopilot.com")
+        return (
+            hostname == "api.githubcopilot.com"
+            or hostname.endswith(".githubcopilot.com")
+            or hostname == "models.github.ai"
+        )
+
+    def _is_copilot_url(self, base_url: str = None) -> bool:
+        """Return True for the GitHub Copilot OpenAI-compatible provider."""
+        provider = str(getattr(self, "provider", "") or "").strip().lower()
+        return provider == "copilot" or self._is_github_copilot_url(base_url)
 
     def _resolved_api_call_timeout(self) -> float:
         """Resolve the effective per-call request timeout in seconds.
