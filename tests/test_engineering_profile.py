@@ -90,6 +90,7 @@ def _signed_deploy_approval_env(
     deploy_task: str,
     approval_task: str,
     *,
+    public_key_file: Path | None = None,
     exp: int | None = None,
 ) -> dict[str, str]:
     from cryptography.hazmat.primitives import serialization
@@ -112,10 +113,15 @@ def _signed_deploy_approval_env(
         encoding=serialization.Encoding.Raw,
         format=serialization.PublicFormat.Raw,
     )
-    return {
-        "ENG_DEPLOY_APPROVAL_PUBLIC_KEY": base64.b64encode(public_raw).decode("ascii"),
-        "ENG_DEPLOY_APPROVAL_TOKEN": f"{payload_b64}.{sig_b64}",
-    }
+    public_key_text = base64.b64encode(public_raw).decode("ascii")
+    env = {"ENG_DEPLOY_APPROVAL_TOKEN": f"{payload_b64}.{sig_b64}"}
+    if public_key_file is None:
+        env["ENG_DEPLOY_APPROVAL_PUBLIC_KEY"] = public_key_text
+    else:
+        public_key_file.write_text(public_key_text, encoding="utf-8")
+        public_key_file.chmod(0o600)
+        env["ENG_DEPLOY_APPROVAL_PUBLIC_KEY_FILE"] = str(public_key_file)
+    return env
 
 
 # --------------------------------------------------------------------------- #
@@ -650,23 +656,60 @@ def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
     # After a HUMAN completes the unassigned approval, the deploy still needs a signed
     # approval token bound to THIS branch/commit/deploy/approval tuple.
     oc(["--board", "g", "complete", approval, "--summary", "approved by human"])
-    bad_env = _signed_deploy_approval_env("b", "wrong-commit", deploy, approval)
+    bad_env = _signed_deploy_approval_env("b", "wrong-commit", deploy, approval, public_key_file=tmp_path / "bad-approval.pub")
     r = deploy_run(deploy, extra_env=bad_env)
     assert r.returncode == 77 and "APPROVAL_TOKEN_MISMATCH" in (r.stdout + r.stderr), (
         f"commit-mismatched signed approval must be refused: rc={r.returncode} {r.stdout} {r.stderr}")
 
-    good_env = _signed_deploy_approval_env("b", "c", deploy, approval)
+    good_env = _signed_deploy_approval_env("b", "c", deploy, approval, public_key_file=tmp_path / "good-approval.pub")
     r = deploy_run(deploy, extra_env=good_env)
     assert r.returncode == 0 and "signed approval" in (r.stdout + r.stderr).lower(), (
         f"deploy must proceed after human approval + signed token: rc={r.returncode} {r.stdout} {r.stderr}")
 
 
 
+def test_eng_deploy_rejects_caller_supplied_public_key_trust_anchor(tmp_path):
+    """The signed token is not enough if the caller also chooses the public key.
+
+    The trusted verification key must come from deploy configuration, not from the
+    same principal that supplies ENG_DEPLOY_APPROVAL_TOKEN. Otherwise any caller can
+    mint a matching keypair and self-approve.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def oc(args):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+                              capture_output=True, text=True)
+
+    oc(["boards", "create", "trust-anchor", "--switch"])
+    approval = json.loads(oc(["--board", "trust-anchor", "create", "APPROVAL", "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "trust-anchor", "create", "deploy",
+                            "--assignee", "engineering-ops", "--skill", "eng-deploy",
+                            "--parent", approval, "--json"]).stdout)["id"]
+    oc(["--board", "trust-anchor", "complete", approval, "--summary", "approved by human"])
+
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        **_signed_deploy_approval_env("b", "c", deploy, approval),
+    }
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+                        "--deploy-task", deploy, "--approval-task", approval],
+                       cwd=str(REPO), env=env, capture_output=True, text=True)
+
+    output = r.stdout + r.stderr
+    assert r.returncode == 77, f"caller-supplied public key must be refused: rc={r.returncode} {output}"
+    assert any(marker in output for marker in ("NO_APPROVAL_PUBLIC_KEY", "BAD_APPROVAL_PUBLIC_KEY", "BAD_APPROVAL_TOKEN"))
+
+
 def test_eng_deploy_signer_utility_mints_token_accepted_by_deploy_gate(tmp_path):
     """The human approval token format has a real offline signing utility.
 
     The test key is throwaway; production keeps the private key outside Codex and
-    feeds only the signed token plus public key into the deploy gate.
+    feeds only the signed token into the deploy gate. The public key is preconfigured
+    as a trusted deploy-side file.
     """
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -708,6 +751,9 @@ def test_eng_deploy_signer_utility_mints_token_accepted_by_deploy_gate(tmp_path)
     ], cwd=str(REPO), capture_output=True, text=True)
     assert signed.returncode == 0, f"signer failed: {signed.stdout} {signed.stderr}"
     material = json.loads(signed.stdout)
+    trusted_public_key = tmp_path / "trusted-approval-public.key"
+    trusted_public_key.write_text(material["public_key"], encoding="utf-8")
+    trusted_public_key.chmod(0o600)
 
     env = {
         **os.environ,
@@ -715,7 +761,7 @@ def test_eng_deploy_signer_utility_mints_token_accepted_by_deploy_gate(tmp_path)
         "HERMES_KANBAN_BOARD": "signer",
         "HERMES_KANBAN_TASK": deploy,
         "ENG_DEPLOY_APPROVAL_TOKEN": material["token"],
-        "ENG_DEPLOY_APPROVAL_PUBLIC_KEY": material["public_key"],
+        "ENG_DEPLOY_APPROVAL_PUBLIC_KEY_FILE": str(trusted_public_key),
     }
     r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c"],
                        cwd=str(REPO), env=env, capture_output=True, text=True)
@@ -977,7 +1023,7 @@ def test_deploy_script_dry_runs_safely_and_refuses_execute_without_target(tmp_pa
     env = {
         **os.environ,
         "HERMES_HOME": str(home),
-        **_signed_deploy_approval_env("feat/x", "abc123", deploy, appr),
+        **_signed_deploy_approval_env("feat/x", "abc123", deploy, appr, public_key_file=tmp_path / "approval.pub"),
     }
 
     # Dry-run WITH direct-parent approval: exits 0, performs no real deploy.
