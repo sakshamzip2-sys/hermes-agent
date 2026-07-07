@@ -531,7 +531,10 @@ def run_hermes_intake_stage(issue: dict[str, Any], goal: str) -> dict[str, Any]:
     return result
 
 
-def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: str, run_id: str) -> dict[str, Any]:
+MAX_HOPS = 3  # P2: bounded Codex<->tester recursive hops (cost cap; each hop bills real sessions).
+
+
+def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: str, run_id: str, prior_gaps: str = "") -> dict[str, Any]:
     loop_dir = Path("/root/.hermes/linear-pipeline-loop")
     run_dir = loop_dir / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -545,6 +548,7 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
         f"Linear issue: {issue.get('identifier')} {issue.get('url')}\n"
         f"Goal: {goal}\n"
         f"Hermes output: {hermes_result.get('output', '')[:4000]}"
+        + (f"\nPRIOR TESTER GAPS to fix on this hop (address these specifically): {prior_gaps[:2000]}" if prior_gaps else "")
     )
     cmd = [
         "timeout",
@@ -873,33 +877,45 @@ def main() -> int:
             return block(args, "hermes_orchestrator_failed", details, "Inspect Hermes CLI/router output and rerun.", registry, orchestrator_issue)
         set_issue_state(registry, orchestrator_issue, "Done", details)
 
+        # P2: recursive Claude<->Codex loop. Codex executes, the Claude tester verifies;
+        # on gaps the tester's findings are fed back to Codex for another hop, bounded by
+        # MAX_HOPS (cost cap — each hop spawns real Codex + Claude sessions).
         codex_issue = stage_issue(details["created_issues"], "codex_executor")
-        set_issue_state(registry, codex_issue, "In Progress", details)
-        codex = run_codex_stage(codex_issue, orchestrator, args.goal, args.run_id)
-        details["stage_results"]["codex_executor"] = codex
-        details["commands"].append(codex)
-        create_comment(registry, issue_id=codex_issue["identifier"], body=f"Codex executor result:\n\n```json\n{json.dumps(codex, indent=2)[:6000]}\n```")
-        if codex.get("outcome") != "completed":
-            return block(args, codex.get("blocker") or "codex_execution_failed", details, "Fix Codex auth/model-effort routing on Maya, then rerun.", registry, codex_issue)
-        set_issue_state(registry, codex_issue, "Done", details)
-
         tester_issue = stage_issue(details["created_issues"], "tester")
-        set_issue_state(registry, tester_issue, "In Progress", details)
-        tester_prompt = (
-            "Verify only the Codex executor proof from Linear context. Do not use tools. "
-            "The harness runs the production gateway smoke separately after this tester stage; do not require pipeline_smoke.py, Linear REST credentials, or BWS_ACCESS_TOKEN. "
-            "Return JSON with marker TESTER_OK, linear_issue_id, pass_fail=\"pass\" only if the Codex output includes CODEX_EXECUTOR_OK, the Codex issue id, a monitored session id, and stage_outcome=\"passed\". "
-            "Return pass_fail=\"fail\" with blockers if those Codex proof checks fail. "
-            f"Linear issue: {tester_issue.get('identifier')} {tester_issue.get('url')}\n"
-            f"Codex output: {codex.get('output', '')[:3000]}\n{codex.get('last_message', '')[:3000]}\n{codex.get('artifact', '')[:3000]}"
-        )
-        tester = run_claude_stage(hermes_home, "tester", tester_issue, tester_prompt, "TESTER_OK")
-        details["stage_results"]["tester"] = tester
-        details["commands"].append(tester)
-        create_comment(registry, issue_id=tester_issue["identifier"], body=f"Tester result:\n\n```json\n{json.dumps(tester, indent=2)[:6000]}\n```")
-        if tester.get("outcome") != "completed":
-            return block(args, tester.get("blocker") or "tester_failed", details, "Restore Claude Code router auth/capacity on Maya, then rerun.", registry, tester_issue)
-        set_issue_state(registry, tester_issue, "Done", details)
+        codex: dict[str, Any] = {}
+        tester: dict[str, Any] = {}
+        prior_gaps = ""
+        for hop in range(MAX_HOPS):
+            set_issue_state(registry, codex_issue, "In Progress", details)
+            codex = run_codex_stage(codex_issue, orchestrator, args.goal, args.run_id, prior_gaps=prior_gaps)
+            details["stage_results"][f"codex_executor_hop{hop}"] = codex
+            details["commands"].append(codex)
+            create_comment(registry, issue_id=codex_issue["identifier"], body=f"Codex executor result (hop {hop}):\n\n```json\n{json.dumps(codex, indent=2)[:6000]}\n```")
+            if codex.get("outcome") != "completed":
+                return block(args, codex.get("blocker") or "codex_execution_failed", details, "Fix Codex auth/model-effort routing on Maya, then rerun.", registry, codex_issue)
+            set_issue_state(registry, codex_issue, "Done", details)
+
+            set_issue_state(registry, tester_issue, "In Progress", details)
+            tester_prompt = (
+                "Verify only the Codex executor proof from Linear context. Do not use tools. "
+                "The harness runs the production gateway smoke separately after this tester stage; do not require pipeline_smoke.py, Linear REST credentials, or BWS_ACCESS_TOKEN. "
+                "Return JSON with marker TESTER_OK, linear_issue_id, pass_fail=\"pass\" only if the Codex output includes CODEX_EXECUTOR_OK, the Codex issue id, a monitored session id, and stage_outcome=\"passed\". "
+                "Return pass_fail=\"fail\" with blockers if those Codex proof checks fail. "
+                f"Linear issue: {tester_issue.get('identifier')} {tester_issue.get('url')}\n"
+                f"Codex output: {codex.get('output', '')[:3000]}\n{codex.get('last_message', '')[:3000]}\n{codex.get('artifact', '')[:3000]}"
+            )
+            tester = run_claude_stage(hermes_home, "tester", tester_issue, tester_prompt, "TESTER_OK")
+            details["stage_results"][f"tester_hop{hop}"] = tester
+            details["commands"].append(tester)
+            create_comment(registry, issue_id=tester_issue["identifier"], body=f"Tester result (hop {hop}):\n\n```json\n{json.dumps(tester, indent=2)[:6000]}\n```")
+            if tester.get("outcome") == "completed":
+                set_issue_state(registry, tester_issue, "Done", details)
+                break
+            # Tester found gaps -> feed them back to Codex for another hop, unless the bound is hit.
+            prior_gaps = f"{tester.get('reason', '')} {tester.get('final_text', '')[:1500]}".strip()
+            if hop >= MAX_HOPS - 1:
+                return block(args, tester.get("blocker") or "tester_failed", details, f"Tester still failing after {MAX_HOPS} Codex<->tester hops; human review required.", registry, tester_issue)
+            create_comment(registry, issue_id=codex_issue["identifier"], body=f"Recursive loop: tester found gaps at hop {hop}; re-dispatching Codex to fix.")
 
         promotion_issue = stage_issue(details["created_issues"], "production_promotion")
         set_issue_state(registry, promotion_issue, "In Progress", details)
