@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -692,6 +693,39 @@ def test_accept_shared_uid_installs_to_default_home_but_keeps_gates(tmp_path, mo
                         "--home", str(home), "--repo", str(REPO), "--accept-shared-uid-risk"],
                        env=env, capture_output=True, text=True)
     assert r.returncode == 77, f"override must still enforce the human gate: {r.returncode}"
+
+
+def test_prod_install_accepts_swe_oc_stage_profile_alias(tmp_path, monkeypatch):
+    """Maya names the engineering stage profile `swe-oc`; prod OS-isolation must accept
+    that alias instead of requiring only the local template name `engineering`."""
+    fake_home = tmp_path / "fh"
+    (fake_home / ".hermes").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    home = fake_home / ".hermes"
+    d = _emit(tmp_path, slug="mayaalias")
+    h = _hash(d)
+    appr = _mk_approval_board(home, "mayaalias", h)
+
+    ops = home / "profiles" / "engineering-ops"
+    ops.mkdir(parents=True)
+    (ops / ".ops-sentinel").write_text("ops uid isolated\n", encoding="utf-8")
+    ops_env = ops / ".env"
+    ops_env.write_text("FACTORY_TOKEN=placeholder\n", encoding="utf-8")
+    ops_env.chmod(0o600)
+    daemon_uid = str(pwd.getpwnam("daemon").pw_uid)
+    (home / "config.yaml").write_text(
+        "kanban:\n  worker_uid_map:\n    swe-oc: daemon\n",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "HERMES_HOME": str(home), "HOME": str(fake_home), "HERMES_GATEWAY_UID": daemon_uid}
+
+    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", appr,
+                        "--home", str(home), "--repo", str(REPO)],
+                       env=env, capture_output=True, text=True)
+
+    assert r.returncode == 0, f"swe-oc alias should satisfy OS preflight: rc={r.returncode} {r.stdout} {r.stderr}"
+    assert "OS-isolation preflight passed" in r.stdout
+    assert (home / "profiles" / "mayaalias" / "SOUL.md").is_file()
 
 
 def test_revoke_preserves_other_agents_manifest(tmp_path):
