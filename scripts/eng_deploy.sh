@@ -15,21 +15,26 @@
 # Never echo a credential here. Prod secrets live in the engineering-ops profile .env and
 # must be consumed by the real deploy command, never printed.
 #
-# Usage: eng_deploy.sh --branch <branch> --commit <sha> [--target <name>] [--deploy-task <id>] [--approval-task <id>] [--execute]
+# Usage: eng_deploy.sh --branch <branch> --commit <sha> [--target <name>] [--wheel <path>] [--deploy-task <id>] [--approval-task <id>] [--execute]
 set -euo pipefail
 
 BRANCH=""
 COMMIT=""
 TARGET="${ENG_DEPLOY_TARGET:-staging}"
+WHEEL="${ENG_DEPLOY_WHEEL:-}"
 EXECUTE=0
 APPROVAL_TASK=""
 DEPLOY_TASK="${HERMES_KANBAN_TASK:-}"
+MAYA_HOST="${ENG_DEPLOY_MAYA_HOST:-root@100.124.164.84}"
+MAYA_SERVICE="${ENG_DEPLOY_MAYA_SERVICE:-hermes-gateway.service}"
+MAYA_HEALTH_URL="${ENG_DEPLOY_MAYA_HEALTH_URL:-http://127.0.0.1:8642/health}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --branch) BRANCH="${2:-}"; shift 2 ;;
     --commit) COMMIT="${2:-}"; shift 2 ;;
     --target) TARGET="${2:-}"; shift 2 ;;
+    --wheel) WHEEL="${2:-}"; shift 2 ;;
     --approval-task) APPROVAL_TASK="${2:-}"; shift 2 ;;
     --deploy-task|--task-id) DEPLOY_TASK="${2:-}"; shift 2 ;;
     --execute) EXECUTE=1; shift ;;
@@ -139,9 +144,51 @@ if [ "$EXECUTE" -eq 0 ]; then
   exit 0
 fi
 
-# --- REAL DEPLOY (adopters implement this block) ----------------------------------
-# Replace with your real deploy command. Keep it a single reviewed operation; do NOT
-# add force-push, reset --hard, or destructive git here (they are denied by policy).
-echo "eng_deploy.sh: --execute requested but no real deploy target is wired in this template." >&2
-echo "  Implement the REAL DEPLOY block in scripts/eng_deploy.sh before using --execute." >&2
+# --- REAL DEPLOY TARGETS ----------------------------------------------------------
+# Keep each target a single reviewed operation. Do NOT add force-push, reset --hard,
+# or destructive git here (they are denied by policy).
+case "$TARGET" in
+  maya-hermes-wheel)
+    if [ -z "$WHEEL" ]; then
+      echo "eng_deploy.sh: --target maya-hermes-wheel requires --wheel <path> or ENG_DEPLOY_WHEEL." >&2
+      exit 64
+    fi
+    if [ ! -f "$WHEEL" ]; then
+      echo "eng_deploy.sh: wheel not found: $WHEEL" >&2
+      exit 66
+    fi
+    case "$MAYA_HOST" in
+      (*[!A-Za-z0-9_.@:-]* | "" | -*) echo "eng_deploy.sh: invalid ENG_DEPLOY_MAYA_HOST: $MAYA_HOST" >&2; exit 64 ;;
+    esac
+    case "$MAYA_SERVICE" in
+      (*[!A-Za-z0-9_.@:-]* | "" | -*) echo "eng_deploy.sh: invalid ENG_DEPLOY_MAYA_SERVICE: $MAYA_SERVICE" >&2; exit 64 ;;
+    esac
+    case "$MAYA_HEALTH_URL" in
+      (http://127.0.0.1:* | http://localhost:* | http://[::1]*) ;;
+      (*) echo "eng_deploy.sh: ENG_DEPLOY_MAYA_HEALTH_URL must be loopback HTTP, got: $MAYA_HEALTH_URL" >&2; exit 64 ;;
+    esac
+    wheel_base="$(basename "$WHEEL")"
+    case "$wheel_base" in
+      (*[!A-Za-z0-9_.-]* | "" | -* | *..*) echo "eng_deploy.sh: invalid wheel basename: $wheel_base" >&2; exit 64 ;;
+    esac
+    remote_wheel="/root/${wheel_base%.whl}-${COMMIT}.whl"
+    echo "eng_deploy.sh: deploying wheel to Maya host=$MAYA_HOST service=$MAYA_SERVICE target=$TARGET"
+    scp -q -- "$WHEEL" "$MAYA_HOST:$remote_wheel"
+    ssh -o BatchMode=yes -- "$MAYA_HOST" bash -s -- "$remote_wheel" "$MAYA_SERVICE" "$MAYA_HEALTH_URL" <<'REMOTE'
+set -euo pipefail
+remote_wheel="$1"
+service="$2"
+health_url="$3"
+python3 -m pip install --break-system-packages --force-reinstall --no-deps "$remote_wheel"
+systemctl restart "$service"
+systemctl is-active "$service"
+curl -fsS "$health_url" >/dev/null
+REMOTE
+    echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=$MAYA_HOST service=$MAYA_SERVICE ts=$STAMP)"
+    exit 0
+    ;;
+esac
+
+echo "eng_deploy.sh: --execute requested but no real deploy target is wired for target=$TARGET." >&2
+echo "  Supported target: maya-hermes-wheel with --wheel <path> or ENG_DEPLOY_WHEEL." >&2
 exit 70

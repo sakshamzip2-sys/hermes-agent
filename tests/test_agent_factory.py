@@ -562,6 +562,75 @@ def test_eng_deploy_proceeds_with_explicit_approval_task(tmp_path):
     assert r.returncode == 0 and "verified" in (r.stdout + r.stderr).lower(), f"{r.stdout} {r.stderr}"
 
 
+def test_eng_deploy_execute_maya_target_requires_wheel(tmp_path):
+    home = tmp_path / "home"; home.mkdir()
+
+    def oc(args):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        return subprocess.run(["oc", "kanban", *args], env=env, capture_output=True, text=True)
+
+    oc(["boards", "create", "deploy-test", "--switch"])
+    appr = json.loads(oc(["--board", "deploy-test", "create", "APPROVAL", "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "deploy-test", "create", "deploy", "--assignee", "engineering-ops",
+                            "--parent", appr, "--json"]).stdout)["id"]
+    oc(["--board", "deploy-test", "complete", appr, "--summary", "approved by human"])
+    env = {**os.environ, "HERMES_HOME": str(home)}
+
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+                        "--target", "maya-hermes-wheel", "--execute",
+                        "--deploy-task", deploy, "--approval-task", appr],
+                       env=env, capture_output=True, text=True)
+
+    assert r.returncode == 64
+    assert "requires --wheel" in r.stderr
+
+
+def test_eng_deploy_execute_maya_target_uses_allowlisted_ssh_flow(tmp_path):
+    home = tmp_path / "home"; home.mkdir()
+    fake_bin = tmp_path / "bin"; fake_bin.mkdir()
+    log = tmp_path / "deploy.log"
+    for name in ("scp", "ssh"):
+        path = fake_bin / name
+        path.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '{name} %s\\n' \"$*\" >> {log}\n"
+            "cat >/dev/null\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+    wheel = tmp_path / "hermes_agent-0.18.8-py3-none-any.whl"
+    wheel.write_bytes(b"fake wheel bytes")
+
+    def oc(args):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        return subprocess.run(["oc", "kanban", *args], env=env, capture_output=True, text=True)
+
+    oc(["boards", "create", "deploy-test", "--switch"])
+    appr = json.loads(oc(["--board", "deploy-test", "create", "APPROVAL", "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "deploy-test", "create", "deploy", "--assignee", "engineering-ops",
+                            "--parent", appr, "--json"]).stdout)["id"]
+    oc(["--board", "deploy-test", "complete", appr, "--summary", "approved by human"])
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "ENG_DEPLOY_MAYA_HOST": "root@100.124.164.84",
+        "ENG_DEPLOY_MAYA_HEALTH_URL": "http://127.0.0.1:8642/health",
+    }
+
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+                        "--target", "maya-hermes-wheel", "--wheel", str(wheel),
+                        "--execute", "--deploy-task", deploy, "--approval-task", appr],
+                       env=env, capture_output=True, text=True)
+
+    assert r.returncode == 0, f"{r.stdout}\n{r.stderr}"
+    assert "DEPLOY: EXECUTE OK" in r.stdout
+    log_text = log.read_text(encoding="utf-8")
+    assert "scp -q --" in log_text
+    assert "ssh -o BatchMode=yes -- root@100.124.164.84" in log_text
+
+
 # --------------------------------------------------------------------------- #
 # _bound config-union (P3) + ops allowlist + credential blast radius
 # --------------------------------------------------------------------------- #

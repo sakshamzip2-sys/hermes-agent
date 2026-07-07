@@ -859,7 +859,7 @@ def main() -> int:
         create_comment(
             registry,
             issue_id=root_issue["identifier"] or root_issue["id"],
-            body=f"Pipeline loop `{args.run_id}` passed on Maya. Linear is the visible source of truth for this run.",
+            body=f"Pipeline loop `{args.run_id}` passed on Maya. Linear mirrored the Kanban execution state for human visibility.",
         )
         set_issue_state(registry, root_issue, "Done", details)
     except Exception as exc:
