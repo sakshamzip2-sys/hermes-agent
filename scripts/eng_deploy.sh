@@ -171,7 +171,7 @@ case "$TARGET" in
     case "$wheel_base" in
       (*[!A-Za-z0-9_.-]* | "" | -* | *..*) echo "eng_deploy.sh: invalid wheel basename: $wheel_base" >&2; exit 64 ;;
     esac
-    remote_wheel="/root/${wheel_base%.whl}-${COMMIT}.whl"
+    remote_wheel="/root/$wheel_base"
     echo "eng_deploy.sh: deploying wheel to Maya host=$MAYA_HOST service=$MAYA_SERVICE target=$TARGET"
     scp -q -- "$WHEEL" "$MAYA_HOST:$remote_wheel"
     ssh -o BatchMode=yes -- "$MAYA_HOST" bash -s -- "$remote_wheel" "$MAYA_SERVICE" "$MAYA_HEALTH_URL" <<'REMOTE'
