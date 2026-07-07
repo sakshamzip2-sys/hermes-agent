@@ -94,6 +94,24 @@ def test_board_acl_opens_traversal_parents(tmp_path, monkeypatch):
     assert ["setfacl", "-R", "-m", "d:u:ocworker:rwX,d:m::rwX", str(board)] in calls
 
 
+def test_existing_board_parent_does_not_require_mkdir_permission(tmp_path, monkeypatch):
+    """Dropped workers may have search-only access on parent dirs.
+
+    Opening an already-existing board DB must not start by trying to create the
+    board directory, because that can fail under intentional parent isolation.
+    """
+    board = tmp_path / "root" / ".hermes" / "kanban" / "boards" / "orchestration"
+    board.mkdir(parents=True)
+    db = board / "kanban.db"
+
+    def fail_mkdir(_self, *args, **kwargs):
+        raise AssertionError("mkdir should not be called for an existing board parent")
+
+    monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+
+    kanban_db._ensure_db_parent_dir(db)
+
+
 def test_default_board_parent_home_is_never_relaxed(tmp_path, monkeypatch):
     """The default board's db lives directly in HERMES_HOME; its parent must NOT
     be group-opened (only …/kanban/boards/<slug>/ dirs are)."""

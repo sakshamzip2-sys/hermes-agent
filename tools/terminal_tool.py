@@ -1213,6 +1213,26 @@ def _safe_getcwd() -> str:
         return os.getenv("TERMINAL_CWD") or os.path.expanduser("~")
 
 
+def _kanban_worker_workspace_cwd() -> str | None:
+    """Return the dispatcher-pinned worker workspace when this is a kanban worker.
+
+    A spawned worker's process cwd and ``TERMINAL_CWD`` are intended to point at
+    ``$HERMES_KANBAN_WORKSPACE``. If later config bridging or a stale terminal
+    environment points elsewhere, local terminal commands should still start in
+    the task workspace. Explicit per-command ``workdir`` continues to win in
+    ``terminal_tool``.
+    """
+    if not os.getenv("HERMES_KANBAN_TASK"):
+        return None
+    raw = (os.getenv("HERMES_KANBAN_WORKSPACE") or "").strip()
+    if not raw:
+        return None
+    path = os.path.abspath(os.path.expanduser(raw))
+    if os.path.isdir(path):
+        return path
+    return None
+
+
 def _is_safe_auto_mount_dir(path: str) -> bool:
     """Return True when ``path`` is safe to auto bind-mount into a sandbox.
 
@@ -1378,8 +1398,9 @@ def _get_env_config() -> Dict[str, Any]:
     # Default cwd: local uses the host's current directory, ssh uses the
     # remote home, and everything else starts in the backend's default
     # root-like cwd.
+    kanban_worker_cwd = _kanban_worker_workspace_cwd() if env_type == "local" else None
     if env_type == "local":
-        default_cwd = _safe_getcwd()
+        default_cwd = kanban_worker_cwd or _safe_getcwd()
     elif env_type == "ssh":
         default_cwd = "~"
     else:
@@ -1389,7 +1410,7 @@ def _get_env_config() -> Dict[str, Any]:
     # If Docker cwd passthrough is explicitly enabled, remap the host path to
     # /workspace and track the original host path separately. Otherwise keep the
     # normal sandbox behavior and discard host paths.
-    cwd = os.getenv("TERMINAL_CWD", default_cwd)
+    cwd = kanban_worker_cwd or os.getenv("TERMINAL_CWD", default_cwd)
     if cwd:
         cwd = os.path.expanduser(cwd)
     host_cwd = None

@@ -30,6 +30,20 @@ def test_terminal_schema_advertises_persistent_env_state():
     assert "do not re-source the same environment before every command" in description
 
 
+def test_kanban_worker_workspace_overrides_stale_terminal_cwd(monkeypatch, tmp_path):
+    workspace = tmp_path / "kanban-workspace"
+    workspace.mkdir()
+    stale_home = tmp_path / "root-home"
+    stale_home.mkdir()
+
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setenv("TERMINAL_CWD", str(stale_home))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(workspace))
+
+    assert terminal_tool._get_env_config()["cwd"] == str(workspace)
+
+
 def test_printf_literal_sudo_does_not_trigger_rewrite(monkeypatch):
     monkeypatch.delenv("SUDO_PASSWORD", raising=False)
     monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)

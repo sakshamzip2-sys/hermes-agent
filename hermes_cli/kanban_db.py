@@ -1906,6 +1906,32 @@ def _guard_existing_db_is_healthy(path: Path) -> None:
     raise KanbanDbCorruptError(resolved, backup, reason)
 
 
+def _ensure_db_parent_dir(path: Path) -> None:
+    """Ensure the DB parent exists without requiring create permission unnecessarily.
+
+    Dispatcher-spawned workers can be intentionally limited to search access on
+    board-parent directories while holding rw access on their own board tree.
+    Calling ``mkdir(parents=True, exist_ok=True)`` first may still probe the
+    parent as a create operation and fail under that isolation even when the
+    directory already exists. Check the common existing-dir case before mkdir.
+    """
+    parent = path.parent
+    try:
+        if parent.is_dir():
+            return
+    except OSError:
+        pass
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except PermissionError:
+        try:
+            if parent.is_dir():
+                return
+        except OSError:
+            pass
+        raise
+
+
 def connect(
     db_path: Optional[Path] = None,
     *,
@@ -1933,7 +1959,7 @@ def connect(
         path = db_path
     else:
         path = kanban_db_path(board=board)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_db_parent_dir(path)
 
     # Fast path: once THIS process has initialized this path, the expensive
     # first-open work (header validation, integrity probe, schema + additive
