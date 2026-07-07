@@ -1,5 +1,7 @@
 import importlib.util
+import json
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -403,6 +405,64 @@ def test_tracked_state_file_is_bootstrap_not_stale_pass():
     assert "status: pass" not in state
     assert "latest_evidence: none" in state
     assert "runs/202" not in state
+
+
+def test_verifier_rejects_pass_with_unread_kanban_backlog(tmp_path):
+    evidence = {
+        "status": "pass",
+        "host": "maya",
+        "linked_total": 1,
+        "details": {
+            "linear_token": {"access_token_present": True},
+            "linear_write_proof_items": 1,
+            "sync_results": [
+                {
+                    "task_id": "t_old",
+                    "linear_write_performed": True,
+                    "linear_run_marker_verified": True,
+                    "linear_state_match": True,
+                    "description_has_marker": True,
+                    "linear_team_match": True,
+                }
+            ],
+        },
+        "verifier_checks": {
+            "maya_host": True,
+            "linear_mcp_connected": True,
+            "linear_mcp_rw": True,
+            "kanban_read": True,
+            "kanban_backlog_drained": False,
+            "mirrored_or_linked_tasks": True,
+            "linear_state_verified": True,
+            "linear_marker_verified": True,
+            "linear_run_marker_verified": True,
+            "linear_team_verified": True,
+            "sidecar_db": True,
+            "bitwarden_not_broken": True,
+            "raw_graphql_avoided": True,
+            "state_written": True,
+        },
+    }
+    path = tmp_path / "evidence.json"
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+
+    result = subprocess.run(
+        [str(ROOT / "scripts" / "linear_kanban_bridge" / "verify_maya_linear_kanban_bridge.sh"), str(path)],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.returncode == 1
+    assert "kanban_backlog_drained" in result.stdout
+
+
+def test_runner_marks_unread_kanban_backlog_as_blocking():
+    runner = RUNNER_PATH.read_text(encoding="utf-8")
+
+    assert '"kanban_backlog_drained": bool(details.get("kanban_backlog_drained"))' in runner
+    assert 'and details["kanban_backlog_drained"]' in runner
+    assert 'blocker = "kanban_event_backlog"' in runner
 
 
 def test_maya_wrapper_keeps_state_per_run_and_rejects_path_run_ids():

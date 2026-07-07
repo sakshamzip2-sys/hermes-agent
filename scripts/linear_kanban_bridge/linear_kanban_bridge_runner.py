@@ -645,11 +645,26 @@ def collect_changed_tasks(board: str, after_event_id: int, limit: int, include_a
                     """,
                     (int(after_event_id), int(limit)),
                 ).fetchall()
+                max_available_event_id = int(
+                    conn.execute(
+                        "SELECT COALESCE(MAX(id), ?) AS max_event_id FROM task_events",
+                        (int(after_event_id),),
+                    ).fetchone()["max_event_id"]
+                    or int(after_event_id)
+                )
                 latest_by_task: dict[str, sqlite3.Row] = {}
                 max_event_id = int(after_event_id)
                 for event in events:
                     latest_by_task[str(event["task_id"])] = event
                     max_event_id = max(max_event_id, int(event["id"]))
+                read_details = {
+                    "events_seen": len(events),
+                    "snapshot": False,
+                    "event_limit": int(limit),
+                    "event_limit_hit": len(events) >= int(limit),
+                    "max_available_event_id": max_available_event_id,
+                    "has_more_events": max_available_event_id > max_event_id,
+                }
 
                 if not latest_by_task and after_event_id == 0:
                     rows = conn.execute(
@@ -674,10 +689,11 @@ def collect_changed_tasks(board: str, after_event_id: int, limit: int, include_a
                         )
                         for row in rows
                     ]
-                    return snapshots, max_event_id, {"events_seen": 0, "snapshot": True}
+                    read_details["snapshot"] = True
+                    return snapshots, max_event_id, read_details
 
                 if not latest_by_task:
-                    return [], max_event_id, {"events_seen": 0, "snapshot": False}
+                    return [], max_event_id, read_details
 
                 placeholders = ",".join("?" * len(latest_by_task))
                 rows = conn.execute(
@@ -709,7 +725,7 @@ def collect_changed_tasks(board: str, after_event_id: int, limit: int, include_a
                             event_payload=parse_event_payload(event["payload"]),
                         )
                     )
-                return snapshots, max_event_id, {"events_seen": len(events), "snapshot": False}
+                return snapshots, max_event_id, read_details
             finally:
                 conn.close()
     except Exception as exc:
@@ -1042,6 +1058,7 @@ def build_evidence(
         "linear_mcp_connected": bool(details.get("linear_mcp_connected")),
         "linear_mcp_rw": bool(details.get("linear_mcp_rw")),
         "kanban_read": bool(details.get("kanban_read")),
+        "kanban_backlog_drained": bool(details.get("kanban_backlog_drained")),
         "mirrored_or_linked_tasks": bool(details.get("mirrored_or_linked_tasks")),
         "linear_state_verified": bool(details.get("linear_state_verified")),
         "linear_marker_verified": bool(details.get("linear_marker_verified")),
@@ -1147,6 +1164,7 @@ def run(args: argparse.Namespace) -> int:
         details["kanban_cursor_before"] = after
         details["kanban_cursor_after"] = cursor_after
         details["kanban_read_details"] = read_details
+        details["kanban_backlog_drained"] = not bool(read_details.get("has_more_events"))
         if not tasks and count_links(sidecar, args.board) == 0:
             record_run(sidecar, args.run_id, "blocked", "no_kanban_tasks", details)
             evidence = build_evidence(
@@ -1263,6 +1281,7 @@ def run(args: argparse.Namespace) -> int:
         status = (
             "pass"
             if details["mirrored_or_linked_tasks"]
+            and details["kanban_backlog_drained"]
             and details["linear_state_verified"]
             and details["linear_marker_verified"]
             and details["linear_run_marker_verified"]
@@ -1270,12 +1289,15 @@ def run(args: argparse.Namespace) -> int:
             and details["linear_mcp_rw"]
             else "blocked"
         )
-        blocker = "" if status == "pass" else "linear_sync_failed"
-        next_action = (
-            "Bridge proof passed. Keep running this sidecar loop when Kanban changes need to be visible in Linear."
-            if status == "pass"
-            else "Inspect Linear MCP save_issue responses and rerun."
-        )
+        if status == "pass":
+            blocker = ""
+            next_action = "Bridge proof passed. Keep running this sidecar loop when Kanban changes need to be visible in Linear."
+        elif not details["kanban_backlog_drained"]:
+            blocker = "kanban_event_backlog"
+            next_action = "Rerun the bridge until kanban_read_details.has_more_events is false, or increase LIMIT for the run."
+        else:
+            blocker = "linear_sync_failed"
+            next_action = "Inspect Linear MCP save_issue responses and rerun."
         evidence = build_evidence(args, status=status, blocker=blocker, details=details, next_action=next_action)
         record_run(sidecar, args.run_id, status, blocker, details)
         write_json(Path(args.evidence), evidence)
