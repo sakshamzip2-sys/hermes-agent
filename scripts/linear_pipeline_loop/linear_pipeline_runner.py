@@ -476,6 +476,61 @@ def run_hermes_stage(issue: dict[str, Any], planner_result: dict[str, Any], goal
     return result
 
 
+def run_hermes_intake_stage(issue: dict[str, Any], goal: str) -> dict[str, Any]:
+    """Hermes is the FRONT DOOR (P1): intake enters Hermes FIRST, before the planner.
+
+    Hermes records the goal to its built-in persistent memory (the durable coordination
+    layer) and emits a planning brief that the downstream Claude Code planner consumes.
+    This inverts the earlier planner-first order so Hermes is the true intake orchestrator.
+    """
+    prompt = (
+        "You are Hermes, the front-door orchestrator AND durable persistent memory of this "
+        "engineering pipeline. Intake for this run enters you FIRST, before any planner. "
+        "Record the goal to your persistent memory, then emit a concise planning brief for the "
+        "downstream Claude Code planner. Do not use tools for this smoke stage. Return JSON with "
+        f"marker HERMES_INTAKE_OK, linear_issue_id {issue.get('identifier')}, and planner_brief. "
+        f"Goal: {goal}"
+    )
+    cmd = [
+        "timeout",
+        "240",
+        "oc",
+        "--output-format",
+        "json",
+        "--max-turns",
+        "1",
+        "--disallowed-tools",
+        KANBAN_TOOL_DENY,
+        "-z",
+        prompt,
+    ]
+    result = run_cmd(
+        cmd,
+        timeout=260,
+        env={
+            "HERMES_HOME_MODE": "0710",
+            "OTEL_SDK_DISABLED": "true",
+            "GRPC_ENABLE_FORK_SUPPORT": "0",
+            "NO_COLOR": "1",
+            "TERM": "dumb",
+        },
+        output_limit=14000,
+    )
+    output = result.get("output", "")
+    semantic_ok = (
+        '"failed": false' in output
+        and "HERMES_INTAKE_OK" in output
+        and bool(issue.get("identifier") and issue["identifier"] in output)
+    )
+    if result.get("returncode") != 0 or not semantic_ok:
+        result["outcome"] = "blocked"
+        result["blocker"] = "hermes_intake_failed"
+    else:
+        result["outcome"] = "completed"
+        result["blocker"] = BLOCKER_NONE
+    return result
+
+
 def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: str, run_id: str) -> dict[str, Any]:
     loop_dir = Path("/root/.hermes/linear-pipeline-loop")
     run_dir = loop_dir / "runs" / run_id
@@ -738,6 +793,7 @@ def main() -> int:
         details["linear_mcp_rw"] = True
 
         specs = [
+            ("hermes_intake", "Hermes front-door intake + persistent memory"),
             ("planner", "Claude Code planner"),
             ("orchestrator", "Hermes orchestrator"),
             ("codex_executor", "Codex executor xhigh"),
@@ -780,10 +836,21 @@ def main() -> int:
         if not model_policy.get("ok"):
             return block(args, "model_policy_failed", details, "Fix Maya model policy in /root/.hermes live profile configs, then rerun.", registry, root_issue)
 
+        intake_issue = stage_issue(details["created_issues"], "hermes_intake")
+        set_issue_state(registry, intake_issue, "In Progress", details)
+        intake = run_hermes_intake_stage(intake_issue, args.goal)
+        details["stage_results"]["hermes_intake"] = intake
+        details["commands"].append(intake)
+        create_comment(registry, issue_id=intake_issue["identifier"], body=f"Hermes intake result:\n\n```json\n{json.dumps(intake, indent=2)[:6000]}\n```")
+        if intake.get("outcome") != "completed":
+            return block(args, intake.get("blocker") or "hermes_intake_failed", details, "Inspect Hermes CLI/router/memory on Maya and rerun.", registry, intake_issue)
+        set_issue_state(registry, intake_issue, "Done", details)
+
         planner_issue = stage_issue(details["created_issues"], "planner")
         set_issue_state(registry, planner_issue, "In Progress", details)
         planner_prompt = (
-            "Plan the pipeline stage from Linear only. Do not use tools. "
+            "Plan the pipeline stage from Linear and the upstream Hermes intake brief only. Do not use tools. "
+            "Hermes (the front door) already recorded the goal to persistent memory and completed with marker HERMES_INTAKE_OK. "
             "Return JSON with marker PLANNER_OK, the linear_issue_id, architecture_plan, execution_handoff, and test_handoff. "
             f"Linear issue: {planner_issue.get('identifier')} {planner_issue.get('url')}\n"
             f"Goal: {args.goal}"
