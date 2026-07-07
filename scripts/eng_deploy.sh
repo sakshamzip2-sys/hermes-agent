@@ -15,7 +15,7 @@
 # Never echo a credential here. Prod secrets live in the engineering-ops profile .env and
 # must be consumed by the real deploy command, never printed.
 #
-# Usage: eng_deploy.sh --branch <branch> --commit <sha> [--target <name>] [--wheel <path>] [--deploy-task <id>] [--approval-task <id>] [--approval-token <token>] [--execute]
+# Usage: eng_deploy.sh --branch <branch> --commit <sha> [--target <name>] [--wheel <path>] [--deploy-task <id>] [--approval-task <id>] [--execute]
 set -euo pipefail
 
 BRANCH=""
@@ -39,7 +39,6 @@ while [ $# -gt 0 ]; do
     --target) TARGET="${2:-}"; shift 2 ;;
     --wheel) WHEEL="${2:-}"; shift 2 ;;
     --approval-task) APPROVAL_TASK="${2:-}"; shift 2 ;;
-    --approval-token) APPROVAL_TOKEN="${2:-}"; shift 2 ;;
     --deploy-task|--task-id) DEPLOY_TASK="${2:-}"; shift 2 ;;
     --execute) EXECUTE=1; shift ;;
     -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
