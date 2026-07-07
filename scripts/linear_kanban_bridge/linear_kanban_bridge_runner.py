@@ -275,17 +275,33 @@ def extract_issue_state(payload: Any) -> str:
     return ""
 
 
-def choose_team(registry: Any, requested_key: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
+def choose_team(
+    registry: Any,
+    requested_key: str | None,
+    requested_id: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     response = mcp_call(registry, "mcp_linear_list_teams", {"limit": 50})
     teams = response.get("teams") or response.get("nodes") or []
     if not teams:
         raise RuntimeError(f"No Linear teams visible to MCP token: {response}")
+    if requested_id:
+        wanted_id = requested_id.casefold()
+        for team in teams:
+            if str(team.get("id") or "").casefold() == wanted_id:
+                selected = dict(team)
+                if requested_key and not (selected.get("key") or selected.get("identifier")):
+                    selected["key"] = requested_key
+                return selected, {"teams_seen": len(teams), "matched_requested": True, "match": "id"}
+        raise RuntimeError(f"LINEAR_TEAM_ID={requested_id!r} not found; teams={teams}")
     if requested_key:
         wanted = requested_key.casefold()
         for team in teams:
             fields = [team.get("key"), team.get("name"), team.get("id"), team.get("identifier")]
             if any(str(field or "").casefold() == wanted for field in fields):
-                return team, {"teams_seen": len(teams), "matched_requested": True}
+                selected = dict(team)
+                if requested_key and not (selected.get("key") or selected.get("identifier")):
+                    selected["key"] = requested_key
+                return selected, {"teams_seen": len(teams), "matched_requested": True, "match": "key"}
         raise RuntimeError(f"LINEAR_TEAM_KEY={requested_key!r} not found; teams={teams}")
     return teams[0], {"teams_seen": len(teams), "matched_requested": False if requested_key else None}
 
@@ -935,6 +951,7 @@ def validate_existing_links(
     team: dict[str, Any],
     board: str,
     state_overrides: dict[str, str],
+    run_id: str,
     limit: int,
 ) -> list[dict[str, Any]]:
     validations: list[dict[str, Any]] = []
@@ -956,6 +973,14 @@ def validate_existing_links(
         actual_state = str(issue.get("state") or "")
         team_match = issue_team_matches(issue, team)
         marker = f"Hermes-Kanban-Link: {board}/{task.id}"
+        proof = write_run_proof_comment(
+            registry,
+            issue_id=str(issue.get("id") or issue_key),
+            board=board,
+            task_id=task.id,
+            linear_state=linear_state,
+            run_id=run_id,
+        )
         validations.append({
             "task_id": task.id,
             "linear_identifier": issue.get("identifier") or issue_key,
@@ -967,6 +992,9 @@ def validate_existing_links(
             "linear_state_match": issue_state_matches(actual_state, linear_state),
             "description_has_marker": marker in json.dumps(readback, ensure_ascii=False),
             "linear_team_match": team_match,
+            "linear_write_performed": bool(proof.get("verified")),
+            "linear_run_marker_verified": bool(proof.get("verified")),
+            "linear_write_proof": proof,
         })
     return validations
 
@@ -1134,12 +1162,16 @@ def run(args: argparse.Namespace) -> int:
             return 2
 
         registry, shutdown = register_linear_mcp()
-        team, team_details = choose_team(registry, args.linear_team_key)
+        team, team_details = choose_team(registry, args.linear_team_key, args.linear_team_id)
         details["linear_mcp_connected"] = True
         details["linear_team_requested"] = args.linear_team_key
+        details["linear_team_requested_id"] = args.linear_team_id
         details["linear_team"] = team
         details["linear_team_details"] = team_details
-        details["linear_team_selection_verified"] = bool(args.linear_team_key and team_details.get("matched_requested") is True) or not args.linear_team_key
+        details["linear_team_selection_verified"] = (
+            bool((args.linear_team_key or args.linear_team_id) and team_details.get("matched_requested") is True)
+            or not (args.linear_team_key or args.linear_team_id)
+        )
 
         state_overrides = parse_state_overrides(args.state_overrides)
         seen_task_ids = {task.id for task in tasks}
@@ -1190,6 +1222,7 @@ def run(args: argparse.Namespace) -> int:
             team=team,
             board=args.board,
             state_overrides=state_overrides,
+            run_id=args.run_id,
             limit=max(args.limit, len(synced), 1),
         )
         proven_items = [item for item in [*synced, *validations] if item.get("current_kanban_task", True)]
@@ -1210,7 +1243,7 @@ def run(args: argparse.Namespace) -> int:
         details["linear_team_verified"] = team_verified
         write_proof_items = [
             item
-            for item in synced
+            for item in proven_items
             if item.get("linear_write_performed") is True
             and item.get("linear_state_match") is True
             and item.get("description_has_marker") is True
@@ -1281,6 +1314,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD", "default"))
     parser.add_argument("--linear-team-key", default=os.environ.get("LINEAR_TEAM_KEY", "OPE"))
+    parser.add_argument("--linear-team-id", default=os.environ.get("LINEAR_TEAM_ID"))
     parser.add_argument("--limit", type=int, default=int(os.environ.get("KANBAN_LINEAR_LIMIT", "50")))
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--state", required=True)

@@ -270,6 +270,20 @@ def test_choose_team_requires_exact_requested_match():
         bridge.choose_team(FakeRegistry(), "OPE")
 
 
+def test_choose_team_accepts_explicit_id_when_mcp_omits_key():
+    bridge = load_bridge()
+
+    class FakeRegistry:
+        def dispatch(self, name, args):
+            assert name == "mcp_linear_list_teams"
+            return {"teams": [{"id": "team-open-slides", "name": "Open Slides"}]}
+
+    team, details = bridge.choose_team(FakeRegistry(), "OPE", "team-open-slides")
+
+    assert team == {"id": "team-open-slides", "name": "Open Slides", "key": "OPE"}
+    assert details == {"teams_seen": 1, "matched_requested": True, "match": "id"}
+
+
 def test_linked_issue_must_match_requested_team(tmp_path):
     bridge = load_bridge()
     task = sample_task(bridge)
@@ -319,6 +333,67 @@ def test_linked_issue_must_match_requested_team(tmp_path):
             )
     finally:
         conn.close()
+
+
+def test_validate_existing_links_writes_run_marker_for_idle_board(tmp_path, monkeypatch):
+    bridge = load_bridge()
+    task = sample_task(bridge)
+    linear_state = bridge.linear_state_for_kanban_status(task.status)
+    conn = bridge.open_sidecar(tmp_path / "bridge.db")
+    run_id = "run123"
+
+    class FakeRegistry:
+        def __init__(self):
+            self.calls = []
+
+        def dispatch(self, name, args):
+            self.calls.append((name, args))
+            marker = f"Hermes-Kanban-Link: default/{task.id}"
+            run_marker = f"Hermes-Bridge-Run: {run_id}"
+            if name == "mcp_linear_save_comment":
+                return {"comment": {"id": "comment-1"}}
+            if name == "mcp_linear_list_comments":
+                return {"comments": [{"id": "comment-1", "body": f"{run_marker}\n{marker}"}]}
+            assert name == "mcp_linear_get_issue"
+            return {
+                "id": "lin-1",
+                "identifier": "OPE-123",
+                "url": "https://linear.app/opencomputer/issue/OPE-123/x",
+                "title": "Issue",
+                "state": {"name": linear_state},
+                "description": marker,
+                "team": {"id": "team-1", "key": "OPE", "name": "OpenComputer"},
+            }
+
+    monkeypatch.setattr(bridge, "get_current_task", lambda board, task_id: task)
+    try:
+        bridge.upsert_link(
+            conn,
+            board="default",
+            task_id=task.id,
+            issue={"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"},
+            event_id=task.event_id,
+            status=task.status,
+            digest="digest-a",
+        )
+        registry = FakeRegistry()
+        results = bridge.validate_existing_links(
+            registry,
+            conn,
+            team={"id": "team-1", "key": "OPE", "name": "OpenComputer"},
+            board="default",
+            state_overrides={},
+            run_id=run_id,
+            limit=1,
+        )
+    finally:
+        conn.close()
+
+    assert len(results) == 1
+    assert results[0]["linear_write_performed"] is True
+    assert results[0]["linear_run_marker_verified"] is True
+    assert results[0]["linear_team_match"] is True
+    assert ("mcp_linear_list_comments", {"issueId": "lin-1", "limit": 100}) in registry.calls
 
 
 def test_tracked_state_file_is_bootstrap_not_stale_pass():

@@ -8,6 +8,7 @@ REMOTE_DIR="${REMOTE_DIR:-/root/.hermes/linear-kanban-bridge}"
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 BOARD="${BOARD:-default}"
 LIMIT="${LIMIT:-50}"
+LINEAR_TEAM_ID="${LINEAR_TEAM_ID:-2dd26545-8418-4142-9041-d39e7b38bc24}"
 LOCAL_RUN_DIR="$LOOP_DIR/runs/$RUN_ID"
 LOCAL_EVIDENCE="$LOCAL_RUN_DIR/evidence.json"
 LOCAL_STATE="$LOCAL_RUN_DIR/STATE.md"
@@ -20,6 +21,9 @@ case "$BOARD" in
 esac
 case "$LIMIT" in
   (*[!0-9]* | "") echo "invalid LIMIT: $LIMIT" >&2; exit 64 ;;
+esac
+case "$LINEAR_TEAM_ID" in
+  (*[!A-Za-z0-9_-]* | "" | _* | -*) echo "invalid LINEAR_TEAM_ID: $LINEAR_TEAM_ID" >&2; exit 64 ;;
 esac
 case "$RUN_ID" in
   (*[!A-Za-z0-9_-]* | "" | .* | *..* | -*) echo "invalid RUN_ID: $RUN_ID" >&2; exit 64 ;;
@@ -41,6 +45,7 @@ echo "== Maya Linear/Kanban bridge loop $RUN_ID =="
 echo "host: $MAYA_HOST"
 echo "board: $BOARD"
 echo "remote_dir: $REMOTE_DIR"
+echo "linear_team_id: $LINEAR_TEAM_ID"
 
 ssh -o BatchMode=yes -- "$MAYA_HOST" bash -s -- "$REMOTE_DIR" "$RUN_ID" <<'REMOTE'
 set -euo pipefail
@@ -54,7 +59,7 @@ scp -q -- "$LOOP_DIR/RUBRIC.md" "$MAYA_HOST:$REMOTE_DIR/RUBRIC.md"
 
 set +e
 ssh -o BatchMode=yes -- "$MAYA_HOST" bash -s -- \
-  "$REMOTE_DIR" "$BOARD" "$LIMIT" "$RUN_ID" "$REMOTE_STATE" "$REMOTE_EVIDENCE" \
+  "$REMOTE_DIR" "$BOARD" "$LIMIT" "$RUN_ID" "$REMOTE_STATE" "$REMOTE_EVIDENCE" "$LINEAR_TEAM_ID" \
   >"$LOCAL_RUN_DIR/remote.stdout" 2>&1 <<'REMOTE'
 set -euo pipefail
 remote_dir="$1"
@@ -63,9 +68,11 @@ limit="$3"
 run_id="$4"
 remote_state="$5"
 remote_evidence="$6"
+linear_team_id="$7"
 cd "$remote_dir"
 HERMES_HOME=/root/.hermes HERMES_HOME_MODE=0710 python3 linear_kanban_bridge_runner.py \
   --board "$board" \
+  --linear-team-id "$linear_team_id" \
   --limit "$limit" \
   --run-id "$run_id" \
   --state "$remote_state" \
