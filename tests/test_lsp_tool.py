@@ -6,6 +6,7 @@ passes in CI without LSP installed.
 """
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -63,6 +64,21 @@ def test_handle_lsp_validation_errors():
     assert "unknown action" in _handle_lsp({"action": "nope", "file_path": "x.py"}).lower()
     # Missing file
     assert "not found" in _handle_lsp({"action": "symbols", "file_path": "/no/such.py"}).lower()
+
+
+def test_handle_lsp_query_timeout_reports_unavailable(monkeypatch, tmp_path):
+    file_path = tmp_path / "sample.py"
+    file_path.write_text("class Sample:\n    pass\n", encoding="utf-8")
+
+    svc = SimpleNamespace(
+        enabled_for=lambda _path: True,
+        query_sync=lambda *a, **kw: None,
+    )
+    monkeypatch.setattr("agent.lsp.get_service", lambda: svc)
+
+    r = json.loads(_handle_lsp({"action": "symbols", "file_path": str(file_path)}))
+    assert r["ok"] is False
+    assert "timed out" in r["reason"]
 
 
 @pytest.mark.skipif(not _check_lsp(), reason="no language server available")

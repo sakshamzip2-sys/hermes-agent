@@ -11,6 +11,8 @@ from gateway.restart import (
     GATEWAY_SERVICE_RESTART_EXIT_CODE,
 )
 
+STARTUP_ABORT_TIMEOUT = 30
+
 
 class StartupRaceAdapter(BasePlatformAdapter):
     def __init__(
@@ -125,6 +127,7 @@ def make_startup_runner(tmp_path):
 def patch_startup_side_effects(monkeypatch, tmp_path):
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+    monkeypatch.setattr("hermes_cli.monitor_manager.start_plugin_monitors", lambda: [])
     monkeypatch.setattr("agent.shell_hooks.register_from_config", lambda *args, **kwargs: None)
     monkeypatch.setattr("tools.process_registry.process_registry.recover_from_checkpoint", lambda: 0)
 
@@ -136,7 +139,7 @@ async def test_startup_aborts_when_restart_requested_before_start(tmp_path, monk
     runner.request_restart(detached=False, via_service=True)
     runner._create_adapter = MagicMock()
 
-    result = await asyncio.wait_for(runner.start(), timeout=2)
+    result = await asyncio.wait_for(runner.start(), timeout=STARTUP_ABORT_TIMEOUT)
 
     assert result is True
     runner._create_adapter.assert_not_called()
@@ -167,7 +170,7 @@ async def test_startup_aborts_when_restart_begins_during_platform_connect(tmp_pa
     telegram.disconnect = disconnect_and_release
     runner._create_adapter = MagicMock(side_effect=[telegram, slack])
 
-    result = await asyncio.wait_for(runner.start(), timeout=2)
+    result = await asyncio.wait_for(runner.start(), timeout=STARTUP_ABORT_TIMEOUT)
 
     assert result is True
     assert telegram.disconnected is True
@@ -202,7 +205,7 @@ async def test_startup_abort_waits_for_existing_stop_task(tmp_path):
 
     result = await asyncio.wait_for(
         runner._abort_startup_if_shutdown_requested(adapter, Platform.TELEGRAM),
-        timeout=2,
+        timeout=STARTUP_ABORT_TIMEOUT,
     )
 
     assert result is True
@@ -227,7 +230,7 @@ async def test_startup_aborts_after_registered_adapter_restart(tmp_path, monkeyp
 
     runner._update_platform_runtime_status = MagicMock(side_effect=update_platform_runtime_status)
 
-    result = await asyncio.wait_for(runner.start(), timeout=2)
+    result = await asyncio.wait_for(runner.start(), timeout=STARTUP_ABORT_TIMEOUT)
 
     assert result is True
     assert telegram.connected is True

@@ -73,3 +73,25 @@ def test_wrapper_blocks_state_when_remote_rc_is_nonzero():
     assert 'status = "blocked"' in text
     assert 'blocker = "remote_nonzero_exit"' in text
     assert 'if [[ "$VERIFY_RC" -eq 0 && "$REMOTE_RC" -eq 0 ]]' in text
+
+
+def test_linear_orchestration_paths_do_not_use_raw_graphql_tokens():
+    paths = [
+        ROOT / "scripts" / "linear_pipeline_loop",
+        ROOT / "scripts" / "linear_kanban_bridge",
+        ROOT / "docs" / "linear",
+        ROOT / "skills" / "autonomous-ai-agents" / "linear-orchestrator",
+    ]
+    forbidden = ("api.linear.app/graphql", "linear_graphql", "LINEAR_TOKEN")
+    offenders = []
+    for path in paths:
+        files = [path] if path.is_file() else list(path.rglob("*"))
+        for file_path in files:
+            if not file_path.is_file() or file_path.suffix in {".pyc", ".png", ".jpg", ".pdf"}:
+                continue
+            text = file_path.read_text(encoding="utf-8", errors="ignore")
+            for needle in forbidden:
+                if needle in text:
+                    offenders.append(f"{file_path.relative_to(ROOT)} contains {needle}")
+
+    assert offenders == []

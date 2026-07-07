@@ -139,6 +139,10 @@ foreach ($tmpVar in @('TEMP', 'TMP')) {
 $RepoUrlSsh = "git@github.com:NousResearch/hermes-agent.git"
 $RepoUrlHttps = "https://github.com/NousResearch/hermes-agent.git"
 $PythonVersion = "3.11"
+# Minor versions accepted when the requested $PythonVersion is unavailable.
+# uv discovers both uv-managed and system interpreters, so this is shared by
+# Test-Python and Resolve-AvailablePythonVersion.
+$PythonFallbackVersions = @("3.12", "3.13", "3.10")
 $NodeVersion = "22"
 
 # Stage-protocol version.  Bumped only for genuinely breaking changes to the
@@ -239,6 +243,15 @@ function Invoke-NativeWithRelaxedErrorAction {
     } finally {
         $ErrorActionPreference = $prevEAP
     }
+}
+
+function Discard-LockfileChurn {
+    param([string]$Repo = $InstallDir)
+
+    # Deprecated compatibility shim. Lockfile-only changes can be intentional,
+    # so update must preserve them through the normal autostash path instead of
+    # discarding them before the repository-stage stash.
+    return
 }
 
 # Inspect npm output for a TLS-trust failure and, if found, print actionable
@@ -511,6 +524,26 @@ function Resolve-UvCmd {
     throw "uv is not installed. Run install.ps1 -Stage uv first."
 }
 
+function Resolve-AvailablePythonVersion {
+    # Return the first Python minor version uv can find, preferring the
+    # requested $PythonVersion and then $PythonFallbackVersions. This is the
+    # cross-process-safe counterpart to Test-Python's in-memory
+    # $script:PythonVersion update: Hermes-Setup.exe runs each stage in a fresh
+    # powershell.exe, so the venv stage must re-resolve instead of trusting the
+    # default.
+    $candidates = @($PythonVersion) + $PythonFallbackVersions
+    $seen = @{}
+    foreach ($ver in $candidates) {
+        if (-not $ver -or $seen.ContainsKey($ver)) { continue }
+        $seen[$ver] = $true
+        try {
+            $found = & $UvCmd python find $ver 2>$null
+            if ($found) { return $ver }
+        } catch { }
+    }
+    return $null
+}
+
 function Test-Python {
     Write-Info "Checking Python $PythonVersion..."
     
@@ -567,7 +600,7 @@ function Test-Python {
 
     # Fallback: check if ANY Python 3.10+ is already available on the system
     Write-Info "Trying to find any existing Python 3.10+..."
-    foreach ($fallbackVer in @("3.12", "3.13", "3.10")) {
+    foreach ($fallbackVer in $PythonFallbackVersions) {
         try {
             $pythonPath = & $UvCmd python find $fallbackVer 2>$null
             if ($pythonPath) {
@@ -1259,6 +1292,7 @@ function Install-Repository {
                 # nothing is lost, and a failed restore leaves the work in a
                 # git stash for manual recovery. Untracked files are included so
                 # agent-created dirs (e.g. tinker-atropos/) survive too.
+                Discard-LockfileChurn $InstallDir
                 $statusOut = git -c windows.appendAtomically=false status --porcelain 2>$null
                 if (-not [string]::IsNullOrWhiteSpace(($statusOut -join "`n"))) {
                     # A previously interrupted update can leave the index with
@@ -1522,7 +1556,18 @@ function Install-Venv {
         Write-Info "Skipping virtual environment (-NoVenv)"
         return
     }
-    
+
+    # Re-resolve the interpreter before creating the venv. Under
+    # Hermes-Setup.exe each stage runs in its own powershell.exe, so the
+    # fallback the python stage picked does not propagate into this fresh
+    # process. Trusting the default here made `uv venv --python 3.11` fail on
+    # machines that only had a supported fallback.
+    $resolved = Resolve-AvailablePythonVersion
+    if ($resolved -and $resolved -ne $PythonVersion) {
+        Write-Info "Python $PythonVersion not available; using detected Python $resolved"
+        $script:PythonVersion = $resolved
+    }
+
     Write-Info "Creating virtual environment with Python $PythonVersion..."
     
     Push-Location $InstallDir

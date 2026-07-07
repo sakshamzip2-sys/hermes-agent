@@ -383,9 +383,17 @@ class TestDockerHostBindApproval:
         """Host-bound Docker execute_code does not get the container fast-path."""
         import tools.approval as A
         monkeypatch.setenv("HERMES_EXEC_ASK", "1")
-        res = A.check_execute_code_guard(
-            "import os; os.system('rm -rf /workspace')", "docker",
-            has_host_access=True)
+        with A._lock:
+            had_approval = "execute_code" in A._permanent_approved
+            A._permanent_approved.discard("execute_code")
+        try:
+            res = A.check_execute_code_guard(
+                "import os; os.system('rm -rf /workspace')", "docker",
+                has_host_access=True)
+        finally:
+            if had_approval:
+                with A._lock:
+                    A._permanent_approved.add("execute_code")
         assert res.get("approved") is not True
         assert res.get("status") == "pending_approval"
 

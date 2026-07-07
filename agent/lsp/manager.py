@@ -407,7 +407,7 @@ class LSPService:
         srv = find_server_for_file(file_path)
         server_id = srv.server_id if srv else "?"
         try:
-            t = timeout if timeout is not None else self._wait_timeout + 3.0
+            t = timeout if timeout is not None else max(30.0, self._wait_timeout + 3.0)
             return self._loop.run(
                 self._query_async(
                     file_path, lsp_method, line, character, include_declaration

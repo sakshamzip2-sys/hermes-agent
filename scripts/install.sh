@@ -241,21 +241,18 @@ json_escape() {
         -e 's/"/\\"/g'
 }
 
-# npm rewrites tracked package-lock.json files non-deterministically during
-# `npm install` / `npm run pack`. On a managed install those diffs are never
-# intentional, but they leave the checkout dirty — which forces `hermes update`
-# to autostash on every run and makes branch switches fragile. Restore them so
-# a fresh install ends with a clean tree. Best-effort; only touches lockfiles.
+# Deprecated compatibility shim. `npm install` / `npm run pack` can dirty
+# lockfiles, but a package-lock-only diff can also be a legitimate local edit.
+# Never reset it here; the update/autostash path owns preservation.
 restore_dirty_lockfiles() {
-    local repo="${1:-$INSTALL_DIR}"
-    [ -n "$repo" ] && [ -d "$repo/.git" ] || return 0
-    command -v git >/dev/null 2>&1 || return 0
-    local dirty
-    dirty=$(git -C "$repo" diff --name-only 2>/dev/null | grep 'package-lock\.json$' || true)
-    [ -z "$dirty" ] && return 0
-    echo "$dirty" | while IFS= read -r f; do
-        [ -n "$f" ] && git -C "$repo" checkout -- "$f" 2>/dev/null || true
-    done
+    return 0
+}
+
+# Deprecated compatibility shim. Lockfile-only changes can be intentional, so
+# update must preserve them through the normal autostash path instead of
+# discarding them before the repository-stage stash.
+discard_update_lockfile_churn() {
+    return 0
 }
 
 emit_manifest() {
@@ -1141,6 +1138,7 @@ clone_repo() {
             cd "$INSTALL_DIR"
 
             local autostash_ref=""
+            discard_update_lockfile_churn "$INSTALL_DIR"
             if [ -n "$(git status --porcelain)" ]; then
                 # A previously interrupted update can leave the index with
                 # unmerged entries. In that state `git stash` aborts with
@@ -2169,7 +2167,7 @@ install_node_deps() {
         log_success "TUI dependencies installed"
     fi
 
-    # Keep the checkout clean so `hermes update` doesn't autostash every run.
+    # Compatibility hook only; do not discard local lockfile edits.
     restore_dirty_lockfiles "$INSTALL_DIR"
 }
 
@@ -2856,8 +2854,7 @@ install_desktop() {
         codesign --force --deep --sign - "$app" >/dev/null 2>&1 || true
     fi
 
-    # `npm install` + `npm run pack` rewrite lockfiles; restore them so the
-    # checkout stays clean for the next `hermes update`.
+    # Compatibility hook only; do not discard local lockfile edits.
     restore_dirty_lockfiles "$INSTALL_DIR"
 }
 

@@ -15,7 +15,7 @@ metadata:
 
 Use this skill when Hermes is acting as the engineering orchestrator and Linear is the execution queue that humans inspect.
 
-Hermes still owns planning, handoff, and agent spawning. Linear owns durable work state, worker ownership, blockers, and verification evidence. Hermes Kanban is legacy state for this workflow; do not create new Kanban execution cards for Linear-orchestrated work.
+Hermes still owns planning, handoff, and agent spawning. Linear owns durable work state, worker ownership, blockers, and verification evidence. Hermes Kanban is legacy state for Linear-primary workflow, so do not create new Kanban execution cards as the dispatch artifact there. For Hermes Kanban mirror mode, Kanban may remain the agent execution queue while `scripts/linear_kanban_bridge/run_maya_linear_kanban_bridge.sh` mirrors the same state into Linear for human visibility.
 
 ## Required Setup
 
@@ -28,7 +28,7 @@ oc mcp login linear
 systemctl restart hermes-gateway
 ```
 
-The Linear MCP tools are exposed through the normal MCP tool namespace after reload, usually with names prefixed by `mcp_linear_`. If those tools are missing, stop and report that Linear OAuth or MCP loading is incomplete instead of pretending the issue was updated.
+The Linear MCP tools are exposed through the normal MCP tool namespace after reload, usually with names prefixed by `mcp_linear_`. If those tools are missing, stop and report that Linear OAuth or MCP loading is incomplete instead of pretending the issue was updated. This workflow uses `mcp_linear_*` only; raw Linear GraphQL and copied API tokens are not valid proof paths.
 
 ## Operating Contract
 

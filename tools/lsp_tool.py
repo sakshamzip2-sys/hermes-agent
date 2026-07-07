@@ -217,6 +217,11 @@ def _handle_lsp(args: dict, **_kw) -> str:
         character=col0,
         include_declaration=bool(args.get("include_declaration", False)),
     )
+    if result is None:
+        return json.dumps({
+            "ok": False,
+            "reason": "LSP query failed or timed out for this file.",
+        })
 
     if action in ("definition", "references"):
         locs = _format_locations(result)

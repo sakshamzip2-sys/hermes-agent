@@ -478,7 +478,13 @@ def _apply_profile_override() -> None:
             active_path = get_default_hermes_root() / "active_profile"
             if active_path.exists():
                 name = active_path.read_text().strip()
-                if name and name != "default":
+                import re as _re
+                if (
+                    isinstance(name, str)
+                    and name
+                    and name != "default"
+                    and _re.match(r"^[a-z0-9][a-z0-9_-]{0,63}$", name)
+                ):
                     profile_name = name
                     consume = 0  # don't strip anything from argv
         except (UnicodeDecodeError, OSError):
@@ -5823,12 +5829,16 @@ def _find_stale_dashboard_pids(
     """
     patterns = [
         "oc dashboard",
+        "hermes dashboard",
+        "opencomputer dashboard",
         "hermes_cli.main dashboard",
         "hermes_cli/main.py dashboard",
         # The headless backend (`hermes serve`) is the same long-lived server
         # under a different command name — the desktop app spawns it. Reap it
         # on update for the same frontend/backend-mismatch reason.
+        "oc serve",
         "hermes serve",
+        "opencomputer serve",
         "hermes_cli.main serve",
         "hermes_cli/main.py serve",
     ]
@@ -9213,46 +9223,8 @@ def _resume_windows_gateways_after_update(token: dict | None) -> None:
 
 
 def _discard_lockfile_churn(git_cmd, repo_root):
-    """Restore tracked ``package-lock.json`` files that npm dirtied locally.
-
-    npm rewrites lockfiles non-deterministically at install/build time. On a
-    managed install those diffs are never intentional, so we discard them so
-    ``oc update`` sees a clean tree instead of autostashing every run.
-    Best-effort; only ever touches files named ``package-lock.json``.
-    """
-    try:
-        diff = subprocess.run(
-            git_cmd + ["diff", "--name-only"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-        )
-        if diff.returncode != 0:
-            return
-        dirty_package_dirs = {
-            Path(line.strip()).parent
-            for line in diff.stdout.splitlines()
-            if line.strip().endswith("package.json")
-        }
-        dirty = [
-            line.strip()
-            for line in diff.stdout.splitlines()
-            if line.strip().endswith("package-lock.json")
-            and Path(line.strip()).parent not in dirty_package_dirs
-        ]
-        if not dirty:
-            return
-        subprocess.run(
-            git_cmd + ["checkout", "--", *dirty],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        print(f"→ Discarded npm lockfile churn ({len(dirty)} file(s))")
-    except Exception:
-        # Never let lockfile cleanup block an update.
-        pass
+    """Deprecated no-op; lockfile-only edits are preserved via autostash."""
+    return
 
 
 def cmd_update(args):
@@ -9488,13 +9460,8 @@ def _cmd_update_impl(args, gateway_mode: bool):
     if sys.platform == "win32":
         git_cmd = ["git", "-c", "windows.appendAtomically=false"]
 
-    # Discard npm lockfile churn before any stash/branch logic. npm rewrites
-    # tracked package-lock.json files non-deterministically at install/build
-    # time (platform-specific optional deps, ideallyInert annotations, etc.),
-    # which is never an intentional edit on a managed install but leaves the
-    # tree dirty — forcing an autostash on every update and making branch
-    # switches fragile. Restoring them first lets the common case (only
-    # lockfile churn) update with a clean tree.
+    # Keep a compatibility call here, but do not discard lockfile-only edits.
+    # They are local changes and must be preserved by the autostash path below.
     _discard_lockfile_churn(git_cmd, PROJECT_ROOT)
 
     # Detect if we're updating from a fork (before any branch logic)

@@ -4615,19 +4615,18 @@ class TestAuxUnhealthyCache:
         _mark_provider_unhealthy("openrouter")
         assert _is_provider_unhealthy("openrouter") is True
 
-    def test_ttl_expiry_evicts(self):
-        from agent.auxiliary_client import (
-            _mark_provider_unhealthy,
-            _is_provider_unhealthy,
-            _aux_unhealthy_until,
-        )
-        _mark_provider_unhealthy("openrouter", ttl=0.01)
-        assert _is_provider_unhealthy("openrouter") is True
-        import time
-        time.sleep(0.02)
+    def test_ttl_expiry_evicts(self, monkeypatch):
+        import agent.auxiliary_client as aux
+
+        now = {"value": 1000.0}
+        monkeypatch.setattr(aux.time, "time", lambda: now["value"])
+
+        aux._mark_provider_unhealthy("openrouter", ttl=0.01)
+        assert aux._is_provider_unhealthy("openrouter") is True
+        now["value"] += 0.02
         # Lazy eviction: first lookup after expiry returns False AND removes the entry.
-        assert _is_provider_unhealthy("openrouter") is False
-        assert "openrouter" not in _aux_unhealthy_until
+        assert aux._is_provider_unhealthy("openrouter") is False
+        assert "openrouter" not in aux._aux_unhealthy_until
 
     def test_alias_normalization(self):
         """'codex' should normalize to 'openai-codex' so the cache lookup

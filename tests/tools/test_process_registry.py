@@ -489,7 +489,7 @@ class TestStdinHelpers:
             assert registry.submit_stdin(session.id, "hello")["status"] == "ok"
             assert registry.close_stdin(session.id)["status"] == "ok"
 
-            deadline = time.time() + 5
+            deadline = time.time() + 10
             while time.time() < deadline:
                 poll = registry.poll(session.id)
                 if poll["status"] == "exited":

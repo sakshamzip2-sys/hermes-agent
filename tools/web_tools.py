@@ -73,11 +73,27 @@ from plugins.web.parallel.provider import (  # noqa: F401 — backward-compat na
     _get_parallel_client,
 )
 from plugins.web.exa.provider import _get_exa_client  # noqa: F401
+from agent.auxiliary_client import (  # noqa: F401 — public patch seam for structured extraction tests
+    async_call_llm,
+    extract_content_or_reasoning,
+    get_async_text_auxiliary_client,
+)
 
 # Module-level cache slots for the per-vendor clients. The plugins read/write
 # these via tools.web_tools so unit tests that reset
 # ``tools.web_tools._<vendor>_client = None`` between cases keep working.
 _firecrawl_client: Optional[Any] = None
+
+
+def _resolve_web_extract_auxiliary(model: Optional[str] = None):
+    """Return the auxiliary client/model tuple used by structured extraction.
+
+    Kept in ``tools.web_tools`` as a compatibility seam because tests and
+    downstream integrations patch the web-extract backend and aux model
+    resolver together.
+    """
+    client, default_model = get_async_text_auxiliary_client("web_extract")
+    return client, model or default_model, {}
 _firecrawl_client_config: Optional[Any] = None
 _parallel_client: Optional[Any] = None
 _async_parallel_client: Optional[Any] = None

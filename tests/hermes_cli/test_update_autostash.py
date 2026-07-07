@@ -351,8 +351,8 @@ def test_discard_lockfile_churn_skips_lock_when_package_json_dirty(tmp_path):
     assert (tmp_path / "package-lock.json").read_text() == '{"lock":"new"}\n'
 
 
-def test_discard_lockfile_churn_restores_lock_when_package_json_clean(tmp_path):
-    """Runtime npm lockfile rewrites are still discarded on managed updates."""
+def test_discard_lockfile_churn_preserves_lock_when_package_json_clean(tmp_path):
+    """Lockfile-only edits are preserved by autostash, not discarded."""
     import shutil
     import subprocess
 
@@ -376,7 +376,7 @@ def test_discard_lockfile_churn_restores_lock_when_package_json_clean(tmp_path):
 
     hermes_main._discard_lockfile_churn(["git"], tmp_path)
 
-    assert (tmp_path / "package-lock.json").read_text() == '{"lock":"old"}\n'
+    assert (tmp_path / "package-lock.json").read_text() == '{"lock":"runtime-churn"}\n'
 
 
 # ---------------------------------------------------------------------------

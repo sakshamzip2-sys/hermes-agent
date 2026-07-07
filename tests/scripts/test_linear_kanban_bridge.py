@@ -1,0 +1,344 @@
+import importlib.util
+import sqlite3
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNNER_PATH = ROOT / "scripts" / "linear_kanban_bridge" / "linear_kanban_bridge_runner.py"
+WRAPPER_PATH = ROOT / "scripts" / "linear_kanban_bridge" / "run_maya_linear_kanban_bridge.sh"
+STATE_PATH = ROOT / "scripts" / "linear_kanban_bridge" / "STATE.md"
+
+
+def load_bridge():
+    spec = importlib.util.spec_from_file_location("linear_kanban_bridge_runner_for_tests", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def sample_task(module, **overrides):
+    values = {
+        "id": "t_1234abcd",
+        "title": "Implement the Maya Linear bridge",
+        "body": "Keep Kanban as execution and mirror state to Linear.",
+        "assignee": "codex",
+        "status": "running",
+        "priority": 2,
+        "created_by": "hermes",
+        "created_at": 123,
+        "completed_at": None,
+        "result": None,
+        "event_id": 7,
+        "event_kind": "claimed",
+        "event_payload": {"run_id": 44},
+    }
+    values.update(overrides)
+    return module.TaskSnapshot(**values)
+
+
+def test_status_mapping_keeps_kanban_execution_semantics():
+    bridge = load_bridge()
+
+    assert bridge.linear_state_for_kanban_status("ready") == "Todo"
+    assert bridge.linear_state_for_kanban_status("running") == "In Progress"
+    assert bridge.linear_state_for_kanban_status("review") == "In Review"
+    assert bridge.linear_state_for_kanban_status("done") == "Done"
+    assert bridge.linear_state_for_kanban_status("blocked") == "In Progress"
+
+
+def test_issue_description_marks_linear_as_mirror_not_dispatch_queue():
+    bridge = load_bridge()
+    task = sample_task(bridge, body="secret body should be opt-in", result="secret result should be opt-in")
+
+    description = bridge.build_issue_description("default", task, "In Progress")
+
+    assert "Hermes-Kanban-Link: default/t_1234abcd" in description
+    assert "Kanban remains the execution queue" in description
+    assert "Linear is the human-visible status board" in description
+    assert "secret body" not in description
+    assert "secret result" not in description
+    assert "api.linear.app/graphql" not in description.lower()
+
+
+def test_issue_description_can_opt_into_body_without_result():
+    bridge = load_bridge()
+    task = sample_task(bridge, body="public body", result="private result")
+
+    description = bridge.build_issue_description("default", task, "In Progress", include_body=True)
+
+    assert "public body" in description
+    assert "private result" not in description
+
+
+def test_update_comment_hides_event_detail_by_default():
+    bridge = load_bridge()
+    task = sample_task(
+        bridge,
+        event_payload={
+            "summary": "secret production result",
+            "reason": "secret handoff context",
+        },
+    )
+
+    comment = bridge.build_update_comment("default", task, "In Progress", created=False)
+
+    assert "secret production result" not in comment
+    assert "secret handoff context" not in comment
+    assert "Event detail mirroring is disabled" in comment
+
+
+def test_update_comment_event_detail_is_explicit_opt_in():
+    bridge = load_bridge()
+    task = sample_task(bridge, event_payload={"summary": "public operator note"})
+
+    comment = bridge.build_update_comment("default", task, "In Progress", created=False, include_event_detail=True)
+
+    assert "public operator note" in comment
+
+
+def test_sidecar_link_upsert_is_idempotent(tmp_path):
+    bridge = load_bridge()
+    db_path = tmp_path / "bridge.db"
+    conn = bridge.open_sidecar(db_path)
+    try:
+        bridge.upsert_link(
+            conn,
+            board="default",
+            task_id="t_1234abcd",
+            issue={"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"},
+            event_id=7,
+            status="running",
+            digest="digest-a",
+        )
+        bridge.upsert_link(
+            conn,
+            board="default",
+            task_id="t_1234abcd",
+            issue={"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"},
+            event_id=9,
+            status="done",
+            digest="digest-b",
+        )
+        row = conn.execute("SELECT * FROM links WHERE board_slug = ? AND task_id = ?", ("default", "t_1234abcd")).fetchone()
+    finally:
+        conn.close()
+
+    assert row["linear_identifier"] == "OPE-123"
+    assert row["last_kanban_event_id"] == 9
+    assert row["last_synced_status"] == "done"
+    assert row["sync_rev"] == 2
+
+
+def test_cursor_scope_is_board_specific(tmp_path):
+    bridge = load_bridge()
+    conn = bridge.open_sidecar(tmp_path / "bridge.db")
+    try:
+        bridge.set_cursor(conn, "default", 10)
+        bridge.set_cursor(conn, "eng", 4)
+        assert bridge.get_cursor(conn, "default") == 10
+        assert bridge.get_cursor(conn, "eng") == 4
+    finally:
+        conn.close()
+
+
+def test_reserved_placeholder_is_written_before_remote_issue_id(tmp_path):
+    bridge = load_bridge()
+    conn = bridge.open_sidecar(tmp_path / "bridge.db")
+    try:
+        row = bridge.reserve_link(
+            conn,
+            board="default",
+            task_id="t_1234abcd",
+            event_id=7,
+            status="running",
+            digest="pending",
+        )
+        assert row["linear_identifier"] == ""
+        assert row["last_kanban_event_id"] == 7
+
+        bridge.upsert_link(
+            conn,
+            board="default",
+            task_id="t_1234abcd",
+            issue={"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"},
+            event_id=7,
+            status="running",
+            digest="digest-a",
+        )
+        row = bridge.get_link(conn, "default", "t_1234abcd")
+    finally:
+        conn.close()
+
+    assert row["linear_identifier"] == "OPE-123"
+
+
+def test_issue_state_matching_is_exact_case_insensitive():
+    bridge = load_bridge()
+
+    assert bridge.issue_state_matches("todo", "Todo") is True
+    assert bridge.issue_state_matches("Backlog", "Todo") is False
+
+
+def test_unchanged_link_proves_linear_write_with_run_marker(tmp_path):
+    bridge = load_bridge()
+    task = sample_task(bridge)
+    linear_state = bridge.linear_state_for_kanban_status(task.status)
+    digest = bridge.task_digest(task, linear_state)
+    conn = bridge.open_sidecar(tmp_path / "bridge.db")
+    run_id = "run123"
+
+    class FakeRegistry:
+        def __init__(self):
+            self.calls = []
+
+        def dispatch(self, name, args):
+            self.calls.append((name, args))
+            marker = f"Hermes-Kanban-Link: default/{task.id}"
+            run_marker = f"Hermes-Bridge-Run: {run_id}"
+            if name == "mcp_linear_save_comment":
+                return {"comment": {"id": "comment-1"}}
+            if name == "mcp_linear_list_comments":
+                return {"comments": [{"id": "comment-1", "body": f"{run_marker}\n{marker}"}]}
+            issue = {
+                "id": "lin-1",
+                "identifier": "OPE-123",
+                "url": "https://linear.app/opencomputer/issue/OPE-123/x",
+                "title": "Issue",
+                "state": {"name": linear_state},
+                "description": marker,
+                "team": {"id": "team-1", "key": "OPE", "name": "OpenComputer"},
+            }
+            return issue
+
+    try:
+        bridge.upsert_link(
+            conn,
+            board="default",
+            task_id=task.id,
+            issue={"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"},
+            event_id=task.event_id,
+            status=task.status,
+            digest=digest,
+        )
+        registry = FakeRegistry()
+        result = bridge.sync_task(
+            registry,
+            conn,
+            team_id="team-1",
+            team={"id": "team-1", "key": "OPE", "name": "OpenComputer"},
+            board="default",
+            task=task,
+            run_id=run_id,
+            state_overrides={},
+            comment=False,
+            include_body=False,
+            include_result=False,
+            include_event_detail=False,
+        )
+    finally:
+        conn.close()
+
+    assert result["action"] == "verified"
+    assert result["linear_write_performed"] is True
+    assert result["linear_run_marker_verified"] is True
+    assert result["linear_team_match"] is True
+    assert ("mcp_linear_save_issue", {"id": "OPE-123", "state": linear_state}) in registry.calls
+    proof_calls = [args for name, args in registry.calls if name == "mcp_linear_save_comment"]
+    assert proof_calls
+    assert proof_calls[0]["issueId"] == "lin-1"
+    assert f"Hermes-Bridge-Run: {run_id}" in proof_calls[0]["body"]
+    assert f"Hermes-Kanban-Link: default/{task.id}" in proof_calls[0]["body"]
+    assert ("mcp_linear_list_comments", {"issueId": "lin-1", "limit": 100}) in registry.calls
+    assert result["linear_state_match"] is True
+    assert result["description_has_marker"] is True
+
+
+def test_choose_team_requires_exact_requested_match():
+    bridge = load_bridge()
+
+    class FakeRegistry:
+        def dispatch(self, name, args):
+            assert name == "mcp_linear_list_teams"
+            return {"teams": [{"id": "team-1", "key": "ENG", "name": "Engineering"}]}
+
+    import pytest
+
+    with pytest.raises(RuntimeError, match="LINEAR_TEAM_KEY='OPE' not found"):
+        bridge.choose_team(FakeRegistry(), "OPE")
+
+
+def test_linked_issue_must_match_requested_team(tmp_path):
+    bridge = load_bridge()
+    task = sample_task(bridge)
+    linear_state = bridge.linear_state_for_kanban_status(task.status)
+    digest = bridge.task_digest(task, linear_state)
+    conn = bridge.open_sidecar(tmp_path / "bridge.db")
+
+    class FakeRegistry:
+        def dispatch(self, name, args):
+            marker = f"Hermes-Kanban-Link: default/{task.id}"
+            return {
+                "id": "lin-1",
+                "identifier": "ENG-123",
+                "url": "https://linear.app/opencomputer/issue/ENG-123/x",
+                "title": "Issue",
+                "state": {"name": linear_state},
+                "description": marker,
+                "team": {"id": "team-eng", "key": "ENG", "name": "Engineering"},
+            }
+
+    import pytest
+
+    try:
+        bridge.upsert_link(
+            conn,
+            board="default",
+            task_id=task.id,
+            issue={"id": "lin-1", "identifier": "ENG-123", "url": "https://linear.app/opencomputer/issue/ENG-123/x"},
+            event_id=task.event_id,
+            status=task.status,
+            digest=digest,
+        )
+        with pytest.raises(RuntimeError, match="outside requested team"):
+            bridge.sync_task(
+                FakeRegistry(),
+                conn,
+                team_id="team-ope",
+                team={"id": "team-ope", "key": "OPE", "name": "OpenComputer"},
+                board="default",
+                task=task,
+                run_id="run123",
+                state_overrides={},
+                comment=False,
+                include_body=False,
+                include_result=False,
+                include_event_detail=False,
+            )
+    finally:
+        conn.close()
+
+
+def test_tracked_state_file_is_bootstrap_not_stale_pass():
+    state = STATE_PATH.read_text(encoding="utf-8")
+
+    assert "status: bootstrap" in state
+    assert "status: pass" not in state
+    assert "latest_evidence: none" in state
+    assert "runs/202" not in state
+
+
+def test_maya_wrapper_keeps_state_per_run_and_rejects_path_run_ids():
+    wrapper = WRAPPER_PATH.read_text(encoding="utf-8")
+
+    assert 'LOCAL_STATE="$LOCAL_RUN_DIR/STATE.md"' in wrapper
+    assert 'LOCAL_WRAPPER_STATE="$LOCAL_RUN_DIR/WRAPPER_STATE.md"' in wrapper
+    assert 'scp -q -- "$MAYA_HOST:$REMOTE_STATE" "$LOCAL_STATE"' in wrapper
+    assert 'python3 - "$LOCAL_STATE"' in wrapper
+    assert '*..*' in wrapper
+    assert '.* |' in wrapper
+    assert '*[!A-Za-z0-9_-]*' in wrapper
+    assert 'invalid MAYA_HOST' in wrapper
+    assert 'fetched_remote_state_current' in wrapper

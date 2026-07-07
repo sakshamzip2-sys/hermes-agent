@@ -173,3 +173,7 @@ build/
 # capture secret material via unredacted subprocess output. Never a code
 # artifact — keep them out of git. (security review MED-1/MED-3)
 scripts/linear_pipeline_loop/runs/
+
+# Maya Linear/Kanban bridge evidence. Runtime state is written on Maya under
+# /root/.hermes/linear-kanban-bridge; local copies are only proof artifacts.
+scripts/linear_kanban_bridge/runs/

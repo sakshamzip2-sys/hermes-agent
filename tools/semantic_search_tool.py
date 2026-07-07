@@ -47,6 +47,7 @@ _CODE_EXTS = {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".rb",
               ".c", ".cpp", ".h", ".hpp", ".cs", ".swift", ".kt", ".scala", ".sh"}
 _TEXT_EXTS = {".md", ".markdown", ".rst", ".txt", ".yaml", ".yml", ".json", ".toml"}
 _INDEXABLE_EXTS = _CODE_EXTS | _TEXT_EXTS
+_IGNORED_DIR_PARTS = {".agent", ".git", ".pytest_cache", "node_modules"}
 
 
 class IndexSecurityError(Exception):
@@ -136,6 +137,13 @@ def _iter_files(paths: List[str], root: str) -> List[Path]:
     seen = set()
     root_p = Path(root)
     root_resolved = root_p.resolve()
+    hermes_home_raw = os.environ.get("HERMES_HOME", "")
+    hermes_home_resolved = None
+    if hermes_home_raw:
+        try:
+            hermes_home_resolved = Path(hermes_home_raw).resolve()
+        except OSError:
+            hermes_home_resolved = None
     for raw in paths:
         # Reject absolute paths outright — `Path(cwd) / "/etc/x"` == "/etc/x".
         if os.path.isabs(raw):
@@ -153,7 +161,9 @@ def _iter_files(paths: List[str], root: str) -> List[Path]:
         for c in candidates:
             if c.suffix.lower() not in _INDEXABLE_EXTS:
                 continue
-            if "/.git/" in str(c) or "/node_modules/" in str(c) or "/.agent/" in str(c):
+            if any(part in _IGNORED_DIR_PARTS for part in c.parts):
+                continue
+            if hermes_home_resolved is not None and _within_root(c, hermes_home_resolved):
                 continue
             # The crucial confinement check: drop anything that escapes the cwd.
             if not _within_root(c, root_resolved):

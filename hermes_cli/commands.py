@@ -1182,13 +1182,15 @@ _SLACK_PRIORITY_ALIASES = ("btw", "bg")
 #   - platform: ops command (pause/resume/list a failing gateway platform) —
 #     low-frequency admin, routed via /oc so the new /agent command (chat as a
 #     specialized agent — the channel-persona feature) keeps its native slot.
+#   - bundles / curator: lower-frequency maintenance surfaces, routed via
+#     /oc so /usage and /insights stay native on Slack.
 _SLACK_VIA_HERMES_ONLY = frozenset({
     "credits", "billing", "debug",
     "update", "version",
     "dream", "dream_all",
     "outcomes", "playbook", "self_evolve", "proactivity", "commitments",
     "flow", "team", "bgagents",
-    "platform",
+    "platform", "bundles", "curator",
 })
 
 

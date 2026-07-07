@@ -161,7 +161,7 @@ async def web_extract_structured_tool(args: dict, **_kw) -> str:
     # Fetch raw markdown via the existing web_extract backend (no summarization
     # — we want the content for extraction).
     from tools.web_tools import web_extract_tool
-    raw_json = await web_extract_tool(urls, format="markdown", use_llm_processing=False)
+    raw_json = await web_extract_tool(urls, format="markdown")
     try:
         fetched = json.loads(raw_json)
     except Exception:

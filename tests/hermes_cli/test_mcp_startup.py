@@ -179,18 +179,33 @@ def test_prepare_agent_startup_skips_mcp_bootstrap_for_tui_chat(monkeypatch):
 
 
 def test_cli_get_tool_definitions_briefly_waits_for_fast_mcp_thread(monkeypatch):
-    thread = threading.Thread(target=lambda: time.sleep(0.05), daemon=True)
-    thread.start()
-    mcp_startup._mcp_discovery_thread = thread
-
     monkeypatch.setitem(
         sys.modules,
         "model_tools",
         types.SimpleNamespace(get_tool_definitions=lambda *_a, **_k: ["ok"]),
     )
 
+    ready = threading.Event()
+    release = threading.Event()
+
+    def _fast_discovery():
+        ready.set()
+        release.wait(timeout=1.0)
+
+    thread = threading.Thread(target=_fast_discovery, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=1.0)
+    mcp_startup._mcp_discovery_thread = thread
+
+    timer = threading.Timer(0.05, release.set)
     start = time.monotonic()
-    result = cli_mod.get_tool_definitions(enabled_toolsets=["web"], quiet_mode=True)
+    try:
+        timer.start()
+        result = cli_mod.get_tool_definitions(enabled_toolsets=["web"], quiet_mode=True)
+    finally:
+        release.set()
+        timer.cancel()
+        timer.join(timeout=1.0)
     elapsed = time.monotonic() - start
 
     assert result == ["ok"]
