@@ -2,12 +2,12 @@
 
 This loop proves the visible production orchestration path on Maya.
 
-Linear is the source of truth for the run. Hermes Kanban stays in the codebase, but this loop must not dispatch work through Kanban.
+Hermes Kanban is the execution source of truth for workers. Linear is the human-visible mirror for the run, and every mirrored issue must carry the matching Kanban task marker.
 
 Required stage chain:
 
-1. Claude Code plans from a Linear issue.
-2. Hermes orchestrates from that plan and Linear issue.
+1. Claude Code plans from the Kanban task and linked Linear issue.
+2. Hermes orchestrates from that plan, the Kanban task, and the Linear mirror.
 3. Codex executes from the Hermes handoff using `gpt-5.5` with `model_reasoning_effort=xhigh`.
 4. Claude Code tests/verifies the Codex result.
 5. Maya production gateway is promoted only through a human-approved deploy gate. Codex may execute the approved deploy or rollback playbook as the bounded operator; it does not approve the deploy.
@@ -27,7 +27,7 @@ Model policy:
 Safety:
 
 - Do not print secrets.
-- Do not create or update Kanban cards.
+- Do not create unlinked Linear-only work. Keep Kanban and Linear markers paired.
 - Do not let Codex approve its own deploy or act as the only production verifier.
 - Do not run Codex as a constant monitor; spawn Codex only for bounded alert remediation.
 - Keep every blocker visible in Linear with the exact next unblock action.

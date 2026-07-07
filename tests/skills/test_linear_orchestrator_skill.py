@@ -31,9 +31,9 @@ def test_linear_orchestrator_skill_pins_model_policy_and_visibility() -> None:
         "claude-opus-4-8",
         "agent.reasoning_effort: xhigh",
         "gpt-5.5-xhigh",
-        "Linear owns durable work state",
-        "Hermes Kanban is legacy state",
-        "run_maya_linear_loop.sh",
+        "Hermes Kanban owns durable dispatch state",
+        "Linear mirrors that state",
+        "run_maya_linear_kanban_bridge.sh",
     ]:
         assert expected in text
 
@@ -44,7 +44,7 @@ def test_linear_seed_lists_current_goal_projects() -> None:
     for expected in [
         "Hermes Linear Orchestration Foundation",
         "Router Model Policy",
-        "Linear Queue Adapter",
+        "Linear/Kanban Mirror Adapter",
         "Hermes Engineering Loop",
         "Authenticate Hermes Linear MCP on Maya",
         "Preserve Codex xhigh in OpenAI Messages dispatch",
@@ -55,8 +55,8 @@ def test_linear_seed_lists_current_goal_projects() -> None:
 def test_agent_md_declares_linear_and_model_policy() -> None:
     text = AGENT_MD.read_text(encoding="utf-8")
 
-    assert "Linear is the source of truth" in text
-    assert "Hermes Kanban is legacy state" in text
+    assert "Hermes Kanban is the source of truth" in text
+    assert "Linear mirrors that state" in text
     assert "Maya is the production verification target" in text
     assert "claude-sonnet-5" in text
     assert "claude-haiku-4-5" in text

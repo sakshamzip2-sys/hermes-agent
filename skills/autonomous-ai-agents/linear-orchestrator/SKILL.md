@@ -13,9 +13,9 @@ metadata:
 
 # Linear Orchestrator
 
-Use this skill when Hermes is acting as the engineering orchestrator and Linear is the execution queue that humans inspect.
+Use this skill when Hermes is acting as the engineering orchestrator and Linear is the human-visible board for the Kanban execution queue.
 
-Hermes still owns planning, handoff, and agent spawning. Linear owns durable work state, worker ownership, blockers, and verification evidence. Hermes Kanban is legacy state for Linear-primary workflow, so do not create new Kanban execution cards as the dispatch artifact there. For Hermes Kanban mirror mode, Kanban may remain the agent execution queue while `scripts/linear_kanban_bridge/run_maya_linear_kanban_bridge.sh` mirrors the same state into Linear for human visibility.
+Hermes still owns planning, handoff, and agent spawning. Hermes Kanban owns durable dispatch state, worker ownership, blockers, retries, and completion. Linear mirrors that state for human visibility through `scripts/linear_kanban_bridge/run_maya_linear_kanban_bridge.sh`. Do not remove or bypass Kanban for the current production workflow unless a separately approved Linear queue adapter replaces it.
 
 ## Required Setup
 
@@ -32,15 +32,15 @@ The Linear MCP tools are exposed through the normal MCP tool namespace after rel
 
 ## Operating Contract
 
-Before starting work, read the Linear project and issue for the current goal. If no issue exists, create one from the seed plan in `docs/linear/hermes-linear-orchestrator-seed.md`.
+Before starting work, read the Kanban task and linked Linear issue for the current goal. If no Linear issue exists, create or mirror one from the seed plan in `docs/linear/hermes-linear-orchestrator-seed.md`.
 
-Move exactly one execution issue to In Progress before spawning Claude Code, Codex, OpenClaw, or another Hermes worker. Add a short Linear comment naming the spawned worker, profile, model, repo path, and expected output.
+Claim exactly one Kanban execution task before spawning Claude Code, Codex, OpenClaw, or another Hermes worker. Mirror the status to Linear and add a short Linear comment naming the spawned worker, profile, model, repo path, and expected output.
 
-Pass the Linear issue identifier and URL directly to the spawned worker. Do not create a Hermes Kanban card as the dispatch artifact. If old Kanban state exists, read it only to migrate or reconcile status back into Linear.
+Pass the Kanban task id plus Linear issue identifier and URL directly to the spawned worker. Keep the Kanban card as the dispatch artifact and use the Linear issue as the human-readable mirror.
 
-When a worker reports progress, update Linear. When a worker is blocked, move the Linear issue to Blocked or add a blocking comment with the exact external dependency.
+When a worker reports progress, update Kanban and mirror to Linear. When a worker is blocked, block the Kanban task and mirror the Linear issue state/comment with the exact external dependency.
 
-Do not mark an issue Done until the acceptance criteria are verified and the code/tests/docs named in the issue are complete. Add the verification commands or manual evidence in a final Linear comment.
+Do not mark a Linear issue Done until the Kanban task is Done, the acceptance criteria are verified, and the code/tests/docs named in the issue are complete. Add the verification commands or manual evidence in a final Linear comment.
 
 Human deployment approval is always a separate gate. Keep deploy gate issues unassigned to bot workers unless the human explicitly approves production action.
 
@@ -58,26 +58,26 @@ Codex executor work uses the OpenAI/Codex path with `gpt-5.5-xhigh`. In `oc-rout
 
 Planning issue:
 
-1. Hermes reads the Linear issue, linked docs, AGENTS.md, and any referenced handoff.
-2. Hermes posts a plan comment and selects the worker/profile from the Linear issue.
+1. Hermes reads the Kanban task, linked Linear issue, linked docs, AGENTS.md, and any referenced handoff.
+2. Hermes posts or mirrors a plan comment and selects the worker/profile from the Kanban task plus Linear issue.
 3. Hermes spawns Claude Code for planning or architecture only when the issue asks for it.
 
 Execution issue:
 
-1. Hermes assigns/spawns Codex or `swe-oc` only after the Linear issue is In Progress.
-2. The worker gets the Linear issue URL, repo path, model policy, and verification commands.
+1. Hermes assigns/spawns Codex or `swe-oc` only after the Kanban task is claimed/running and the Linear issue is mirrored In Progress.
+2. The worker gets the Kanban task id, Linear issue URL, repo path, model policy, and verification commands.
 3. The worker reports results back to Hermes, not directly to production.
 
 Review and test issue:
 
 1. Hermes spawns a separate reviewer from the worker that produced the change.
 2. Review findings are commented on Linear with file paths, commands, and any residual risk.
-3. The issue moves Done only after review and verification comments exist.
+3. The Linear issue moves Done only after the Kanban task is Done and review plus verification comments exist.
 
 Monitor issue:
 
 1. Cron monitors run on Haiku.
-2. A monitor failure creates or updates a Linear issue before spawning implementation.
+2. A monitor failure creates or updates a Kanban incident task and mirrors it to Linear before spawning implementation.
 3. Hermes links the production signal, root-cause note, and follow-up worker output in Linear.
 
 ## Maya Verification Loop
@@ -87,10 +87,10 @@ Maya is the production verification target. A local Mac Linear login does not pr
 Use this deterministic loop before claiming migration progress:
 
 ```bash
-scripts/linear_migration_loop/run_maya_linear_loop.sh
+scripts/linear_kanban_bridge/run_maya_linear_kanban_bridge.sh
 ```
 
-The loop must write evidence under `scripts/linear_migration_loop/runs/`, update `STATE.md`, and either pass or write `BLOCKED.md` with one of the accepted blockers.
+The loop must write evidence under `scripts/linear_kanban_bridge/runs/`, update run-local state, and either pass or write a blocked evidence file with one of the accepted blockers.
 
 ## Current Goal Seed
 

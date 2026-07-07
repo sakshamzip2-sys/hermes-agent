@@ -1,7 +1,7 @@
 # Maya Linear Migration Loop
 
 - This loop targets Maya only. Default host: `root@100.124.164.84`.
-- Linear is the source of truth for this loop. Do not use Hermes Kanban commands or databases.
+- Hermes Kanban remains the agent execution queue. Linear is the human-visible mirror for this loop.
 - The default Hermes profile owns Linear OAuth and issue updates.
 - Worker execution uses `swe-oc`; `swe-oc-ops` remains credential-separated.
 - Stop on missing/invalid Linear OAuth or router capacity errors; write `BLOCKED.md` with evidence.

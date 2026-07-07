@@ -1,8 +1,8 @@
 # Hermes Linear Orchestrator Seed
 
-This seed is the first Linear project and issue set for the current goal: make Hermes execute engineering work from Linear as the source-of-truth queue, retire Hermes Kanban from new dispatch, and enforce the model policy through Maya and `oc-router`.
+This seed is the first Linear project and issue set for the current goal: keep Hermes Kanban as the agent execution queue, mirror the same task state into Linear for human visibility, and enforce the model policy through Maya and `oc-router`.
 
-Use it after `oc mcp login linear` succeeds on Maya. Create the projects first, then create the issues in the listed order. The Linear issue id and URL are passed directly to workers.
+Use it after `oc mcp login linear` succeeds on Maya. Create the projects first, then create the issues in the listed order. Linear issue ids and URLs are linked to Kanban tasks; Kanban remains the dispatch surface until a separately approved Linear queue adapter exists.
 
 ## Project 1: Hermes Linear Orchestration Foundation
 
@@ -24,8 +24,8 @@ Owner: Hermes
 Acceptance criteria:
 - `agent.md` exists in the v2 repo.
 - `linear-orchestrator` skill exists and references `opencomputer-agent`, `claude-code`, and `codex`.
-- The contract says Linear is the source of truth and execution queue.
-- The contract says Hermes Kanban is legacy/read-only for Linear-orchestrated work.
+- The contract says Hermes Kanban is the execution queue and source of truth for workers.
+- The contract says Linear is the human-visible mirror for task status and evidence.
 - The contract includes the current model policy.
 
 Issue: Seed current migration projects and issues in Linear
@@ -68,9 +68,9 @@ Acceptance criteria:
 - `swe-oc` and `swe-oc-ops` set `agent.reasoning_effort` to `xhigh`.
 - `swe-oc` and `swe-oc-ops` cron defaults are `claude-haiku-4-5`.
 
-## Project 3: Linear Queue Adapter
+## Project 3: Linear/Kanban Mirror Adapter
 
-Goal: Make Linear the dispatch mechanism for Hermes orchestration on Maya.
+Goal: Keep Linear and Hermes Kanban connected on Maya without removing Kanban from the agent workflow.
 
 Issue: Design Linear issue lifecycle mapping
 Status: Ready
@@ -78,15 +78,15 @@ Owner: Hermes
 Acceptance criteria:
 - Mapping exists for Linear issue id, identifier, URL, assignee/profile, state, blocked reason, worker run id, and verification evidence.
 - The mapping preserves human deploy gates as unassigned Linear issues unless the human explicitly approves.
-- Missing Linear OAuth stops the loop and writes a clear diagnostic without falling back to Kanban.
+- Missing Linear OAuth stops the mirror loop and writes a clear diagnostic without falling back to raw Linear GraphQL or copied tokens.
 
-Issue: Implement Linear issue claim and worker launch
+Issue: Link Linear issues to Kanban worker launch
 Status: Ready
 Owner: Codex
 Acceptance criteria:
-- A Linear issue can be claimed or moved In Progress by Hermes.
-- The worker receives the Linear issue URL, repo path, profile/model policy, and verification commands.
-- Tests cover duplicate claims, blocked-state propagation, and no-Kanban dispatch.
+- A Kanban task can carry or discover its linked Linear issue id and URL.
+- The worker receives the Kanban task context plus the Linear issue URL, repo path, profile/model policy, and verification commands.
+- Tests cover duplicate Linear issues, blocked-state propagation, and Kanban remaining the dispatcher.
 
 Issue: Implement Linear completion and blocked updates
 Status: Ready
@@ -98,29 +98,29 @@ Acceptance criteria:
 
 ## Project 4: Hermes Engineering Loop
 
-Goal: Hermes visibly runs planning, execution, review, testing, deployment approval, and monitoring through Linear.
+Goal: Hermes visibly runs planning, execution, review, testing, deployment approval, and monitoring through Kanban execution with Linear visibility.
 
 Issue: Validate the planning to execution handoff
 Status: Ready
 Owner: Hermes
 Acceptance criteria:
-- Hermes reads a Linear issue and posts a plan comment.
-- Hermes spawns the intended worker with the Linear issue URL.
-- The execution evidence proves no Hermes Kanban command or DB path was used as the dispatcher.
+- Hermes reads the Kanban task and linked Linear issue, then posts or mirrors a plan comment.
+- Hermes spawns the intended worker from the Kanban task with the Linear issue URL in context.
+- The execution evidence proves the Kanban task id and Linear issue marker match.
 
 Issue: Validate the review and testing handoff
 Status: Ready
 Owner: Hermes
 Acceptance criteria:
 - A reviewer different from the implementation worker is spawned.
-- Test commands and review findings are posted to Linear.
-- The issue is not moved Done until review and tests pass.
+- Test commands and review findings are mirrored to Linear.
+- The Linear issue is not moved Done until the Kanban task reaches Done after review and tests pass.
 
 Issue: Keep production deployment as a human gate
 Status: Ready
 Owner: Human
 Acceptance criteria:
-- Deploy approval issues are unassigned by default.
+- Deploy approval cards remain unassigned in Kanban and are mirrored as unassigned approval issues in Linear.
 - Hermes comments the deployment plan but does not deploy without explicit human approval.
 - No bot worker is spawned on a deploy approval issue before explicit human approval.
 
@@ -129,8 +129,8 @@ Status: Ready
 Owner: Hermes cron
 Acceptance criteria:
 - Monitor jobs use `claude-haiku-4-5`.
-- A production failure creates or updates a Linear issue.
-- The monitor links evidence, suspected root cause, and next worker recommendation.
+- A production failure creates or updates a Kanban incident task and mirrors it to Linear.
+- The monitor links evidence, suspected root cause, and next worker recommendation in the mirrored Linear issue.
 
 ## Project 5: External Capacity and Optional UI
 

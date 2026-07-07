@@ -1,29 +1,29 @@
 # Agent Workflow
 
-This project uses Hermes as the orchestrator and Linear as the engineering source of truth.
+This project uses Hermes as the orchestrator, Hermes Kanban as the worker execution queue, and Linear as the human-visible engineering board.
 
 ## Source Of Truth
 
-Linear is the source of truth for goals, issues, dispatch state, worker ownership, blockers, acceptance criteria, and final verification.
+Hermes Kanban is the source of truth for dispatch state, worker ownership, blockers, retries, and worker completion. Linear mirrors that state so humans can inspect goals, issues, blockers, acceptance criteria, and final verification without reading the Kanban database.
 
-Hermes Kanban is legacy state. Do not create new Kanban execution cards for Linear-orchestrated work. If a legacy Kanban board is present, treat it as read-only migration evidence until the work has been represented in Linear.
+Do not remove or bypass Hermes Kanban for agent execution unless a separately approved Linear queue adapter replaces it. For the current production path, keep Kanban and Linear linked: every visible Linear issue should carry the corresponding `Hermes-Kanban-Link` marker, and every worker task should know the Linear issue URL when one exists.
 
-Do not start execution from memory alone. Read the current Linear issue, linked handoffs, AGENTS.md, and repo-specific docs first.
+Do not start execution from memory alone. Read the current Kanban task, linked Linear issue, linked handoffs, AGENTS.md, and repo-specific docs first.
 
 ## Work Loop
 
-1. Move one Linear issue to In Progress.
-2. Comment the plan, worker/profile, model, repo path, and expected output.
-3. Spawn the right worker from the Linear issue URL: Hermes for orchestration, Claude Code for planning/architecture/security review, Codex for bounded implementation and human-approved deploy/rollback execution, OpenClaw where requested, or `swe-oc` for external SWE work.
-4. Update Linear before and after worker handoffs.
+1. Claim or create one Kanban execution task and ensure its Linear mirror exists.
+2. Mirror the plan, worker/profile, model, repo path, and expected output to Linear.
+3. Spawn the right worker from the Kanban task with the Linear issue URL in context: Hermes for orchestration, Claude Code for planning/architecture/security review, Codex for bounded implementation and human-approved deploy/rollback execution, OpenClaw where requested, or `swe-oc` for external SWE work.
+4. Update Kanban first, then mirror before and after worker handoffs.
 5. Run or record verification.
-6. Move the issue Done only after acceptance criteria and verification evidence are complete.
+6. Move the Linear issue Done only after the Kanban task is Done and acceptance criteria plus verification evidence are complete.
 
-Blocked work stays visible in Linear with the exact blocker, owner, and next unblock action.
+Blocked work stays visible in both Kanban and Linear with the exact blocker, owner, and next unblock action.
 
 ## Worker Role Split
 
-Hermes owns orchestration: reading Linear, sequencing worker handoffs, enforcing gates, and keeping the parent issue honest.
+Hermes owns orchestration: reading Kanban plus Linear, sequencing worker handoffs, enforcing gates, and keeping the parent task/issue honest.
 
 Claude Code owns judgment-heavy work: architecture, planning, threat/security review, test strategy, acceptance review, and final checks that require reasoning about whether the work should proceed.
 
@@ -33,9 +33,9 @@ Constant monitoring is not a long-running Codex job. Use deterministic probes, c
 
 ## Codex Session Routing
 
-For every major task, start one or more brand-new Codex sessions instead of doing the entire task in the current long-running thread. Use fresh Codex worker sessions for implementation slices and a separate fresh Codex verifier session for review whenever the task changes code, production config, or orchestration behavior. Link each new Codex session from the Linear issue, and bring back only the summary, evidence, and blockers needed by Hermes.
+For every major task, start one or more brand-new Codex sessions instead of doing the entire task in the current long-running thread. Use fresh Codex worker sessions for implementation slices and a separate fresh Codex verifier session for review whenever the task changes code, production config, or orchestration behavior. Link each new Codex session from the Kanban task and mirrored Linear issue, and bring back only the summary, evidence, and blockers needed by Hermes.
 
-Every spawned Codex session must be monitored end to end. Record its thread/session id in Linear, poll it until it is completed or blocked, read its final answer, and post the exact status, evidence, and any blocker back to the parent Linear issue. A parent task is not done while one of its Codex child sessions is still running, unread, or unlinked.
+Every spawned Codex session must be monitored end to end. Record its thread/session id in Kanban and Linear, poll it until it is completed or blocked, read its final answer, and post the exact status, evidence, and any blocker back to the parent task/issue. A parent task is not done while one of its Codex child sessions is still running, unread, or unlinked.
 
 Small tactical edits, quick diagnostics, and follow-up verification can stay in the current session when creating a new Codex session would add more coordination cost than value.
 
@@ -55,10 +55,10 @@ Do not commit secrets or `.env` files.
 
 Do not provision VMs, deploy production, run schema migrations, force-push, or spend money without explicit human approval.
 
-Deployment is a separate human approval gate. Deploy gate issues remain unassigned to bots unless the human explicitly approves the action.
+Deployment is a separate human approval gate. Deploy approval cards remain unassigned in Kanban and mirrored as unassigned Linear approval issues unless the human explicitly approves the action.
 
 After approval, Codex may execute the deploy or rollback playbook as the bounded operator. Claude Code or the deterministic verifier must still perform independent readiness and post-deploy checks.
 
-Maya is the production verification target. Local Linear login or local test runs do not count as proof that Hermes is executing from Linear.
+Maya is the production verification target. Local Linear login or local test runs do not count as proof that Hermes is executing from Kanban and mirroring to Linear on Maya.
 
 Keep Maya's VNC browser pointed at the Linear active board for visible human supervision of the orchestrator loop. Linear must show the current root issue, worker handoffs, blockers, verification comments, and monitor feedback for production loop runs.
