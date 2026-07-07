@@ -16,6 +16,14 @@ find_packages = pytest.importorskip("setuptools", exc_type=ImportError).find_pac
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_hermes_cli_version_matches_pyproject():
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    init_text = (REPO_ROOT / "hermes_cli" / "__init__.py").read_text(encoding="utf-8")
+    match = re.search(r'^__version__ = "([^"]+)"', init_text, flags=re.MULTILINE)
+    assert match, "hermes_cli/__init__.py must declare __version__"
+    assert match.group(1) == data["project"]["version"]
+
+
 def _distribution_name(requirement: str) -> str:
     """Extract the PEP 508 distribution name from a requirement string.
 
