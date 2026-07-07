@@ -26,7 +26,7 @@ EXECUTE=0
 APPROVAL_TASK=""
 DEPLOY_TASK="${HERMES_KANBAN_TASK:-}"
 APPROVAL_TOKEN="${ENG_DEPLOY_APPROVAL_TOKEN:-}"
-APPROVAL_PUBLIC_KEY_FILE="${ENG_DEPLOY_APPROVAL_PUBLIC_KEY_FILE:-/root/.hermes/deploy-approval/public-key.pem}"
+APPROVAL_PUBLIC_KEY_FILE="/root/.hermes/deploy-approval/public-key.pem"
 MAYA_HOST="${ENG_DEPLOY_MAYA_HOST:-root@100.124.164.84}"
 MAYA_SERVICE="${ENG_DEPLOY_MAYA_SERVICE:-hermes-gateway.service}"
 MAYA_HEALTH_URL="${ENG_DEPLOY_MAYA_HEALTH_URL:-http://127.0.0.1:8642/health}"
@@ -44,6 +44,15 @@ while [ $# -gt 0 ]; do
     *) echo "eng_deploy.sh: unknown arg: $1" >&2; exit 64 ;;
   esac
 done
+
+if [ -n "${ENG_DEPLOY_APPROVAL_PUBLIC_KEY_FILE:-}" ]; then
+  echo "eng_deploy.sh: REFUSE - caller-supplied approval public-key file is not allowed." >&2
+  echo "  Install the trusted verification key at /root/.hermes/deploy-approval/public-key.pem instead." >&2
+  exit 77
+fi
+if [ -n "${ENG_DEPLOY_APPROVAL_PUBLIC_KEY:-}" ]; then
+  echo "eng_deploy.sh: ignoring caller-supplied approval public key; using deploy-side trust anchor." >&2
+fi
 
 if [ -z "$BRANCH" ] || [ -z "$COMMIT" ]; then
   echo "eng_deploy.sh: --branch and --commit are required" >&2
@@ -170,19 +179,32 @@ token, key_file, branch, commit, deploy_task, approval_task = sys.argv[1:7]
 def b64url_decode(value):
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
+TRUSTED_PUBLIC_KEY_FILE = "/root/.hermes/deploy-approval/public-key.pem"
+
+
 def load_public_key(file_name):
     if not file_name:
         return None, "NO_APPROVAL_PUBLIC_KEY"
     try:
-        st = os.stat(file_name)
+        trusted = os.path.realpath(TRUSTED_PUBLIC_KEY_FILE)
+        actual = os.path.realpath(file_name)
+    except Exception:
+        return None, "BAD_APPROVAL_PUBLIC_KEY"
+    if actual != trusted:
+        return None, "BAD_APPROVAL_PUBLIC_KEY"
+    try:
+        st = os.stat(actual)
+        parent_st = os.stat(os.path.dirname(actual))
     except Exception:
         return None, "NO_APPROVAL_PUBLIC_KEY"
-    if st.st_uid != os.geteuid():
+    if st.st_uid != os.geteuid() or parent_st.st_uid != os.geteuid():
         return None, "BAD_APPROVAL_PUBLIC_KEY"
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         return None, "BAD_APPROVAL_PUBLIC_KEY"
+    if parent_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return None, "BAD_APPROVAL_PUBLIC_KEY"
     try:
-        with open(file_name, "r", encoding="utf-8") as handle:
+        with open(actual, "r", encoding="utf-8") as handle:
             text = handle.read().strip()
     except Exception:
         return None, "BAD_APPROVAL_PUBLIC_KEY"
@@ -248,7 +270,7 @@ PY
 if [ "$signed_approval" != "SIGNED_APPROVAL_OK" ]; then
   echo "eng_deploy.sh: REFUSE — signed approval token invalid for this deploy (got: ${signed_approval})." >&2
   echo "  Deploy runs need both the done+UNASSIGNED direct-parent approval card and" >&2
-  echo "  ENG_DEPLOY_APPROVAL_TOKEN verified against the trusted public-key file at ENG_DEPLOY_APPROVAL_PUBLIC_KEY_FILE (default /root/.hermes/deploy-approval/public-key.pem), bound to branch/commit/task ids." >&2
+  echo "  ENG_DEPLOY_APPROVAL_TOKEN verified against the fixed deploy-side trust anchor /root/.hermes/deploy-approval/public-key.pem, bound to branch/commit/task ids." >&2
   exit 77
 fi
 echo "eng_deploy.sh: human-approval verified (done + unassigned gate card + signed approval token)."

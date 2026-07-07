@@ -91,7 +91,31 @@ def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
-def _signed_deploy_approval_env(branch: str, commit: str, deploy_task: str, approval_task: str, *, public_key_file: Path | None = None) -> dict[str, str]:
+def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
+    trusted_key = trust_root / "deploy-approval" / "public-key.pem"
+    trusted_key.parent.mkdir(parents=True, exist_ok=True)
+    trusted_key.parent.chmod(0o700)
+    script = tmp_path / "eng_deploy.sh"
+    script.write_text(
+        DEPLOY.read_text(encoding="utf-8").replace(
+            "/root/.hermes/deploy-approval/public-key.pem",
+            str(trusted_key),
+        ),
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _signed_deploy_approval_env(
+    branch: str,
+    commit: str,
+    deploy_task: str,
+    approval_task: str,
+    *,
+    public_key_file: Path | None = None,
+    trust_root: Path | None = None,
+) -> dict[str, str]:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -114,12 +138,18 @@ def _signed_deploy_approval_env(branch: str, commit: str, deploy_task: str, appr
     )
     public_key_text = base64.b64encode(public_raw).decode("ascii")
     env = {"ENG_DEPLOY_APPROVAL_TOKEN": f"{payload_b64}.{sig_b64}"}
-    if public_key_file is None:
-        env["ENG_DEPLOY_APPROVAL_PUBLIC_KEY"] = public_key_text
-    else:
+    if trust_root is not None:
+        trusted_key = trust_root / "deploy-approval" / "public-key.pem"
+        trusted_key.parent.mkdir(parents=True, exist_ok=True)
+        trusted_key.parent.chmod(0o700)
+        trusted_key.write_text(public_key_text, encoding="utf-8")
+        trusted_key.chmod(0o600)
+    elif public_key_file is not None:
         public_key_file.write_text(public_key_text, encoding="utf-8")
         public_key_file.chmod(0o600)
         env["ENG_DEPLOY_APPROVAL_PUBLIC_KEY_FILE"] = str(public_key_file)
+    else:
+        env["ENG_DEPLOY_APPROVAL_PUBLIC_KEY"] = public_key_text
     return env
 
 
@@ -593,8 +623,10 @@ def test_eng_deploy_proceeds_with_explicit_approval_task(tmp_path):
     deploy = json.loads(oc(["--board", "deploy-test", "create", "deploy", "--assignee", "engineering-ops",
                             "--parent", appr, "--json"]).stdout)["id"]
     oc(["--board", "deploy-test", "complete", appr, "--summary", "approved by human"])
-    env = {**os.environ, "HERMES_HOME": str(home), **_signed_deploy_approval_env("b", "c", deploy, appr, public_key_file=tmp_path / "approval.pub")}
-    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+    trust_root = tmp_path / "trust"
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
+    env = {**os.environ, "HERMES_HOME": str(home), **_signed_deploy_approval_env("b", "c", deploy, appr, trust_root=trust_root)}
+    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c",
                         "--deploy-task", deploy, "--approval-task", appr],
                        env=env, capture_output=True, text=True)
     assert r.returncode == 0 and "verified" in (r.stdout + r.stderr).lower(), f"{r.stdout} {r.stderr}"
@@ -612,9 +644,11 @@ def test_eng_deploy_execute_maya_target_requires_wheel(tmp_path):
     deploy = json.loads(oc(["--board", "deploy-test", "create", "deploy", "--assignee", "engineering-ops",
                             "--parent", appr, "--json"]).stdout)["id"]
     oc(["--board", "deploy-test", "complete", appr, "--summary", "approved by human"])
-    env = {**os.environ, "HERMES_HOME": str(home), **_signed_deploy_approval_env("b", "c", deploy, appr, public_key_file=tmp_path / "approval.pub")}
+    trust_root = tmp_path / "trust"
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
+    env = {**os.environ, "HERMES_HOME": str(home), **_signed_deploy_approval_env("b", "c", deploy, appr, trust_root=trust_root)}
 
-    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c",
                         "--target", "maya-hermes-wheel", "--execute",
                         "--deploy-task", deploy, "--approval-task", appr],
                        env=env, capture_output=True, text=True)
@@ -649,16 +683,18 @@ def test_eng_deploy_execute_maya_target_uses_allowlisted_ssh_flow(tmp_path):
     deploy = json.loads(oc(["--board", "deploy-test", "create", "deploy", "--assignee", "engineering-ops",
                             "--parent", appr, "--json"]).stdout)["id"]
     oc(["--board", "deploy-test", "complete", appr, "--summary", "approved by human"])
+    trust_root = tmp_path / "trust"
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
     env = {
         **os.environ,
         "HERMES_HOME": str(home),
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "ENG_DEPLOY_MAYA_HOST": "root@100.124.164.84",
         "ENG_DEPLOY_MAYA_HEALTH_URL": "http://127.0.0.1:8642/health",
-        **_signed_deploy_approval_env("b", "c", deploy, appr, public_key_file=tmp_path / "approval.pub"),
+        **_signed_deploy_approval_env("b", "c", deploy, appr, trust_root=trust_root),
     }
 
-    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c",
                         "--target", "maya-hermes-wheel", "--wheel", str(wheel),
                         "--execute", "--deploy-task", deploy, "--approval-task", appr],
                        env=env, capture_output=True, text=True)
@@ -719,16 +755,18 @@ def test_eng_deploy_execute_maya_target_supports_local_vm_flow(tmp_path):
     deploy = json.loads(oc(["--board", "deploy-test", "create", "deploy", "--assignee", "engineering-ops",
                             "--parent", appr, "--json"]).stdout)["id"]
     oc(["--board", "deploy-test", "complete", appr, "--summary", "approved by human"])
+    trust_root = tmp_path / "trust"
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
     env = {
         **os.environ,
         "HERMES_HOME": str(home),
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "ENG_DEPLOY_MAYA_HOST": "local",
         "ENG_DEPLOY_MAYA_HEALTH_URL": "http://127.0.0.1:8642/health",
-        **_signed_deploy_approval_env("b", "c", deploy, appr, public_key_file=tmp_path / "approval.pub"),
+        **_signed_deploy_approval_env("b", "c", deploy, appr, trust_root=trust_root),
     }
 
-    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c",
                         "--target", "maya-hermes-wheel", "--wheel", str(wheel),
                         "--execute", "--deploy-task", deploy, "--approval-task", appr],
                        env=env, capture_output=True, text=True)

@@ -84,6 +84,22 @@ def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
+    trusted_key = trust_root / "deploy-approval" / "public-key.pem"
+    trusted_key.parent.mkdir(parents=True, exist_ok=True)
+    trusted_key.parent.chmod(0o700)
+    script = tmp_path / "eng_deploy.sh"
+    script.write_text(
+        DEPLOY.read_text(encoding="utf-8").replace(
+            "/root/.hermes/deploy-approval/public-key.pem",
+            str(trusted_key),
+        ),
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
 def _signed_deploy_approval_env(
     branch: str,
     commit: str,
@@ -91,6 +107,7 @@ def _signed_deploy_approval_env(
     approval_task: str,
     *,
     public_key_file: Path | None = None,
+    trust_root: Path | None = None,
     exp: int | None = None,
 ) -> dict[str, str]:
     from cryptography.hazmat.primitives import serialization
@@ -115,12 +132,18 @@ def _signed_deploy_approval_env(
     )
     public_key_text = base64.b64encode(public_raw).decode("ascii")
     env = {"ENG_DEPLOY_APPROVAL_TOKEN": f"{payload_b64}.{sig_b64}"}
-    if public_key_file is None:
-        env["ENG_DEPLOY_APPROVAL_PUBLIC_KEY"] = public_key_text
-    else:
+    if trust_root is not None:
+        trusted_key = trust_root / "deploy-approval" / "public-key.pem"
+        trusted_key.parent.mkdir(parents=True, exist_ok=True)
+        trusted_key.parent.chmod(0o700)
+        trusted_key.write_text(public_key_text, encoding="utf-8")
+        trusted_key.chmod(0o600)
+    elif public_key_file is not None:
         public_key_file.write_text(public_key_text, encoding="utf-8")
         public_key_file.chmod(0o600)
         env["ENG_DEPLOY_APPROVAL_PUBLIC_KEY_FILE"] = str(public_key_file)
+    else:
+        env["ENG_DEPLOY_APPROVAL_PUBLIC_KEY"] = public_key_text
     return env
 
 
@@ -617,11 +640,14 @@ def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
             env.update(extra_env)
         return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env, capture_output=True, text=True)
 
+    trust_root = tmp_path / "deploy-trust"
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
+
     def deploy_run(task_id, *, extra_env=None):
         env = {**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": "g", "HERMES_KANBAN_TASK": task_id}
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c"],
+        return subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c"],
                               cwd=str(REPO), env=env, capture_output=True, text=True)
 
     oc(["boards", "create", "g", "--switch"])
@@ -656,12 +682,12 @@ def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
     # After a HUMAN completes the unassigned approval, the deploy still needs a signed
     # approval token bound to THIS branch/commit/deploy/approval tuple.
     oc(["--board", "g", "complete", approval, "--summary", "approved by human"])
-    bad_env = _signed_deploy_approval_env("b", "wrong-commit", deploy, approval, public_key_file=tmp_path / "bad-approval.pub")
+    bad_env = _signed_deploy_approval_env("b", "wrong-commit", deploy, approval, trust_root=trust_root)
     r = deploy_run(deploy, extra_env=bad_env)
     assert r.returncode == 77 and "APPROVAL_TOKEN_MISMATCH" in (r.stdout + r.stderr), (
         f"commit-mismatched signed approval must be refused: rc={r.returncode} {r.stdout} {r.stderr}")
 
-    good_env = _signed_deploy_approval_env("b", "c", deploy, approval, public_key_file=tmp_path / "good-approval.pub")
+    good_env = _signed_deploy_approval_env("b", "c", deploy, approval, trust_root=trust_root)
     r = deploy_run(deploy, extra_env=good_env)
     assert r.returncode == 0 and "signed approval" in (r.stdout + r.stderr).lower(), (
         f"deploy must proceed after human approval + signed token: rc={r.returncode} {r.stdout} {r.stderr}")
@@ -702,6 +728,44 @@ def test_eng_deploy_rejects_caller_supplied_public_key_trust_anchor(tmp_path):
     output = r.stdout + r.stderr
     assert r.returncode == 77, f"caller-supplied public key must be refused: rc={r.returncode} {output}"
     assert any(marker in output for marker in ("NO_APPROVAL_PUBLIC_KEY", "BAD_APPROVAL_PUBLIC_KEY", "BAD_APPROVAL_TOKEN"))
+
+
+
+
+def test_eng_deploy_rejects_caller_supplied_public_key_file_trust_anchor(tmp_path):
+    """A caller must not choose the verification key file either.
+
+    Rejecting ENG_DEPLOY_APPROVAL_PUBLIC_KEY is not enough: the caller could
+    otherwise mint a keypair, write the public key to an arbitrary file, point
+    ENG_DEPLOY_APPROVAL_PUBLIC_KEY_FILE at it, and self-approve.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def oc(args):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+                              capture_output=True, text=True)
+
+    oc(["boards", "create", "caller-key-file", "--switch"])
+    approval = json.loads(oc(["--board", "caller-key-file", "create", "APPROVAL", "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "caller-key-file", "create", "deploy",
+                            "--assignee", "engineering-ops", "--skill", "eng-deploy",
+                            "--parent", approval, "--json"]).stdout)["id"]
+    oc(["--board", "caller-key-file", "complete", approval, "--summary", "approved by human"])
+
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        **_signed_deploy_approval_env("b", "c", deploy, approval, public_key_file=tmp_path / "caller.pub"),
+    }
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+                        "--deploy-task", deploy, "--approval-task", approval],
+                       cwd=str(REPO), env=env, capture_output=True, text=True)
+
+    output = r.stdout + r.stderr
+    assert r.returncode == 77, f"caller-selected key file must be refused: rc={r.returncode} {output}"
+    assert "caller-supplied approval public-key file" in output or "BAD_APPROVAL_PUBLIC_KEY" in output
 
 
 def test_eng_deploy_signer_utility_mints_token_accepted_by_deploy_gate(tmp_path):
@@ -751,7 +815,9 @@ def test_eng_deploy_signer_utility_mints_token_accepted_by_deploy_gate(tmp_path)
     ], cwd=str(REPO), capture_output=True, text=True)
     assert signed.returncode == 0, f"signer failed: {signed.stdout} {signed.stderr}"
     material = json.loads(signed.stdout)
-    trusted_public_key = tmp_path / "trusted-approval-public.key"
+    trust_root = tmp_path / "signer-trust"
+    trusted_public_key = trust_root / "deploy-approval" / "public-key.pem"
+    trusted_public_key.parent.mkdir(parents=True, exist_ok=True)
     trusted_public_key.write_text(material["public_key"], encoding="utf-8")
     trusted_public_key.chmod(0o600)
 
@@ -761,9 +827,9 @@ def test_eng_deploy_signer_utility_mints_token_accepted_by_deploy_gate(tmp_path)
         "HERMES_KANBAN_BOARD": "signer",
         "HERMES_KANBAN_TASK": deploy,
         "ENG_DEPLOY_APPROVAL_TOKEN": material["token"],
-        "ENG_DEPLOY_APPROVAL_PUBLIC_KEY_FILE": str(trusted_public_key),
     }
-    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c"],
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
+    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c"],
                        cwd=str(REPO), env=env, capture_output=True, text=True)
     assert r.returncode == 0 and "signed approval" in (r.stdout + r.stderr).lower(), (
         f"signed token from utility must authorize approved dry-run: rc={r.returncode} {r.stdout} {r.stderr}"
@@ -1020,14 +1086,16 @@ def test_deploy_script_dry_runs_safely_and_refuses_execute_without_target(tmp_pa
     deploy = json.loads(oc(["--board", "d", "create", "deploy", "--assignee", "engineering-ops",
                             "--parent", appr, "--json"]).stdout)["id"]
     oc(["--board", "d", "complete", appr, "--summary", "approved by human"])
+    trust_root = tmp_path / "trust"
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
     env = {
         **os.environ,
         "HERMES_HOME": str(home),
-        **_signed_deploy_approval_env("feat/x", "abc123", deploy, appr, public_key_file=tmp_path / "approval.pub"),
+        **_signed_deploy_approval_env("feat/x", "abc123", deploy, appr, trust_root=trust_root),
     }
 
     # Dry-run WITH direct-parent approval: exits 0, performs no real deploy.
-    r = subprocess.run(["bash", str(DEPLOY), "--branch", "feat/x", "--commit", "abc123",
+    r = subprocess.run(["bash", str(deploy_script), "--branch", "feat/x", "--commit", "abc123",
                         "--deploy-task", deploy, "--approval-task", appr],
                        cwd=str(REPO), env=env, capture_output=True, text=True)
     assert r.returncode == 0, f"dry-run should succeed with approval: rc={r.returncode} err={r.stderr!r}"
