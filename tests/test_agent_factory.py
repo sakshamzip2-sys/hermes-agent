@@ -670,6 +670,79 @@ def test_eng_deploy_execute_maya_target_uses_allowlisted_ssh_flow(tmp_path):
     assert "ssh -o BatchMode=yes -- root@100.124.164.84" in log_text
 
 
+def test_eng_deploy_execute_maya_target_supports_local_vm_flow(tmp_path):
+    """When eng_deploy.sh already runs on Maya, it must not require self-SSH."""
+    home = tmp_path / "home"; home.mkdir()
+    fake_bin = tmp_path / "bin"; fake_bin.mkdir()
+    log = tmp_path / "deploy.log"
+    real_python = sys.executable
+
+    python = fake_bin / "python3"
+    python.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [ \"${1:-}\" = \"-\" ]; then\n"
+        f"  exec {real_python} \"$@\"\n"
+        "fi\n"
+        f"printf 'python3 %s\\n' \"$*\" >> {log}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    for name in ("systemctl", "curl"):
+        path = fake_bin / name
+        path.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '{name} %s\\n' \"$*\" >> {log}\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+    for name in ("scp", "ssh"):
+        path = fake_bin / name
+        path.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '{name} %s\\n' \"$*\" >> {log}\n"
+            "exit 99\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+
+    wheel = tmp_path / "hermes_agent-0.18.8-py3-none-any.whl"
+    wheel.write_bytes(b"fake wheel bytes")
+
+    def oc(args):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        return subprocess.run(["oc", "kanban", *args], env=env, capture_output=True, text=True)
+
+    oc(["boards", "create", "deploy-test", "--switch"])
+    appr = json.loads(oc(["--board", "deploy-test", "create", "APPROVAL", "--json"]).stdout)["id"]
+    deploy = json.loads(oc(["--board", "deploy-test", "create", "deploy", "--assignee", "engineering-ops",
+                            "--parent", appr, "--json"]).stdout)["id"]
+    oc(["--board", "deploy-test", "complete", appr, "--summary", "approved by human"])
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "ENG_DEPLOY_MAYA_HOST": "local",
+        "ENG_DEPLOY_MAYA_HEALTH_URL": "http://127.0.0.1:8642/health",
+        **_signed_deploy_approval_env("b", "c", deploy, appr, public_key_file=tmp_path / "approval.pub"),
+    }
+
+    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+                        "--target", "maya-hermes-wheel", "--wheel", str(wheel),
+                        "--execute", "--deploy-task", deploy, "--approval-task", appr],
+                       env=env, capture_output=True, text=True)
+
+    assert r.returncode == 0, f"{r.stdout}\n{r.stderr}\n{log.read_text(encoding='utf-8') if log.exists() else ''}"
+    assert "DEPLOY: EXECUTE OK" in r.stdout
+    log_text = log.read_text(encoding="utf-8")
+    assert "python3 -m pip install --break-system-packages --force-reinstall --no-deps" in log_text
+    assert "systemctl restart hermes-gateway.service" in log_text
+    assert "curl -fsS http://127.0.0.1:8642/health" in log_text
+    assert "scp " not in log_text
+    assert "ssh " not in log_text
+
+
 # --------------------------------------------------------------------------- #
 # _bound config-union (P3) + ops allowlist + credential blast radius
 # --------------------------------------------------------------------------- #

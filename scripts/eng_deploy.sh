@@ -289,6 +289,15 @@ case "$TARGET" in
     case "$wheel_base" in
       (*[!A-Za-z0-9_.-]* | "" | -* | *..*) echo "eng_deploy.sh: invalid wheel basename: $wheel_base" >&2; exit 64 ;;
     esac
+    if [ "$MAYA_HOST" = "local" ]; then
+      echo "eng_deploy.sh: deploying wheel locally on Maya service=$MAYA_SERVICE target=$TARGET"
+      python3 -m pip install --break-system-packages --force-reinstall --no-deps "$WHEEL"
+      systemctl restart "$MAYA_SERVICE"
+      systemctl is-active "$MAYA_SERVICE"
+      curl -fsS "$MAYA_HEALTH_URL" >/dev/null
+      echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=local service=$MAYA_SERVICE ts=$STAMP)"
+      exit 0
+    fi
     remote_wheel="/root/$wheel_base"
     echo "eng_deploy.sh: deploying wheel to Maya host=$MAYA_HOST service=$MAYA_SERVICE target=$TARGET"
     scp -q -- "$WHEEL" "$MAYA_HOST:$remote_wheel"
