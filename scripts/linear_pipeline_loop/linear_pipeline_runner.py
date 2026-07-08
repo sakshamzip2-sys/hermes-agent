@@ -918,6 +918,7 @@ def main() -> int:
         claude_sid = str(uuid.uuid4())  # persistent Claude planner/tester session across the flow
         codex_sid = ""  # persistent Codex executor session across hops/replans
         claude_started = False
+        replan_reason = ""  # on a corrective replan, the prod-monitor failure detail fed to the resumed planner + Codex
         for _replan_attempt in range(MAX_REPLAN):  # P5: monitor failure re-enters the planner (bounded)
             intake_issue = stage_issue(details["created_issues"], "hermes_intake")
             set_issue_state(registry, intake_issue, "In Progress", details)
@@ -938,6 +939,14 @@ def main() -> int:
                 "Return JSON with marker PLANNER_OK, the linear_issue_id, architecture_plan, execution_handoff, and test_handoff. "
                 f"Linear issue: {planner_issue.get('identifier')} {planner_issue.get('url')}\n"
                 f"Goal: {args.goal}"
+                + (
+                    f"\n\nCORRECTIVE REPLAN (attempt {_replan_attempt + 1}/{MAX_REPLAN}): a previous version of this plan was "
+                    "built, tested, promoted, and then FAILED production monitoring. You are resuming your own prior session, "
+                    "so you already have that plan in context — do NOT repeat it verbatim. Revise the plan to fix this "
+                    f"specific production failure:\n{replan_reason}"
+                    if replan_reason
+                    else ""
+                )
             )
             planner = run_claude_stage(hermes_home, "planner", planner_issue, planner_prompt, "PLANNER_OK", session_id=claude_sid, resume=claude_started)
             details["stage_results"]["planner"] = planner
@@ -965,7 +974,7 @@ def main() -> int:
             tester_issue = stage_issue(details["created_issues"], "tester")
             codex: dict[str, Any] = {}
             tester: dict[str, Any] = {}
-            prior_gaps = ""
+            prior_gaps = replan_reason  # corrective replan hands the prod-failure detail to the resumed Codex too (empty on first attempt)
             for hop in range(MAX_HOPS):
                 set_issue_state(registry, codex_issue, "In Progress", details)
                 codex = run_codex_stage(codex_issue, orchestrator, args.goal, args.run_id, prior_gaps=prior_gaps, resume_session_id=codex_sid)
@@ -1030,7 +1039,11 @@ def main() -> int:
             create_comment(registry, issue_id=monitor_issue["identifier"], body=f"Monitor feedback:\n\n```json\n{json.dumps(monitor, indent=2)[:6000]}\n```")
             if monitor.get("outcome") != "completed":
                 if _replan_attempt < MAX_REPLAN - 1:
-                    create_comment(registry, issue_id=monitor_issue["identifier"], body=f"Monitor detected a production failure; re-entering the planner (replan {_replan_attempt + 1}/{MAX_REPLAN}).")
+                    replan_reason = (
+                        f"Production monitor FAILED (blocker={monitor.get('blocker') or 'monitor_failed'}). "
+                        f"Probes: {json.dumps(monitor.get('probes') or [])[:1000]}"
+                    )
+                    create_comment(registry, issue_id=monitor_issue["identifier"], body=f"Monitor detected a production failure; re-entering the planner (replan {_replan_attempt + 1}/{MAX_REPLAN}) with the failure detail attached.")
                     set_issue_state(registry, monitor_issue, "Todo", details)
                     continue
                 return block(args, "monitor_failed", details, "Inspect gateway logs and create a Linear incident issue.", registry, monitor_issue)
