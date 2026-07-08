@@ -476,6 +476,19 @@ def run_hermes_stage(issue: dict[str, Any], planner_result: dict[str, Any], goal
     return result
 
 
+def persist_run_to_hermes_memory(hermes_home: Path, run_id: str, note: str) -> None:
+    """Hermes acts as the pipeline's persistent memory: append a durable run record to
+    Hermes's built-in MEMORY.md so later runs and the intake stage recall prior context.
+    """
+    try:
+        mem = hermes_home / "memories" / "MEMORY.md"
+        mem.parent.mkdir(parents=True, exist_ok=True)
+        with mem.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n(pipeline {run_id}) {note}\n\u00a7\n")
+    except Exception:
+        pass
+
+
 def run_hermes_intake_stage(issue: dict[str, Any], goal: str) -> dict[str, Any]:
     """Hermes is the FRONT DOOR (P1): intake enters Hermes FIRST, before the planner.
 
@@ -886,6 +899,7 @@ def main() -> int:
             if intake.get("outcome") != "completed":
                 return block(args, intake.get("blocker") or "hermes_intake_failed", details, "Inspect Hermes CLI/router/memory on Maya and rerun.", registry, intake_issue)
             set_issue_state(registry, intake_issue, "Done", details)
+            persist_run_to_hermes_memory(hermes_home, args.run_id, f"Intake recorded goal to Hermes persistent memory: {args.goal[:200]}")
 
             planner_issue = stage_issue(details["created_issues"], "planner")
             set_issue_state(registry, planner_issue, "In Progress", details)
