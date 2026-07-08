@@ -377,7 +377,7 @@ def run_claude_stage(hermes_home: Path, role: str, issue: dict[str, Any], prompt
         "--model",
         "sonnet",
     ]
-    result = run_cmd(cmd, timeout=200, env=claude_env_from_config(hermes_home), output_limit=12000)
+    result = run_cmd(cmd, timeout=200, env=claude_env_from_config(hermes_home), output_limit=12000, cwd="/root/.hermes/linear-pipeline-loop")
     output = result.get("output", "")
     result["final_text"] = extract_json_field(output, "result")[:5000]
     if result.get("returncode") != 0:
@@ -415,10 +415,14 @@ def extract_json_field(text: str, field: str) -> str:
 
 def run_hermes_stage(issue: dict[str, Any], planner_result: dict[str, Any], goal: str) -> dict[str, Any]:
     prompt = (
-        "You are Hermes orchestrator. Work from this Linear issue and the planner handoff only. "
-        "Do not use tools for this smoke stage. Return JSON with marker HERMES_ORCHESTRATOR_OK, "
-        f"linear_issue_id {issue.get('identifier')}, codex_handoff, and test_handoff. "
-        "The upstream planner completed with marker PLANNER_OK and its full plan is already written to Linear. "
+        "You are the orchestration coordinator for an engineering pipeline (the 'Hermes' orchestrate "
+        "step). The upstream planner produced a plan. Your only job on this step: turn that plan into a "
+        "concise handoff for the downstream Codex executor and the tester. This is a lightweight "
+        "coordination step — do NOT implement the task and do NOT use tools; just output the JSON. "
+        "Output ONLY a JSON object with exactly these fields: \"status\": \"HERMES_ORCHESTRATOR_OK\" "
+        "(the required completion token for this step, not a claim the work is done), "
+        f"\"linear_issue_id\": \"{issue.get('identifier')}\", \"codex_handoff\": what the executor should build, "
+        "and \"test_handoff\": what the tester should verify. "
         f"Goal: {goal}"
     )
     cmd = [
@@ -476,21 +480,113 @@ def run_hermes_stage(issue: dict[str, Any], planner_result: dict[str, Any], goal
     return result
 
 
-def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: str, run_id: str) -> dict[str, Any]:
+def persist_run_to_hermes_memory(hermes_home: Path, run_id: str, note: str) -> None:
+    """Hermes acts as the pipeline's persistent memory: append a durable run record to
+    Hermes's built-in MEMORY.md so later runs and the intake stage recall prior context.
+    """
+    try:
+        mem = hermes_home / "memories" / "MEMORY.md"
+        mem.parent.mkdir(parents=True, exist_ok=True)
+        with mem.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n(pipeline {run_id}) {note}\n\u00a7\n")
+    except Exception:
+        pass
+
+
+def run_hermes_intake_stage(issue: dict[str, Any], goal: str) -> dict[str, Any]:
+    """Hermes is the FRONT DOOR (P1): intake enters Hermes FIRST, before the planner.
+
+    Hermes records the goal to its built-in persistent memory (the durable coordination
+    layer) and emits a planning brief that the downstream Claude Code planner consumes.
+    This inverts the earlier planner-first order so Hermes is the true intake orchestrator.
+    """
+    prompt = (
+        "You are the intake coordinator for an engineering pipeline (this is the front-door "
+        "'Hermes' intake step that runs before the planner). Your only job on this step: read the "
+        "engineering goal below and produce a short structured intake record for the downstream "
+        "planner. This is a lightweight coordination step — do NOT implement the task, do NOT use "
+        "tools or write any files; just output the JSON. Output ONLY a JSON object with exactly "
+        "these fields: \"status\": \"HERMES_INTAKE_OK\" (this is the required completion token for "
+        f"the intake step, not a claim the work is done), \"linear_issue_id\": \"{issue.get('identifier')}\", "
+        "and \"planner_brief\": a 1-2 sentence brief telling the planner what to plan. "
+        f"Goal: {goal}"
+    )
+    cmd = [
+        "timeout",
+        "240",
+        "oc",
+        "--output-format",
+        "json",
+        "--max-turns",
+        "1",
+        "--disallowed-tools",
+        KANBAN_TOOL_DENY,
+        "-z",
+        prompt,
+    ]
+    result = run_cmd(
+        cmd,
+        timeout=260,
+        env={
+            "HERMES_HOME_MODE": "0710",
+            "OTEL_SDK_DISABLED": "true",
+            "GRPC_ENABLE_FORK_SUPPORT": "0",
+            "NO_COLOR": "1",
+            "TERM": "dumb",
+        },
+        output_limit=14000,
+    )
+    output = result.get("output", "")
+    semantic_ok = (
+        '"failed": false' in output
+        and "HERMES_INTAKE_OK" in output
+        and bool(issue.get("identifier") and issue["identifier"] in output)
+    )
+    if result.get("returncode") != 0 or not semantic_ok:
+        result["outcome"] = "blocked"
+        result["blocker"] = "hermes_intake_failed"
+    else:
+        result["outcome"] = "completed"
+        result["blocker"] = BLOCKER_NONE
+    return result
+
+
+MAX_HOPS = 3  # P2: bounded Codex<->tester recursive hops (cost cap; each hop bills real sessions).
+MAX_REPLAN = 2  # P5: bounded monitor->planner re-entry (each replan re-runs the pipeline).
+
+
+def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: str, run_id: str, prior_gaps: str = "") -> dict[str, Any]:
     loop_dir = Path("/root/.hermes/linear-pipeline-loop")
     run_dir = loop_dir / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     out_file = str(run_dir / "codex-last-message.txt")
     artifact_file = run_dir / "codex_execution_artifact.json"
-    prompt = (
-        "Work from this Linear issue and Hermes handoff. This is a scoped VM proof stage. "
-        f"You may write exactly one file: {artifact_file}. Do not write anywhere else. "
-        "Create that file as valid JSON with marker CODEX_EXECUTOR_OK, linear_issue_id, stage_outcome=\"passed\", "
-        "implementation_summary, and evidence. Then return the same JSON as your final answer. "
-        f"Linear issue: {issue.get('identifier')} {issue.get('url')}\n"
-        f"Goal: {goal}\n"
-        f"Hermes output: {hermes_result.get('output', '')[:4000]}"
-    )
+    # Real-task mode: when PIPELINE_TASK_DIR is set, Codex implements REAL code + tests in that
+    # directory (not a proof stub). Otherwise it runs the original scoped smoke-proof stage.
+    task_dir = os.environ.get("PIPELINE_TASK_DIR", "").strip()
+    work_dir = Path(task_dir) if task_dir else loop_dir
+    if task_dir:
+        prompt = (
+            f"Implement the engineering task below IN your working directory ({task_dir}). Write real, working "
+            "code AND its tests as real files on disk, then RUN the tests and confirm they pass. Return JSON with "
+            "marker CODEX_EXECUTOR_OK, linear_issue_id, stage_outcome=\"passed\" ONLY if the tests actually pass, "
+            "implementation_summary (the files you wrote), and evidence (the exact test command and its output). "
+            f"Linear issue: {issue.get('identifier')} {issue.get('url')}\n"
+            f"Task: {goal}\n"
+            f"Hermes output: {hermes_result.get('output', '')[:2000]}"
+            + (f"\nPRIOR TESTER GAPS to fix on this hop: {prior_gaps[:2000]}" if prior_gaps else "")
+        )
+    else:
+        prompt = (
+            "Work from this Linear issue and Hermes handoff. This is a scoped VM proof stage. "
+            f"You may write exactly one file: {artifact_file}. Do not write anywhere else. "
+            "Create that file as valid JSON with marker CODEX_EXECUTOR_OK, linear_issue_id, stage_outcome=\"passed\", "
+            "implementation_summary, and evidence. Then return the same JSON as your final answer. "
+            f"Linear issue: {issue.get('identifier')} {issue.get('url')}\n"
+            f"Goal: {goal}\n"
+            f"Hermes output: {hermes_result.get('output', '')[:4000]}"
+            + (f"\nPRIOR TESTER GAPS to fix on this hop (address these specifically): {prior_gaps[:2000]}" if prior_gaps else "")
+        )
     cmd = [
         "timeout",
         "240",
@@ -499,7 +595,7 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
         "never",
         "exec",
         "--cd",
-        str(loop_dir),
+        str(work_dir),
         "--sandbox",
         "workspace-write",
         "--skip-git-repo-check",
@@ -511,7 +607,7 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
         out_file,
         prompt,
     ]
-    result = run_cmd(cmd, timeout=260, output_limit=12000)
+    result = run_cmd(cmd, timeout=260, output_limit=12000, cwd=str(work_dir))
     try:
         final = Path(out_file).read_text(encoding="utf-8")[:4000]
     except OSError:
@@ -547,6 +643,43 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
     else:
         result["outcome"] = "completed"
         result["blocker"] = BLOCKER_NONE
+    return result
+
+
+def run_tester_swarm_stage(hermes_home: Path, issue: dict[str, Any], codex_result: dict[str, Any], goal: str, n_agents: int = 3) -> dict[str, Any]:
+    """P3: QA-swarm tester. Fans out N independent Claude QA agents; each GENERATES its own
+    test dataset / test_cases (correctness, adversarial, and an A/B regression dimension) from
+    the Codex proof, evaluates them, and votes. Passes only on a majority (grader-diverse).
+    """
+    codex_out = f"{codex_result.get('output', '')[:2500]}\n{codex_result.get('artifact', '')[:2500]}"
+    dimensions = ["correctness + edge-case dataset", "adversarial / negative dataset", "A/B regression comparison dataset (baseline vs candidate)"]
+    agents: list[dict[str, Any]] = []
+    votes: list[bool] = []
+    for k in range(n_agents):
+        dim = dimensions[k % len(dimensions)]
+        prompt = (
+            f"You are QA-swarm agent {k + 1}/{n_agents}. Independently GENERATE your own test dataset / "
+            f"test_cases for the '{dim}' dimension from the Codex proof, evaluate them, and vote. Do not use "
+            "tools. Return JSON with marker QA_SWARM_OK, linear_issue_id, generated_test_cases (a list), "
+            "ab_test (baseline-vs-candidate note), and CRITICALLY a top-level field exactly "
+            "\"vote\": \"pass\" or \"vote\": \"fail\" — vote \"pass\" unless you found a blocking defect. "
+            f"Linear issue: {issue.get('identifier')}\nGoal: {goal}\nCodex proof: {codex_out}"
+        )
+        r = run_claude_stage(hermes_home, "qa_swarm", issue, prompt, "QA_SWARM_OK")
+        r["dimension"] = dim
+        agents.append(r)
+        blob = r.get("final_text", "") + " " + r.get("output", "")
+        explicit_fail = bool(re.search(r'"(?:vote|pass_fail|verdict)"\s*:\s*"fail"', blob, re.IGNORECASE))
+        votes.append(r.get("outcome") == "completed" and not explicit_fail)
+    passes = sum(1 for v in votes if v)
+    result: dict[str, Any] = {"agents": agents, "votes": votes, "passes": passes, "n_agents": n_agents}
+    if passes >= (n_agents // 2 + 1):
+        result["outcome"] = "completed"
+        result["blocker"] = BLOCKER_NONE
+    else:
+        result["outcome"] = "blocked"
+        result["blocker"] = "qa_swarm_failed"
+        result["reason"] = f"QA swarm majority-fail: {passes}/{n_agents} agents voted pass"
     return result
 
 
@@ -738,10 +871,12 @@ def main() -> int:
         details["linear_mcp_rw"] = True
 
         specs = [
+            ("hermes_intake", "Hermes front-door intake + persistent memory"),
             ("planner", "Claude Code planner"),
             ("orchestrator", "Hermes orchestrator"),
             ("codex_executor", "Codex executor xhigh"),
             ("tester", "Claude Code tester"),
+            ("qa_swarm", "QA swarm - dataset-generating A/B test agents"),
             ("production_promotion", "Human-gated production smoke; Codex deploy operator only after approval"),
             ("monitor", "Deterministic monitor feedback; Codex remediation only after alert"),
             ("linear_viewer", "Maya VNC Linear board"),
@@ -780,81 +915,121 @@ def main() -> int:
         if not model_policy.get("ok"):
             return block(args, "model_policy_failed", details, "Fix Maya model policy in /root/.hermes live profile configs, then rerun.", registry, root_issue)
 
-        planner_issue = stage_issue(details["created_issues"], "planner")
-        set_issue_state(registry, planner_issue, "In Progress", details)
-        planner_prompt = (
-            "Plan the pipeline stage from Linear only. Do not use tools. "
-            "Return JSON with marker PLANNER_OK, the linear_issue_id, architecture_plan, execution_handoff, and test_handoff. "
-            f"Linear issue: {planner_issue.get('identifier')} {planner_issue.get('url')}\n"
-            f"Goal: {args.goal}"
-        )
-        planner = run_claude_stage(hermes_home, "planner", planner_issue, planner_prompt, "PLANNER_OK")
-        details["stage_results"]["planner"] = planner
-        details["commands"].append(planner)
-        create_comment(registry, issue_id=planner_issue["identifier"], body=f"Planner result:\n\n```json\n{json.dumps(planner, indent=2)[:6000]}\n```")
-        if planner.get("outcome") != "completed":
-            return block(args, planner.get("blocker") or "planner_failed", details, "Restore Claude Code router auth/capacity on Maya, then rerun.", registry, planner_issue)
-        set_issue_state(registry, planner_issue, "Done", details)
+        for _replan_attempt in range(MAX_REPLAN):  # P5: monitor failure re-enters the planner (bounded)
+            intake_issue = stage_issue(details["created_issues"], "hermes_intake")
+            set_issue_state(registry, intake_issue, "In Progress", details)
+            intake = run_hermes_intake_stage(intake_issue, args.goal)
+            details["stage_results"]["hermes_intake"] = intake
+            details["commands"].append(intake)
+            create_comment(registry, issue_id=intake_issue["identifier"], body=f"Hermes intake result:\n\n```json\n{json.dumps(intake, indent=2)[:6000]}\n```")
+            if intake.get("outcome") != "completed":
+                return block(args, intake.get("blocker") or "hermes_intake_failed", details, "Inspect Hermes CLI/router/memory on Maya and rerun.", registry, intake_issue)
+            set_issue_state(registry, intake_issue, "Done", details)
+            persist_run_to_hermes_memory(hermes_home, args.run_id, f"Intake recorded goal to Hermes persistent memory: {args.goal[:200]}")
 
-        orchestrator_issue = stage_issue(details["created_issues"], "orchestrator")
-        set_issue_state(registry, orchestrator_issue, "In Progress", details)
-        orchestrator = run_hermes_stage(orchestrator_issue, planner, args.goal)
-        details["stage_results"]["orchestrator"] = orchestrator
-        details["commands"].append(orchestrator)
-        create_comment(registry, issue_id=orchestrator_issue["identifier"], body=f"Hermes orchestrator result:\n\n```json\n{json.dumps(orchestrator, indent=2)[:6000]}\n```")
-        if orchestrator.get("outcome") != "completed":
-            return block(args, "hermes_orchestrator_failed", details, "Inspect Hermes CLI/router output and rerun.", registry, orchestrator_issue)
-        set_issue_state(registry, orchestrator_issue, "Done", details)
+            planner_issue = stage_issue(details["created_issues"], "planner")
+            set_issue_state(registry, planner_issue, "In Progress", details)
+            planner_prompt = (
+                "Plan the pipeline stage from Linear and the upstream Hermes intake brief only. Do not use tools. "
+                "Hermes (the front door) already recorded the goal to persistent memory and completed with marker HERMES_INTAKE_OK. "
+                "Return JSON with marker PLANNER_OK, the linear_issue_id, architecture_plan, execution_handoff, and test_handoff. "
+                f"Linear issue: {planner_issue.get('identifier')} {planner_issue.get('url')}\n"
+                f"Goal: {args.goal}"
+            )
+            planner = run_claude_stage(hermes_home, "planner", planner_issue, planner_prompt, "PLANNER_OK")
+            details["stage_results"]["planner"] = planner
+            details["commands"].append(planner)
+            create_comment(registry, issue_id=planner_issue["identifier"], body=f"Planner result:\n\n```json\n{json.dumps(planner, indent=2)[:6000]}\n```")
+            if planner.get("outcome") != "completed":
+                return block(args, planner.get("blocker") or "planner_failed", details, "Restore Claude Code router auth/capacity on Maya, then rerun.", registry, planner_issue)
+            set_issue_state(registry, planner_issue, "Done", details)
 
-        codex_issue = stage_issue(details["created_issues"], "codex_executor")
-        set_issue_state(registry, codex_issue, "In Progress", details)
-        codex = run_codex_stage(codex_issue, orchestrator, args.goal, args.run_id)
-        details["stage_results"]["codex_executor"] = codex
-        details["commands"].append(codex)
-        create_comment(registry, issue_id=codex_issue["identifier"], body=f"Codex executor result:\n\n```json\n{json.dumps(codex, indent=2)[:6000]}\n```")
-        if codex.get("outcome") != "completed":
-            return block(args, codex.get("blocker") or "codex_execution_failed", details, "Fix Codex auth/model-effort routing on Maya, then rerun.", registry, codex_issue)
-        set_issue_state(registry, codex_issue, "Done", details)
+            orchestrator_issue = stage_issue(details["created_issues"], "orchestrator")
+            set_issue_state(registry, orchestrator_issue, "In Progress", details)
+            orchestrator = run_hermes_stage(orchestrator_issue, planner, args.goal)
+            details["stage_results"]["orchestrator"] = orchestrator
+            details["commands"].append(orchestrator)
+            create_comment(registry, issue_id=orchestrator_issue["identifier"], body=f"Hermes orchestrator result:\n\n```json\n{json.dumps(orchestrator, indent=2)[:6000]}\n```")
+            if orchestrator.get("outcome") != "completed":
+                return block(args, "hermes_orchestrator_failed", details, "Inspect Hermes CLI/router output and rerun.", registry, orchestrator_issue)
+            set_issue_state(registry, orchestrator_issue, "Done", details)
 
-        tester_issue = stage_issue(details["created_issues"], "tester")
-        set_issue_state(registry, tester_issue, "In Progress", details)
-        tester_prompt = (
-            "Verify only the Codex executor proof from Linear context. Do not use tools. "
-            "The harness runs the production gateway smoke separately after this tester stage; do not require pipeline_smoke.py, Linear REST credentials, or BWS_ACCESS_TOKEN. "
-            "Return JSON with marker TESTER_OK, linear_issue_id, pass_fail=\"pass\" only if the Codex output includes CODEX_EXECUTOR_OK, the Codex issue id, a monitored session id, and stage_outcome=\"passed\". "
-            "Return pass_fail=\"fail\" with blockers if those Codex proof checks fail. "
-            f"Linear issue: {tester_issue.get('identifier')} {tester_issue.get('url')}\n"
-            f"Codex output: {codex.get('output', '')[:3000]}\n{codex.get('last_message', '')[:3000]}\n{codex.get('artifact', '')[:3000]}"
-        )
-        tester = run_claude_stage(hermes_home, "tester", tester_issue, tester_prompt, "TESTER_OK")
-        details["stage_results"]["tester"] = tester
-        details["commands"].append(tester)
-        create_comment(registry, issue_id=tester_issue["identifier"], body=f"Tester result:\n\n```json\n{json.dumps(tester, indent=2)[:6000]}\n```")
-        if tester.get("outcome") != "completed":
-            return block(args, tester.get("blocker") or "tester_failed", details, "Restore Claude Code router auth/capacity on Maya, then rerun.", registry, tester_issue)
-        set_issue_state(registry, tester_issue, "Done", details)
+            # P2: recursive Claude<->Codex loop. Codex executes, the Claude tester verifies;
+            # on gaps the tester's findings are fed back to Codex for another hop, bounded by
+            # MAX_HOPS (cost cap — each hop spawns real Codex + Claude sessions).
+            codex_issue = stage_issue(details["created_issues"], "codex_executor")
+            tester_issue = stage_issue(details["created_issues"], "tester")
+            codex: dict[str, Any] = {}
+            tester: dict[str, Any] = {}
+            prior_gaps = ""
+            for hop in range(MAX_HOPS):
+                set_issue_state(registry, codex_issue, "In Progress", details)
+                codex = run_codex_stage(codex_issue, orchestrator, args.goal, args.run_id, prior_gaps=prior_gaps)
+                details["stage_results"][f"codex_executor_hop{hop}"] = codex
+                details["commands"].append(codex)
+                create_comment(registry, issue_id=codex_issue["identifier"], body=f"Codex executor result (hop {hop}):\n\n```json\n{json.dumps(codex, indent=2)[:6000]}\n```")
+                if codex.get("outcome") != "completed":
+                    return block(args, codex.get("blocker") or "codex_execution_failed", details, "Fix Codex auth/model-effort routing on Maya, then rerun.", registry, codex_issue)
+                set_issue_state(registry, codex_issue, "Done", details)
 
-        promotion_issue = stage_issue(details["created_issues"], "production_promotion")
-        set_issue_state(registry, promotion_issue, "In Progress", details)
-        promotion = run_promotion_stage()
-        details["stage_results"]["production_promotion"] = promotion
-        details["commands"].extend(promotion.get("commands") or [])
-        create_comment(registry, issue_id=promotion_issue["identifier"], body=f"Production gateway smoke:\n\n```json\n{json.dumps(promotion, indent=2)[:6000]}\n```")
-        if promotion.get("outcome") != "completed":
-            return block(args, "promotion_failed", details, "Inspect hermes-gateway.service and /health on Maya.", registry, promotion_issue)
-        set_issue_state(registry, promotion_issue, "Done", details)
+                set_issue_state(registry, tester_issue, "In Progress", details)
+                tester_prompt = (
+                    "Verify only the Codex executor proof from Linear context. Do not use tools. "
+                    "The harness runs the production gateway smoke separately after this tester stage; do not require pipeline_smoke.py, Linear REST credentials, or BWS_ACCESS_TOKEN. "
+                    "Return JSON with marker TESTER_OK, linear_issue_id, pass_fail=\"pass\" only if the Codex output includes CODEX_EXECUTOR_OK, the Codex issue id, a monitored session id, and stage_outcome=\"passed\". "
+                    "Return pass_fail=\"fail\" with blockers if those Codex proof checks fail. "
+                    f"Linear issue: {tester_issue.get('identifier')} {tester_issue.get('url')}\n"
+                    f"Codex output: {codex.get('output', '')[:3000]}\n{codex.get('last_message', '')[:3000]}\n{codex.get('artifact', '')[:3000]}"
+                )
+                tester = run_claude_stage(hermes_home, "tester", tester_issue, tester_prompt, "TESTER_OK")
+                details["stage_results"][f"tester_hop{hop}"] = tester
+                details["commands"].append(tester)
+                create_comment(registry, issue_id=tester_issue["identifier"], body=f"Tester result (hop {hop}):\n\n```json\n{json.dumps(tester, indent=2)[:6000]}\n```")
+                if tester.get("outcome") == "completed":
+                    set_issue_state(registry, tester_issue, "Done", details)
+                    break
+                # Tester found gaps -> feed them back to Codex for another hop, unless the bound is hit.
+                prior_gaps = f"{tester.get('reason', '')} {tester.get('final_text', '')[:1500]}".strip()
+                if hop >= MAX_HOPS - 1:
+                    return block(args, tester.get("blocker") or "tester_failed", details, f"Tester still failing after {MAX_HOPS} Codex<->tester hops; human review required.", registry, tester_issue)
+                create_comment(registry, issue_id=codex_issue["identifier"], body=f"Recursive loop: tester found gaps at hop {hop}; re-dispatching Codex to fix.")
 
-        monitor_issue = stage_issue(details["created_issues"], "monitor")
-        set_issue_state(registry, monitor_issue, "In Progress", details)
-        monitor = run_monitor_stage()
-        details["stage_results"]["monitor"] = monitor
-        for probe in monitor.get("probes") or []:
-            details["commands"].append(probe["active"])
-            details["commands"].append(probe["health"])
-        create_comment(registry, issue_id=monitor_issue["identifier"], body=f"Monitor feedback:\n\n```json\n{json.dumps(monitor, indent=2)[:6000]}\n```")
-        if monitor.get("outcome") != "completed":
-            return block(args, "monitor_failed", details, "Inspect gateway logs and create a Linear incident issue.", registry, monitor_issue)
-        set_issue_state(registry, monitor_issue, "Done", details)
+            qa_swarm_issue = stage_issue(details["created_issues"], "qa_swarm")
+            set_issue_state(registry, qa_swarm_issue, "In Progress", details)
+            qa_swarm = run_tester_swarm_stage(hermes_home, qa_swarm_issue, codex, args.goal)
+            details["stage_results"]["qa_swarm"] = qa_swarm
+            details["commands"].append(qa_swarm)
+            create_comment(registry, issue_id=qa_swarm_issue["identifier"], body=f"QA swarm result:\n\n```json\n{json.dumps(qa_swarm, indent=2)[:6000]}\n```")
+            if qa_swarm.get("outcome") != "completed":
+                return block(args, qa_swarm.get("blocker") or "qa_swarm_failed", details, "QA swarm majority-failed; inspect generated datasets and Codex proof.", registry, qa_swarm_issue)
+            set_issue_state(registry, qa_swarm_issue, "Done", details)
+
+            promotion_issue = stage_issue(details["created_issues"], "production_promotion")
+            set_issue_state(registry, promotion_issue, "In Progress", details)
+            promotion = run_promotion_stage()
+            details["stage_results"]["production_promotion"] = promotion
+            details["commands"].extend(promotion.get("commands") or [])
+            create_comment(registry, issue_id=promotion_issue["identifier"], body=f"Production gateway smoke:\n\n```json\n{json.dumps(promotion, indent=2)[:6000]}\n```")
+            if promotion.get("outcome") != "completed":
+                return block(args, "promotion_failed", details, "Inspect hermes-gateway.service and /health on Maya.", registry, promotion_issue)
+            set_issue_state(registry, promotion_issue, "Done", details)
+
+            monitor_issue = stage_issue(details["created_issues"], "monitor")
+            set_issue_state(registry, monitor_issue, "In Progress", details)
+            monitor = run_monitor_stage()
+            details["stage_results"]["monitor"] = monitor
+            for probe in monitor.get("probes") or []:
+                details["commands"].append(probe["active"])
+                details["commands"].append(probe["health"])
+            create_comment(registry, issue_id=monitor_issue["identifier"], body=f"Monitor feedback:\n\n```json\n{json.dumps(monitor, indent=2)[:6000]}\n```")
+            if monitor.get("outcome") != "completed":
+                if _replan_attempt < MAX_REPLAN - 1:
+                    create_comment(registry, issue_id=monitor_issue["identifier"], body=f"Monitor detected a production failure; re-entering the planner (replan {_replan_attempt + 1}/{MAX_REPLAN}).")
+                    set_issue_state(registry, monitor_issue, "Todo", details)
+                    continue
+                return block(args, "monitor_failed", details, "Inspect gateway logs and create a Linear incident issue.", registry, monitor_issue)
+            set_issue_state(registry, monitor_issue, "Done", details)
+            break  # P5: monitor passed -> exit the replan loop
 
         create_comment(
             registry,
