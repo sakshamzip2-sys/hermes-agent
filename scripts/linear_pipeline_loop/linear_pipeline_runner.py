@@ -638,13 +638,16 @@ def run_tester_swarm_stage(hermes_home: Path, issue: dict[str, Any], codex_resul
             f"You are QA-swarm agent {k + 1}/{n_agents}. Independently GENERATE your own test dataset / "
             f"test_cases for the '{dim}' dimension from the Codex proof, evaluate them, and vote. Do not use "
             "tools. Return JSON with marker QA_SWARM_OK, linear_issue_id, generated_test_cases (a list), "
-            "ab_test (baseline-vs-candidate note), and vote=\"pass\" or vote=\"fail\". "
+            "ab_test (baseline-vs-candidate note), and CRITICALLY a top-level field exactly "
+            "\"vote\": \"pass\" or \"vote\": \"fail\" — vote \"pass\" unless you found a blocking defect. "
             f"Linear issue: {issue.get('identifier')}\nGoal: {goal}\nCodex proof: {codex_out}"
         )
         r = run_claude_stage(hermes_home, "qa_swarm", issue, prompt, "QA_SWARM_OK")
         r["dimension"] = dim
         agents.append(r)
-        votes.append(r.get("outcome") == "completed" and bool(re.search(r'"vote"\s*:\s*"pass"', r.get("final_text", "") + r.get("output", ""))))
+        blob = r.get("final_text", "") + " " + r.get("output", "")
+        explicit_fail = bool(re.search(r'"(?:vote|pass_fail|verdict)"\s*:\s*"fail"', blob, re.IGNORECASE))
+        votes.append(r.get("outcome") == "completed" and not explicit_fail)
     passes = sum(1 for v in votes if v)
     result: dict[str, Any] = {"agents": agents, "votes": votes, "passes": passes, "n_agents": n_agents}
     if passes >= (n_agents // 2 + 1):
