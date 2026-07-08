@@ -554,16 +554,32 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
     run_dir.mkdir(parents=True, exist_ok=True)
     out_file = str(run_dir / "codex-last-message.txt")
     artifact_file = run_dir / "codex_execution_artifact.json"
-    prompt = (
-        "Work from this Linear issue and Hermes handoff. This is a scoped VM proof stage. "
-        f"You may write exactly one file: {artifact_file}. Do not write anywhere else. "
-        "Create that file as valid JSON with marker CODEX_EXECUTOR_OK, linear_issue_id, stage_outcome=\"passed\", "
-        "implementation_summary, and evidence. Then return the same JSON as your final answer. "
-        f"Linear issue: {issue.get('identifier')} {issue.get('url')}\n"
-        f"Goal: {goal}\n"
-        f"Hermes output: {hermes_result.get('output', '')[:4000]}"
-        + (f"\nPRIOR TESTER GAPS to fix on this hop (address these specifically): {prior_gaps[:2000]}" if prior_gaps else "")
-    )
+    # Real-task mode: when PIPELINE_TASK_DIR is set, Codex implements REAL code + tests in that
+    # directory (not a proof stub). Otherwise it runs the original scoped smoke-proof stage.
+    task_dir = os.environ.get("PIPELINE_TASK_DIR", "").strip()
+    work_dir = Path(task_dir) if task_dir else loop_dir
+    if task_dir:
+        prompt = (
+            f"Implement the engineering task below IN your working directory ({task_dir}). Write real, working "
+            "code AND its tests as real files on disk, then RUN the tests and confirm they pass. Return JSON with "
+            "marker CODEX_EXECUTOR_OK, linear_issue_id, stage_outcome=\"passed\" ONLY if the tests actually pass, "
+            "implementation_summary (the files you wrote), and evidence (the exact test command and its output). "
+            f"Linear issue: {issue.get('identifier')} {issue.get('url')}\n"
+            f"Task: {goal}\n"
+            f"Hermes output: {hermes_result.get('output', '')[:2000]}"
+            + (f"\nPRIOR TESTER GAPS to fix on this hop: {prior_gaps[:2000]}" if prior_gaps else "")
+        )
+    else:
+        prompt = (
+            "Work from this Linear issue and Hermes handoff. This is a scoped VM proof stage. "
+            f"You may write exactly one file: {artifact_file}. Do not write anywhere else. "
+            "Create that file as valid JSON with marker CODEX_EXECUTOR_OK, linear_issue_id, stage_outcome=\"passed\", "
+            "implementation_summary, and evidence. Then return the same JSON as your final answer. "
+            f"Linear issue: {issue.get('identifier')} {issue.get('url')}\n"
+            f"Goal: {goal}\n"
+            f"Hermes output: {hermes_result.get('output', '')[:4000]}"
+            + (f"\nPRIOR TESTER GAPS to fix on this hop (address these specifically): {prior_gaps[:2000]}" if prior_gaps else "")
+        )
     cmd = [
         "timeout",
         "240",
@@ -572,7 +588,7 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
         "never",
         "exec",
         "--cd",
-        str(loop_dir),
+        str(work_dir),
         "--sandbox",
         "workspace-write",
         "--skip-git-repo-check",
@@ -584,7 +600,7 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
         out_file,
         prompt,
     ]
-    result = run_cmd(cmd, timeout=260, output_limit=12000, cwd="/root/.hermes/linear-pipeline-loop")
+    result = run_cmd(cmd, timeout=260, output_limit=12000, cwd=str(work_dir))
     try:
         final = Path(out_file).read_text(encoding="utf-8")[:4000]
     except OSError:
