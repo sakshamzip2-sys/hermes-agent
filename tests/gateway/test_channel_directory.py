@@ -28,7 +28,10 @@ def _isolate_channel_aliases(tmp_path_factory):
     that exercise aliases patch CHANNEL_ALIASES_PATH themselves inside the
     test body, which takes precedence over this outer patch."""
     missing = tmp_path_factory.mktemp("aliases") / "none.json"
-    with patch("gateway.channel_directory.CHANNEL_ALIASES_PATH", missing):
+    iso = tmp_path_factory.mktemp("iso_home")
+    with patch("gateway.channel_directory.CHANNEL_ALIASES_PATH", missing), \
+         patch("hermes_state.DEFAULT_DB_PATH", iso / "state.db"), \
+         patch.dict(os.environ, {"HERMES_HOME": str(iso), "HOME": str(iso)}):
         yield
 
 

@@ -3,11 +3,26 @@
 import json
 from unittest.mock import patch, MagicMock
 
+import os
+import pytest
+
 import gateway.mirror as mirror_mod
 from gateway.mirror import (
     mirror_to_session,
     _find_session_id,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_mirror_state(tmp_path_factory):
+    """Isolate HERMES_HOME + HOME so _find_session_id never reads the live
+    production state.db (its PRIMARY source, queried before the sessions.json
+    fallback these tests patch). Without this, live sessions created elsewhere
+    in the full gateway suite leak into these assertions (bucket-E flakiness)."""
+    iso = tmp_path_factory.mktemp("iso_home")
+    with patch("hermes_state.DEFAULT_DB_PATH", iso / "state.db"), \
+         patch.dict(os.environ, {"HERMES_HOME": str(iso), "HOME": str(iso)}):
+        yield
 
 
 def _setup_sessions(tmp_path, sessions_data):

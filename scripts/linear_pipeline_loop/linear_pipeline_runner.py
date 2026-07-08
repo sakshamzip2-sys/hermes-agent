@@ -601,6 +601,7 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
             f"Hermes output: {hermes_result.get('output', '')[:4000]}"
             + (f"\nPRIOR TESTER GAPS to fix on this hop (address these specifically): {prior_gaps[:2000]}" if prior_gaps else "")
         )
+    _cx_timeout = os.environ.get("PIPELINE_CODEX_TIMEOUT", "600")  # heavy real-task builds can exceed 240s; env-overridable
     codex_tail = [
         "--skip-git-repo-check",
         "-m",
@@ -615,10 +616,10 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
         # `codex exec resume` does NOT accept --cd/--sandbox (those are exec-only flags); it reuses
         # the process cwd (run_cmd passes cwd=work_dir) and the resumed session's sandbox policy.
         # Passing them makes clap reject the command, silently breaking persistence across hops.
-        cmd = ["timeout", "240", "codex", "-a", "never", "exec", "resume", resume_session_id, *codex_tail]
+        cmd = ["timeout", _cx_timeout, "codex", "-a", "never", "exec", "resume", resume_session_id, *codex_tail]
     else:
-        cmd = ["timeout", "240", "codex", "-a", "never", "exec", "--cd", str(work_dir), "--sandbox", "workspace-write", *codex_tail]
-    result = run_cmd(cmd, timeout=260, output_limit=12000, cwd=str(work_dir))
+        cmd = ["timeout", _cx_timeout, "codex", "-a", "never", "exec", "--cd", str(work_dir), "--sandbox", "workspace-write", *codex_tail]
+    result = run_cmd(cmd, timeout=int(_cx_timeout) + 20, output_limit=12000, cwd=str(work_dir))
     try:
         final = Path(out_file).read_text(encoding="utf-8")[:4000]
     except OSError:
