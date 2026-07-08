@@ -590,17 +590,7 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
             f"Hermes output: {hermes_result.get('output', '')[:4000]}"
             + (f"\nPRIOR TESTER GAPS to fix on this hop (address these specifically): {prior_gaps[:2000]}" if prior_gaps else "")
         )
-    cmd = [
-        "timeout",
-        "240",
-        "codex",
-        "-a",
-        "never",
-        "exec",
-        "--cd",
-        str(work_dir),
-        "--sandbox",
-        "workspace-write",
+    codex_tail = [
         "--skip-git-repo-check",
         "-m",
         "gpt-5.5",
@@ -611,8 +601,12 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
         prompt,
     ]
     if resume_session_id:
-        _ix = cmd.index("exec") + 1
-        cmd[_ix:_ix] = ["resume", resume_session_id]
+        # `codex exec resume` does NOT accept --cd/--sandbox (those are exec-only flags); it reuses
+        # the process cwd (run_cmd passes cwd=work_dir) and the resumed session's sandbox policy.
+        # Passing them makes clap reject the command, silently breaking persistence across hops.
+        cmd = ["timeout", "240", "codex", "-a", "never", "exec", "resume", resume_session_id, *codex_tail]
+    else:
+        cmd = ["timeout", "240", "codex", "-a", "never", "exec", "--cd", str(work_dir), "--sandbox", "workspace-write", *codex_tail]
     result = run_cmd(cmd, timeout=260, output_limit=12000, cwd=str(work_dir))
     try:
         final = Path(out_file).read_text(encoding="utf-8")[:4000]
