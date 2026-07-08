@@ -415,10 +415,14 @@ def extract_json_field(text: str, field: str) -> str:
 
 def run_hermes_stage(issue: dict[str, Any], planner_result: dict[str, Any], goal: str) -> dict[str, Any]:
     prompt = (
-        "You are Hermes orchestrator. Work from this Linear issue and the planner handoff only. "
-        "Do not use tools for this smoke stage. Return JSON with marker HERMES_ORCHESTRATOR_OK, "
-        f"linear_issue_id {issue.get('identifier')}, codex_handoff, and test_handoff. "
-        "The upstream planner completed with marker PLANNER_OK and its full plan is already written to Linear. "
+        "You are the orchestration coordinator for an engineering pipeline (the 'Hermes' orchestrate "
+        "step). The upstream planner produced a plan. Your only job on this step: turn that plan into a "
+        "concise handoff for the downstream Codex executor and the tester. This is a lightweight "
+        "coordination step — do NOT implement the task and do NOT use tools; just output the JSON. "
+        "Output ONLY a JSON object with exactly these fields: \"status\": \"HERMES_ORCHESTRATOR_OK\" "
+        "(the required completion token for this step, not a claim the work is done), "
+        f"\"linear_issue_id\": \"{issue.get('identifier')}\", \"codex_handoff\": what the executor should build, "
+        "and \"test_handoff\": what the tester should verify. "
         f"Goal: {goal}"
     )
     cmd = [
@@ -497,11 +501,14 @@ def run_hermes_intake_stage(issue: dict[str, Any], goal: str) -> dict[str, Any]:
     This inverts the earlier planner-first order so Hermes is the true intake orchestrator.
     """
     prompt = (
-        "You are Hermes, the front-door orchestrator AND durable persistent memory of this "
-        "engineering pipeline. Intake for this run enters you FIRST, before any planner. "
-        "Record the goal to your persistent memory, then emit a concise planning brief for the "
-        "downstream Claude Code planner. Do not use tools for this smoke stage. Return JSON with "
-        f"marker HERMES_INTAKE_OK, linear_issue_id {issue.get('identifier')}, and planner_brief. "
+        "You are the intake coordinator for an engineering pipeline (this is the front-door "
+        "'Hermes' intake step that runs before the planner). Your only job on this step: read the "
+        "engineering goal below and produce a short structured intake record for the downstream "
+        "planner. This is a lightweight coordination step — do NOT implement the task, do NOT use "
+        "tools or write any files; just output the JSON. Output ONLY a JSON object with exactly "
+        "these fields: \"status\": \"HERMES_INTAKE_OK\" (this is the required completion token for "
+        f"the intake step, not a claim the work is done), \"linear_issue_id\": \"{issue.get('identifier')}\", "
+        "and \"planner_brief\": a 1-2 sentence brief telling the planner what to plan. "
         f"Goal: {goal}"
     )
     cmd = [
