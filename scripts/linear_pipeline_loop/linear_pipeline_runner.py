@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -365,7 +366,7 @@ def stage_issue(created: list[dict[str, Any]], role: str) -> dict[str, Any]:
     raise KeyError(role)
 
 
-def run_claude_stage(hermes_home: Path, role: str, issue: dict[str, Any], prompt: str, marker: str) -> dict[str, Any]:
+def run_claude_stage(hermes_home: Path, role: str, issue: dict[str, Any], prompt: str, marker: str, session_id: str = "", resume: bool = False) -> dict[str, Any]:
     cmd = [
         "timeout",
         "180",
@@ -377,6 +378,8 @@ def run_claude_stage(hermes_home: Path, role: str, issue: dict[str, Any], prompt
         "--model",
         "sonnet",
     ]
+    if session_id:
+        cmd += (["-r", session_id] if resume else ["--session-id", session_id])
     result = run_cmd(cmd, timeout=200, env=claude_env_from_config(hermes_home), output_limit=12000, cwd="/root/.hermes/linear-pipeline-loop")
     output = result.get("output", "")
     result["final_text"] = extract_json_field(output, "result")[:5000]
@@ -555,7 +558,7 @@ MAX_HOPS = 3  # P2: bounded Codex<->tester recursive hops (cost cap; each hop bi
 MAX_REPLAN = 2  # P5: bounded monitor->planner re-entry (each replan re-runs the pipeline).
 
 
-def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: str, run_id: str, prior_gaps: str = "") -> dict[str, Any]:
+def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: str, run_id: str, prior_gaps: str = "", resume_session_id: str = "") -> dict[str, Any]:
     loop_dir = Path("/root/.hermes/linear-pipeline-loop")
     run_dir = loop_dir / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -607,6 +610,9 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
         out_file,
         prompt,
     ]
+    if resume_session_id:
+        _ix = cmd.index("exec") + 1
+        cmd[_ix:_ix] = ["resume", resume_session_id]
     result = run_cmd(cmd, timeout=260, output_limit=12000, cwd=str(work_dir))
     try:
         final = Path(out_file).read_text(encoding="utf-8")[:4000]
@@ -915,6 +921,9 @@ def main() -> int:
         if not model_policy.get("ok"):
             return block(args, "model_policy_failed", details, "Fix Maya model policy in /root/.hermes live profile configs, then rerun.", registry, root_issue)
 
+        claude_sid = str(uuid.uuid4())  # persistent Claude planner/tester session across the flow
+        codex_sid = ""  # persistent Codex executor session across hops/replans
+        claude_started = False
         for _replan_attempt in range(MAX_REPLAN):  # P5: monitor failure re-enters the planner (bounded)
             intake_issue = stage_issue(details["created_issues"], "hermes_intake")
             set_issue_state(registry, intake_issue, "In Progress", details)
@@ -936,13 +945,14 @@ def main() -> int:
                 f"Linear issue: {planner_issue.get('identifier')} {planner_issue.get('url')}\n"
                 f"Goal: {args.goal}"
             )
-            planner = run_claude_stage(hermes_home, "planner", planner_issue, planner_prompt, "PLANNER_OK")
+            planner = run_claude_stage(hermes_home, "planner", planner_issue, planner_prompt, "PLANNER_OK", session_id=claude_sid, resume=claude_started)
             details["stage_results"]["planner"] = planner
             details["commands"].append(planner)
             create_comment(registry, issue_id=planner_issue["identifier"], body=f"Planner result:\n\n```json\n{json.dumps(planner, indent=2)[:6000]}\n```")
             if planner.get("outcome") != "completed":
                 return block(args, planner.get("blocker") or "planner_failed", details, "Restore Claude Code router auth/capacity on Maya, then rerun.", registry, planner_issue)
             set_issue_state(registry, planner_issue, "Done", details)
+            claude_started = True  # Claude session established; tester + replans resume it
 
             orchestrator_issue = stage_issue(details["created_issues"], "orchestrator")
             set_issue_state(registry, orchestrator_issue, "In Progress", details)
@@ -964,7 +974,9 @@ def main() -> int:
             prior_gaps = ""
             for hop in range(MAX_HOPS):
                 set_issue_state(registry, codex_issue, "In Progress", details)
-                codex = run_codex_stage(codex_issue, orchestrator, args.goal, args.run_id, prior_gaps=prior_gaps)
+                codex = run_codex_stage(codex_issue, orchestrator, args.goal, args.run_id, prior_gaps=prior_gaps, resume_session_id=codex_sid)
+                if not codex_sid and codex.get("session_id"):
+                    codex_sid = codex["session_id"]  # persist Codex session across hops/replans
                 details["stage_results"][f"codex_executor_hop{hop}"] = codex
                 details["commands"].append(codex)
                 create_comment(registry, issue_id=codex_issue["identifier"], body=f"Codex executor result (hop {hop}):\n\n```json\n{json.dumps(codex, indent=2)[:6000]}\n```")
@@ -981,7 +993,7 @@ def main() -> int:
                     f"Linear issue: {tester_issue.get('identifier')} {tester_issue.get('url')}\n"
                     f"Codex output: {codex.get('output', '')[:3000]}\n{codex.get('last_message', '')[:3000]}\n{codex.get('artifact', '')[:3000]}"
                 )
-                tester = run_claude_stage(hermes_home, "tester", tester_issue, tester_prompt, "TESTER_OK")
+                tester = run_claude_stage(hermes_home, "tester", tester_issue, tester_prompt, "TESTER_OK", session_id=claude_sid, resume=True)
                 details["stage_results"][f"tester_hop{hop}"] = tester
                 details["commands"].append(tester)
                 create_comment(registry, issue_id=tester_issue["identifier"], body=f"Tester result (hop {hop}):\n\n```json\n{json.dumps(tester, indent=2)[:6000]}\n```")
