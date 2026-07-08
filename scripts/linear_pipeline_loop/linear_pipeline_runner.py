@@ -569,6 +569,17 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
     task_dir = os.environ.get("PIPELINE_TASK_DIR", "").strip()
     work_dir = Path(task_dir) if task_dir else loop_dir
     if task_dir:
+        # Codex's cwd in real-task mode is the task dir, not the pipeline dir — copy the role
+        # profiles in so the executor (and any Claude spawned there) reads them from cwd.
+        for _prof in ("AGENTS.md", "CLAUDE.md"):
+            try:
+                _src = loop_dir / _prof
+                _dst = work_dir / _prof
+                if _src.exists() and not _dst.exists():
+                    _dst.write_text(_src.read_text(encoding="utf-8"), encoding="utf-8")
+            except OSError:
+                pass
+    if task_dir:
         prompt = (
             f"Implement the engineering task below IN your working directory ({task_dir}). Write real, working "
             "code AND its tests as real files on disk, then RUN the tests and confirm they pass. Return JSON with "
