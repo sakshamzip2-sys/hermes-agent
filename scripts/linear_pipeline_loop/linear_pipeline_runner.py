@@ -186,7 +186,7 @@ def find_issue(payload: Any) -> dict[str, Any] | None:
 
 
 def choose_team(registry: Any, requested_key: str | None) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
-    response = mcp_call(registry, "mcp_linear_list_teams", {"limit": 50})
+    response = mcp_call(registry, "mcp__linear__list_teams", {"limit": 50})
     teams = response.get("teams") or response.get("nodes") or []
     if not teams:
         return None, "linear_mcp_failed", {"error": "No Linear teams visible to MCP token", "response": response}
@@ -213,24 +213,24 @@ def create_issue(
     args: dict[str, Any] = {"team": team_id, "title": title, "description": description}
     if parent_id:
         args["parentId"] = parent_id
-    response = mcp_call(registry, "mcp_linear_save_issue", args)
+    response = mcp_call(registry, "mcp__linear__save_issue", args)
     issue = find_issue(response)
     if not issue:
         return None, "linear_mcp_failed", response
-    readback = mcp_call(registry, "mcp_linear_get_issue", {"id": issue["identifier"] or issue["id"]})
+    readback = mcp_call(registry, "mcp__linear__get_issue", {"id": issue["identifier"] or issue["id"]})
     readback_issue = find_issue(readback) or issue
     return readback_issue, None, {"save_issue": response, "get_issue": readback}
 
 
 def create_comment(registry: Any, *, issue_id: str, body: str) -> dict[str, Any]:
-    response = mcp_call(registry, "mcp_linear_save_comment", {"issueId": issue_id, "body": body})
-    comments = mcp_call(registry, "mcp_linear_list_comments", {"issueId": issue_id, "limit": 25})
+    response = mcp_call(registry, "mcp__linear__save_comment", {"issueId": issue_id, "body": body})
+    comments = mcp_call(registry, "mcp__linear__list_comments", {"issueId": issue_id, "limit": 25})
     return {"save_comment": response, "list_comments": comments}
 
 
 def set_issue_state(registry: Any, issue: dict[str, Any], state: str, details: dict[str, Any]) -> dict[str, Any]:
     issue_id = issue.get("identifier") or issue.get("id")
-    response = mcp_call(registry, "mcp_linear_save_issue", {"id": issue_id, "state": state})
+    response = mcp_call(registry, "mcp__linear__save_issue", {"id": issue_id, "state": state})
     details.setdefault("linear_status_updates", []).append(
         {
             "issue": issue_id,
