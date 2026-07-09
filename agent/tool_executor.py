@@ -117,6 +117,31 @@ def _ra():
     return run_agent
 
 
+def _is_virtual_moa_tool(agent, function_name: str) -> bool:
+    client = getattr(agent, "client", None)
+    get_virtual = getattr(client, "virtual_tool_names", None)
+    if not callable(get_virtual):
+        return False
+    try:
+        return function_name in set(get_virtual() or set())
+    except Exception:
+        return False
+
+
+def _try_handle_virtual_moa_tool(agent, function_name: str, messages: list) -> tuple[bool, str]:
+    if not _is_virtual_moa_tool(agent, function_name):
+        return False, ""
+    client = getattr(agent, "client", None)
+    handler = getattr(client, "handle_consult_advisor", None)
+    if not callable(handler):
+        return True, "[advisor unavailable: handler missing]"
+    try:
+        return True, str(handler(messages))
+    except Exception as exc:
+        logger.warning("virtual MoA tool %s failed: %s", function_name, exc)
+        return True, f"[advisor unavailable: {exc}]"
+
+
 def _is_interpreter_shutdown_submit_error(exc: RuntimeError) -> bool:
     return "cannot schedule new futures after interpreter shutdown" in str(exc)
 
@@ -315,6 +340,16 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     # Resolve the context-scaled tool-output budget once per turn (cheap, but
     # avoids rebuilding it per result inside the loop below).
     _tool_budget = _budget_for_agent(agent)
+
+    if any(_is_virtual_moa_tool(agent, tc.function.name) for tc in tool_calls):
+        execute_tool_calls_sequential(
+            agent,
+            assistant_message,
+            messages,
+            effective_task_id,
+            api_call_count,
+        )
+        return
 
     # ── Pre-flight: interrupt check ──────────────────────────────────
     if agent._interrupt_requested:
@@ -997,6 +1032,25 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             function_args = {}
         if not isinstance(function_args, dict):
             function_args = {}
+
+        handled_virtual, virtual_result = _try_handle_virtual_moa_tool(
+            agent,
+            function_name,
+            messages,
+        )
+        if handled_virtual:
+            if not agent.quiet_mode and getattr(agent, "tool_progress_mode", "all") != "off":
+                print(f"  📞 Tool {i}: {function_name}([])")
+            messages.append(make_tool_result_message(function_name, virtual_result, tool_call.id))
+            _flush_session_db_after_tool_progress(
+                agent,
+                messages,
+                stage=f"tool result {function_name}",
+            )
+            agent._apply_pending_steer_to_tool_results(messages, 1)
+            if not agent.quiet_mode and getattr(agent, "tool_progress_mode", "all") != "off":
+                print(f"  ✅ Tool {i} completed in 0.00s")
+            continue
 
         # Tool Search unwrap — see execute_tool_calls_concurrent for full
         # rationale, including the scope gate (the unwrap dispatches the
