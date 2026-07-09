@@ -1017,6 +1017,7 @@ class MoAChatCompletions:
             max_tokens=agg_kwargs.get("max_tokens"),
             tools=agg_kwargs.get("tools"),
             extra_body=agg_kwargs.get("extra_body"),
+            native_advisor=preset.get("native_advisor"),
             **stream_kwargs,
             **_slot_runtime(aggregator),
         )

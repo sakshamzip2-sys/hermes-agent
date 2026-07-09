@@ -2460,6 +2460,7 @@ def build_anthropic_kwargs(
     base_url: str | None = None,
     fast_mode: bool = False,
     drop_context_1m_beta: bool = False,
+    native_advisor: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build kwargs for anthropic.messages.create().
 
@@ -2687,6 +2688,15 @@ def build_anthropic_kwargs(
             betas.extend(_OAUTH_ONLY_BETAS)
         betas.append(_FAST_MODE_BETA)
         kwargs["extra_headers"] = {"anthropic-beta": ",".join(betas)}
+
+    if native_advisor:
+        from agent.advisor_native import apply_native_advisor_to_kwargs
+
+        apply_native_advisor_to_kwargs(
+            kwargs,
+            executor_model=model,
+            advisor_config=native_advisor,
+        )
 
     return kwargs
 
