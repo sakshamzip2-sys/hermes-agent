@@ -2074,6 +2074,14 @@ def get_model_context_length(
                         model, base_url, f"{cached:,}",
                     )
                     _invalidate_cached_context_length(model, base_url)
+                else:
+                    # Fresh Codex entry already at/above the local floor (and not a
+                    # >=1M direct-API leftover): trust the cache, skip the live probe.
+                    # Without this, every non-invalidated Codex lookup falls through
+                    # the if/elif chain past the `else: return cached` below and
+                    # re-probes needlessly (regression caught by
+                    # test_fresh_codex_cache_at_local_floor_is_respected).
+                    return cached
             # Invalidate stale 32k cache entries for Kimi-family models.
             elif cached <= 32768 and _model_name_suggests_kimi(model):
                 logger.info(
