@@ -2497,7 +2497,16 @@ def _build_user_local_paths(home: Path, path_entries: list[str]) -> list[str]:
         str(home / "go" / "bin"),  # Go tools
         str(home / ".npm-global" / "bin"),  # npm global packages
     ]
-    return [p for p in candidates if p not in path_entries and Path(p).exists()]
+    existing: list[str] = []
+    for p in candidates:
+        if p in path_entries:
+            continue
+        try:
+            if Path(p).exists():
+                existing.append(p)
+        except OSError:
+            continue
+    return existing
 
 
 def _build_wsl_interop_paths(path_entries: list[str]) -> list[str]:

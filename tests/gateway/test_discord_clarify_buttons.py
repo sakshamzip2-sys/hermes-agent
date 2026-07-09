@@ -25,6 +25,7 @@ if _repo not in sys.path:
 
 # Triggers the shared discord mock from tests/gateway/conftest.py before
 # importing the production module.
+import plugins.platforms.discord.adapter as discord_platform  # noqa: E402
 from plugins.platforms.discord.adapter import (  # noqa: E402
     ClarifyChoiceView,
     DiscordAdapter,
@@ -377,7 +378,7 @@ class TestDiscordSendClarify:
         kwargs = channel.send.call_args.kwargs
         assert "embed" in kwargs
         assert "view" in kwargs
-        assert isinstance(kwargs["view"], ClarifyChoiceView)
+        assert isinstance(kwargs["view"], discord_platform.ClarifyChoiceView)
         # 3 choice buttons + 1 Other
         assert len(kwargs["view"].children) == 4
 

@@ -30,8 +30,16 @@ def _ensure_discord_mock():
     ``_build_allowed_mentions()``'s return value to have real attribute
     access regardless of which file loaded first.
     """
+    def _install_allowed_mentions() -> None:
+        discord_mod = sys.modules["discord"]
+        discord_mod.AllowedMentions = _FakeAllowedMentions
+        adapter_mod = sys.modules.get("plugins.platforms.discord.adapter")
+        if adapter_mod is not None:
+            adapter_mod.discord = discord_mod
+            adapter_mod._define_discord_view_classes()
+
     if "discord" in sys.modules and hasattr(sys.modules["discord"], "__file__"):
-        sys.modules["discord"].AllowedMentions = _FakeAllowedMentions
+        _install_allowed_mentions()
         return
 
     if sys.modules.get("discord") is None:
@@ -63,7 +71,7 @@ def _ensure_discord_mock():
         sys.modules.setdefault("discord.ext", ext_mod)
         sys.modules.setdefault("discord.ext.commands", commands_mod)
 
-    sys.modules["discord"].AllowedMentions = _FakeAllowedMentions
+    _install_allowed_mentions()
 
 
 _ensure_discord_mock()

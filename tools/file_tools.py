@@ -363,9 +363,11 @@ def _authoritative_workspace_root(task_id: str = "default") -> str | None:
     # via _resolve_path_for_task -> here, which runs before _get_file_ops
     # rebuilds the env). Keyed by the resolved container id, same as the save.
     preserved = _last_known_cwd_for(task_id)
+    configured = _configured_terminal_cwd()
     if preserved:
-        return preserved
-    return _configured_terminal_cwd()
+        if not configured or _cwd_is_within(preserved, configured):
+            return preserved
+    return configured
 
 
 def _resolve_base_dir(
@@ -810,6 +812,17 @@ def _last_known_cwd_for(task_id: str = "default") -> str | None:
         container_key = task_id
     with _file_ops_lock:
         return _last_known_cwd.get(container_key) or _last_known_cwd.get(task_id)
+
+
+def _cwd_is_within(preserved: str, configured: str) -> bool:
+    """Return True when a preserved cwd belongs to the configured session root."""
+    try:
+        preserved_path = Path(_expand_tilde(preserved)).resolve(strict=False)
+        configured_path = Path(_expand_tilde(configured)).resolve(strict=False)
+        return preserved_path == configured_path or configured_path in preserved_path.parents
+    except Exception:
+        return False
+
 
 # Track files read per task to detect re-read loops and deduplicate reads.
 # Per task_id we store:

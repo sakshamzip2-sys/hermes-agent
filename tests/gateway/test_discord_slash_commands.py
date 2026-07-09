@@ -75,6 +75,7 @@ def _ensure_discord_mock():
 
 _ensure_discord_mock()
 
+import plugins.platforms.discord.adapter as discord_platform  # noqa: E402
 from plugins.platforms.discord.adapter import DiscordAdapter  # noqa: E402
 
 
@@ -99,6 +100,7 @@ class FakeTree:
 @pytest.fixture
 def adapter():
     config = PlatformConfig(enabled=True, token="***")
+    discord_platform.discord.Thread = _FakeThreadChannel
     adapter = DiscordAdapter(config)
     adapter._client = SimpleNamespace(
         tree=FakeTree(),

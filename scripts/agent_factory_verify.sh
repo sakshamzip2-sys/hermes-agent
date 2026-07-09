@@ -40,13 +40,37 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 GOLDEN_DIR="$SCRIPT_DIR/agent_factory_golden"
 
+resolve_repo_python() {
+  local path_py candidate cwd_root repo_root
+  repo_root="$(cd "$SCRIPT_DIR/.." && pwd)"
+  cwd_root="$(git -C "${PWD:-.}" rev-parse --show-toplevel 2>/dev/null || true)"
+  for candidate in "$cwd_root/.venv/bin/python3" "$cwd_root/.venv/bin/python" \
+                   "$cwd_root/venv/bin/python3" "$cwd_root/venv/bin/python" \
+                   "$repo_root/.venv/bin/python3" "$repo_root/.venv/bin/python" \
+                   "$repo_root/venv/bin/python3" "$repo_root/venv/bin/python"; do
+    [ -n "$candidate" ] && [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
+  done
+  path_py="$(command -v python3 2>/dev/null || true)"
+  case "$path_py" in
+    /usr/bin/python3|/Library/Developer/CommandLineTools/usr/bin/python3|"") ;;
+    *) printf '%s\n' "$path_py"; return 0 ;;
+  esac
+  if [ -n "${VIRTUAL_ENV:-}" ]; then
+    for candidate in "$VIRTUAL_ENV/bin/python3" "$VIRTUAL_ENV/bin/python"; do
+      [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
+    done
+  fi
+  [ -n "$path_py" ] && printf '%s\n' "$path_py" || printf '%s\n' python3
+}
+PYTHON_BIN="$(resolve_repo_python)"
+
 # ---------------------------------------------------------------------------------
 # HASH mode: canonical sha256 over (sorted relpath, octal mode, content) of every file
 # including dotfiles. The verify step refuses symlinks/binaries, so the human-readable
 # diff of the artifact == the bytes this hashes (P2: rendered diff == hashed bytes).
 # ---------------------------------------------------------------------------------
 if [ "$MODE" = "hash" ]; then
-  python3 - "$PROFILE_DIR" <<'PY'
+  "$PYTHON_BIN" - "$PROFILE_DIR" <<'PY'
 import hashlib, os, sys
 root = os.path.normpath(sys.argv[1])
 h = hashlib.sha256()
@@ -76,7 +100,7 @@ fi
 # ---------------------------------------------------------------------------------
 if [ "$MODE" = "smoke" ]; then
   SMOKE_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
-  python3 - "$PROFILE_DIR" "$JSON" "$SMOKE_REPO" <<'PY'
+  "$PYTHON_BIN" - "$PROFILE_DIR" "$JSON" "$SMOKE_REPO" <<'PY'
 import json, os, re, shutil, sys, tempfile
 profile_dir, want_json, repo_root = os.path.normpath(sys.argv[1]), sys.argv[2] == "1", sys.argv[3]
 slug = os.path.basename(profile_dir)
@@ -155,7 +179,7 @@ fi
 # LINT mode (default): static membrane lint + anti-recursion. One python3 pass.
 # ---------------------------------------------------------------------------------
 LINT_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
-python3 - "$PROFILE_DIR" "$GOLDEN_DIR" "$JSON" "$LINT_REPO" <<'PY'
+"$PYTHON_BIN" - "$PROFILE_DIR" "$GOLDEN_DIR" "$JSON" "$LINT_REPO" <<'PY'
 import json, os, re, sys
 
 profile_dir, golden_dir, want_json = os.path.normpath(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"

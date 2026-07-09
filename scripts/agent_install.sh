@@ -59,6 +59,29 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -z "$REPO" ] && REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 VERIFY="$SCRIPT_DIR/agent_factory_verify.sh"
 
+resolve_repo_python() {
+  local path_py candidate cwd_root
+  cwd_root="$(git -C "${PWD:-.}" rev-parse --show-toplevel 2>/dev/null || true)"
+  for candidate in "$cwd_root/.venv/bin/python3" "$cwd_root/.venv/bin/python" \
+                   "$cwd_root/venv/bin/python3" "$cwd_root/venv/bin/python" \
+                   "$REPO/.venv/bin/python3" "$REPO/.venv/bin/python" \
+                   "$REPO/venv/bin/python3" "$REPO/venv/bin/python"; do
+    [ -n "$candidate" ] && [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
+  done
+  path_py="$(command -v python3 2>/dev/null || true)"
+  case "$path_py" in
+    /usr/bin/python3|/Library/Developer/CommandLineTools/usr/bin/python3|"") ;;
+    *) printf '%s\n' "$path_py"; return 0 ;;
+  esac
+  if [ -n "${VIRTUAL_ENV:-}" ]; then
+    for candidate in "$VIRTUAL_ENV/bin/python3" "$VIRTUAL_ENV/bin/python"; do
+      [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
+    done
+  fi
+  [ -n "$path_py" ] && printf '%s\n' "$path_py" || printf '%s\n' python3
+}
+PYTHON_BIN="$(resolve_repo_python)"
+
 # Derive slug: explicit flag, else the profile-dir basename.
 if [ -z "$SLUG" ] && [ -n "$PROFILE_DIR" ]; then
   SLUG="$(basename "$(cd "$PROFILE_DIR" 2>/dev/null && pwd || echo "$PROFILE_DIR")")"
@@ -79,7 +102,7 @@ if [ -z "$APPROVAL_TASK" ]; then
   exit 77
 fi
 
-APPROVED_HASH="$(python3 - "$APPROVAL_TASK" "$SLUG" "${HERMES_KANBAN_TASK:-}" <<'PY' 2>/dev/null || echo "ERROR"
+APPROVED_HASH="$("$PYTHON_BIN" - "$APPROVAL_TASK" "$SLUG" "${HERMES_KANBAN_TASK:-}" <<'PY' 2>/dev/null || echo "ERROR"
 import os, re, sys
 task_id, slug, worker_task = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
@@ -169,8 +192,8 @@ else
   # and that uid must be the declared gateway-worker uid. Without this, workers still run
   # as root and the "isolation" is cosmetic (the recon finding this preflight now closes).
   base_cfg="$DEFAULT_HOME/config.yaml"
-  stage_profiles="${HERMES_ENGINEERING_STAGE_PROFILES:-engineering}"
-  mapped_uid="$(python3 - "$base_cfg" "$gw_uid" "$stage_profiles" <<'PY' 2>/dev/null || echo ERR
+  stage_profiles="${HERMES_ENGINEERING_STAGE_PROFILES:-engineering,swe-oc}"
+  mapped_uid="$("$PYTHON_BIN" - "$base_cfg" "$gw_uid" "$stage_profiles" <<'PY' 2>/dev/null || echo ERR
 import sys
 try:
     import yaml, pwd
@@ -250,7 +273,7 @@ if [ "$ACTION" = "revoke" ]; then
     done
   fi
   rm -rf "$PROFILES_DIR/$SLUG" "$AGENT_PROFILES_DIR/$SLUG" "$AGENTS_DIR/$SLUG.md"
-  python3 - "$MANIFEST" "$SLUG" <<'PY' 2>/dev/null || true
+  "$PYTHON_BIN" - "$MANIFEST" "$SLUG" <<'PY' 2>/dev/null || true
 import json, os, shutil, sys
 mf, slug = sys.argv[1], sys.argv[2]
 if not os.path.isfile(mf):
@@ -324,7 +347,7 @@ fi
   echo
   echo "Manufactured by the engineering agent factory. See profiles/$SLUG/SOUL.md."
 } > "$AGENTS_DIR/$SLUG.md"
-python3 - "$MANIFEST" "$SLUG" "$APPROVED_HASH" "$APPROVAL_TASK" "$SANDBOX" "$(stamp)" <<'PY'
+"$PYTHON_BIN" - "$MANIFEST" "$SLUG" "$APPROVED_HASH" "$APPROVAL_TASK" "$SANDBOX" "$(stamp)" <<'PY'
 import json, os, shutil, sys
 mf, slug, h, appr, sandbox, ts = sys.argv[1:7]
 data, existed = {}, os.path.isfile(mf)
@@ -359,7 +382,7 @@ if [ "$SANDBOX" -eq 0 ]; then
   creds_md="$PROFILES_DIR/$SLUG/CREDENTIALS.md"
   cfg_yaml="$PROFILES_DIR/$SLUG/config.yaml"
   if [ -f "$creds_md" ] && [ -f "$ops_env" ] && [ -f "$keys_yaml" ]; then
-    python3 - "$creds_md" "$ops_env" "$keys_yaml" "$PROFILES_DIR/$SLUG/.env" "$cfg_yaml" <<'PY'
+    "$PYTHON_BIN" - "$creds_md" "$ops_env" "$keys_yaml" "$PROFILES_DIR/$SLUG/.env" "$cfg_yaml" <<'PY'
 import os, re, sys
 creds_md, ops_env, keys_yaml, dest_env, cfg_yaml = sys.argv[1:6]
 requested = set(re.findall(r"\$\{([A-Z0-9_]+)\}", open(creds_md, encoding="utf-8", errors="replace").read()))

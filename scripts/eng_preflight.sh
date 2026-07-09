@@ -16,12 +16,38 @@
 #       authed CLIs); it never blocks board creation.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+resolve_repo_python() {
+  local path_py candidate cwd_root
+  path_py="$(command -v python3 2>/dev/null || true)"
+  case "$path_py" in
+    /usr/bin/python3|/Library/Developer/CommandLineTools/usr/bin/python3|"") ;;
+    *) printf '%s\n' "$path_py"; return 0 ;;
+  esac
+  cwd_root="$(git -C "${PWD:-.}" rev-parse --show-toplevel 2>/dev/null || true)"
+  for candidate in "$cwd_root/.venv/bin/python3" "$cwd_root/.venv/bin/python" \
+                   "$cwd_root/venv/bin/python3" "$cwd_root/venv/bin/python" \
+                   "$REPO_ROOT/.venv/bin/python3" "$REPO_ROOT/.venv/bin/python" \
+                   "$REPO_ROOT/venv/bin/python3" "$REPO_ROOT/venv/bin/python"; do
+    [ -n "$candidate" ] && [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
+  done
+  if [ -n "${VIRTUAL_ENV:-}" ]; then
+    for candidate in "$VIRTUAL_ENV/bin/python3" "$VIRTUAL_ENV/bin/python"; do
+      [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
+    done
+  fi
+  [ -n "$path_py" ] && printf '%s\n' "$path_py" || printf '%s\n' python3
+}
+PYTHON_BIN="$(resolve_repo_python)"
+
 # Resolve kanban.default_assignee from the effective config (preferred: the real config
 # loader, which honours HERMES_HOME; fallback: read the home's config.yaml directly).
 # FAIL CLOSED: if NEITHER path can read the config, we cannot prove the gate is safe, so
 # we refuse rather than silently reporting "OK". The probe prints "<status>\t<value>"
 # where status is OK (config was actually read) or UNKNOWN (could not determine).
-probe="$(python3 - <<'PY'
+probe="$("$PYTHON_BIN" - <<'PY'
 import os
 loaded = False
 val = ""

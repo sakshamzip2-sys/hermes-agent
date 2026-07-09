@@ -380,6 +380,25 @@ def _ensure_discord_mock() -> None:
     discord_mod.ForumChannel = type("ForumChannel", (), {})
     discord_mod.Interaction = object
     discord_mod.Message = type("Message", (), {})
+    discord_mod.MessageType = SimpleNamespace(
+        default=0,
+        recipient_add=1,
+        channel_name_change=4,
+        pins_add=6,
+        new_member=7,
+        premium_guild_subscription=8,
+        reply=19,
+        thread_starter_message=21,
+    )
+
+    class _FakeAllowedMentions:
+        def __init__(self, *, everyone=True, roles=True, users=True, replied_user=True):
+            self.everyone = everyone
+            self.roles = roles
+            self.users = users
+            self.replied_user = replied_user
+
+    discord_mod.AllowedMentions = _FakeAllowedMentions
 
     # Embed: accept the kwargs production code / tests use
     # (title, description, color). MagicMock auto-attributes work too,
@@ -478,6 +497,7 @@ def _ensure_discord_mock() -> None:
     discord_mod.app_commands = SimpleNamespace(
         describe=lambda **kwargs: (lambda fn: fn),
         choices=lambda **kwargs: (lambda fn: fn),
+        autocomplete=lambda **kwargs: (lambda fn: fn),
         Choice=lambda **kwargs: SimpleNamespace(**kwargs),
         Group=_FakeGroup,
         Command=_FakeCommand,
@@ -497,6 +517,15 @@ def _ensure_discord_mock() -> None:
         sys.modules[name] = discord_mod
     sys.modules["discord.ext"] = ext_mod
     sys.modules["discord.ext.commands"] = commands_mod
+
+    adapter_mod = sys.modules.get("plugins.platforms.discord.adapter")
+    if adapter_mod is not None:
+        try:
+            adapter_mod.discord = discord_mod
+            adapter_mod.DISCORD_AVAILABLE = True
+            adapter_mod._define_discord_view_classes()
+        except Exception:
+            pass
 
 
 # Run at collection time — before any test file's module-level imports.
@@ -886,4 +915,3 @@ def pytest_configure(config):
             raise pytest.UsageError(msg)
         else:
             cache_file.write_text("clean", encoding="utf-8")
-

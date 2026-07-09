@@ -98,9 +98,14 @@ _WATCHED_PREFIXES = (
     #     instead of the configured role-a/role-b (delegate role wiring drift).
     #   tools.skills_tool   — the shared-skill-loader test patches SKILLS_DIR on
     #     a stale module while agent.skill_commands calls the current one.
+    #   tools.approval      — CLI /yolo tests capture the original module at
+    #     collection time, while _toggle_yolo imports the current sys.modules
+    #     object at runtime; reimport drift makes the toggle write to one module
+    #     and the assertion read from another.
     # All are single modules, not the tools.registry package singleton.
     "tools.delegate_tool",
     "tools.skills_tool",
+    "tools.approval",
 )
 
 

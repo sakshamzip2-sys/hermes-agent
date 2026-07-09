@@ -2444,8 +2444,9 @@ class TestConcurrencyDefaults(unittest.TestCase):
             with patch(
                 "hermes_cli.config.load_config_readonly", return_value=active_config
             ):
-                self.assertEqual(_load_config()["max_concurrent_children"], 50)
-                self.assertEqual(_get_max_concurrent_children(), 50)
+                with patch("tools.delegate_tool._load_config", side_effect=_load_config):
+                    self.assertEqual(_load_config()["max_concurrent_children"], 50)
+                    self.assertEqual(_get_max_concurrent_children(), 50)
 
     def test_load_config_falls_back_to_cli_config_when_persistent_load_fails(self):
         fallback_cli = types.ModuleType("cli")

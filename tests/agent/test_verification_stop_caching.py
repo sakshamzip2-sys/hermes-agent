@@ -19,9 +19,52 @@ from unittest.mock import MagicMock
 import pytest
 
 
+_FRESH_IMPORT_PREFIXES = ("agent.", "tools.", "hermes_")
+
+
+def _fresh_import_target(name: str) -> bool:
+    return name == "run_agent" or name.startswith(_FRESH_IMPORT_PREFIXES)
+
+
+def _restore_modules(snapshot):
+    current = {k: v for k, v in list(sys.modules.items()) if _fresh_import_target(k)}
+    for name, module in snapshot.items():
+        if sys.modules.get(name) is not module:
+            sys.modules[name] = module
+            if "." in name:
+                parent_name, attr = name.rsplit(".", 1)
+                parent = sys.modules.get(parent_name)
+                if parent is not None:
+                    try:
+                        setattr(parent, attr, module)
+                    except Exception:
+                        pass
+    for name, module in current.items():
+        if name in snapshot:
+            continue
+        if sys.modules.get(name) is module:
+            del sys.modules[name]
+            if "." in name:
+                parent_name, attr = name.rsplit(".", 1)
+                parent = sys.modules.get(parent_name)
+                if parent is not None:
+                    try:
+                        if getattr(parent, attr, None) is module:
+                            delattr(parent, attr)
+                    except Exception:
+                        pass
+
+
+@pytest.fixture(autouse=True)
+def _restore_fresh_imports():
+    snapshot = {k: v for k, v in list(sys.modules.items()) if _fresh_import_target(k)}
+    yield
+    _restore_modules(snapshot)
+
+
 def _fresh_run_agent(hermes_home):
     for mod in list(sys.modules):
-        if mod == "run_agent" or mod.startswith("agent.") or mod.startswith("tools.") or mod.startswith("hermes_"):
+        if _fresh_import_target(mod):
             del sys.modules[mod]
     import run_agent  # noqa: F401
     return sys.modules["run_agent"]

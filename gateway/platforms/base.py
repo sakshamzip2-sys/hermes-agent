@@ -8,6 +8,7 @@ and implement the required methods.
 import asyncio
 import inspect
 import ipaddress
+import importlib
 import logging
 import os
 import random
@@ -492,7 +493,12 @@ sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
 
 from gateway.config import Platform, PlatformConfig
 from gateway.session import SessionSource, build_session_key
-from hermes_constants import get_default_hermes_root, get_hermes_dir, get_hermes_home
+from hermes_constants import (
+    get_default_hermes_root,
+    get_hermes_dir,
+    get_hermes_home,
+    get_hermes_home_override,
+)
 
 
 GATEWAY_SECRET_CAPTURE_UNSUPPORTED_MESSAGE = (
@@ -571,10 +577,25 @@ IMAGE_CACHE_DIR = get_hermes_dir("cache/images", "image_cache")
 def _resolve_cache_dir(constant_name: str, new_subpath: str, old_name: str) -> Path:
     """Resolve fresh via get_hermes_dir (active profile), unless a test has
     monkeypatched the constant away from its import-time default."""
-    fresh = get_hermes_dir(new_subpath, old_name)
+    # Resolve through the live module, not the function object imported when
+    # this adapter was loaded. The broader test suite reloads hermes_constants;
+    # a stale imported get_hermes_dir would read the wrong ContextVar and leak
+    # the process HERMES_HOME instead of the active profile override.
+    hermes_constants = importlib.import_module("hermes_constants")
+    fresh = hermes_constants.get_hermes_dir(new_subpath, old_name)
     current = globals().get(constant_name)
     default = _CACHE_DIR_IMPORT_DEFAULTS.get(constant_name)
     if current is not None and default is not None and current != default:
+        override = hermes_constants.get_hermes_home_override()
+        ambient_home = os.environ.get("HERMES_HOME", "").strip()
+        if override and ambient_home:
+            try:
+                current_path = Path(current).resolve()
+                ambient_path = Path(ambient_home).resolve()
+                if current_path == ambient_path or current_path.is_relative_to(ambient_path):
+                    return fresh
+            except (OSError, RuntimeError, ValueError):
+                pass
         return Path(current)
     return fresh
 

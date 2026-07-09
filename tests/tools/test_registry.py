@@ -386,6 +386,18 @@ class TestBuiltinDiscovery:
         assert imported == ["tools.alpha"]
         mock_import.assert_called_once_with("tools.alpha")
 
+    def test_global_registry_recovers_erased_builtin_entry(self):
+        import tools.task_checklist_tool  # noqa: F401
+        from tools.registry import registry
+
+        assert registry.get_entry("task_checklist") is not None
+        registry._tools.pop("task_checklist", None)
+
+        recovered = registry.get_entry("task_checklist")
+
+        assert recovered is not None
+        assert recovered.name == "task_checklist"
+
 
 class TestEmojiMetadata:
     """Verify per-tool emoji registration and lookup."""

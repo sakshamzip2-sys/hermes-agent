@@ -53,6 +53,7 @@ def _ensure_discord_mock():
 
 _ensure_discord_mock()
 
+import plugins.platforms.discord.adapter as discord_platform  # noqa: E402
 from plugins.platforms.discord.adapter import DiscordAdapter  # noqa: E402
 
 
@@ -309,6 +310,14 @@ class FakeDMChannel(_DMChannelBase):
         self.name = name
 
 
+def _make_fake_dm_channel(channel_id: int = 100, name: str = "dm"):
+    channel = MagicMock(spec=[])
+    channel.id = channel_id
+    channel.name = name
+    channel.__class__ = discord_platform.discord.DMChannel
+    return channel
+
+
 def _make_message(*, content: str = "hi", reference=None):
     """Build a mock Discord message for _handle_message tests."""
     author = SimpleNamespace(id=42, display_name="TestUser", name="TestUser")
@@ -319,7 +328,7 @@ def _make_message(*, content: str = "hi", reference=None):
         attachments=[],
         reference=reference,
         created_at=datetime.now(timezone.utc),
-        channel=FakeDMChannel(),
+        channel=_make_fake_dm_channel(),
         author=author,
     )
 

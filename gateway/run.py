@@ -28,6 +28,7 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import hashlib
+import importlib
 import inspect
 import json
 import logging
@@ -2278,7 +2279,11 @@ def _teams_pipeline_plugin_enabled() -> bool:
 
 def _gateway_config_home() -> Path:
     """Return the Hermes home that gateway config reads should use."""
-    override = get_hermes_home_override()
+    # Resolve through the live hermes_constants module. Some tests reload that
+    # module in-process; keeping an imported function object here can leave this
+    # helper looking at an old ContextVar and reading the multiplexer base config
+    # instead of the active profile config.
+    override = importlib.import_module("hermes_constants").get_hermes_home_override()
     if override:
         return Path(override)
     return _hermes_home

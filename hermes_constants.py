@@ -9,15 +9,21 @@ import shutil
 import stat
 import sys
 import sysconfig
+import builtins as _builtins
 from contextvars import ContextVar, Token
 from pathlib import Path
 
 
 _profile_fallback_warned: bool = False
-_UNSET = object()
-_HERMES_HOME_OVERRIDE: ContextVar[str | object] = ContextVar(
-    "_HERMES_HOME_OVERRIDE", default=_UNSET
-)
+if not hasattr(_builtins, "_HERMES_HOME_OVERRIDE_UNSET"):
+    _builtins._HERMES_HOME_OVERRIDE_UNSET = object()
+if not hasattr(_builtins, "_HERMES_HOME_OVERRIDE_CONTEXT"):
+    _builtins._HERMES_HOME_OVERRIDE_CONTEXT = ContextVar(
+        "_HERMES_HOME_OVERRIDE", default=_builtins._HERMES_HOME_OVERRIDE_UNSET
+    )
+
+_UNSET = _builtins._HERMES_HOME_OVERRIDE_UNSET
+_HERMES_HOME_OVERRIDE: ContextVar[str | object] = _builtins._HERMES_HOME_OVERRIDE_CONTEXT
 
 
 def set_hermes_home_override(path: str | Path | None) -> Token:

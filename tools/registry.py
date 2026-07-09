@@ -70,6 +70,53 @@ def _module_registers_tools(module_path: Path) -> bool:
     return any(_is_registry_register_call(stmt) for stmt in tree.body)
 
 
+def _registered_tool_names(module_path: Path) -> Set[str]:
+    """Return literal tool names registered by a built-in tool module."""
+    try:
+        source = module_path.read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    if "registry.register" not in source:
+        return set()
+    try:
+        tree = ast.parse(source, filename=str(module_path))
+    except SyntaxError:
+        return set()
+
+    names: Set[str] = set()
+    for stmt in tree.body:
+        if not _is_registry_register_call(stmt):
+            continue
+        call = stmt.value
+        if not isinstance(call, ast.Call):
+            continue
+        for kw in call.keywords:
+            if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                names.add(kw.value.value)
+    return names
+
+
+_BUILTIN_TOOL_MODULE_BY_NAME: Dict[str, Optional[str]] = {}
+
+
+def _builtin_module_for_tool(name: str) -> Optional[str]:
+    """Return the built-in module that declares *name*, if any."""
+    cached = _BUILTIN_TOOL_MODULE_BY_NAME.get(name)
+    if cached is not None or name in _BUILTIN_TOOL_MODULE_BY_NAME:
+        return cached
+
+    tools_path = Path(__file__).resolve().parent
+    module_name: Optional[str] = None
+    for path in sorted(tools_path.glob("*.py")):
+        if path.name in {"__init__.py", "registry.py", "mcp_tool.py"}:
+            continue
+        if name in _registered_tool_names(path):
+            module_name = f"tools.{path.stem}"
+            break
+    _BUILTIN_TOOL_MODULE_BY_NAME[name] = module_name
+    return module_name
+
+
 def discover_builtin_tools(tools_dir: Optional[Path] = None) -> List[str]:
     """Import built-in self-registering tool modules and return their module names."""
     tools_path = Path(tools_dir) if tools_dir is not None else Path(__file__).resolve().parent
@@ -311,6 +358,23 @@ class ToolRegistry:
 
     def get_entry(self, name: str) -> Optional[ToolEntry]:
         """Return a registered tool entry by name, or None."""
+        with self._lock:
+            entry = self._tools.get(name)
+        if entry is not None:
+            return entry
+
+        module_name = _builtin_module_for_tool(name)
+        if not module_name:
+            return None
+        try:
+            module = sys.modules.get(module_name)
+            if module is not None:
+                importlib.reload(module)
+            else:
+                importlib.import_module(module_name)
+        except Exception as exc:
+            logger.warning("Could not recover built-in tool %s from %s: %s", name, module_name, exc)
+            return None
         with self._lock:
             return self._tools.get(name)
 

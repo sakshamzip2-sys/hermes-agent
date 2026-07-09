@@ -28,6 +28,8 @@ BASE=""
 HEAD_REF="HEAD"
 WORKING_TREE=0
 SPEC=""
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -152,8 +154,19 @@ EOF
 if [ -n "$CHANGED_TESTS" ]; then
   echo "eng_verify.sh: running targeted tests:"
   echo "$CHANGED_TESTS" | sed 's/^/  /'
+  TEST_PATH="$PATH"
+  if [ -n "${VIRTUAL_ENV:-}" ] && [ -d "$VIRTUAL_ENV/bin" ]; then
+    TEST_PATH="$VIRTUAL_ENV/bin:$TEST_PATH"
+  fi
+  for candidate in "$REPO_ROOT/.venv/bin" "$REPO_ROOT/venv/bin" \
+                   "$SCRIPT_REPO_ROOT/.venv/bin" "$SCRIPT_REPO_ROOT/venv/bin"; do
+    if [ -x "$candidate/python3" ] || [ -x "$candidate/python" ]; then
+      TEST_PATH="$candidate:$TEST_PATH"
+      break
+    fi
+  done
   # shellcheck disable=SC2086
-  if ! scripts/run_tests.sh $CHANGED_TESTS -q; then
+  if ! PATH="$TEST_PATH" scripts/run_tests.sh $CHANGED_TESTS -q; then
     echo "GATE: FAIL (targeted tests red)" >&2
     exit 1
   fi

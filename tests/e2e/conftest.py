@@ -13,7 +13,7 @@ import asyncio
 import sys
 import uuid
 from datetime import datetime, timezone
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -58,34 +58,83 @@ def _ensure_telegram_mock():
 # Ensure discord module is available (mock it if not installed)
 def _ensure_discord_mock():
     """Install mock discord modules so DiscordAdapter can be imported."""
-    if "discord" in sys.modules and hasattr(sys.modules["discord"], "__file__"):
-        return # Real library installed
+    if isinstance(sys.modules.get("discord"), ModuleType) and hasattr(sys.modules["discord"], "__file__"):
+        return  # Real library installed
 
-    discord_mod = MagicMock()
+    discord_mod = sys.modules.get("discord") or MagicMock()
     discord_mod.Intents.default.return_value = MagicMock()
     discord_mod.DMChannel = type("DMChannel", (), {})
     discord_mod.Thread = type("Thread", (), {})
     discord_mod.ForumChannel = type("ForumChannel", (), {})
     discord_mod.Forbidden = type("Forbidden", (Exception,), {})
-    discord_mod.MessageType = SimpleNamespace(default=0, reply=19)
+    discord_mod.MessageType = SimpleNamespace(
+        default=0,
+        recipient_add=1,
+        channel_name_change=4,
+        pins_add=6,
+        new_member=7,
+        premium_guild_subscription=8,
+        reply=19,
+        thread_starter_message=21,
+    )
     discord_mod.Object = lambda *, id: SimpleNamespace(id=id)
     discord_mod.Interaction = object
+
+    class _FakeGroup:
+        def __init__(self, *, name, description, parent=None):
+            self.name = name
+            self.description = description
+            self.parent = parent
+            self._children = {}
+            if parent is not None:
+                parent.add_command(self)
+
+        def add_command(self, cmd):
+            self._children[cmd.name] = cmd
+
+    class _FakeCommand:
+        def __init__(self, *, name, description, callback, parent=None):
+            self.name = name
+            self.description = description
+            self.callback = callback
+            self.parent = parent
+
     discord_mod.app_commands = SimpleNamespace(
         describe=lambda **kwargs: (lambda fn: fn),
         choices=lambda **kwargs: (lambda fn: fn),
+        autocomplete=lambda **kwargs: (lambda fn: fn),
         Choice=lambda **kwargs: SimpleNamespace(**kwargs),
+        Group=_FakeGroup,
+        Command=_FakeCommand,
     )
     discord_mod.opus.is_loaded.return_value = True
+
+    class _FakeAllowedMentions:
+        def __init__(self, *, everyone=True, roles=True, users=True, replied_user=True):
+            self.everyone = everyone
+            self.roles = roles
+            self.users = users
+            self.replied_user = replied_user
+
+    discord_mod.AllowedMentions = _FakeAllowedMentions
 
     ext_mod = MagicMock()
     commands_mod = MagicMock()
     commands_mod.Bot = MagicMock
     ext_mod.commands = commands_mod
 
-    sys.modules.setdefault("discord", discord_mod)
-    sys.modules.setdefault("discord.ext", ext_mod)
-    sys.modules.setdefault("discord.ext.commands", commands_mod)
-    sys.modules.setdefault("discord.opus", discord_mod.opus)
+    sys.modules["discord"] = discord_mod
+    sys.modules["discord.ext"] = ext_mod
+    sys.modules["discord.ext.commands"] = commands_mod
+    sys.modules["discord.opus"] = discord_mod.opus
+    if "discord" in globals():
+        globals()["discord"] = discord_mod
+
+    adapter_mod = sys.modules.get("plugins.platforms.discord.adapter")
+    if adapter_mod is not None:
+        adapter_mod.discord = discord_mod
+        adapter_mod.DISCORD_AVAILABLE = True
+        adapter_mod._define_discord_view_classes()
 
 
 def _ensure_slack_mock():
@@ -407,6 +456,8 @@ def get_response_text(adapter) -> str | None:
 
 def _make_discord_adapter_wired(runner=None):
     """Create a DiscordAdapter wired to a GatewayRunner for e2e tests."""
+    _ensure_discord_mock()
+
     if runner is None:
         runner = make_runner(Platform.DISCORD)
 

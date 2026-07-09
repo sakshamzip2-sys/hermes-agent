@@ -1819,8 +1819,19 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
             _env_val("ANTHROPIC_TOKEN") or _env_val("CLAUDE_CODE_OAUTH_TOKEN")
         )
         api_key_path_explicit = bool(anthropic_api_key and not anthropic_oauth_env)
+        manual_api_key_path_explicit = bool(
+            not anthropic_oauth_env
+            and any(
+                entry.auth_type == AUTH_TYPE_API_KEY
+                and (
+                    entry.source == SOURCE_MANUAL
+                    or entry.source.startswith(f"{SOURCE_MANUAL}:")
+                )
+                for entry in entries
+            )
+        )
 
-        if api_key_path_explicit:
+        if api_key_path_explicit or manual_api_key_path_explicit:
             # Prune any stale autodiscovered OAuth entries that may have been
             # seeded into the on-disk pool during a previous OAuth session.
             # Without this, switching OAuth -> API key at setup leaves the

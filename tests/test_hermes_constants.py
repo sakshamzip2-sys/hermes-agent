@@ -1,5 +1,6 @@
 """Tests for hermes_constants module."""
 
+import importlib
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -114,6 +115,19 @@ class TestGetHermesHome:
         monkeypatch.setattr(hermes_constants, "_profile_fallback_warned", False)
 
         assert get_hermes_home() == local_appdata / "hermes"
+
+    def test_home_override_survives_module_reload(self, tmp_path):
+        """Reloads must not split the profile ContextVar used by long-lived gateways."""
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        profile_home = tmp_path / "profiles" / "planner"
+        token = set_hermes_home_override(profile_home)
+        try:
+            reloaded = importlib.reload(hermes_constants)
+            assert reloaded.get_hermes_home_override() == str(profile_home)
+            assert reloaded.get_hermes_home() == profile_home
+        finally:
+            hermes_constants.reset_hermes_home_override(token)
 
 
 class TestHermesManagedNode:

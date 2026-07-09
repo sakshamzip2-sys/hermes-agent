@@ -31,6 +31,32 @@ MAYA_HOST="${ENG_DEPLOY_MAYA_HOST:-root@100.124.164.84}"
 MAYA_SERVICE="${ENG_DEPLOY_MAYA_SERVICE:-hermes-gateway.service}"
 MAYA_HEALTH_URL="${ENG_DEPLOY_MAYA_HEALTH_URL:-http://127.0.0.1:8642/health}"
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+resolve_repo_python() {
+  local path_py candidate cwd_root
+  cwd_root="$(git -C "${PWD:-.}" rev-parse --show-toplevel 2>/dev/null || true)"
+  for candidate in "$cwd_root/.venv/bin/python3" "$cwd_root/.venv/bin/python" \
+                   "$cwd_root/venv/bin/python3" "$cwd_root/venv/bin/python" \
+                   "$REPO_ROOT/.venv/bin/python3" "$REPO_ROOT/.venv/bin/python" \
+                   "$REPO_ROOT/venv/bin/python3" "$REPO_ROOT/venv/bin/python"; do
+    [ -n "$candidate" ] && [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
+  done
+  path_py="$(command -v python3 2>/dev/null || true)"
+  case "$path_py" in
+    /usr/bin/python3|/Library/Developer/CommandLineTools/usr/bin/python3|"") ;;
+    *) printf '%s\n' "$path_py"; return 0 ;;
+  esac
+  if [ -n "${VIRTUAL_ENV:-}" ]; then
+    for candidate in "$VIRTUAL_ENV/bin/python3" "$VIRTUAL_ENV/bin/python"; do
+      [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
+    done
+  fi
+  [ -n "$path_py" ] && printf '%s\n' "$path_py" || printf '%s\n' python3
+}
+PYTHON_BIN="$(resolve_repo_python)"
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --branch) BRANCH="${2:-}"; shift 2 ;;
@@ -79,7 +105,7 @@ fi
 # direct/manual calls pass --deploy-task. The approval must be a direct parent of that
 # deploy task. --approval-task narrows which parent is accepted; without it, exactly one
 # done+unassigned direct parent must exist.
-approved="$(python3 - "${APPROVAL_TASK}" "${DEPLOY_TASK}" <<'PY' 2>/dev/null || echo ERROR
+approved="$("$PYTHON_BIN" - "${APPROVAL_TASK}" "${DEPLOY_TASK}" <<'PY' 2>/dev/null || echo ERROR
 import os, sys
 try:
     from hermes_cli import kanban_db as kb
@@ -158,7 +184,7 @@ case "$approved" in
     ;;
 esac
 
-signed_approval="$(python3 - "${APPROVAL_TOKEN}" "${APPROVAL_PUBLIC_KEY_FILE}" "${BRANCH}" "${COMMIT}" "${DEPLOY_TASK}" "${VERIFIED_APPROVAL_TASK}" <<'PY' 2>/dev/null || echo ERROR
+signed_approval="$("$PYTHON_BIN" - "${APPROVAL_TOKEN}" "${APPROVAL_PUBLIC_KEY_FILE}" "${BRANCH}" "${COMMIT}" "${DEPLOY_TASK}" "${VERIFIED_APPROVAL_TASK}" <<'PY' 2>/dev/null || echo ERROR
 import base64
 import json
 import os

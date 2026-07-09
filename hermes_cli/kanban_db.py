@@ -787,8 +787,7 @@ def _grant_worker_uid_board_access(board_path: "Path") -> None:
         parents: list[Path] = []
         cur = board_path.parent
         for _ in range(4):
-            if cur.exists():
-                parents.append(cur)
+            parents.append(cur)
             if cur.parent == cur:
                 break
             cur = cur.parent

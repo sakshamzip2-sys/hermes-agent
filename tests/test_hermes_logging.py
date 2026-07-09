@@ -984,6 +984,24 @@ class TestExternalRotationRecovery:
         finally:
             handler.close()
 
+    def test_recovers_after_log_parent_removed(self, tmp_path, capsys):
+        """Temp-home cleanup can remove logs/ while async logging is still draining."""
+        log_path = tmp_path / "logs" / "gateway.log"
+        log_path.parent.mkdir()
+        handler = self._make_handler(log_path)
+        try:
+            self._emit(handler, "before cleanup")
+            log_path.unlink()
+            log_path.parent.rmdir()
+
+            self._emit(handler, "after cleanup")
+
+            assert log_path.exists()
+            assert log_path.read_text() == "after cleanup\n"
+            assert "Logging error" not in capsys.readouterr().err
+        finally:
+            handler.close()
+
     def test_external_truncate_does_not_force_reopen(self, tmp_path):
         """``: > gateway.log`` keeps the same inode — no reopen needed.
 

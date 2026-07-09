@@ -37,6 +37,42 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 
+_FRESH_IMPORT_PREFIXES = ("agent.", "tools.", "hermes_")
+
+
+def _fresh_import_target(name: str) -> bool:
+    return name == "run_agent" or name.startswith(_FRESH_IMPORT_PREFIXES)
+
+
+def _restore_modules(snapshot):
+    current = {k: v for k, v in list(sys.modules.items()) if _fresh_import_target(k)}
+    for name, module in snapshot.items():
+        if sys.modules.get(name) is not module:
+            sys.modules[name] = module
+            if "." in name:
+                parent_name, attr = name.rsplit(".", 1)
+                parent = sys.modules.get(parent_name)
+                if parent is not None:
+                    try:
+                        setattr(parent, attr, module)
+                    except Exception:
+                        pass
+    for name, module in current.items():
+        if name in snapshot:
+            continue
+        if sys.modules.get(name) is module:
+            del sys.modules[name]
+            if "." in name:
+                parent_name, attr = name.rsplit(".", 1)
+                parent = sys.modules.get(parent_name)
+                if parent is not None:
+                    try:
+                        if getattr(parent, attr, None) is module:
+                            delattr(parent, attr)
+                    except Exception:
+                        pass
+
+
 class _MockHandler(BaseHTTPRequestHandler):
     # Set by the fixture before each request cycle.
     captured_requests: list = []
@@ -106,6 +142,7 @@ def _text_resp(text: str) -> dict:
 @pytest.fixture()
 def agent_env():
     """Spin up the mock provider + an isolated HERMES_HOME, yield (agent, helpers)."""
+    module_snapshot = {k: v for k, v in list(sys.modules.items()) if _fresh_import_target(k)}
     _MockHandler.captured_requests = []
     _MockHandler.response_queue = []
     srv = HTTPServer(("127.0.0.1", 0), _MockHandler)
@@ -121,7 +158,7 @@ def agent_env():
     # Import fresh so the patched conversation_loop is exercised even when the
     # module was imported earlier in the same worker.
     for mod in list(sys.modules):
-        if mod == "run_agent" or mod.startswith("agent.") or mod.startswith("tools.") or mod.startswith("hermes_"):
+        if _fresh_import_target(mod):
             del sys.modules[mod]
     from run_agent import AIAgent
 
@@ -143,6 +180,7 @@ def agent_env():
             os.environ.pop("HERMES_HOME", None)
         else:
             os.environ["HERMES_HOME"] = prev_home
+        _restore_modules(module_snapshot)
 
 
 def _tool_results(handler) -> list[str]:

@@ -2222,7 +2222,7 @@ def _get_pre_tool_call_directive_details(
 
         perm_block = pre_tool_block_message(tool_name, args, session_id or "")
         if perm_block:
-            return perm_block
+            return _PreToolCallDirective(action="block", message=perm_block)
     except Exception:  # noqa: BLE001
         pass
 
@@ -2237,7 +2237,10 @@ def _get_pre_tool_call_directive_details(
 
         _ta = check_tool_approval(tool_name, args, session_id or "")
         if not _ta.get("approved", True):
-            return _ta.get("message") or f"Tool '{tool_name}' requires confirmation."
+            return _PreToolCallDirective(
+                action="block",
+                message=_ta.get("message") or f"Tool '{tool_name}' requires confirmation.",
+            )
     except Exception:  # noqa: BLE001
         pass
 

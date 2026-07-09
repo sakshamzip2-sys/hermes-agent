@@ -85,6 +85,7 @@ def _ensure_discord_mock():
 
 _ensure_discord_mock()
 
+import plugins.platforms.discord.adapter as discord_platform  # noqa: E402
 from plugins.platforms.discord.adapter import DiscordAdapter  # noqa: E402
 
 
@@ -140,7 +141,7 @@ def _make_interaction(
     ``channel_name`` attaches a ``.name`` to the channel so channel-name /
     ``#name`` allow/ignore matching can be exercised (mirrors on_message).
     """
-    import discord
+    discord = discord_platform.discord
 
     response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock())
 
@@ -150,6 +151,8 @@ def _make_interaction(
         channel = discord.Thread()
         channel.id = channel_id
         channel.parent_id = parent_channel_id
+        if parent_channel_id is not None:
+            channel.parent = SimpleNamespace(id=parent_channel_id, name="parent")
         if channel_name is not None:
             channel.name = channel_name
     elif channel_id is None:

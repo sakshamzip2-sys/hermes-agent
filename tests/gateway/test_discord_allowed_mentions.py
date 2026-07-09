@@ -40,8 +40,16 @@ def _ensure_discord_mock():
     ``AllowedMentions`` onto whatever is currently in ``sys.modules["discord"]``;
     that's the only attribute this test file actually needs real behavior from.
     """
+    def _install_allowed_mentions() -> None:
+        discord_mod = sys.modules["discord"]
+        discord_mod.AllowedMentions = _FakeAllowedMentions
+        adapter_mod = sys.modules.get("plugins.platforms.discord.adapter")
+        if adapter_mod is not None:
+            adapter_mod.discord = discord_mod
+            adapter_mod._define_discord_view_classes()
+
     if "discord" in sys.modules and hasattr(sys.modules["discord"], "__file__"):
-        sys.modules["discord"].AllowedMentions = _FakeAllowedMentions
+        _install_allowed_mentions()
         return
 
     if sys.modules.get("discord") is None:
@@ -76,7 +84,7 @@ def _ensure_discord_mock():
     # Whether we just installed the mock OR the mock was already installed
     # by another test's _ensure_discord_mock, force the AllowedMentions
     # stand-in onto it — _build_allowed_mentions() reads this attribute.
-    sys.modules["discord"].AllowedMentions = _FakeAllowedMentions
+    _install_allowed_mentions()
 
 
 _ensure_discord_mock()
