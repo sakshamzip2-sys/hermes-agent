@@ -25,7 +25,11 @@ except Exception:  # pragma: no cover - runner reports this as model policy fail
 
 
 BLOCKER_NONE = ""
-LINEAR_BOARD_URL = "https://linear.app/opencomputer/team/OPE/active"
+DEFAULT_LINEAR_PROJECT = "Open Computer V2"
+LINEAR_BOARD_URL = os.environ.get(
+    "LINEAR_PROJECT_URL",
+    "https://linear.app/opencomputer/project/open-computer-v2-949515d544e0",
+)
 KANBAN_TOOL_DENY = (
     "kanban_show,kanban_list,kanban_complete,kanban_block,kanban_heartbeat,"
     "kanban_comment,kanban_create,kanban_unblock,kanban_link"
@@ -206,11 +210,14 @@ def create_issue(
     registry: Any,
     *,
     team_id: str,
+    project: str | None,
     title: str,
     description: str,
     parent_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
     args: dict[str, Any] = {"team": team_id, "title": title, "description": description}
+    if project:
+        args["project"] = project
     if parent_id:
         args["parentId"] = parent_id
     response = mcp_call(registry, "mcp__linear__save_issue", args)
@@ -230,7 +237,10 @@ def create_comment(registry: Any, *, issue_id: str, body: str) -> dict[str, Any]
 
 def set_issue_state(registry: Any, issue: dict[str, Any], state: str, details: dict[str, Any]) -> dict[str, Any]:
     issue_id = issue.get("identifier") or issue.get("id")
-    response = mcp_call(registry, "mcp__linear__save_issue", {"id": issue_id, "state": state})
+    args: dict[str, Any] = {"id": issue_id, "state": state}
+    if details.get("linear_project"):
+        args["project"] = details["linear_project"]
+    response = mcp_call(registry, "mcp__linear__save_issue", args)
     details.setdefault("linear_status_updates", []).append(
         {
             "issue": issue_id,
@@ -825,6 +835,7 @@ def main() -> int:
     parser.add_argument("--state", required=True)
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--team-key", default=os.environ.get("LINEAR_TEAM_KEY", "OPE"))
+    parser.add_argument("--project", default=os.environ.get("LINEAR_PROJECT", DEFAULT_LINEAR_PROJECT))
     args = parser.parse_args()
 
     hermes_home = Path(os.environ.get("HERMES_HOME", "/root/.hermes"))
@@ -838,6 +849,7 @@ def main() -> int:
         "created_issues": [],
         "stage_results": {},
         "used_kanban": False,
+        "linear_project": args.project or None,
     }
 
     mcp_test = run_cmd(["oc", "mcp", "test", "linear"], timeout=60, env={"HERMES_HOME_MODE": "0710"})
@@ -863,6 +875,7 @@ def main() -> int:
         root_issue, blocker, response = create_issue(
             registry,
             team_id=team["id"],
+            project=args.project or None,
             title=f"[Pipeline Root] Maya Linear orchestration {args.run_id}",
             description=(
                 f"Goal: {args.goal}\n\n"
@@ -897,6 +910,7 @@ def main() -> int:
             issue, blocker, response = create_issue(
                 registry,
                 team_id=team["id"],
+                project=args.project or None,
                 parent_id=root_issue["id"],
                 title=f"[Pipeline {role}] {title} {args.run_id}",
                 description=(

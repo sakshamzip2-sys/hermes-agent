@@ -36,6 +36,7 @@ if data.get("status") == "pass":
         "linear_marker_verified",
         "linear_run_marker_verified",
         "linear_team_verified",
+        "linear_project_verified",
         "sidecar_db",
         "bitwarden_not_broken",
         "raw_graphql_avoided",
@@ -70,6 +71,8 @@ if data.get("status") == "pass":
             violations.append(f"pass status but Linear issue lacks Hermes-Kanban-Link marker: {item.get('task_id')}")
         if item.get("linear_team_match") is not True:
             violations.append(f"pass status but Linear issue is outside requested team: {item.get('task_id')}")
+        if item.get("linear_project_match") is not True:
+            violations.append(f"pass status but Linear issue is outside requested project: {item.get('task_id')}")
 else:
     allowed = {
         "linear_oauth_missing",

@@ -20,6 +20,7 @@ from typing import Any
 
 
 BLOCKER_NONE = ""
+DEFAULT_LINEAR_PROJECT = "Open Computer V2"
 
 
 def utc_ts() -> str:
@@ -159,11 +160,14 @@ def create_issue(
     registry: Any,
     *,
     team_id: str,
+    project: str | None,
     title: str,
     description: str,
     parent_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
     args: dict[str, Any] = {"team": team_id, "title": title, "description": description}
+    if project:
+        args["project"] = project
     if parent_id:
         args["parentId"] = parent_id
     response = mcp_call(registry, "mcp_linear_save_issue", args)
@@ -276,6 +280,7 @@ def main() -> int:
     parser.add_argument("--state", required=True)
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--team-key", default=os.environ.get("LINEAR_TEAM_KEY", ""))
+    parser.add_argument("--project", default=os.environ.get("LINEAR_PROJECT", DEFAULT_LINEAR_PROJECT))
     parser.add_argument("--worker-timeout", type=int, default=int(os.environ.get("LINEAR_WORKER_TIMEOUT", "180")))
     parser.add_argument("--skip-execution", action="store_true")
     args = parser.parse_args()
@@ -291,6 +296,7 @@ def main() -> int:
         "created_issues": [],
         "worker_results": [],
         "used_kanban": False,
+        "linear_project": args.project or None,
     }
 
     mcp_test = run_cmd(["oc", "mcp", "test", "linear"], timeout=45, env={"HERMES_HOME_MODE": "0710"})
@@ -339,6 +345,7 @@ def main() -> int:
         root_issue, blocker, response = create_issue(
             registry,
             team_id=team["id"],
+            project=args.project or None,
             title=f"[Linear Swarm Root] Maya migration loop {args.run_id}",
             description=f"Goal: {args.goal}\n\nThis issue is the Linear mirror root for run `{args.run_id}`; Hermes Kanban remains the execution queue.",
         )
@@ -364,6 +371,7 @@ def main() -> int:
             issue, blocker, response = create_issue(
                 registry,
                 team_id=team["id"],
+                project=args.project or None,
                 parent_id=root_issue["id"],
                 title=f"[Linear Swarm {role.title()}] {title} {args.run_id}",
                 description=(

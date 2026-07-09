@@ -33,6 +33,7 @@ KANBAN_TO_LINEAR_STATE = {
     "done": "Done",
     "archived": "Canceled",
 }
+DEFAULT_LINEAR_PROJECT = "Open Computer V2"
 
 SIDE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS links (
@@ -194,6 +195,25 @@ def team_identity(payload: Any) -> dict[str, str]:
     return {key: str(value) for key, value in fields.items() if value}
 
 
+def project_identity(payload: Any) -> dict[str, str]:
+    if not isinstance(payload, dict):
+        return {}
+    project = payload.get("project")
+    if isinstance(project, dict):
+        fields = {
+            "id": project.get("id"),
+            "name": project.get("name"),
+            "slug": project.get("slug"),
+        }
+    else:
+        fields = {
+            "id": payload.get("projectId") or payload.get("project_id"),
+            "name": payload.get("projectName") or payload.get("project_name") or payload.get("project"),
+            "slug": payload.get("projectSlug") or payload.get("project_slug"),
+        }
+    return {key: str(value) for key, value in fields.items() if value}
+
+
 def issue_team_matches(issue: dict[str, Any], expected_team: dict[str, Any]) -> bool:
     expected = team_identity({"team": expected_team})
     actual = issue.get("team") if isinstance(issue.get("team"), dict) else {}
@@ -204,6 +224,14 @@ def issue_team_matches(issue: dict[str, Any], expected_team: dict[str, Any]) -> 
     expected_key = expected.get("key")
     identifier = str(issue.get("identifier") or "")
     return bool(expected_key and identifier.casefold().startswith(f"{expected_key.casefold()}-"))
+
+
+def issue_project_matches(issue: dict[str, Any], expected_project: str | None) -> bool:
+    if not expected_project:
+        return True
+    actual = issue.get("project") if isinstance(issue.get("project"), dict) else {}
+    actual_values = {str(value).casefold() for value in actual.values() if value}
+    return expected_project.casefold() in actual_values
 
 
 def find_issue(payload: Any) -> dict[str, Any] | None:
@@ -217,6 +245,7 @@ def find_issue(payload: Any) -> dict[str, Any] | None:
                 "state": extract_issue_state(payload),
                 "description": payload.get("description") or "",
                 "team": team_identity(payload),
+                "project": project_identity(payload),
             }
         for value in payload.values():
             found = find_issue(value)
@@ -805,6 +834,7 @@ def sync_task(
     *,
     team_id: str,
     team: dict[str, Any],
+    project: str | None,
     board: str,
     task: TaskSnapshot,
     run_id: str,
@@ -820,12 +850,18 @@ def sync_task(
     has_linked_issue = bool(link and (link["linear_identifier"] or link["linear_issue_id"]))
     if has_linked_issue and link["last_synced_digest"] == digest and int(link["last_kanban_event_id"] or 0) >= task.event_id:
         issue_key = link["linear_identifier"] or link["linear_issue_id"]
-        state_response = mcp_call(registry, "mcp_linear_save_issue", {"id": issue_key, "state": linear_state})
+        state_args: dict[str, Any] = {"id": issue_key, "state": linear_state}
+        if project:
+            state_args["project"] = project
+        state_response = mcp_call(registry, "mcp_linear_save_issue", state_args)
         readback = mcp_call(registry, "mcp_linear_get_issue", {"id": issue_key})
         readback_issue = find_issue(readback) or {}
         team_match = issue_team_matches(readback_issue, team)
         if not team_match:
             raise RuntimeError(f"Linked Linear issue is outside requested team for task {task.id}: {readback_issue}")
+        project_match = issue_project_matches(readback_issue, project)
+        if not project_match:
+            raise RuntimeError(f"Linked Linear issue is outside requested project for task {task.id}: {readback_issue}")
         actual_state = str(readback_issue.get("state") or "")
         proof = write_run_proof_comment(
             registry,
@@ -846,6 +882,7 @@ def sync_task(
             "linear_state_match": issue_state_matches(actual_state, linear_state),
             "description_has_marker": f"Hermes-Kanban-Link: {board}/{task.id}" in json.dumps(readback, ensure_ascii=False),
             "linear_team_match": team_match,
+            "linear_project_match": project_match,
             "linear_write_performed": bool(proof.get("verified")),
             "linear_run_marker_verified": bool(proof.get("verified")),
             "linear_write_proof": proof,
@@ -870,21 +907,27 @@ def sync_task(
             issue = existing
             created = False
         else:
+            create_args: dict[str, Any] = {"team": team_id, "title": title, "description": description}
+            if project:
+                create_args["project"] = project
             response = mcp_call(
                 registry,
                 "mcp_linear_save_issue",
-                {"team": team_id, "title": title, "description": description},
+                create_args,
             )
             issue = find_issue(response)
     else:
+        update_args: dict[str, Any] = {
+            "id": link["linear_identifier"] or link["linear_issue_id"],
+            "title": title,
+            "description": description,
+        }
+        if project:
+            update_args["project"] = project
         response = mcp_call(
             registry,
             "mcp_linear_save_issue",
-            {
-                "id": link["linear_identifier"] or link["linear_issue_id"],
-                "title": title,
-                "description": description,
-            },
+            update_args,
         )
         issue = find_issue(response)
     if not issue:
@@ -900,12 +943,18 @@ def sync_task(
         status=task.status,
         digest="pending-linear-state",
     )
-    state_response = mcp_call(registry, "mcp_linear_save_issue", {"id": issue_key, "state": linear_state})
+    state_args = {"id": issue_key, "state": linear_state}
+    if project:
+        state_args["project"] = project
+    state_response = mcp_call(registry, "mcp_linear_save_issue", state_args)
     readback = mcp_call(registry, "mcp_linear_get_issue", {"id": issue_key})
     readback_issue = find_issue(readback) or issue
     team_match = issue_team_matches(readback_issue, team)
     if not team_match:
         raise RuntimeError(f"Linear issue readback is outside requested team for task {task.id}: {readback_issue}")
+    project_match = issue_project_matches(readback_issue, project)
+    if not project_match:
+        raise RuntimeError(f"Linear issue readback is outside requested project for task {task.id}: {readback_issue}")
     actual_state = str(readback_issue.get("state") or "")
     state_match = issue_state_matches(actual_state, linear_state)
     if comment:
@@ -951,6 +1000,7 @@ def sync_task(
         "linear_state_match": state_match,
         "description_has_marker": marker in json.dumps(readback, ensure_ascii=False),
         "linear_team_match": team_match,
+        "linear_project_match": project_match,
         "linear_write_performed": bool(proof.get("verified")),
         "linear_run_marker_verified": bool(proof.get("verified")),
         "linear_write_proof": proof,
@@ -965,6 +1015,7 @@ def validate_existing_links(
     sidecar: sqlite3.Connection,
     *,
     team: dict[str, Any],
+    project: str | None,
     board: str,
     state_overrides: dict[str, str],
     run_id: str,
@@ -988,6 +1039,7 @@ def validate_existing_links(
         issue = find_issue(readback) or {}
         actual_state = str(issue.get("state") or "")
         team_match = issue_team_matches(issue, team)
+        project_match = issue_project_matches(issue, project)
         marker = f"Hermes-Kanban-Link: {board}/{task.id}"
         proof = write_run_proof_comment(
             registry,
@@ -1008,6 +1060,7 @@ def validate_existing_links(
             "linear_state_match": issue_state_matches(actual_state, linear_state),
             "description_has_marker": marker in json.dumps(readback, ensure_ascii=False),
             "linear_team_match": team_match,
+            "linear_project_match": project_match,
             "linear_write_performed": bool(proof.get("verified")),
             "linear_run_marker_verified": bool(proof.get("verified")),
             "linear_write_proof": proof,
@@ -1064,6 +1117,7 @@ def build_evidence(
         "linear_marker_verified": bool(details.get("linear_marker_verified")),
         "linear_run_marker_verified": bool(details.get("linear_run_marker_verified")),
         "linear_team_verified": bool(details.get("linear_team_verified")),
+        "linear_project_verified": bool(details.get("linear_project_verified")),
         "sidecar_db": bool(details.get("sidecar_db")),
         "bitwarden_not_broken": bool(details.get("bitwarden_not_broken")),
         "raw_graphql_avoided": True,
@@ -1107,6 +1161,7 @@ def run(args: argparse.Namespace) -> int:
         "sidecar_db_path": str(sidecar_path),
         "linear_token": load_linear_token_state(hermes_home),
         "bitwarden": bitwarden_state(),
+        "linear_project_requested": args.linear_project or None,
     }
     details["bitwarden_not_broken"] = bool(details["bitwarden"].get("ok"))
     if not details["bitwarden_not_broken"]:
@@ -1221,6 +1276,7 @@ def run(args: argparse.Namespace) -> int:
                     sidecar,
                     team_id=str(team.get("id") or team.get("key") or team.get("name")),
                     team=team,
+                    project=args.linear_project or None,
                     board=args.board,
                     task=task,
                     run_id=args.run_id,
@@ -1238,6 +1294,7 @@ def run(args: argparse.Namespace) -> int:
             registry,
             sidecar,
             team=team,
+            project=args.linear_project or None,
             board=args.board,
             state_overrides=state_overrides,
             run_id=args.run_id,
@@ -1251,6 +1308,7 @@ def run(args: argparse.Namespace) -> int:
             and bool(proven_items)
             and all(item.get("linear_team_match") is True for item in proven_items)
         )
+        project_verified = bool(proven_items) and all(item.get("linear_project_match") is True for item in proven_items)
         details["sync_results"] = synced
         details["link_validations"] = validations
         details["mirrored_this_run"] = sum(1 for item in synced if item.get("action") in {"created", "updated"})
@@ -1259,6 +1317,7 @@ def run(args: argparse.Namespace) -> int:
         details["linear_state_verified"] = state_verified
         details["linear_marker_verified"] = marker_verified
         details["linear_team_verified"] = team_verified
+        details["linear_project_verified"] = project_verified
         write_proof_items = [
             item
             for item in proven_items
@@ -1267,6 +1326,7 @@ def run(args: argparse.Namespace) -> int:
             and item.get("description_has_marker") is True
             and item.get("linear_run_marker_verified") is True
             and item.get("linear_team_match") is True
+            and item.get("linear_project_match") is True
         ]
         details["linear_write_proof_items"] = len(write_proof_items)
         details["linear_run_marker_verified"] = bool(write_proof_items)
@@ -1276,6 +1336,7 @@ def run(args: argparse.Namespace) -> int:
             and state_verified
             and marker_verified
             and details["linear_team_verified"]
+            and details["linear_project_verified"]
         )
 
         status = (
@@ -1286,6 +1347,7 @@ def run(args: argparse.Namespace) -> int:
             and details["linear_marker_verified"]
             and details["linear_run_marker_verified"]
             and details["linear_team_verified"]
+            and details["linear_project_verified"]
             and details["linear_mcp_rw"]
             else "blocked"
         )
@@ -1337,6 +1399,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD", "default"))
     parser.add_argument("--linear-team-key", default=os.environ.get("LINEAR_TEAM_KEY", "OPE"))
     parser.add_argument("--linear-team-id", default=os.environ.get("LINEAR_TEAM_ID"))
+    parser.add_argument("--linear-project", default=os.environ.get("LINEAR_PROJECT", DEFAULT_LINEAR_PROJECT))
     parser.add_argument("--limit", type=int, default=int(os.environ.get("KANBAN_LINEAR_LIMIT", "50")))
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--state", required=True)

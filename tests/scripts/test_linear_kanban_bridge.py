@@ -212,6 +212,7 @@ def test_unchanged_link_proves_linear_write_with_run_marker(tmp_path):
                 "state": {"name": linear_state},
                 "description": marker,
                 "team": {"id": "team-1", "key": "OPE", "name": "OpenComputer"},
+                "project": {"id": "proj-1", "name": "Open Computer V2"},
             }
             return issue
 
@@ -231,6 +232,7 @@ def test_unchanged_link_proves_linear_write_with_run_marker(tmp_path):
             conn,
             team_id="team-1",
             team={"id": "team-1", "key": "OPE", "name": "OpenComputer"},
+            project="Open Computer V2",
             board="default",
             task=task,
             run_id=run_id,
@@ -247,7 +249,8 @@ def test_unchanged_link_proves_linear_write_with_run_marker(tmp_path):
     assert result["linear_write_performed"] is True
     assert result["linear_run_marker_verified"] is True
     assert result["linear_team_match"] is True
-    assert ("mcp_linear_save_issue", {"id": "OPE-123", "state": linear_state}) in registry.calls
+    assert result["linear_project_match"] is True
+    assert ("mcp_linear_save_issue", {"id": "OPE-123", "state": linear_state, "project": "Open Computer V2"}) in registry.calls
     proof_calls = [args for name, args in registry.calls if name == "mcp_linear_save_comment"]
     assert proof_calls
     assert proof_calls[0]["issueId"] == "lin-1"
@@ -304,6 +307,7 @@ def test_linked_issue_must_match_requested_team(tmp_path):
                 "state": {"name": linear_state},
                 "description": marker,
                 "team": {"id": "team-eng", "key": "ENG", "name": "Engineering"},
+                "project": {"id": "proj-1", "name": "Open Computer V2"},
             }
 
     import pytest
@@ -324,6 +328,7 @@ def test_linked_issue_must_match_requested_team(tmp_path):
                 conn,
                 team_id="team-ope",
                 team={"id": "team-ope", "key": "OPE", "name": "OpenComputer"},
+                project="Open Computer V2",
                 board="default",
                 task=task,
                 run_id="run123",
@@ -365,6 +370,7 @@ def test_validate_existing_links_writes_run_marker_for_idle_board(tmp_path, monk
                 "state": {"name": linear_state},
                 "description": marker,
                 "team": {"id": "team-1", "key": "OPE", "name": "OpenComputer"},
+                "project": {"id": "proj-1", "name": "Open Computer V2"},
             }
 
     monkeypatch.setattr(bridge, "get_current_task", lambda board, task_id: task)
@@ -383,6 +389,7 @@ def test_validate_existing_links_writes_run_marker_for_idle_board(tmp_path, monk
             registry,
             conn,
             team={"id": "team-1", "key": "OPE", "name": "OpenComputer"},
+            project="Open Computer V2",
             board="default",
             state_overrides={},
             run_id=run_id,
@@ -472,6 +479,8 @@ def test_maya_wrapper_keeps_state_per_run_and_rejects_path_run_ids():
     assert 'LOCAL_WRAPPER_STATE="$LOCAL_RUN_DIR/WRAPPER_STATE.md"' in wrapper
     assert 'scp -q -- "$MAYA_HOST:$REMOTE_STATE" "$LOCAL_STATE"' in wrapper
     assert 'python3 - "$LOCAL_STATE"' in wrapper
+    assert 'LINEAR_PROJECT="${LINEAR_PROJECT:-Open Computer V2}"' in wrapper
+    assert '--linear-project "$linear_project"' in wrapper
     assert '*..*' in wrapper
     assert '.* |' in wrapper
     assert '*[!A-Za-z0-9_-]*' in wrapper

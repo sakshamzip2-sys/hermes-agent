@@ -4,11 +4,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER_PATH = ROOT / "scripts" / "linear_pipeline_loop" / "linear_pipeline_runner.py"
+MIGRATION_RUNNER_PATH = ROOT / "scripts" / "linear_migration_loop" / "linear_swarm_runner.py"
 WRAPPER_PATH = ROOT / "scripts" / "linear_pipeline_loop" / "run_maya_linear_pipeline_loop.sh"
 
 
 def load_runner():
     spec = importlib.util.spec_from_file_location("linear_pipeline_runner_for_tests", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_migration_runner():
+    spec = importlib.util.spec_from_file_location("linear_swarm_runner_for_tests", MIGRATION_RUNNER_PATH)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     spec.loader.exec_module(module)
@@ -66,6 +75,96 @@ def test_promotion_stage_never_restarts_gateway(monkeypatch):
     assert all("restart" not in cmd for cmd in seen)
 
 
+def test_create_issue_routes_to_opencomputer_v2_project():
+    runner = load_runner()
+
+    class FakeRegistry:
+        def __init__(self):
+            self.calls = []
+
+        def dispatch(self, name, args):
+            self.calls.append((name, args))
+            if name == "mcp__linear__save_issue":
+                return {"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"}
+            if name == "mcp__linear__get_issue":
+                return {"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"}
+            raise AssertionError(name)
+
+    registry = FakeRegistry()
+    issue, blocker, _details = runner.create_issue(
+        registry,
+        team_id="team-1",
+        project="Open Computer V2",
+        title="Route me",
+        description="Project must be explicit.",
+    )
+
+    assert blocker is None
+    assert issue["identifier"] == "OPE-123"
+    assert ("mcp__linear__save_issue", {
+        "team": "team-1",
+        "title": "Route me",
+        "description": "Project must be explicit.",
+        "project": "Open Computer V2",
+    }) in registry.calls
+
+
+def test_pipeline_state_update_keeps_opencomputer_v2_project():
+    runner = load_runner()
+
+    class FakeRegistry:
+        def __init__(self):
+            self.calls = []
+
+        def dispatch(self, name, args):
+            self.calls.append((name, args))
+            return {"id": "lin-1", "identifier": "OPE-123"}
+
+    registry = FakeRegistry()
+    runner.set_issue_state(
+        registry,
+        {"id": "lin-1", "identifier": "OPE-123"},
+        "Done",
+        {"linear_project": "Open Computer V2"},
+    )
+
+    assert ("mcp__linear__save_issue", {"id": "OPE-123", "state": "Done", "project": "Open Computer V2"}) in registry.calls
+
+
+def test_migration_loop_create_issue_routes_to_opencomputer_v2_project():
+    runner = load_migration_runner()
+
+    class FakeRegistry:
+        def __init__(self):
+            self.calls = []
+
+        def dispatch(self, name, args):
+            self.calls.append((name, args))
+            if name == "mcp_linear_save_issue":
+                return {"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"}
+            if name == "mcp_linear_get_issue":
+                return {"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"}
+            raise AssertionError(name)
+
+    registry = FakeRegistry()
+    issue, blocker, _details = runner.create_issue(
+        registry,
+        team_id="team-1",
+        project="Open Computer V2",
+        title="Route migration",
+        description="Project must be explicit.",
+    )
+
+    assert blocker is None
+    assert issue["identifier"] == "OPE-123"
+    assert ("mcp_linear_save_issue", {
+        "team": "team-1",
+        "title": "Route migration",
+        "description": "Project must be explicit.",
+        "project": "Open Computer V2",
+    }) in registry.calls
+
+
 def test_wrapper_blocks_state_when_remote_rc_is_nonzero():
     text = WRAPPER_PATH.read_text(encoding="utf-8")
 
@@ -73,6 +172,8 @@ def test_wrapper_blocks_state_when_remote_rc_is_nonzero():
     assert 'status = "blocked"' in text
     assert 'blocker = "remote_nonzero_exit"' in text
     assert 'if [[ "$VERIFY_RC" -eq 0 && "$REMOTE_RC" -eq 0 ]]' in text
+    assert 'LINEAR_PROJECT="${LINEAR_PROJECT:-Open Computer V2}"' in text
+    assert "--project '$LINEAR_PROJECT'" in text
 
 
 def test_linear_orchestration_paths_do_not_use_raw_graphql_tokens():
