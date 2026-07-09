@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from typing import Any
 
 from agent.auxiliary_client import call_llm
@@ -25,6 +26,40 @@ logger = logging.getLogger(__name__)
 # references; this cap just protects against a pathologically large preset
 # opening dozens of sockets at once.
 _MAX_REFERENCE_WORKERS = 8
+
+CONSULT_ADVISOR_TOOL_NAME = "consult_advisor"
+_CONSULT_ADVISOR_CAP_REACHED = "[advisor cap reached - proceed with your own judgment]"
+_ON_DEMAND_NUDGE = (
+    "[Advisor nudge]\n"
+    "If another model perspective would materially improve this step, call "
+    "consult_advisor now. Otherwise continue with your own judgement."
+)
+
+_CONSULT_ADVISOR_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": CONSULT_ADVISOR_TOOL_NAME,
+        "description": (
+            "Ask the configured MoA reference advisors for private guidance "
+            "on the current conversation state. Use when another model "
+            "perspective would help planning, checking risk, or deciding the "
+            "next tool/action."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": (
+                        "Optional focus for the advisors. The advisors will "
+                        "also receive the current conversation state."
+                    ),
+                }
+            },
+            "additionalProperties": False,
+        },
+    },
+}
 
 
 class _RefAccounting:
@@ -223,6 +258,7 @@ def _run_reference(
     *,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    truncation_marker: bool = True,
 ) -> tuple[str, str, Any]:
     """Call one reference model and return ``(label, text, usage)``.
 
@@ -309,6 +345,11 @@ def _run_reference(
         except Exception:  # pragma: no cover - defensive
             pass
         _output_text = _extract_text(response) or "(empty response)"
+        if truncation_marker and max_tokens is not None and _response_was_truncated(response):
+            _output_text = (
+                f"{_output_text}\n"
+                f"[advisor output truncated at reference_max_tokens={max_tokens}]"
+            )
         acct = _RefAccounting(
             usage,
             cost_usd,
@@ -339,6 +380,7 @@ def _run_references_parallel(
     *,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    truncation_marker: bool = True,
 ) -> list[tuple[str, str, Any]]:
     """Fan out all reference models in parallel, returning outputs in order.
 
@@ -375,6 +417,7 @@ def _run_references_parallel(
                     ref_messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    truncation_marker=truncation_marker,
                 )
             ] = idx
         # Collect every reference before returning — the aggregator needs the
@@ -434,7 +477,26 @@ _ADVISORY_INSTRUCTION = (
 )
 
 
-def _reference_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _render_advisory_instruction(advisor_brevity_hint: str | None = None) -> str:
+    hint = str(advisor_brevity_hint or "").strip()
+    if not hint:
+        return _ADVISORY_INSTRUCTION
+    return f"{_ADVISORY_INSTRUCTION}\n{hint}"
+
+
+def _is_advisory_instruction(content: Any) -> bool:
+    if not isinstance(content, str):
+        return False
+    return content == _ADVISORY_INSTRUCTION or content.startswith(
+        _ADVISORY_INSTRUCTION + "\n"
+    )
+
+
+def _reference_messages(
+    messages: list[dict[str, Any]],
+    *,
+    advisor_brevity_hint: str | None = None,
+) -> list[dict[str, Any]]:
     """Build an advisory view of the conversation for reference models.
 
     A reference gives an INFORMED judgement on the current state, so it must
@@ -506,7 +568,12 @@ def _reference_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     # deleting the agent's latest assistant context. This satisfies Anthropic's
     # no-trailing-assistant-prefill rule while preserving full state.
     if rendered and rendered[-1].get("role") == "assistant":
-        rendered.append({"role": "user", "content": _ADVISORY_INSTRUCTION})
+        rendered.append(
+            {
+                "role": "user",
+                "content": _render_advisory_instruction(advisor_brevity_hint),
+            }
+        )
     elif rendered and rendered[-1].get("role") == "user":
         # Already ends on a user turn (fresh user prompt, no agent action yet).
         # Leave it — the reference answers that prompt directly.
@@ -545,6 +612,43 @@ def _extract_text(response: Any) -> str:
         return content.strip()
     except Exception:
         return ""
+
+
+def _response_was_truncated(response: Any) -> bool:
+    """Best-effort finish/stop reason check across supported response shapes."""
+    try:
+        transport = get_transport("chat_completions")
+        if transport is not None:
+            normalized = transport.normalize_response(response)
+            finish_reason = getattr(normalized, "finish_reason", None)
+            if str(finish_reason or "").lower() in {"length", "max_tokens"}:
+                return True
+    except Exception:
+        pass
+
+    for attr in ("finish_reason", "stop_reason"):
+        try:
+            value = getattr(response, attr, None)
+            if str(value or "").lower() in {"length", "max_tokens"}:
+                return True
+        except Exception:
+            pass
+
+    try:
+        choice = response.choices[0]
+        value = getattr(choice, "finish_reason", None)
+        if str(value or "").lower() in {"length", "max_tokens"}:
+            return True
+    except Exception:
+        pass
+
+    try:
+        value = getattr(response, "stop_reason", None)
+        if str(value or "").lower() in {"length", "max_tokens"}:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _preset_temperature(preset: dict[str, Any], key: str) -> float | None:
@@ -680,6 +784,76 @@ def _attach_reference_guidance(agg_messages: list[dict[str, Any]], guidance: str
         agg_messages.append({"role": "user", "content": guidance})
 
 
+def _append_consult_advisor_tool(tools: Any) -> list[dict[str, Any]]:
+    out = [deepcopy(t) for t in (tools or []) if isinstance(t, dict)]
+    for tool in out:
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(fn, dict) and fn.get("name") == CONSULT_ADVISOR_TOOL_NAME:
+            return out
+    out.append(deepcopy(_CONSULT_ADVISOR_TOOL))
+    return out
+
+
+def _turn_signature(messages: list[dict[str, Any]]) -> str:
+    """Hash the transcript prefix through the latest real user turn."""
+    last_user_idx = None
+    for idx, msg in enumerate(messages):
+        if msg.get("role") == "user":
+            last_user_idx = idx
+    if last_user_idx is None:
+        relevant = messages
+    else:
+        relevant = messages[: last_user_idx + 1]
+    raw = "\u0000".join(
+        f"{m.get('role')}:{m.get('content')}" for m in relevant
+    )
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
+
+
+def _sum_reference_accounting(
+    reference_outputs: list[tuple[str, str, Any]]
+) -> tuple[Any, Any]:
+    from agent.usage_pricing import CanonicalUsage
+
+    usage = CanonicalUsage()
+    cost: Any = None
+    for _label, _text, acct in reference_outputs:
+        if isinstance(acct, _RefAccounting):
+            if isinstance(acct.usage, CanonicalUsage):
+                usage = usage + acct.usage
+            if acct.cost_usd is not None:
+                cost = (cost or 0) + acct.cost_usd
+    return usage, cost
+
+
+def _build_reference_guidance(
+    *,
+    preset_name: str,
+    aggregator: dict[str, str],
+    reference_outputs: list[tuple[str, str, Any]],
+    consulted: bool = False,
+) -> str:
+    joined = "\n\n".join(
+        f"Reference {idx} - {label}:\n{text}"
+        for idx, (label, text, _usage) in enumerate(reference_outputs, start=1)
+    )
+    title = (
+        "[Mixture of Agents consulted advisor context]"
+        if consulted
+        else "[Mixture of Agents reference context]"
+    )
+    return (
+        f"{title}\n"
+        f"Preset: {preset_name}\n"
+        f"Aggregator/acting model: {_slot_label(aggregator)}\n"
+        f"References: {', '.join(label for label, _, _ in reference_outputs)}\n\n"
+        "Use the reference responses below as private context. You are the "
+        "aggregator and acting model: answer the user directly or call tools "
+        "as needed.\n\n"
+        f"{joined}"
+    )
+
+
 class MoAChatCompletions:
     """OpenAI-chat-compatible facade where the aggregator is the acting model."""
 
@@ -723,6 +897,136 @@ class MoAChatCompletions:
         # caller to stitch in the live session_id + resolved aggregator output
         # and flush to the trace file (only when moa.save_traces is on).
         self._pending_trace: Any = None
+        self._on_demand_turn_sig: str | None = None
+        self._on_demand_iteration_count = 0
+        self._consults_this_turn = 0
+        self._consults_this_session = 0
+        self._nudge_sent_for_turn = False
+
+    def _ensure_on_demand_turn(self, messages: list[dict[str, Any]]) -> None:
+        sig = _turn_signature(messages)
+        if sig == self._on_demand_turn_sig:
+            return
+        self._on_demand_turn_sig = sig
+        self._on_demand_iteration_count = 0
+        self._consults_this_turn = 0
+        self._nudge_sent_for_turn = False
+
+    def _current_preset(self) -> dict[str, Any]:
+        from hermes_cli.config import load_config
+        from hermes_cli.moa_config import resolve_moa_preset
+
+        return resolve_moa_preset(load_config().get("moa") or {}, self.preset_name)
+
+    def virtual_tool_names(self) -> set[str]:
+        try:
+            preset = self._current_preset()
+        except Exception:
+            return set()
+        if not preset.get("enabled", True):
+            return set()
+        if str(preset.get("fanout") or "").strip().lower() != "on_demand":
+            return set()
+        return {CONSULT_ADVISOR_TOOL_NAME}
+
+    def _add_pending_reference_accounting(
+        self,
+        reference_outputs: list[tuple[str, str, Any]],
+    ) -> None:
+        from agent.usage_pricing import CanonicalUsage
+
+        usage, cost = _sum_reference_accounting(reference_outputs)
+        current_usage = self._pending_reference_usage or CanonicalUsage()
+        self._pending_reference_usage = current_usage + usage
+        if cost is not None:
+            self._pending_reference_cost = (self._pending_reference_cost or 0) + cost
+
+    def _add_pending_trace_reference_outputs(
+        self,
+        *,
+        preset: dict[str, Any],
+        reference_outputs: list[tuple[str, str, Any]],
+        aggregator_temperature: float | None,
+    ) -> None:
+        aggregator = preset.get("aggregator") or {}
+        if self._pending_trace is None:
+            self._pending_trace = {
+                "preset": self.preset_name,
+                "reference_outputs": [],
+                "aggregator_slot": aggregator,
+                "aggregator_temperature": aggregator_temperature,
+            }
+        self._pending_trace.setdefault("reference_outputs", [])
+        self._pending_trace["reference_outputs"].extend(reference_outputs)
+        self._pending_trace["aggregator_slot"] = aggregator
+        self._pending_trace["aggregator_temperature"] = aggregator_temperature
+
+    def handle_consult_advisor(
+        self,
+        api_messages: list[dict[str, Any]],
+    ) -> str:
+        preset = self._current_preset()
+        if not preset.get("enabled", True):
+            return "[advisor unavailable: MoA preset is disabled]"
+        if str(preset.get("fanout") or "").strip().lower() != "on_demand":
+            return "[advisor unavailable: consult_advisor requires fanout=on_demand]"
+
+        messages = list(api_messages or [])
+        self._ensure_on_demand_turn(messages)
+        max_per_turn = int(preset.get("max_consults_per_turn") or 0)
+        max_per_session = int(preset.get("max_consults_per_session") or 0)
+        if max_per_turn and self._consults_this_turn >= max_per_turn:
+            return _CONSULT_ADVISOR_CAP_REACHED
+        if max_per_session and self._consults_this_session >= max_per_session:
+            return _CONSULT_ADVISOR_CAP_REACHED
+
+        reference_models = preset.get("reference_models") or []
+        reference_max_tokens = preset.get("reference_max_tokens")
+        temperature = _preset_temperature(preset, "reference_temperature")
+        aggregator_temperature = _preset_temperature(preset, "aggregator_temperature")
+        ref_messages = _reference_messages(
+            messages,
+            advisor_brevity_hint=preset.get("advisor_brevity_hint"),
+        )
+        reference_outputs = _run_references_parallel(
+            reference_models,
+            ref_messages,
+            temperature=temperature,
+            max_tokens=reference_max_tokens,
+            truncation_marker=bool(preset.get("truncation_marker", True)),
+        )
+        self._consults_this_turn += 1
+        self._consults_this_session += 1
+        self._add_pending_reference_accounting(reference_outputs)
+        self._add_pending_trace_reference_outputs(
+            preset=preset,
+            reference_outputs=reference_outputs,
+            aggregator_temperature=aggregator_temperature,
+        )
+
+        ref_count = len(reference_outputs)
+        for idx, (label, text, _usage) in enumerate(reference_outputs, start=1):
+            self._emit(
+                "moa.reference",
+                index=idx,
+                count=ref_count,
+                label=label,
+                text=text,
+                source=CONSULT_ADVISOR_TOOL_NAME,
+            )
+        if ref_count:
+            self._emit(
+                "moa.aggregating",
+                aggregator=_slot_label(preset.get("aggregator") or {}),
+                ref_count=ref_count,
+                source=CONSULT_ADVISOR_TOOL_NAME,
+            )
+        return _build_reference_guidance(
+            preset_name=self.preset_name,
+            aggregator=preset.get("aggregator") or {},
+            reference_outputs=reference_outputs,
+            consulted=True,
+        )
 
     def consume_reference_usage(self) -> tuple[Any, Any]:
         """Pop pending reference-fan-out usage + cost, resetting both to empty.
@@ -798,10 +1102,7 @@ class MoAChatCompletions:
             logger.debug("MoA reference_callback failed for %s: %s", event, exc)
 
     def create(self, **api_kwargs: Any) -> Any:
-        from hermes_cli.config import load_config
-        from hermes_cli.moa_config import resolve_moa_preset
-
-        preset = resolve_moa_preset(load_config().get("moa") or {}, self.preset_name)
+        preset = self._current_preset()
         messages = list(api_kwargs.get("messages") or [])
         reference_models = preset.get("reference_models") or []
         aggregator = preset.get("aggregator") or {}
@@ -833,151 +1134,130 @@ class MoAChatCompletions:
             # applies to the aggregator, which IS the acting model.
             aggregator_temperature = api_kwargs.get("temperature")
 
+        fanout_mode = str(preset.get("fanout") or "per_iteration").strip().lower()
+        on_demand_active = preset.get("enabled", True) and fanout_mode == "on_demand"
+
         # When the preset is disabled, skip the reference fan-out and let the
         # configured aggregator act alone — it is the preset's acting model, so
         # a disabled MoA preset is simply "use the aggregator directly."
         if not preset.get("enabled", True):
             reference_models = []
+            on_demand_active = False
 
         from agent.usage_pricing import CanonicalUsage
 
         reference_outputs: list[tuple[str, str, Any]] = []
-        ref_messages = _reference_messages(messages)
-
-        # Fan-out cadence. "per_iteration" (default): advisors re-run whenever
-        # the advisory view changes — i.e. every tool iteration, since the
-        # view grows with each tool result. "user_turn": advisors run ONCE per
-        # user turn; subsequent tool iterations reuse that turn's advice and
-        # the aggregator acts alone (the original MoA shape: synthesize at the
-        # start, then let the acting model work). Implemented by hashing only
-        # the prefix up to the LAST USER message so mid-turn growth doesn't
-        # change the signature — iteration 2+ becomes a cache HIT.
-        fanout_mode = str(preset.get("fanout") or "per_iteration").strip().lower()
-        sig_messages = ref_messages
-        if fanout_mode == "user_turn":
-            # Find the last REAL user message. The advisory view appends a
-            # synthetic user marker (_ADVISORY_INSTRUCTION) when it ends on an
-            # assistant turn — i.e. on every tool iteration after the first —
-            # so that marker must not count as a user turn or the prefix
-            # would include the grown mid-turn context and the signature
-            # would change every iteration (defeating the once-per-turn
-            # cadence entirely).
-            last_user_idx = None
-            for _i in range(len(ref_messages) - 1, -1, -1):
-                _m = ref_messages[_i]
-                if _m.get("role") == "user" and _m.get("content") != _ADVISORY_INSTRUCTION:
-                    last_user_idx = _i
-                    break
-            if last_user_idx is not None:
-                sig_messages = ref_messages[: last_user_idx + 1]
-
-        # Turn-scoped cache: only run + display references when the advisory
-        # view changed (i.e. a new user turn). Within one turn the agent loop
-        # calls create() once per tool iteration; in user_turn mode the
-        # signature is stable across those iterations (prefix hash above), so
-        # the fan-out runs once per user turn and iterations reuse the advice.
-        _sig = hashlib.sha256(
-            "\u0000".join(
-                f"{m.get('role')}:{m.get('content')}" for m in sig_messages
-            ).encode("utf-8", "replace")
-        ).hexdigest()
-        _cache_key = (self.preset_name, _sig, tuple(_slot_label(s) for s in reference_models))
-        _refs_from_cache = _cache_key == self._ref_cache_key and bool(self._ref_cache_outputs)
-
-        if _refs_from_cache:
-            reference_outputs = list(self._ref_cache_outputs)
-            # References already ran (and were accounted) earlier this turn;
-            # this create() is a repeat tool-iteration reusing the cached
-            # advice. Charging their tokens/cost again here would multiply
-            # advisor spend by the tool-iteration count, so pending is zero.
-            self._pending_reference_usage = CanonicalUsage()
-            self._pending_reference_cost = None
-            # Likewise no trace on a cache HIT — the full turn was already
-            # traced on the MISS that ran the references. A repeat iteration is
-            # not a new MoA turn.
-            self._pending_trace = None
-        else:
-            reference_outputs = _run_references_parallel(
-                reference_models,
-                ref_messages,
-                temperature=temperature,
-                max_tokens=reference_max_tokens,
-            )
-            self._ref_cache_key = _cache_key
-            self._ref_cache_outputs = list(reference_outputs)
-            # Sum the advisor fan-out's token usage AND cost so the caller can
-            # fold advisor spend into session accounting exactly once per turn.
-            # Only the freshly run references (cache MISS) contribute; a cache
-            # HIT above zeroes this. Token counts sum directly (each already
-            # normalized per-advisor provider/api_mode); cost sums in dollars
-            # because each advisor was priced at its OWN model rate — advisors
-            # may be cheaper/pricier than the aggregator, so their tokens must
-            # NOT be repriced at the aggregator's rate.
-            _ref_usage = CanonicalUsage()
-            _ref_cost: Any = None
-            for _lbl, _txt, _acct in reference_outputs:
-                if isinstance(_acct, _RefAccounting):
-                    if isinstance(_acct.usage, CanonicalUsage):
-                        _ref_usage = _ref_usage + _acct.usage
-                    if _acct.cost_usd is not None:
-                        _ref_cost = (_ref_cost or 0) + _acct.cost_usd
-            self._pending_reference_usage = _ref_usage
-            self._pending_reference_cost = _ref_cost
-            # Stash the full reference fan-out for trace persistence. The
-            # aggregator input/label are filled in below once agg_messages is
-            # built; the aggregator OUTPUT is stitched in by the caller
-            # (consume_and_save_trace) once the response resolves — the caller
-            # holds the live session_id and the resolved aggregator response.
-            self._pending_trace = {
-                "preset": self.preset_name,
-                "reference_outputs": list(reference_outputs),
-                "aggregator_slot": aggregator,
-                "aggregator_temperature": aggregator_temperature,
-            }
-
-            # Surface each reference model's answer to the display BEFORE the
-            # aggregator acts — once per turn (only on the iteration that
-            # actually ran them). The user sees one labelled block per
-            # reference (rendered like a thinking block) so the MoA process is
-            # visible rather than a silent pause. Best-effort: never blocks the
-            # turn.
-            _ref_count = len(reference_outputs)
-            for _idx, (_label, _text, _usage) in enumerate(reference_outputs, start=1):
-                self._emit(
-                    "moa.reference",
-                    index=_idx,
-                    count=_ref_count,
-                    label=_label,
-                    text=_text,
-                )
-            if _ref_count:
-                self._emit(
-                    "moa.aggregating",
-                    aggregator=_slot_label(aggregator),
-                    ref_count=_ref_count,
-                )
 
         agg_messages = [dict(m) for m in messages]
+        if on_demand_active:
+            self._ensure_on_demand_turn(messages)
+            self._on_demand_iteration_count += 1
+            nudge_turn = preset.get("nudge_turn")
+            if (
+                nudge_turn
+                and not self._nudge_sent_for_turn
+                and self._consults_this_turn == 0
+                and self._on_demand_iteration_count >= int(nudge_turn)
+            ):
+                _attach_reference_guidance(agg_messages, _ON_DEMAND_NUDGE)
+                self._nudge_sent_for_turn = True
+        else:
+            ref_messages = _reference_messages(
+                messages,
+                advisor_brevity_hint=preset.get("advisor_brevity_hint"),
+            )
+
+            # Fan-out cadence. "per_iteration" (default): advisors re-run
+            # whenever the advisory view changes. "user_turn": advisors run
+            # once per user turn by hashing only the prefix through the last
+            # real user message.
+            sig_messages = ref_messages
+            if fanout_mode == "user_turn":
+                last_user_idx = None
+                for _i in range(len(ref_messages) - 1, -1, -1):
+                    _m = ref_messages[_i]
+                    if _m.get("role") == "user" and not _is_advisory_instruction(
+                        _m.get("content")
+                    ):
+                        last_user_idx = _i
+                        break
+                if last_user_idx is not None:
+                    sig_messages = ref_messages[: last_user_idx + 1]
+
+            _sig = hashlib.sha256(
+                "\u0000".join(
+                    f"{m.get('role')}:{m.get('content')}" for m in sig_messages
+                ).encode("utf-8", "replace")
+            ).hexdigest()
+            _cache_key = (
+                self.preset_name,
+                _sig,
+                tuple(_slot_label(s) for s in reference_models),
+            )
+            _refs_from_cache = (
+                _cache_key == self._ref_cache_key and bool(self._ref_cache_outputs)
+            )
+
+            if _refs_from_cache:
+                reference_outputs = list(self._ref_cache_outputs)
+                self._pending_reference_usage = CanonicalUsage()
+                self._pending_reference_cost = None
+                self._pending_trace = None
+            else:
+                reference_outputs = _run_references_parallel(
+                    reference_models,
+                    ref_messages,
+                    temperature=temperature,
+                    max_tokens=reference_max_tokens,
+                    truncation_marker=bool(preset.get("truncation_marker", True)),
+                )
+                self._ref_cache_key = _cache_key
+                self._ref_cache_outputs = list(reference_outputs)
+                _ref_usage, _ref_cost = _sum_reference_accounting(reference_outputs)
+                self._pending_reference_usage = _ref_usage
+                self._pending_reference_cost = _ref_cost
+                self._pending_trace = {
+                    "preset": self.preset_name,
+                    "reference_outputs": list(reference_outputs),
+                    "aggregator_slot": aggregator,
+                    "aggregator_temperature": aggregator_temperature,
+                }
+
+                _ref_count = len(reference_outputs)
+                for _idx, (_label, _text, _usage) in enumerate(
+                    reference_outputs,
+                    start=1,
+                ):
+                    self._emit(
+                        "moa.reference",
+                        index=_idx,
+                        count=_ref_count,
+                        label=_label,
+                        text=_text,
+                    )
+                if _ref_count:
+                    self._emit(
+                        "moa.aggregating",
+                        aggregator=_slot_label(aggregator),
+                        ref_count=_ref_count,
+                    )
+
         if reference_outputs:
-            joined = "\n\n".join(
-                f"Reference {idx} — {label}:\n{text}"
-                for idx, (label, text, _usage) in enumerate(reference_outputs, start=1)
+            _attach_reference_guidance(
+                agg_messages,
+                _build_reference_guidance(
+                    preset_name=self.preset_name,
+                    aggregator=aggregator,
+                    reference_outputs=reference_outputs,
+                ),
             )
-            guidance = (
-                "[Mixture of Agents reference context]\n"
-                f"Preset: {self.preset_name}\n"
-                f"Aggregator/acting model: {_slot_label(aggregator)}\n"
-                f"References: {', '.join(label for label, _, _ in reference_outputs)}\n\n"
-                "Use the reference responses below as private context. You are the aggregator and acting model: "
-                "answer the user directly or call tools as needed.\n\n"
-                f"{joined}"
-            )
-            _attach_reference_guidance(agg_messages, guidance)
 
         if aggregator.get("provider") == "moa":
             raise RuntimeError("MoA aggregator cannot be another MoA preset")
         agg_kwargs = dict(api_kwargs)
         agg_kwargs["messages"] = agg_messages
+        if on_demand_active:
+            agg_kwargs["tools"] = _append_consult_advisor_tool(agg_kwargs.get("tools"))
         # Record the exact aggregator INPUT (incl. the injected reference
         # context) into the pending trace so a trace captures what the
         # aggregator actually saw, not a reconstruction.
@@ -1050,6 +1330,12 @@ class MoAClient:
         usage without reaching into ``.chat.completions`` internals.
         """
         return self.chat.completions.consume_reference_usage()
+
+    def virtual_tool_names(self) -> set[str]:
+        return self.chat.completions.virtual_tool_names()
+
+    def handle_consult_advisor(self, api_messages: list[dict[str, Any]]) -> str:
+        return self.chat.completions.handle_consult_advisor(api_messages)
 
     @property
     def last_aggregator_slot(self) -> Any:
