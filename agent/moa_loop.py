@@ -12,7 +12,7 @@ import hashlib
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from typing import Any
+from typing import Any, cast
 
 from agent.auxiliary_client import call_llm
 from agent.transports import get_transport
@@ -306,13 +306,15 @@ def _run_reference(
         # (their caching is automatic; markers are ignored harmlessly, but we
         # only decorate when the policy says the route honors them).
         messages = _maybe_apply_moa_cache_control(messages, runtime)
-        response = call_llm(
-            task="moa_reference",
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
+        call_kwargs: dict[str, Any] = {
+            "task": "moa_reference",
+            "messages": messages,
+            "temperature": temperature,
             **runtime,
-        )
+        }
+        if max_tokens is not None:
+            call_kwargs["max_tokens"] = max_tokens
+        response = call_llm(**call_kwargs)
         usage = CanonicalUsage()
         raw_usage = getattr(response, "usage", None)
         if raw_usage:
@@ -398,7 +400,9 @@ def _run_references_parallel(
     if not reference_models:
         return []
 
-    results: list[tuple[str, str, Any] | None] = [None] * len(reference_models)
+    results: list[tuple[str, str, Any] | None] = [
+        None for _ in range(len(reference_models))
+    ]
     futures = {}
     workers = min(_MAX_REFERENCE_WORKERS, len(reference_models))
     with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -737,13 +741,15 @@ def aggregate_moa_context(
         agg_messages = _maybe_apply_moa_cache_control(
             [{"role": "user", "content": synth_prompt}], agg_runtime
         )
-        response = call_llm(
-            task="moa_aggregator",
-            messages=agg_messages,
-            temperature=aggregator_temperature,
-            max_tokens=max_tokens,
+        call_kwargs: dict[str, Any] = {
+            "task": "moa_aggregator",
+            "messages": agg_messages,
+            "temperature": aggregator_temperature,
             **agg_runtime,
-        )
+        }
+        if max_tokens is not None:
+            call_kwargs["max_tokens"] = max_tokens
+        response = call_llm(**call_kwargs)
         synthesis = _extract_text(response)
     except Exception as exc:
         logger.warning("MoA aggregator model %s failed: %s", agg_label, exc)
@@ -956,8 +962,11 @@ class MoAChatCompletions:
                 "aggregator_slot": aggregator,
                 "aggregator_temperature": aggregator_temperature,
             }
-        self._pending_trace.setdefault("reference_outputs", [])
-        self._pending_trace["reference_outputs"].extend(reference_outputs)
+        trace_outputs = cast(
+            list[tuple[str, str, Any]],
+            self._pending_trace.setdefault("reference_outputs", []),
+        )
+        trace_outputs.extend(reference_outputs)
         self._pending_trace["aggregator_slot"] = aggregator
         self._pending_trace["aggregator_temperature"] = aggregator_temperature
 
@@ -1290,17 +1299,19 @@ class MoAChatCompletions:
             # actually governs the aggregator stream, not just call_llm's default.
             if api_kwargs.get("timeout") is not None:
                 stream_kwargs["timeout"] = api_kwargs["timeout"]
-        _agg_response = call_llm(
-            task="moa_aggregator",
-            messages=agg_messages,
-            temperature=aggregator_temperature,
-            max_tokens=agg_kwargs.get("max_tokens"),
-            tools=agg_kwargs.get("tools"),
-            extra_body=agg_kwargs.get("extra_body"),
-            native_advisor=preset.get("native_advisor"),
+        call_kwargs: dict[str, Any] = {
+            "task": "moa_aggregator",
+            "messages": agg_messages,
+            "temperature": aggregator_temperature,
             **stream_kwargs,
             **_slot_runtime(aggregator),
-        )
+        }
+        for key in ("max_tokens", "tools", "extra_body"):
+            if agg_kwargs.get(key) is not None:
+                call_kwargs[key] = agg_kwargs[key]
+        if preset.get("native_advisor") is not None:
+            call_kwargs["native_advisor"] = preset["native_advisor"]
+        _agg_response = call_llm(**call_kwargs)
         # Non-streaming path (quiet mode / eval / subagents): the aggregator
         # output is available inline, so capture it into the pending trace now.
         # Streaming path: the aggregator's raw token stream is returned to the
@@ -1319,10 +1330,16 @@ class MoAChatCompletions:
         return _agg_response
 
 
+class _MoAChat:
+    def __init__(self, completions: MoAChatCompletions):
+        self.completions = completions
+
+
 class MoAClient:
     def __init__(self, preset_name: str, reference_callback: Any = None):
-        self.chat = type("_MoAChat", (), {})()
-        self.chat.completions = MoAChatCompletions(preset_name, reference_callback=reference_callback)
+        self.chat = _MoAChat(
+            MoAChatCompletions(preset_name, reference_callback=reference_callback)
+        )
 
     def consume_reference_usage(self) -> Any:
         """Pop the pending reference-fan-out usage from the completions facade.
