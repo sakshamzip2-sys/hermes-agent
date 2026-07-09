@@ -21,6 +21,16 @@ def load_bridge():
     return module
 
 
+def test_bridge_defaults_target_fresh_opencomputer_workspace():
+    bridge = load_bridge()
+    wrapper = WRAPPER_PATH.read_text(encoding="utf-8")
+
+    assert bridge.DEFAULT_LINEAR_TEAM_ID == "5404cefa-e136-4083-adbe-16ba09598acd"
+    assert bridge.DEFAULT_LINEAR_TEAM_KEY == "OC"
+    assert bridge.DEFAULT_LINEAR_PROJECT == "Open Computer"
+    assert 'LINEAR_TEAM_ID="${LINEAR_TEAM_ID:-5404cefa-e136-4083-adbe-16ba09598acd}"' in wrapper
+
+
 def sample_task(module, **overrides):
     values = {
         "id": "t_1234abcd",
@@ -110,7 +120,7 @@ def test_sidecar_link_upsert_is_idempotent(tmp_path):
             conn,
             board="default",
             task_id="t_1234abcd",
-            issue={"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"},
+            issue={"id": "lin-1", "identifier": "OC-123", "url": "https://linear.app/opencomputer/issue/OC-123/x"},
             event_id=7,
             status="running",
             digest="digest-a",
@@ -119,7 +129,7 @@ def test_sidecar_link_upsert_is_idempotent(tmp_path):
             conn,
             board="default",
             task_id="t_1234abcd",
-            issue={"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"},
+            issue={"id": "lin-1", "identifier": "OC-123", "url": "https://linear.app/opencomputer/issue/OC-123/x"},
             event_id=9,
             status="done",
             digest="digest-b",
@@ -128,7 +138,7 @@ def test_sidecar_link_upsert_is_idempotent(tmp_path):
     finally:
         conn.close()
 
-    assert row["linear_identifier"] == "OPE-123"
+    assert row["linear_identifier"] == "OC-123"
     assert row["last_kanban_event_id"] == 9
     assert row["last_synced_status"] == "done"
     assert row["sync_rev"] == 2
@@ -165,7 +175,7 @@ def test_reserved_placeholder_is_written_before_remote_issue_id(tmp_path):
             conn,
             board="default",
             task_id="t_1234abcd",
-            issue={"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"},
+            issue={"id": "lin-1", "identifier": "OC-123", "url": "https://linear.app/opencomputer/issue/OC-123/x"},
             event_id=7,
             status="running",
             digest="digest-a",
@@ -174,7 +184,7 @@ def test_reserved_placeholder_is_written_before_remote_issue_id(tmp_path):
     finally:
         conn.close()
 
-    assert row["linear_identifier"] == "OPE-123"
+    assert row["linear_identifier"] == "OC-123"
 
 
 def test_issue_state_matching_is_exact_case_insensitive():
@@ -200,19 +210,19 @@ def test_unchanged_link_proves_linear_write_with_run_marker(tmp_path):
             self.calls.append((name, args))
             marker = f"Hermes-Kanban-Link: default/{task.id}"
             run_marker = f"Hermes-Bridge-Run: {run_id}"
-            if name == "mcp_linear_save_comment":
+            if name == "mcp__linear__save_comment":
                 return {"comment": {"id": "comment-1"}}
-            if name == "mcp_linear_list_comments":
+            if name == "mcp__linear__list_comments":
                 return {"comments": [{"id": "comment-1", "body": f"{run_marker}\n{marker}"}]}
             issue = {
                 "id": "lin-1",
-                "identifier": "OPE-123",
-                "url": "https://linear.app/opencomputer/issue/OPE-123/x",
+                "identifier": "OC-123",
+                "url": "https://linear.app/opencomputer/issue/OC-123/x",
                 "title": "Issue",
                 "state": {"name": linear_state},
                 "description": marker,
-                "team": {"id": "team-1", "key": "OPE", "name": "OpenComputer"},
-                "project": {"id": "proj-1", "name": "Open Computer V2"},
+                "team": {"id": "team-1", "key": "OC", "name": "OpenComputer"},
+                "project": {"id": "proj-1", "name": "Open Computer"},
             }
             return issue
 
@@ -221,7 +231,7 @@ def test_unchanged_link_proves_linear_write_with_run_marker(tmp_path):
             conn,
             board="default",
             task_id=task.id,
-            issue={"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"},
+            issue={"id": "lin-1", "identifier": "OC-123", "url": "https://linear.app/opencomputer/issue/OC-123/x"},
             event_id=task.event_id,
             status=task.status,
             digest=digest,
@@ -231,8 +241,8 @@ def test_unchanged_link_proves_linear_write_with_run_marker(tmp_path):
             registry,
             conn,
             team_id="team-1",
-            team={"id": "team-1", "key": "OPE", "name": "OpenComputer"},
-            project="Open Computer V2",
+            team={"id": "team-1", "key": "OC", "name": "OpenComputer"},
+            project="Open Computer",
             board="default",
             task=task,
             run_id=run_id,
@@ -250,13 +260,13 @@ def test_unchanged_link_proves_linear_write_with_run_marker(tmp_path):
     assert result["linear_run_marker_verified"] is True
     assert result["linear_team_match"] is True
     assert result["linear_project_match"] is True
-    assert ("mcp_linear_save_issue", {"id": "OPE-123", "state": linear_state, "project": "Open Computer V2"}) in registry.calls
-    proof_calls = [args for name, args in registry.calls if name == "mcp_linear_save_comment"]
+    assert ("mcp__linear__save_issue", {"id": "OC-123", "state": linear_state, "project": "Open Computer"}) in registry.calls
+    proof_calls = [args for name, args in registry.calls if name == "mcp__linear__save_comment"]
     assert proof_calls
     assert proof_calls[0]["issueId"] == "lin-1"
     assert f"Hermes-Bridge-Run: {run_id}" in proof_calls[0]["body"]
     assert f"Hermes-Kanban-Link: default/{task.id}" in proof_calls[0]["body"]
-    assert ("mcp_linear_list_comments", {"issueId": "lin-1", "limit": 100}) in registry.calls
+    assert ("mcp__linear__list_comments", {"issueId": "lin-1", "limit": 100}) in registry.calls
     assert result["linear_state_match"] is True
     assert result["description_has_marker"] is True
 
@@ -266,13 +276,13 @@ def test_choose_team_requires_exact_requested_match():
 
     class FakeRegistry:
         def dispatch(self, name, args):
-            assert name == "mcp_linear_list_teams"
+            assert name == "mcp__linear__list_teams"
             return {"teams": [{"id": "team-1", "key": "ENG", "name": "Engineering"}]}
 
     import pytest
 
-    with pytest.raises(RuntimeError, match="LINEAR_TEAM_KEY='OPE' not found"):
-        bridge.choose_team(FakeRegistry(), "OPE")
+    with pytest.raises(RuntimeError, match="LINEAR_TEAM_KEY='OC' not found"):
+        bridge.choose_team(FakeRegistry(), "OC")
 
 
 def test_choose_team_accepts_explicit_id_when_mcp_omits_key():
@@ -280,12 +290,12 @@ def test_choose_team_accepts_explicit_id_when_mcp_omits_key():
 
     class FakeRegistry:
         def dispatch(self, name, args):
-            assert name == "mcp_linear_list_teams"
-            return {"teams": [{"id": "team-open-slides", "name": "Open Slides"}]}
+            assert name == "mcp__linear__list_teams"
+            return {"teams": [{"id": "team-opencomputer", "name": "OpenComputer"}]}
 
-    team, details = bridge.choose_team(FakeRegistry(), "OPE", "team-open-slides")
+    team, details = bridge.choose_team(FakeRegistry(), "OC", "team-opencomputer")
 
-    assert team == {"id": "team-open-slides", "name": "Open Slides", "key": "OPE"}
+    assert team == {"id": "team-opencomputer", "name": "OpenComputer", "key": "OC"}
     assert details == {"teams_seen": 1, "matched_requested": True, "match": "id"}
 
 
@@ -307,7 +317,7 @@ def test_linked_issue_must_match_requested_team(tmp_path):
                 "state": {"name": linear_state},
                 "description": marker,
                 "team": {"id": "team-eng", "key": "ENG", "name": "Engineering"},
-                "project": {"id": "proj-1", "name": "Open Computer V2"},
+                "project": {"id": "proj-1", "name": "Open Computer"},
             }
 
     import pytest
@@ -326,9 +336,9 @@ def test_linked_issue_must_match_requested_team(tmp_path):
             bridge.sync_task(
                 FakeRegistry(),
                 conn,
-                team_id="team-ope",
-                team={"id": "team-ope", "key": "OPE", "name": "OpenComputer"},
-                project="Open Computer V2",
+                team_id="team-oc",
+                team={"id": "team-oc", "key": "OC", "name": "OpenComputer"},
+                project="Open Computer",
                 board="default",
                 task=task,
                 run_id="run123",
@@ -357,20 +367,20 @@ def test_validate_existing_links_writes_run_marker_for_idle_board(tmp_path, monk
             self.calls.append((name, args))
             marker = f"Hermes-Kanban-Link: default/{task.id}"
             run_marker = f"Hermes-Bridge-Run: {run_id}"
-            if name == "mcp_linear_save_comment":
+            if name == "mcp__linear__save_comment":
                 return {"comment": {"id": "comment-1"}}
-            if name == "mcp_linear_list_comments":
+            if name == "mcp__linear__list_comments":
                 return {"comments": [{"id": "comment-1", "body": f"{run_marker}\n{marker}"}]}
-            assert name == "mcp_linear_get_issue"
+            assert name == "mcp__linear__get_issue"
             return {
                 "id": "lin-1",
-                "identifier": "OPE-123",
-                "url": "https://linear.app/opencomputer/issue/OPE-123/x",
+                "identifier": "OC-123",
+                "url": "https://linear.app/opencomputer/issue/OC-123/x",
                 "title": "Issue",
                 "state": {"name": linear_state},
                 "description": marker,
-                "team": {"id": "team-1", "key": "OPE", "name": "OpenComputer"},
-                "project": {"id": "proj-1", "name": "Open Computer V2"},
+                "team": {"id": "team-1", "key": "OC", "name": "OpenComputer"},
+                "project": {"id": "proj-1", "name": "Open Computer"},
             }
 
     monkeypatch.setattr(bridge, "get_current_task", lambda board, task_id: task)
@@ -379,7 +389,7 @@ def test_validate_existing_links_writes_run_marker_for_idle_board(tmp_path, monk
             conn,
             board="default",
             task_id=task.id,
-            issue={"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"},
+            issue={"id": "lin-1", "identifier": "OC-123", "url": "https://linear.app/opencomputer/issue/OC-123/x"},
             event_id=task.event_id,
             status=task.status,
             digest="digest-a",
@@ -388,8 +398,8 @@ def test_validate_existing_links_writes_run_marker_for_idle_board(tmp_path, monk
         results = bridge.validate_existing_links(
             registry,
             conn,
-            team={"id": "team-1", "key": "OPE", "name": "OpenComputer"},
-            project="Open Computer V2",
+            team={"id": "team-1", "key": "OC", "name": "OpenComputer"},
+            project="Open Computer",
             board="default",
             state_overrides={},
             run_id=run_id,
@@ -402,7 +412,7 @@ def test_validate_existing_links_writes_run_marker_for_idle_board(tmp_path, monk
     assert results[0]["linear_write_performed"] is True
     assert results[0]["linear_run_marker_verified"] is True
     assert results[0]["linear_team_match"] is True
-    assert ("mcp_linear_list_comments", {"issueId": "lin-1", "limit": 100}) in registry.calls
+    assert ("mcp__linear__list_comments", {"issueId": "lin-1", "limit": 100}) in registry.calls
 
 
 def test_tracked_state_file_is_bootstrap_not_stale_pass():
@@ -479,7 +489,8 @@ def test_maya_wrapper_keeps_state_per_run_and_rejects_path_run_ids():
     assert 'LOCAL_WRAPPER_STATE="$LOCAL_RUN_DIR/WRAPPER_STATE.md"' in wrapper
     assert 'scp -q -- "$MAYA_HOST:$REMOTE_STATE" "$LOCAL_STATE"' in wrapper
     assert 'python3 - "$LOCAL_STATE"' in wrapper
-    assert 'LINEAR_PROJECT="${LINEAR_PROJECT:-Open Computer V2}"' in wrapper
+    assert 'LINEAR_TEAM_ID="${LINEAR_TEAM_ID:-5404cefa-e136-4083-adbe-16ba09598acd}"' in wrapper
+    assert 'LINEAR_PROJECT="${LINEAR_PROJECT:-Open Computer}"' in wrapper
     assert '--linear-project "$linear_project"' in wrapper
     assert '*..*' in wrapper
     assert '.* |' in wrapper

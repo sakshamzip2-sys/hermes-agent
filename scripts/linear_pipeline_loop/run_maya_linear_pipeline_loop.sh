@@ -7,7 +7,9 @@ MAYA_HOST="${MAYA_HOST:-root@100.124.164.84}"
 REMOTE_DIR="${REMOTE_DIR:-/root/.hermes/linear-pipeline-loop}"
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 GOAL="${GOAL:-Prove Maya Linear-visible orchestration pipeline from Claude planner to Hermes to Codex xhigh to Claude tester to production smoke and monitor feedback.}"
-LINEAR_PROJECT="${LINEAR_PROJECT:-Open Computer V2}"
+LINEAR_TEAM_ID="${LINEAR_TEAM_ID:-5404cefa-e136-4083-adbe-16ba09598acd}"
+LINEAR_TEAM_KEY="${LINEAR_TEAM_KEY:-OC}"
+LINEAR_PROJECT="${LINEAR_PROJECT:-Open Computer}"
 LOCAL_RUN_DIR="$LOOP_DIR/runs/$RUN_ID"
 LOCAL_EVIDENCE="$LOCAL_RUN_DIR/evidence.json"
 REMOTE_EVIDENCE="$REMOTE_DIR/runs/$RUN_ID/evidence.json"
@@ -52,6 +54,8 @@ printf '%s\n' "$GOAL" >"$LOCAL_GOAL"
 echo "== Maya Linear pipeline loop $RUN_ID =="
 echo "host: $MAYA_HOST"
 echo "remote_dir: $REMOTE_DIR"
+echo "linear_team_id: $LINEAR_TEAM_ID"
+echo "linear_team_key: $LINEAR_TEAM_KEY"
 echo "linear_project: $LINEAR_PROJECT"
 
 ssh -o BatchMode=yes "$MAYA_HOST" "mkdir -p '$REMOTE_DIR/runs/$RUN_ID'"
@@ -62,7 +66,7 @@ scp -q "$LOCAL_GOAL" "$MAYA_HOST:$REMOTE_DIR/runs/$RUN_ID/goal.txt"
 
 set +e
 ssh -o BatchMode=yes "$MAYA_HOST" \
-  "cd '$REMOTE_DIR' && GOAL_TEXT=\$(cat 'runs/$RUN_ID/goal.txt') && HERMES_HOME=/root/.hermes HERMES_HOME_MODE=0710 LINEAR_PROJECT='$LINEAR_PROJECT' python3 linear_pipeline_runner.py --goal \"\$GOAL_TEXT\" --run-id '$RUN_ID' --state '$REMOTE_STATE' --evidence '$REMOTE_EVIDENCE' --project '$LINEAR_PROJECT'" \
+  "cd '$REMOTE_DIR' && GOAL_TEXT=\$(cat 'runs/$RUN_ID/goal.txt') && HERMES_HOME=/root/.hermes HERMES_HOME_MODE=0710 LINEAR_TEAM_ID='$LINEAR_TEAM_ID' LINEAR_TEAM_KEY='$LINEAR_TEAM_KEY' LINEAR_PROJECT='$LINEAR_PROJECT' python3 linear_pipeline_runner.py --goal \"\$GOAL_TEXT\" --run-id '$RUN_ID' --state '$REMOTE_STATE' --evidence '$REMOTE_EVIDENCE' --team-id '$LINEAR_TEAM_ID' --team-key '$LINEAR_TEAM_KEY' --project '$LINEAR_PROJECT'" \
   >"$LOCAL_RUN_DIR/remote.stdout" 2>&1
 REMOTE_RC=$?
 set -e

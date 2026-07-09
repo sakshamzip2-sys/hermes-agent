@@ -20,7 +20,9 @@ from typing import Any
 
 
 BLOCKER_NONE = ""
-DEFAULT_LINEAR_PROJECT = "Open Computer V2"
+DEFAULT_LINEAR_TEAM_ID = "5404cefa-e136-4083-adbe-16ba09598acd"
+DEFAULT_LINEAR_TEAM_KEY = "OC"
+DEFAULT_LINEAR_PROJECT = "Open Computer"
 
 
 def utc_ts() -> str:
@@ -139,20 +141,39 @@ def find_issue(payload: Any) -> dict[str, Any] | None:
     return None
 
 
-def choose_team(registry: Any, requested_key: str | None) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
-    response = mcp_call(registry, "mcp_linear_list_teams", {"limit": 50})
+def choose_team(
+    registry: Any,
+    requested_key: str | None,
+    requested_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
+    response = mcp_call(registry, "mcp__linear__list_teams", {"limit": 50})
     teams = response.get("teams") or response.get("nodes") or []
     if not teams:
         return None, "linear_mcp_failed", {"error": "No Linear teams visible to MCP token", "response": response}
+    if requested_id:
+        wanted_id = requested_id.casefold()
+        for team in teams:
+            if str(team.get("id") or "").casefold() == wanted_id:
+                selected = dict(team)
+                if requested_key and not (selected.get("key") or selected.get("identifier")):
+                    selected["key"] = requested_key
+                return selected, None, {"teams_seen": len(teams), "selected": selected, "matched_requested": True, "match": "id"}
+        return None, "linear_mcp_failed", {
+            "error": f"LINEAR_TEAM_ID={requested_id!r} not found",
+            "teams_seen": len(teams),
+            "teams": teams,
+        }
     if requested_key:
         wanted = requested_key.casefold()
         for team in teams:
             fields = [team.get("key"), team.get("name"), team.get("id"), team.get("identifier")]
             if any(str(field or "").casefold() == wanted for field in fields):
                 return team, None, {"teams_seen": len(teams), "selected": team, "matched_requested": True}
-        if len(teams) != 1:
-            return None, "linear_mcp_failed", {"error": f"LINEAR_TEAM_KEY={requested_key!r} not found", "teams_seen": len(teams), "teams": teams}
-        return teams[0], None, {"teams_seen": len(teams), "selected": teams[0], "matched_requested": False, "requested": requested_key}
+        return None, "linear_mcp_failed", {
+            "error": f"LINEAR_TEAM_KEY={requested_key!r} not found",
+            "teams_seen": len(teams),
+            "teams": teams,
+        }
     return teams[0], None, {"teams_seen": len(teams), "selected": teams[0]}
 
 
@@ -170,18 +191,18 @@ def create_issue(
         args["project"] = project
     if parent_id:
         args["parentId"] = parent_id
-    response = mcp_call(registry, "mcp_linear_save_issue", args)
+    response = mcp_call(registry, "mcp__linear__save_issue", args)
     issue = find_issue(response)
     if not issue:
         return None, "linear_mcp_failed", response
-    readback = mcp_call(registry, "mcp_linear_get_issue", {"id": issue["identifier"] or issue["id"]})
+    readback = mcp_call(registry, "mcp__linear__get_issue", {"id": issue["identifier"] or issue["id"]})
     readback_issue = find_issue(readback) or issue
     return readback_issue, None, {"save_issue": response, "get_issue": readback}
 
 
 def create_comment(registry: Any, *, issue_id: str, body: str) -> dict[str, Any]:
-    response = mcp_call(registry, "mcp_linear_save_comment", {"issueId": issue_id, "body": body})
-    comments = mcp_call(registry, "mcp_linear_list_comments", {"issueId": issue_id, "limit": 25})
+    response = mcp_call(registry, "mcp__linear__save_comment", {"issueId": issue_id, "body": body})
+    comments = mcp_call(registry, "mcp__linear__list_comments", {"issueId": issue_id, "limit": 25})
     return {"save_comment": response, "list_comments": comments}
 
 
@@ -279,7 +300,8 @@ def main() -> int:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--state", required=True)
     parser.add_argument("--evidence", required=True)
-    parser.add_argument("--team-key", default=os.environ.get("LINEAR_TEAM_KEY", ""))
+    parser.add_argument("--team-id", default=os.environ.get("LINEAR_TEAM_ID", DEFAULT_LINEAR_TEAM_ID))
+    parser.add_argument("--team-key", default=os.environ.get("LINEAR_TEAM_KEY", DEFAULT_LINEAR_TEAM_KEY))
     parser.add_argument("--project", default=os.environ.get("LINEAR_PROJECT", DEFAULT_LINEAR_PROJECT))
     parser.add_argument("--worker-timeout", type=int, default=int(os.environ.get("LINEAR_WORKER_TIMEOUT", "180")))
     parser.add_argument("--skip-execution", action="store_true")
@@ -334,10 +356,18 @@ def main() -> int:
         return 2
 
     try:
-        team, blocker, team_response = choose_team(registry, args.team_key or None)
+        team, blocker, team_response = choose_team(registry, args.team_key or None, args.team_id or None)
         details["linear_team_probe"] = team_response
         if blocker or not team:
-            evidence = evidence_block("blocked", blocker or "linear_mcp_failed", {**details, "linear_mcp_connected": mcp_ok, "next_action": "Set LINEAR_TEAM_KEY to a visible Linear team key or clear it to use the only visible team."})
+            evidence = evidence_block(
+                "blocked",
+                blocker or "linear_mcp_failed",
+                {
+                    **details,
+                    "linear_mcp_connected": mcp_ok,
+                    "next_action": "Set LINEAR_TEAM_ID and LINEAR_TEAM_KEY to the OpenComputer team.",
+                },
+            )
             finalize(args, evidence)
             return 2
         details["linear_team"] = {"id": team.get("id"), "name": team.get("name"), "key": team.get("key")}

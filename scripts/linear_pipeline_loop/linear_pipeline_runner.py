@@ -25,10 +25,12 @@ except Exception:  # pragma: no cover - runner reports this as model policy fail
 
 
 BLOCKER_NONE = ""
-DEFAULT_LINEAR_PROJECT = "Open Computer V2"
+DEFAULT_LINEAR_TEAM_ID = "5404cefa-e136-4083-adbe-16ba09598acd"
+DEFAULT_LINEAR_TEAM_KEY = "OC"
+DEFAULT_LINEAR_PROJECT = "Open Computer"
 LINEAR_BOARD_URL = os.environ.get(
     "LINEAR_PROJECT_URL",
-    "https://linear.app/opencomputer/project/open-computer-v2-949515d544e0",
+    "https://linear.app/opencomputer/project/open-computer-70221fb85611",
 )
 KANBAN_TOOL_DENY = (
     "kanban_show,kanban_list,kanban_complete,kanban_block,kanban_heartbeat,"
@@ -189,20 +191,39 @@ def find_issue(payload: Any) -> dict[str, Any] | None:
     return None
 
 
-def choose_team(registry: Any, requested_key: str | None) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
+def choose_team(
+    registry: Any,
+    requested_key: str | None,
+    requested_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
     response = mcp_call(registry, "mcp__linear__list_teams", {"limit": 50})
     teams = response.get("teams") or response.get("nodes") or []
     if not teams:
         return None, "linear_mcp_failed", {"error": "No Linear teams visible to MCP token", "response": response}
+    if requested_id:
+        wanted_id = requested_id.casefold()
+        for team in teams:
+            if str(team.get("id") or "").casefold() == wanted_id:
+                selected = dict(team)
+                if requested_key and not (selected.get("key") or selected.get("identifier")):
+                    selected["key"] = requested_key
+                return selected, None, {"teams_seen": len(teams), "selected": selected, "matched_requested": True, "match": "id"}
+        return None, "linear_mcp_failed", {
+            "error": f"LINEAR_TEAM_ID={requested_id!r} not found",
+            "teams_seen": len(teams),
+            "teams": teams,
+        }
     if requested_key:
         wanted = requested_key.casefold()
         for team in teams:
             fields = [team.get("key"), team.get("name"), team.get("id"), team.get("identifier")]
             if any(str(field or "").casefold() == wanted for field in fields):
                 return team, None, {"teams_seen": len(teams), "selected": team, "matched_requested": True}
-        if len(teams) != 1:
-            return None, "linear_mcp_failed", {"error": f"LINEAR_TEAM_KEY={requested_key!r} not found", "teams_seen": len(teams), "teams": teams}
-        return teams[0], None, {"teams_seen": len(teams), "selected": teams[0], "matched_requested": False, "requested": requested_key}
+        return None, "linear_mcp_failed", {
+            "error": f"LINEAR_TEAM_KEY={requested_key!r} not found",
+            "teams_seen": len(teams),
+            "teams": teams,
+        }
     return teams[0], None, {"teams_seen": len(teams), "selected": teams[0]}
 
 
@@ -834,7 +855,8 @@ def main() -> int:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--state", required=True)
     parser.add_argument("--evidence", required=True)
-    parser.add_argument("--team-key", default=os.environ.get("LINEAR_TEAM_KEY", "OPE"))
+    parser.add_argument("--team-id", default=os.environ.get("LINEAR_TEAM_ID", DEFAULT_LINEAR_TEAM_ID))
+    parser.add_argument("--team-key", default=os.environ.get("LINEAR_TEAM_KEY", DEFAULT_LINEAR_TEAM_KEY))
     parser.add_argument("--project", default=os.environ.get("LINEAR_PROJECT", DEFAULT_LINEAR_PROJECT))
     args = parser.parse_args()
 
@@ -866,10 +888,16 @@ def main() -> int:
     root_issue: dict[str, Any] | None = None
     try:
         registry, shutdown_mcp_servers = register_linear_mcp()
-        team, blocker, team_response = choose_team(registry, args.team_key or None)
+        team, blocker, team_response = choose_team(registry, args.team_key or None, args.team_id or None)
         details["linear_team_probe"] = team_response
         if blocker or not team:
-            return block(args, blocker or "linear_mcp_failed", details, "Set LINEAR_TEAM_KEY to a visible Linear team key or clear it.", registry)
+            return block(
+                args,
+                blocker or "linear_mcp_failed",
+                details,
+                "Set LINEAR_TEAM_ID and LINEAR_TEAM_KEY to the OpenComputer team.",
+                registry,
+            )
         details["linear_team"] = {"id": team.get("id"), "name": team.get("name"), "key": team.get("key")}
 
         root_issue, blocker, response = create_issue(

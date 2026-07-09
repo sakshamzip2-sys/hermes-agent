@@ -24,6 +24,35 @@ def load_migration_runner():
     return module
 
 
+def test_linear_defaults_target_fresh_opencomputer_workspace():
+    runner = load_runner()
+    migration_runner = load_migration_runner()
+
+    assert runner.DEFAULT_LINEAR_TEAM_ID == "5404cefa-e136-4083-adbe-16ba09598acd"
+    assert runner.DEFAULT_LINEAR_TEAM_KEY == "OC"
+    assert runner.DEFAULT_LINEAR_PROJECT == "Open Computer"
+    assert runner.LINEAR_BOARD_URL == "https://linear.app/opencomputer/project/open-computer-70221fb85611"
+    assert migration_runner.DEFAULT_LINEAR_TEAM_ID == "5404cefa-e136-4083-adbe-16ba09598acd"
+    assert migration_runner.DEFAULT_LINEAR_TEAM_KEY == "OC"
+    assert migration_runner.DEFAULT_LINEAR_PROJECT == "Open Computer"
+
+
+def test_team_selection_uses_id_when_linear_omits_team_key():
+    for runner in (load_runner(), load_migration_runner()):
+        class FakeRegistry:
+            def dispatch(self, name, args):
+                assert name == "mcp__linear__list_teams"
+                assert args == {"limit": 50}
+                return {"teams": [{"id": "team-opencomputer", "name": "OpenComputer"}]}
+
+        team, blocker, details = runner.choose_team(FakeRegistry(), "OC", "team-opencomputer")
+
+        assert blocker is None
+        assert team == {"id": "team-opencomputer", "name": "OpenComputer", "key": "OC"}
+        assert details["match"] == "id"
+        assert details["matched_requested"] is True
+
+
 def test_desktop_viewer_is_opt_in(monkeypatch):
     runner = load_runner()
     monkeypatch.delenv("MAYA_ENABLE_DESKTOP_VIEWER", raising=False)
@@ -43,12 +72,12 @@ def test_hermes_stage_blocks_nonzero_even_with_valid_output(monkeypatch):
     def fake_run_cmd(*_args, **_kwargs):
         return {
             "returncode": -6,
-            "output": '{"failed": false, "marker": "HERMES_ORCHESTRATOR_OK", "linear_issue_id": "OPE-1"}',
+            "output": '{"failed": false, "marker": "HERMES_ORCHESTRATOR_OK", "linear_issue_id": "OC-1"}',
         }
 
     monkeypatch.setattr(runner, "run_cmd", fake_run_cmd)
 
-    result = runner.run_hermes_stage({"identifier": "OPE-1"}, {}, "goal")
+    result = runner.run_hermes_stage({"identifier": "OC-1"}, {}, "goal")
 
     assert result["outcome"] == "blocked"
     assert result["blocker"] == "hermes_orchestrator_failed"
@@ -75,7 +104,7 @@ def test_promotion_stage_never_restarts_gateway(monkeypatch):
     assert all("restart" not in cmd for cmd in seen)
 
 
-def test_create_issue_routes_to_opencomputer_v2_project():
+def test_create_issue_routes_to_open_computer_project():
     runner = load_runner()
 
     class FakeRegistry:
@@ -85,31 +114,31 @@ def test_create_issue_routes_to_opencomputer_v2_project():
         def dispatch(self, name, args):
             self.calls.append((name, args))
             if name == "mcp__linear__save_issue":
-                return {"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"}
+                return {"id": "lin-1", "identifier": "OC-123", "url": "https://linear.app/opencomputer/issue/OC-123/x"}
             if name == "mcp__linear__get_issue":
-                return {"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"}
+                return {"id": "lin-1", "identifier": "OC-123", "url": "https://linear.app/opencomputer/issue/OC-123/x"}
             raise AssertionError(name)
 
     registry = FakeRegistry()
     issue, blocker, _details = runner.create_issue(
         registry,
         team_id="team-1",
-        project="Open Computer V2",
+        project="Open Computer",
         title="Route me",
         description="Project must be explicit.",
     )
 
     assert blocker is None
-    assert issue["identifier"] == "OPE-123"
+    assert issue["identifier"] == "OC-123"
     assert ("mcp__linear__save_issue", {
         "team": "team-1",
         "title": "Route me",
         "description": "Project must be explicit.",
-        "project": "Open Computer V2",
+        "project": "Open Computer",
     }) in registry.calls
 
 
-def test_pipeline_state_update_keeps_opencomputer_v2_project():
+def test_pipeline_state_update_keeps_open_computer_project():
     runner = load_runner()
 
     class FakeRegistry:
@@ -118,20 +147,20 @@ def test_pipeline_state_update_keeps_opencomputer_v2_project():
 
         def dispatch(self, name, args):
             self.calls.append((name, args))
-            return {"id": "lin-1", "identifier": "OPE-123"}
+            return {"id": "lin-1", "identifier": "OC-123"}
 
     registry = FakeRegistry()
     runner.set_issue_state(
         registry,
-        {"id": "lin-1", "identifier": "OPE-123"},
+        {"id": "lin-1", "identifier": "OC-123"},
         "Done",
-        {"linear_project": "Open Computer V2"},
+        {"linear_project": "Open Computer"},
     )
 
-    assert ("mcp__linear__save_issue", {"id": "OPE-123", "state": "Done", "project": "Open Computer V2"}) in registry.calls
+    assert ("mcp__linear__save_issue", {"id": "OC-123", "state": "Done", "project": "Open Computer"}) in registry.calls
 
 
-def test_migration_loop_create_issue_routes_to_opencomputer_v2_project():
+def test_migration_loop_create_issue_routes_to_open_computer_project():
     runner = load_migration_runner()
 
     class FakeRegistry:
@@ -140,28 +169,28 @@ def test_migration_loop_create_issue_routes_to_opencomputer_v2_project():
 
         def dispatch(self, name, args):
             self.calls.append((name, args))
-            if name == "mcp_linear_save_issue":
-                return {"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"}
-            if name == "mcp_linear_get_issue":
-                return {"id": "lin-1", "identifier": "OPE-123", "url": "https://linear.app/opencomputer/issue/OPE-123/x"}
+            if name == "mcp__linear__save_issue":
+                return {"id": "lin-1", "identifier": "OC-123", "url": "https://linear.app/opencomputer/issue/OC-123/x"}
+            if name == "mcp__linear__get_issue":
+                return {"id": "lin-1", "identifier": "OC-123", "url": "https://linear.app/opencomputer/issue/OC-123/x"}
             raise AssertionError(name)
 
     registry = FakeRegistry()
     issue, blocker, _details = runner.create_issue(
         registry,
         team_id="team-1",
-        project="Open Computer V2",
+        project="Open Computer",
         title="Route migration",
         description="Project must be explicit.",
     )
 
     assert blocker is None
-    assert issue["identifier"] == "OPE-123"
-    assert ("mcp_linear_save_issue", {
+    assert issue["identifier"] == "OC-123"
+    assert ("mcp__linear__save_issue", {
         "team": "team-1",
         "title": "Route migration",
         "description": "Project must be explicit.",
-        "project": "Open Computer V2",
+        "project": "Open Computer",
     }) in registry.calls
 
 
@@ -172,7 +201,11 @@ def test_wrapper_blocks_state_when_remote_rc_is_nonzero():
     assert 'status = "blocked"' in text
     assert 'blocker = "remote_nonzero_exit"' in text
     assert 'if [[ "$VERIFY_RC" -eq 0 && "$REMOTE_RC" -eq 0 ]]' in text
-    assert 'LINEAR_PROJECT="${LINEAR_PROJECT:-Open Computer V2}"' in text
+    assert 'LINEAR_TEAM_ID="${LINEAR_TEAM_ID:-5404cefa-e136-4083-adbe-16ba09598acd}"' in text
+    assert 'LINEAR_TEAM_KEY="${LINEAR_TEAM_KEY:-OC}"' in text
+    assert 'LINEAR_PROJECT="${LINEAR_PROJECT:-Open Computer}"' in text
+    assert "--team-id '$LINEAR_TEAM_ID'" in text
+    assert "--team-key '$LINEAR_TEAM_KEY'" in text
     assert "--project '$LINEAR_PROJECT'" in text
 
 

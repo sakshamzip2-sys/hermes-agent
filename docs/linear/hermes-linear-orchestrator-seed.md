@@ -15,7 +15,7 @@ Acceptance criteria:
 - `oc mcp list` on Maya shows `linear` enabled.
 - `oc mcp login linear` has been completed interactively.
 - `systemctl restart hermes-gateway` succeeds.
-- A Hermes session can see the `mcp_linear_*` tools.
+- A Hermes session can see the `mcp__linear__*` tools.
 - A test Linear comment is created by Hermes, then removed or marked as test evidence.
 
 Issue: Add Hermes Linear operating contract

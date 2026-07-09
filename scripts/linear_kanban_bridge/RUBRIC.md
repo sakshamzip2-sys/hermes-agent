@@ -4,7 +4,7 @@ Pass requires all checks:
 
 - Maya host evidence exists.
 - Linear MCP OAuth is available on Maya.
-- Linear read/write is performed through `mcp_linear_*` tools in this run; read-only
+- Linear read/write is performed through `mcp__linear__*` tools in this run; read-only
   validation of an old sidecar link is not enough for pass.
 - Kanban tasks are read from the Maya Kanban DB.
 - At least one Kanban task is already linked or mirrored into Linear.

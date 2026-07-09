@@ -33,7 +33,9 @@ KANBAN_TO_LINEAR_STATE = {
     "done": "Done",
     "archived": "Canceled",
 }
-DEFAULT_LINEAR_PROJECT = "Open Computer V2"
+DEFAULT_LINEAR_TEAM_ID = "5404cefa-e136-4083-adbe-16ba09598acd"
+DEFAULT_LINEAR_TEAM_KEY = "OC"
+DEFAULT_LINEAR_PROJECT = "Open Computer"
 
 SIDE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS links (
@@ -309,7 +311,7 @@ def choose_team(
     requested_key: str | None,
     requested_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    response = mcp_call(registry, "mcp_linear_list_teams", {"limit": 50})
+    response = mcp_call(registry, "mcp__linear__list_teams", {"limit": 50})
     teams = response.get("teams") or response.get("nodes") or []
     if not teams:
         raise RuntimeError(f"No Linear teams visible to MCP token: {response}")
@@ -596,8 +598,8 @@ def write_run_proof_comment(
     run_marker = f"Hermes-Bridge-Run: {run_id}"
     task_marker = f"Hermes-Kanban-Link: {board}/{task_id}"
     body = build_run_proof_comment(board, task_id, linear_state, run_id)
-    response = mcp_call(registry, "mcp_linear_save_comment", {"issueId": issue_id, "body": body})
-    comments = mcp_call(registry, "mcp_linear_list_comments", {"issueId": issue_id, "limit": 100})
+    response = mcp_call(registry, "mcp__linear__save_comment", {"issueId": issue_id, "body": body})
+    comments = mcp_call(registry, "mcp__linear__list_comments", {"issueId": issue_id, "limit": 100})
     comments_text = json.dumps(comments, ensure_ascii=False)
     response_comment = response.get("comment") if isinstance(response.get("comment"), dict) else response
     return {
@@ -806,7 +808,7 @@ def find_existing_linear_issue(
     last_error = None
     for args in attempts:
         try:
-            response = mcp_call(registry, "mcp_linear_list_issues", args)
+            response = mcp_call(registry, "mcp__linear__list_issues", args)
         except Exception as exc:
             last_error = exc
             continue
@@ -853,8 +855,8 @@ def sync_task(
         state_args: dict[str, Any] = {"id": issue_key, "state": linear_state}
         if project:
             state_args["project"] = project
-        state_response = mcp_call(registry, "mcp_linear_save_issue", state_args)
-        readback = mcp_call(registry, "mcp_linear_get_issue", {"id": issue_key})
+        state_response = mcp_call(registry, "mcp__linear__save_issue", state_args)
+        readback = mcp_call(registry, "mcp__linear__get_issue", {"id": issue_key})
         readback_issue = find_issue(readback) or {}
         team_match = issue_team_matches(readback_issue, team)
         if not team_match:
@@ -912,7 +914,7 @@ def sync_task(
                 create_args["project"] = project
             response = mcp_call(
                 registry,
-                "mcp_linear_save_issue",
+                "mcp__linear__save_issue",
                 create_args,
             )
             issue = find_issue(response)
@@ -926,7 +928,7 @@ def sync_task(
             update_args["project"] = project
         response = mcp_call(
             registry,
-            "mcp_linear_save_issue",
+            "mcp__linear__save_issue",
             update_args,
         )
         issue = find_issue(response)
@@ -946,8 +948,8 @@ def sync_task(
     state_args = {"id": issue_key, "state": linear_state}
     if project:
         state_args["project"] = project
-    state_response = mcp_call(registry, "mcp_linear_save_issue", state_args)
-    readback = mcp_call(registry, "mcp_linear_get_issue", {"id": issue_key})
+    state_response = mcp_call(registry, "mcp__linear__save_issue", state_args)
+    readback = mcp_call(registry, "mcp__linear__get_issue", {"id": issue_key})
     readback_issue = find_issue(readback) or issue
     team_match = issue_team_matches(readback_issue, team)
     if not team_match:
@@ -960,7 +962,7 @@ def sync_task(
     if comment:
         mcp_call(
             registry,
-            "mcp_linear_save_comment",
+            "mcp__linear__save_comment",
             {
                 "issueId": readback_issue.get("id") or issue_key,
                 "body": build_update_comment(
@@ -1035,7 +1037,7 @@ def validate_existing_links(
             continue
         linear_state = linear_state_for_kanban_status(task.status, state_overrides)
         issue_key = link["linear_identifier"] or link["linear_issue_id"]
-        readback = mcp_call(registry, "mcp_linear_get_issue", {"id": issue_key})
+        readback = mcp_call(registry, "mcp__linear__get_issue", {"id": issue_key})
         issue = find_issue(readback) or {}
         actual_state = str(issue.get("state") or "")
         team_match = issue_team_matches(issue, team)
@@ -1397,8 +1399,8 @@ def run(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD", "default"))
-    parser.add_argument("--linear-team-key", default=os.environ.get("LINEAR_TEAM_KEY", "OPE"))
-    parser.add_argument("--linear-team-id", default=os.environ.get("LINEAR_TEAM_ID"))
+    parser.add_argument("--linear-team-key", default=os.environ.get("LINEAR_TEAM_KEY", DEFAULT_LINEAR_TEAM_KEY))
+    parser.add_argument("--linear-team-id", default=os.environ.get("LINEAR_TEAM_ID", DEFAULT_LINEAR_TEAM_ID))
     parser.add_argument("--linear-project", default=os.environ.get("LINEAR_PROJECT", DEFAULT_LINEAR_PROJECT))
     parser.add_argument("--limit", type=int, default=int(os.environ.get("KANBAN_LINEAR_LIMIT", "50")))
     parser.add_argument("--run-id", required=True)
