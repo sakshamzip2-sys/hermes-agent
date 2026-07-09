@@ -5,8 +5,13 @@
 Implementation and local loop verification are complete on branch
 `feat/advisor-v2-integration`.
 
-No deploy, push, merge to main, Maya action, service restart, or production
-change was performed.
+Runtime code through `75c2020f8` has been pushed to `oc-org/main`, copied to
+Maya at `/root/eng-work`, built into a wheel with bundled `hermes_cli/web_dist`
+assets, installed into the system Python package location, and verified through
+restarted `hermes-gateway.service` and `hermes-serve.service`.
+
+This handback also includes a docs-only correction after deployment so the
+handoff no longer claims Maya was untouched.
 
 ## What Changed
 
@@ -71,10 +76,40 @@ Loop state after iteration 1:
 - `e2e_smoke_pass`: true
 - `blocked_reason`: none
 
+Maya deployment and VM verification:
+
+```text
+oc-org/main push: 54a7170a6..75c2020f8
+/root/eng-work: ## main...oc-org/main, HEAD 75c2020f8
+installed imports: /usr/local/lib/python3.12/dist-packages/{agent,hermes_cli}
+gateway health: 8642 -> 200
+serve health: 9119 -> 200
+frontend: 3000/app -> 200 locally on Maya and over Tailscale
+service-api: 3001/health -> 200 locally on Maya and over Tailscale
+desktop route: 3000/api/oc/instance/desktop -> 200 with wsUrl on 6080
+typed touched advisor modules: ty passed
+linted touched Python/test files: ruff passed
+advisor targeted tests: 78 passed
+broad conversation verifier: 167 passed, 3 skipped
+offline A/B matrix: 3 cases, 12 runs
+live gateway chat smoke: 200 with ADVISOR_VM_SMOKE_OK
+```
+
+The deployment verifier found and fixed one packaging issue before this
+handback was corrected: the first locally built wheel missed
+`hermes_cli/web_dist/index.html`, which broke `hermes-serve` on port 9119. A
+complete wheel containing 22 `web_dist` files was rebuilt, installed, and
+verified before services were considered healthy.
+
 ## Known Scope Limits
 
-- Full repository test suite was not run to completion; the targeted advisor
-  suites and broad `-k conversation` verifier are green.
+- Full repository test suite was attempted on Maya but did not produce a clean
+  all-repo green. A 15 minute run timed out with `pytest_full_rc=124`; a
+  separate first-failure run showed
+  `tests/agent/test_credential_pool.py::test_persist_preserves_concurrent_disk_only_entry`
+  failing because an extra disk credential id was present. This is not proven
+  advisor-related, but under an all-repo-green release bar it is still
+  FIX-FIRST.
 - The A/B harness builds an offline matrix only; it does not run paid live model
   calls.
 - Native server-side advisor use is gated to native Anthropic Messages routes.
