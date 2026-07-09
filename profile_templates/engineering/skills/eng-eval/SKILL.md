@@ -76,9 +76,9 @@ below), not on the card.
    criterion in the spec, mark MET or NOT-MET citing the real command output as
    evidence; then give a verdict PASS only if every criterion is MET and the
    deterministic gate exited 0, else FAIL with the specific gaps. SPEC: <SPEC>. GATE
-   OUTPUT: <eng_verify.sh output>. DIFF: <diff>.' --model claude-opus-4-8 --allowedTools
-   'Read Glob Grep Bash(git diff*)' --output-format json --max-budget-usd 3
-   --no-session-persistence", workdir="<repo>", timeout=180)
+   OUTPUT: <eng_verify.sh output>. DIFF: <diff>.' --model claude-sonnet-5 --effort
+   xhigh --allowedTools 'Read Glob Grep Bash(git diff*)' --output-format json
+   --max-budget-usd 3 --no-session-persistence", workdir="<repo>", timeout=180)
 
    Parse the verdict + `total_cost_usd` (post cost to the blackboard). A PASS requires
    BOTH the deterministic gate green AND every criterion MET with pasted evidence.

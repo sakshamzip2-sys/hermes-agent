@@ -201,7 +201,7 @@ def execute_worker(issue: dict[str, Any], goal: str, timeout_seconds: int) -> di
         str(timeout_seconds),
         "oc",
         "-p",
-        "swe-oc",
+        "engineering",
         "--output-format",
         "json",
         "--max-turns",
@@ -363,7 +363,7 @@ def main() -> int:
 
         worker_specs = [
             ("worker", "Maya gateway and Linear MCP health"),
-            ("worker", "swe-oc execution profile from Linear source"),
+            ("worker", "engineering execution profile from Linear source"),
             ("verifier", "Independent verification of Linear-only execution"),
             ("synthesizer", "Synthesize Linear swarm results"),
         ]

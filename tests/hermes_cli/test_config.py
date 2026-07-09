@@ -110,7 +110,7 @@ class TestEnsureHermesHome:
         home = tmp_path / ".hermes"
         home.mkdir()
         (home / "config.yaml").write_text(
-            "kanban:\n  worker_uid_map:\n    swe-oc: ocworker\n",
+            "kanban:\n  worker_uid_map:\n    engineering: ocworker\n",
             encoding="utf-8",
         )
         calls = []

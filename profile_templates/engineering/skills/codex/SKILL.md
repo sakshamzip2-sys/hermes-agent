@@ -38,22 +38,28 @@ standalone Codex CLI, a valid CLI OAuth session may live under
 `~/.codex/auth.json`; do not treat a missing `OPENAI_API_KEY` alone as proof
 that Codex auth is missing.
 
+## Engineering Defaults
+
+Inside the `engineering` profile, Codex execution must default to `gpt-5.5-xhigh`.
+Use `codex exec -m gpt-5.5-xhigh -c 'model_reasoning_effort="xhigh"' ...`
+unless a task explicitly requires a different model.
+
 ## One-Shot Tasks
 
 ```
-terminal(command="codex exec 'Add dark mode toggle to settings'", workdir="~/project", pty=true)
+terminal(command="codex exec -m gpt-5.5-xhigh -c 'model_reasoning_effort=\"xhigh\"' 'Add dark mode toggle to settings'", workdir="~/project", pty=true)
 ```
 
 For scratch work (Codex needs a git repo):
 ```
-terminal(command="cd $(mktemp -d) && git init && codex exec 'Build a snake game in Python'", pty=true)
+terminal(command="cd $(mktemp -d) && git init && codex exec -m gpt-5.5-xhigh -c 'model_reasoning_effort=\"xhigh\"' 'Build a snake game in Python'", pty=true)
 ```
 
 ## Background Mode (Long Tasks)
 
 ```
 # Start in background with PTY
-terminal(command="codex exec --full-auto 'Refactor the auth module'", workdir="~/project", background=true, pty=true)
+terminal(command="codex exec -m gpt-5.5-xhigh -c 'model_reasoning_effort=\"xhigh\"' --full-auto 'Refactor the auth module'", workdir="~/project", background=true, pty=true)
 # Returns session_id
 
 # Monitor progress

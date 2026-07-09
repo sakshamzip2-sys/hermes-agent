@@ -29,8 +29,9 @@ were spawned with `--goal` so your run is already wrapped in the Ralph goal-judg
    ONLY hard bound on the codex leg is wall-clock (this `timeout`, plus the kanban
    `max_runtime_seconds` SIGTERM/SIGKILL the dispatcher enforces).
 
-   terminal(command="timeout 1500 codex exec --full-auto 'Implement exactly this spec,
-   no more, on the current branch, then run each acceptance command and report results:
+   terminal(command="timeout 1500 codex exec -m gpt-5.5-xhigh -c
+   'model_reasoning_effort=\"xhigh\"' --full-auto 'Implement exactly this spec, no
+   more, on the current branch, then run each acceptance command and report results:
    <PASTE SPEC.md>'", workdir="<worktree>", pty=true, background=true)
    process(action="poll", session_id="<id>")   # monitor
    process(action="log",  session_id="<id>")
@@ -45,9 +46,10 @@ were spawned with `--goal` so your run is already wrapped in the Ralph goal-judg
    spec and route execution to Claude Code with write tools, bounded by budget:
 
    terminal(command="claude -p 'Implement exactly this spec by creating/editing files
-   in the current directory, then run the acceptance commands: <SPEC>' --allowedTools
-   'Read Edit Write Bash' --output-format json --max-budget-usd 5", workdir="<worktree>",
-   timeout=300). Parse `total_cost_usd` and post it to the blackboard.
+   in the current directory, then run the acceptance commands: <SPEC>' --model
+   claude-opus-4-8 --effort xhigh --allowedTools 'Read Edit Write Bash'
+   --output-format json --max-budget-usd 5", workdir="<worktree>", timeout=300).
+   Parse `total_cost_usd` and post it to the blackboard.
 
 4. **Verify locally, yourself** — do not trust the executor's self-report. Run the
    spec's acceptance commands and read the real output:

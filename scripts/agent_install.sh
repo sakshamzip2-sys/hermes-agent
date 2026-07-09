@@ -150,9 +150,6 @@ if [ "$SANDBOX" -eq 1 ]; then
   echo "agent_install.sh: SANDBOX MODE — OS-isolation preflight SKIPPED, NO prod creds injected, home=$HOME_DIR (NOT production)."
 else
   ops_profile="${HERMES_ENGINEERING_OPS_PROFILE:-engineering-ops}"
-  if [ "$ops_profile" = "engineering-ops" ] && [ ! -d "$DEFAULT_HOME/profiles/$ops_profile" ] && [ -d "$DEFAULT_HOME/profiles/swe-oc-ops" ]; then
-    ops_profile="swe-oc-ops"
-  fi
   ops_sentinel="$DEFAULT_HOME/profiles/$ops_profile/.ops-sentinel"
   ops_env="$DEFAULT_HOME/profiles/$ops_profile/.env"
   gw_uid="${HERMES_GATEWAY_UID:-}"
@@ -172,7 +169,7 @@ else
   # and that uid must be the declared gateway-worker uid. Without this, workers still run
   # as root and the "isolation" is cosmetic (the recon finding this preflight now closes).
   base_cfg="$DEFAULT_HOME/config.yaml"
-  stage_profiles="${HERMES_ENGINEERING_STAGE_PROFILES:-engineering,swe-oc}"
+  stage_profiles="${HERMES_ENGINEERING_STAGE_PROFILES:-engineering}"
   mapped_uid="$(python3 - "$base_cfg" "$gw_uid" "$stage_profiles" <<'PY' 2>/dev/null || echo ERR
 import sys
 try:
@@ -357,9 +354,6 @@ echo "agent_install.sh: wrote manifest -> $AGENTS_DIR/$SLUG.md + .factory-manife
 # factory-keys.yaml. Values are never printed.
 if [ "$SANDBOX" -eq 0 ]; then
   ops_profile="${HERMES_ENGINEERING_OPS_PROFILE:-engineering-ops}"
-  if [ "$ops_profile" = "engineering-ops" ] && [ ! -d "$DEFAULT_HOME/profiles/$ops_profile" ] && [ -d "$DEFAULT_HOME/profiles/swe-oc-ops" ]; then
-    ops_profile="swe-oc-ops"
-  fi
   ops_env="$DEFAULT_HOME/profiles/$ops_profile/.env"
   keys_yaml="$REPO/profile_templates/engineering-ops/factory-keys.yaml"
   creds_md="$PROFILES_DIR/$SLUG/CREDENTIALS.md"

@@ -14,7 +14,7 @@ Do not start execution from memory alone. Read the current Kanban task, linked L
 
 1. Claim or create one Kanban execution task and ensure its Linear mirror exists.
 2. Mirror the plan, worker/profile, model, repo path, and expected output to Linear.
-3. Spawn the right worker from the Kanban task with the Linear issue URL in context: Hermes for orchestration, Claude Code for planning/architecture/security review, Codex for bounded implementation and human-approved deploy/rollback execution, OpenClaw where requested, or `swe-oc` for external SWE work.
+3. Spawn the right worker from the Kanban task with the Linear issue URL in context: Hermes for orchestration, Claude Code for planning/architecture/security review, Codex for bounded implementation and human-approved deploy/rollback execution, OpenClaw where requested, or `engineering` for OpenComputer SWE pipeline work. Legacy `swe-oc` aliases are compatibility-only and must not be selected for new work.
 4. Update Kanban first, then mirror before and after worker handoffs.
 5. Run or record verification.
 6. Move the Linear issue Done only after the Kanban task is Done and acceptance criteria plus verification evidence are complete.
@@ -41,13 +41,17 @@ Small tactical edits, quick diagnostics, and follow-up verification can stay in 
 
 ## Model Policy
 
-Default Hermes and ordinary Claude Code agents use `claude-sonnet-5`.
+Default root Hermes remains `claude-sonnet-5`.
 
 Cron and monitor jobs use `claude-haiku-4-5`.
 
-`swe-oc` and `swe-oc-ops` use `claude-opus-4-8` with `agent.reasoning_effort: xhigh`.
+`engineering` and `engineering-ops` use `claude-opus-4-8` with
+`agent.reasoning_effort: xhigh`. Claude Code pipeline calls must pass
+`--model claude-opus-4-8 --effort xhigh`.
 
-Codex execution uses `gpt-5.5-xhigh` through the OpenAI/Codex path. Keep the `-xhigh` suffix when routing through `oc-router` so it becomes upstream `reasoning.effort=xhigh`.
+Codex execution uses `gpt-5.5-xhigh` through the OpenAI/Codex path. Keep the
+`-xhigh` suffix when routing through `oc-router` so it becomes upstream
+`reasoning.effort=xhigh`.
 
 ## Safety
 

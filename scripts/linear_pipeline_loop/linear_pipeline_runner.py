@@ -271,7 +271,7 @@ def check_model_policy(hermes_home: Path) -> dict[str, Any]:
         ok = False
     if cron.get("model") != "claude-haiku-4-5":
         ok = False
-    for profile_name in ("swe-oc", "swe-oc-ops"):
+    for profile_name in ("engineering", "engineering-ops"):
         path = hermes_home / "profiles" / profile_name / "config.yaml"
         profile_cfg = parse_config(path)
         profile_model = profile_cfg.get("model") if isinstance(profile_cfg.get("model"), dict) else {}
@@ -615,7 +615,7 @@ def run_codex_stage(issue: dict[str, Any], hermes_result: dict[str, Any], goal: 
     codex_tail = [
         "--skip-git-repo-check",
         "-m",
-        "gpt-5.5",
+        "gpt-5.5-xhigh",
         "-c",
         "model_reasoning_effort=\"xhigh\"",
         "-o",

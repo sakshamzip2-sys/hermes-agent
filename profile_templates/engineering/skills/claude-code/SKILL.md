@@ -26,6 +26,12 @@ Delegate coding tasks to [Claude Code](https://code.claude.com/docs/en/cli-refer
 - **Version check:** `claude --version` (requires v2.x+)
 - **Update:** `claude update` or `claude upgrade`
 
+## Engineering Defaults
+
+Inside the `engineering` and `engineering-ops` profiles, Claude Code calls must
+default to `--model claude-opus-4-8 --effort xhigh` unless a task explicitly
+requires a different model or cheaper effort.
+
 ## Two Orchestration Modes
 
 OpenComputer interacts with Claude Code in two fundamentally different ways. Choose based on the task.
@@ -35,7 +41,7 @@ OpenComputer interacts with Claude Code in two fundamentally different ways. Cho
 Print mode runs a one-shot task, returns the result, and exits. No PTY needed. No interactive prompts. This is the cleanest integration path.
 
 ```
-terminal(command="claude -p 'Add error handling to all API calls in src/' --allowedTools 'Read,Edit' --max-turns 10", workdir="/path/to/project", timeout=120)
+terminal(command="claude -p 'Add error handling to all API calls in src/' --model claude-opus-4-8 --effort xhigh --allowedTools 'Read,Edit' --max-turns 10", workdir="/path/to/project", timeout=120)
 ```
 
 **When to use print mode:**

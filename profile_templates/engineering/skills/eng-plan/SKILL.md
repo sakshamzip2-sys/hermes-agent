@@ -35,8 +35,9 @@ structured handoff. You do NOT write implementation code.
    an ordered breakdown; (2) ACCEPTANCE CRITERIA — each as a RUNNABLE shell command
    that must exit 0 (targeted tests, the changed-path check), never a vibe; (3)
    APPROACH — the what/why/how, the exact files to change, and the change in each; (4)
-   OUT OF SCOPE. Do NOT edit any file.' --allowedTools 'Read Glob Grep' --output-format
-   json --max-budget-usd 2 --no-session-persistence", workdir="<repo>", timeout=180)
+   OUT OF SCOPE. Do NOT edit any file.' --model claude-opus-4-8 --effort xhigh
+   --allowedTools 'Read Glob Grep' --output-format json --max-budget-usd 2
+   --no-session-persistence", workdir="<repo>", timeout=180)
 
    Parse `result` from the JSON — that text is the spec. Also parse `total_cost_usd`
    and post it to the board-root blackboard (a kanban comment) for the cost ledger. If

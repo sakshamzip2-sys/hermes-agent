@@ -24,12 +24,15 @@
 # and never to the `engineering` membrane. The model api_key is likewise supplied at
 # runtime or via the gateway.
 model:
-  default: claude-sonnet-5
+  default: claude-opus-4-8
   provider: custom
   base_url: https://router.tryopencomputer.com/v1
   api_mode: chat_completions
   max_tokens: 32000
   context_length: 200000
+
+agent:
+  reasoning_effort: xhigh
 
 personalities:
   cautious-deploy: "Cautious-deploy mode: confirm the approval card was completed by a human before running the deploy script; run exactly the one allowlisted script; capture its full output as the handoff; never improvise a second deploy path."

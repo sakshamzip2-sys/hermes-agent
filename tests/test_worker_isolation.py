@@ -62,7 +62,7 @@ def test_dropped_worker_profile_acl_opens_traversal_parents(tmp_path, monkeypatc
     """The mapped uid needs x on /root, /root/.hermes, and profiles before the profile
     tree ACL matters. A rwX ACL on the leaf is inert if a parent mask makes
     user:ocworker:--x #effective:---."""
-    profile = tmp_path / "root" / ".hermes" / "profiles" / "swe-oc"
+    profile = tmp_path / "root" / ".hermes" / "profiles" / "engineering"
     profile.mkdir(parents=True)
     calls: list[list[str]] = []
 

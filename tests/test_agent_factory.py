@@ -914,10 +914,10 @@ def test_accept_shared_uid_installs_to_default_home_but_keeps_gates(tmp_path, mo
     assert r.returncode == 77, f"override must still enforce the human gate: {r.returncode}"
 
 
-def test_prod_install_accepts_swe_oc_stage_profile_alias(tmp_path, monkeypatch):
-    """Maya names the stage/ops profiles `swe-oc`/`swe-oc-ops`; prod
-    OS-isolation must accept those aliases instead of requiring only the local template
-    names `engineering`/`engineering-ops`."""
+def test_prod_install_accepts_explicit_legacy_swe_oc_stage_profile_alias(tmp_path, monkeypatch):
+    """Legacy `swe-oc`/`swe-oc-ops` installs are accepted only when the
+    operator explicitly opts into those names; the default route is
+    `engineering`/`engineering-ops`."""
     fake_home = tmp_path / "fh"
     (fake_home / ".hermes").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(fake_home))
@@ -937,7 +937,14 @@ def test_prod_install_accepts_swe_oc_stage_profile_alias(tmp_path, monkeypatch):
         "kanban:\n  worker_uid_map:\n    swe-oc: daemon\n",
         encoding="utf-8",
     )
-    env = {**os.environ, "HERMES_HOME": str(home), "HOME": str(fake_home), "HERMES_GATEWAY_UID": daemon_uid}
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        "HOME": str(fake_home),
+        "HERMES_GATEWAY_UID": daemon_uid,
+        "HERMES_ENGINEERING_OPS_PROFILE": "swe-oc-ops",
+        "HERMES_ENGINEERING_STAGE_PROFILES": "swe-oc",
+    }
 
     r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", appr,
                         "--home", str(home), "--repo", str(REPO)],

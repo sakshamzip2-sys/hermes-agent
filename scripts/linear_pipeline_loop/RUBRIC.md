@@ -9,7 +9,7 @@ The loop passes only when all checks are true:
 5. Runtime model policy matches the required defaults:
    - root default `claude-sonnet-5`
    - cron model `claude-haiku-4-5`
-   - live `swe-oc` and `swe-oc-ops` profiles use `claude-opus-4-8` and `xhigh`
+   - live `engineering` and `engineering-ops` profiles use `claude-opus-4-8` and `xhigh`
 6. Claude Code planner stage succeeds through the configured router.
 7. Hermes orchestrator stage succeeds from the Linear handoff.
 8. Codex executor stage succeeds with `gpt-5.5` and `reasoning effort: xhigh`.

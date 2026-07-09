@@ -28,12 +28,15 @@
 # SECRET: the api_key is NOT committed here. Supply it in your installed
 # ~/.hermes/profiles/engineering/config.yaml, or run through the gateway which has it.
 model:
-  default: claude-sonnet-5
+  default: claude-opus-4-8
   provider: custom
   base_url: https://router.tryopencomputer.com/v1
   api_mode: chat_completions
   max_tokens: 32000
   context_length: 200000
+
+agent:
+  reasoning_effort: xhigh
 
 personalities:
   plan-first: "Plan-first mode: insist on a complete SPEC.md from the planner card before the build card runs. Do not open the build stage until acceptance criteria are concrete and the technical approach is explicit."

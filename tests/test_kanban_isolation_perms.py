@@ -68,7 +68,7 @@ def test_board_acl_opens_traversal_parents(tmp_path, monkeypatch):
     #effective:---. The board ACL helper must grant x on the parent chain too."""
     monkeypatch.setattr(
         "hermes_cli.config.load_config",
-        lambda: {"kanban": {"worker_uid_map": {"swe-oc": "ocworker"}}},
+        lambda: {"kanban": {"worker_uid_map": {"engineering": "ocworker"}}},
         raising=False,
     )
     board = tmp_path / "root" / ".hermes" / "kanban" / "boards" / "orchestration"

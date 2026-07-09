@@ -37,12 +37,13 @@ structured verdict, BEFORE the eval stage, so architectural drift is caught chea
    <diff>.' --agents '{\"reviewer\": {\"description\": \"Independent diff-vs-spec reviewer\",
    \"prompt\": \"You are an independent reviewer; read only; verdict PASS/REVISE/REJECT
    with file:line reasons; tests are immutable.\"}}' --agent reviewer --model
-   claude-sonnet-5 --allowedTools 'Read Glob Grep Bash(git diff*)' --output-format json
-   --max-budget-usd 2 --no-session-persistence", workdir="<worktree>", timeout=180)
+   claude-opus-4-8 --effort xhigh --allowedTools 'Read Glob Grep Bash(git diff*)'
+   --output-format json --max-budget-usd 2 --no-session-persistence",
+   workdir="<worktree>", timeout=180)
 
-   Pin `--model claude-sonnet-5` here (and in eng-security) so the eval grader's
-   `claude-opus-4-8` judgment is GUARANTEED a different model — grader independence must
-   not depend on the profile default happening to differ.
+   Pin `--model claude-opus-4-8 --effort xhigh` here (and in eng-security) so
+   review/security use the requested Claude Code default instead of relying on ambient
+   CLI state.
 
    Parse the verdict and `total_cost_usd` (post cost to the blackboard).
 
