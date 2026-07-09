@@ -1234,6 +1234,7 @@ class _AnthropicCompletionsAdapter:
         model = kwargs.get("model", self._model)
         tools = kwargs.get("tools")
         tool_choice = kwargs.get("tool_choice")
+        native_advisor = kwargs.get("native_advisor")
         # ZAI's Anthropic-compatible endpoint rejects max_tokens on vision
         # models (glm-4v-flash etc.) with error code 1210.  When the caller
         # signals this by setting _skip_zai_max_tokens in kwargs, omit it.
@@ -1262,6 +1263,7 @@ class _AnthropicCompletionsAdapter:
             reasoning_config=None,
             tool_choice=normalized_tool_choice,
             is_oauth=self._is_oauth,
+            native_advisor=native_advisor,
         )
         # Opus 4.7+ rejects any non-default temperature/top_p/top_k; only set
         # temperature for models that still accept it. build_anthropic_kwargs
@@ -6385,6 +6387,7 @@ def call_llm(
     api_mode: str = None,
     stream: bool = False,
     stream_options: dict = None,
+    native_advisor: dict = None,
 ) -> Any:
     """Centralized synchronous LLM call.
 
@@ -6411,6 +6414,8 @@ def call_llm(
             output can stream to the user.
         stream_options: Passed through to the request when stream is True
             (e.g. {"include_usage": True}).
+        native_advisor: Optional Anthropic native advisor-tool config. Ignored
+            unless the resolved client is the native Anthropic Messages path.
 
     Returns:
         Response object with .choices[0].message.content, OR — when stream=True —
@@ -6515,6 +6520,17 @@ def call_llm(
     _client_base = str(getattr(client, "base_url", "") or "")
     if _is_anthropic_compat_endpoint(resolved_provider, _client_base):
         kwargs["messages"] = _convert_openai_images_to_anthropic(kwargs["messages"])
+
+    _native_anthropic_advisor_route = (
+        native_advisor
+        and resolved_api_mode == "anthropic_messages"
+        and (
+            _normalize_aux_provider(resolved_provider) == "anthropic"
+            or base_url_host_matches(_client_base, "api.anthropic.com")
+        )
+    )
+    if _native_anthropic_advisor_route:
+        kwargs["native_advisor"] = native_advisor
 
     # Streaming path: return the raw SDK Stream iterator directly. This is used by
     # the MoA aggregator so its tokens stream to the user. It deliberately skips
