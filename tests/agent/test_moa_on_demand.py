@@ -3,10 +3,18 @@ from types import SimpleNamespace
 from agent.tool_dispatch_helpers import make_tool_result_message
 
 
-def _response(content="done", *, finish_reason="stop"):
-    message = SimpleNamespace(content=content, tool_calls=[])
+def _response(content="done", *, finish_reason="stop", tool_calls=None):
+    message = SimpleNamespace(content=content, tool_calls=tool_calls or [])
     choice = SimpleNamespace(message=message, finish_reason=finish_reason)
     return SimpleNamespace(choices=[choice], usage=None, model="fake-model")
+
+
+def _tool_call(name, arguments="{}"):
+    return SimpleNamespace(
+        id="call_1",
+        type="function",
+        function=SimpleNamespace(name=name, arguments=arguments),
+    )
 
 
 def _write_config(home, *, fanout="on_demand", extra=""):
@@ -40,6 +48,18 @@ def _tool_names(tools):
     return names
 
 
+def _content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+        return "\n".join(parts)
+    return str(content)
+
+
 def test_on_demand_skips_automatic_fanout_and_injects_consult_tool(monkeypatch, tmp_path):
     home = tmp_path / ".hermes"
     _write_config(home, fanout="on_demand")
@@ -63,6 +83,71 @@ def test_on_demand_skips_automatic_fanout_and_injects_consult_tool(monkeypatch, 
     assert [c["task"] for c in calls] == ["moa_aggregator"]
     assert CONSULT_ADVISOR_TOOL_NAME in _tool_names(calls[0]["tools"])
     assert "read_file" in _tool_names(calls[0]["tools"])
+
+
+def test_on_demand_consult_runs_inside_real_agent_loop(monkeypatch, tmp_path):
+    home = tmp_path / ".hermes"
+    _write_config(
+        home,
+        fanout="on_demand",
+        extra="      max_consults_per_turn: 2",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    calls = []
+    aggregator_calls = {"count": 0}
+
+    from agent.moa_loop import CONSULT_ADVISOR_TOOL_NAME
+
+    def fake_call_llm(**kwargs):
+        calls.append(kwargs)
+        if kwargs["task"] == "moa_reference":
+            return _response("advisor says verify the edge case")
+
+        aggregator_calls["count"] += 1
+        if aggregator_calls["count"] == 1:
+            assert CONSULT_ADVISOR_TOOL_NAME in _tool_names(kwargs["tools"])
+            return _response(
+                "",
+                finish_reason="tool_calls",
+                tool_calls=[_tool_call(CONSULT_ADVISOR_TOOL_NAME)],
+            )
+
+        tool_results = [
+            m
+            for m in kwargs["messages"]
+            if m.get("role") == "tool"
+            and m.get("name") == CONSULT_ADVISOR_TOOL_NAME
+        ]
+        assert tool_results
+        assert "advisor says verify the edge case" in _content_text(
+            tool_results[-1]["content"]
+        )
+        return _response("final answer after advisor consult")
+
+    monkeypatch.setattr("agent.moa_loop.call_llm", fake_call_llm)
+
+    from run_agent import AIAgent
+
+    agent = AIAgent(
+        api_key="moa-virtual-provider",
+        base_url="moa://local",
+        model="review",
+        provider="moa",
+        quiet_mode=True,
+        skip_context_files=True,
+        skip_memory=True,
+        enabled_toolsets=["file"],
+        max_iterations=3,
+    )
+
+    result = agent.run_conversation("solve this with a second opinion")
+
+    assert result["final_response"] == "final answer after advisor consult"
+    assert [c["task"] for c in calls] == [
+        "moa_aggregator",
+        "moa_reference",
+        "moa_aggregator",
+    ]
 
 
 def test_existing_fanout_modes_do_not_expose_consult_tool(monkeypatch, tmp_path):
