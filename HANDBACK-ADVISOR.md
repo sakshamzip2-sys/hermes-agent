@@ -2,7 +2,8 @@
 
 ## Status
 
-Implementation is complete on branch `feat/advisor-v2-integration`.
+Implementation and local loop verification are complete on branch
+`feat/advisor-v2-integration`.
 
 No deploy, push, merge to main, Maya action, service restart, or production
 change was performed.
@@ -21,45 +22,59 @@ change was performed.
   and existing Anthropic/MoA regressions.
 - Added `scripts/moa_ab.py`, `evals/advisor/cases.json`, and
   `docs/advisor-layer.md`.
+- Added `advisor_completion_loop/` plus a deterministic real-agent-loop smoke
+  proving `consult_advisor` can be called, returned as a tool result, and used
+  by the aggregator to continue to a final answer.
 
 ## Verification
 
 Executed on the integration branch with Python 3.11 through the workspace `uv`
-shim:
+shim. Before the broad verifier, the local venv was unblocked with the
+project-declared optional test dependencies `agent-client-protocol==0.9.0`,
+`mcp==1.26.0`, `starlette==1.0.1`, and `setuptools==81.0.0`.
 
 ```bash
 PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/hermes_cli/test_moa_config.py -q
-# 26 passed in 1.44s
+# 26 passed in 0.80s
 PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/agent/test_moa_on_demand.py -q
-# 8 passed in 1.07s
+# 9 passed in 1.16s
 PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/agent/test_advisor_native.py -q
-# 13 passed in 0.67s
+# 13 passed in 0.18s
 PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/run_agent/test_moa_loop_mode.py -q
-# 27 passed in 3.73s
-PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/agent -q -k "anthropic and not live"
-# 433 passed, 5107 deselected, 1 warning in 12.08s
+# 27 passed in 2.71s
 PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/tui_gateway/test_moa_reference_emit.py -q
-# 3 passed in 0.27s
+# 3 passed in 0.21s
+PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/agent -q -k "anthropic and not live"
+# 433 passed, 5108 deselected in 7.56s
 PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 python scripts/moa_ab.py --out /tmp/moa-advisor-matrix.json
-# {"case_count": 3, "run_count": 12}
+# {"case_count": 3, "run_count": 12, "out": "/tmp/moa-advisor-matrix.json"}
 ```
 
-Also run:
+Broad local conversation verifier:
 
 ```bash
 PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/ -q -k "conversation"
+# 167 passed, 5 skipped, 42074 deselected, 17 warnings in 45.19s
 ```
 
-Result: collection failed before running selected tests because this fresh
-worktree venv lacks optional dependencies used by unrelated suites
-(`acp`, `mcp`, `setuptools`) and one MCP test imports
-`CreateMessageResultWithTools` from `tools.mcp_tool`, which is unavailable in
-this checkout. I did not treat this as advisor-layer evidence.
+Completion loop:
+
+```bash
+PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 python scripts/advisor_completion_loop.py --once
+# exit 0; committed advisor_completion_loop/STATE.md at fcb4a8e04
+```
+
+Loop state after iteration 1:
+
+- `targeted_pass`: true
+- `conversation_pass`: true
+- `e2e_smoke_pass`: true
+- `blocked_reason`: none
 
 ## Known Scope Limits
 
-- Full repository test suite was not run to completion; the broad
-  `-k conversation` collection check is blocked as described above.
+- Full repository test suite was not run to completion; the targeted advisor
+  suites and broad `-k conversation` verifier are green.
 - The A/B harness builds an offline matrix only; it does not run paid live model
   calls.
 - Native server-side advisor use is gated to native Anthropic Messages routes.

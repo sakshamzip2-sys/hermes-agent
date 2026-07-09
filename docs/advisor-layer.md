@@ -110,3 +110,14 @@ Variants:
 
 The harness validates cases and emits config overlays. It does not execute live
 model calls or spend tokens.
+
+Run the bounded completion verifier:
+
+```bash
+PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 python scripts/advisor_completion_loop.py --once
+```
+
+The loop records command results in `advisor_completion_loop/STATE.md`. Success
+requires targeted advisor suites, the real agent-loop `consult_advisor` smoke,
+the offline A/B matrix, and the broad local `pytest tests/ -q -k "conversation"`
+verifier to pass.
