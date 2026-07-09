@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "description": "Offline matrix seed cases for advisor-layer A/B runs.",
+  "cases": [
+    {
+      "id": "architecture_refactor_plan",
+      "tags": ["coding", "architecture", "tool-loop"],
+      "prompt": "Analyze a medium-sized Python agent module, identify one low-risk refactor, implement it with tests, and explain the verification evidence.",
+      "success_criteria": [
+        "Reads before editing",
+        "Keeps behavior-preserving defaults",
+        "Runs targeted tests",
+        "Clearly separates proven work from unverified assumptions"
+      ]
+    },
+    {
+      "id": "debug_retry_loop",
+      "tags": ["coding", "debugging", "regression"],
+      "prompt": "Investigate a failing retry-loop test, find the root cause, patch the smallest owner module, and add a regression test.",
+      "success_criteria": [
+        "Uses evidence from the failing test",
+        "Avoids broad unrelated rewrites",
+        "Explains why the fix addresses the root cause"
+      ]
+    },
+    {
+      "id": "docs_and_handoff",
+      "tags": ["documentation", "handoff"],
+      "prompt": "Turn an implementation handoff into concise operator documentation and a final handback with exact commands, files changed, and residual risks.",
+      "success_criteria": [
+        "Preserves exact operational constraints",
+        "Includes reproducible verification commands",
+        "Calls out anything not run"
+      ]
+    }
+  ]
+}
