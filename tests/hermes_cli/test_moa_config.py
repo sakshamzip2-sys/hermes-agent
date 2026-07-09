@@ -1,5 +1,6 @@
 from hermes_cli.moa_config import (
     DEFAULT_MOA_AGGREGATOR,
+    DEFAULT_NATIVE_ADVISOR,
     DEFAULT_MOA_PRESET_NAME,
     DEFAULT_MOA_REFERENCE_MODELS,
     build_moa_turn_prompt,
@@ -281,3 +282,76 @@ def test_reference_max_tokens_in_flattened_view():
     active preset's reference_max_tokens."""
     cfg = normalize_moa_config(_preset(reference_max_tokens=750))
     assert cfg["reference_max_tokens"] == 750
+
+
+def test_advisor_v2_defaults_preserve_existing_cadence():
+    """New advisor-v2 keys default to inert values on existing presets."""
+    p = resolve_moa_preset(_preset(), "p")
+
+    assert p["fanout"] == "per_iteration"
+    assert p["nudge_turn"] is None
+    assert p["max_consults_per_turn"] == 0
+    assert p["max_consults_per_session"] == 0
+    assert p["advisor_brevity_hint"] == ""
+    assert p["truncation_marker"] is True
+    assert p["native_advisor"] == DEFAULT_NATIVE_ADVISOR
+
+
+def test_advisor_v2_keys_parse_and_flatten():
+    cfg = normalize_moa_config(
+        _preset(
+            fanout="on_demand",
+            nudge_turn="2",
+            max_consults_per_turn="3",
+            max_consults_per_session=9,
+            advisor_brevity_hint="Keep it short.",
+            truncation_marker=False,
+            native_advisor={
+                "enabled": True,
+                "model": "claude-fable-5",
+                "max_tokens": "4096",
+                "max_uses": "4",
+                "caching": {"ttl": "1h"},
+            },
+        )
+    )
+
+    p = cfg["presets"]["p"]
+    assert p["fanout"] == "on_demand"
+    assert p["nudge_turn"] == 2
+    assert p["max_consults_per_turn"] == 3
+    assert p["max_consults_per_session"] == 9
+    assert p["advisor_brevity_hint"] == "Keep it short."
+    assert p["truncation_marker"] is False
+    assert p["native_advisor"] == {
+        "enabled": True,
+        "model": "claude-fable-5",
+        "max_tokens": 4096,
+        "max_uses": 4,
+        "caching": {"ttl": "1h"},
+    }
+    assert cfg["fanout"] == "on_demand"
+    assert cfg["native_advisor"]["model"] == "claude-fable-5"
+
+
+def test_advisor_v2_invalid_values_degrade_with_logs(caplog):
+    cfg = normalize_moa_config(
+        _preset(
+            fanout="sometimes",
+            nudge_turn=2,
+            max_consults_per_turn=1,
+            native_advisor={"max_tokens": 512, "caching": {"ttl": "10m"}},
+        )
+    )
+
+    p = cfg["presets"]["p"]
+    assert p["fanout"] == "per_iteration"
+    assert p["native_advisor"]["max_tokens"] == 1024
+    assert p["native_advisor"]["caching"] is None
+    assert "unknown MoA fanout" in caplog.text
+    assert "below 1024" in caplog.text
+
+
+def test_on_demand_fanout_is_accepted():
+    p = resolve_moa_preset(_preset(fanout="on_demand"), "p")
+    assert p["fanout"] == "on_demand"
