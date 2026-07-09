@@ -310,7 +310,9 @@ class TestCodexOAuthContextLength:
     OpenAI API for the same slugs. Verified Apr 2026 via live probe of
     chatgpt.com/backend-api/codex/models: most models return 272k, while
     models.dev reports 1.05M for gpt-5.5/gpt-5.4 and 400k for the rest.
-    (Known exception: gpt-5.3-codex-spark is 128k.)
+    This checkout intentionally raises the effective working window for the
+    gpt-5.5 / gpt-5.4 / gpt-5.4-mini family to 544k. (Known exception:
+    gpt-5.3-codex-spark remains 128k.)
     """
 
     def setup_method(self):
@@ -320,14 +322,15 @@ class TestCodexOAuthContextLength:
 
     def test_fallback_table_used_without_token(self):
         """With no access token, the hardcoded Codex fallback table wins
-        over models.dev (which reports 1.05M for gpt-5.5 but Codex is 272k).
+        over models.dev, then the local 544k floor is applied for the
+        named GPT-5.x family.
         """
         from agent.model_metadata import get_model_context_length
 
         expected = {
-            "gpt-5.5": 272_000,
-            "gpt-5.4": 272_000,
-            "gpt-5.4-mini": 272_000,
+            "gpt-5.5": 544_000,
+            "gpt-5.4": 544_000,
+            "gpt-5.4-mini": 544_000,
             "gpt-5.3-codex": 272_000,
             "gpt-5.3-codex-spark": 128_000,
             "gpt-5.2-codex": 272_000,
@@ -349,9 +352,10 @@ class TestCodexOAuthContextLength:
                     "(models.dev leakage?)"
                 )
 
-    def test_live_probe_overrides_fallback(self):
+    def test_live_probe_result_is_raised_to_local_floor_for_named_family(self):
         """When a token is provided, the live /models probe is preferred
-        and its context_window drives the result."""
+        and the local floor can raise the named GPT-5.x family above the
+        probed value."""
         from agent.model_metadata import get_model_context_length
 
         fake_response = MagicMock()
@@ -360,6 +364,7 @@ class TestCodexOAuthContextLength:
             "models": [
                 {"slug": "gpt-5.5", "context_window": 300_000},
                 {"slug": "gpt-5.4", "context_window": 400_000},
+                {"slug": "gpt-5.4-mini", "context_window": 272_000},
             ]
         }
 
@@ -378,12 +383,20 @@ class TestCodexOAuthContextLength:
                 api_key="fake-token",
                 provider="openai-codex",
             )
-        assert ctx_55 == 300_000
-        assert ctx_54 == 400_000
+            ctx_54_mini = get_model_context_length(
+                model="gpt-5.4-mini",
+                base_url="https://chatgpt.com/backend-api/codex",
+                api_key="fake-token",
+                provider="openai-codex",
+            )
+        assert ctx_55 == 544_000
+        assert ctx_54 == 544_000
+        assert ctx_54_mini == 544_000
 
     def test_probe_failure_falls_back_to_hardcoded(self):
         """If the probe fails (non-200 / network error), we still return
-        the hardcoded 272k rather than leaking through to models.dev 1.05M."""
+        the hardcoded/local 544k result rather than leaking through to
+        models.dev 1.05M."""
         from agent.model_metadata import get_model_context_length
 
         fake_response = MagicMock()
@@ -399,18 +412,18 @@ class TestCodexOAuthContextLength:
                 api_key="expired-token",
                 provider="openai-codex",
             )
-        assert ctx == 272_000
+        assert ctx == 544_000
 
     def test_non_codex_providers_unaffected(self):
         """Resolving gpt-5.5 on non-Codex providers must NOT use the Codex
-        272k override — OpenRouter / direct OpenAI API have different limits.
+        544k override — OpenRouter / direct OpenAI API have different limits.
         """
         from agent.model_metadata import get_model_context_length
 
         # OpenRouter — should hit its own catalog path first; when mocked
         # empty, falls through to hardcoded DEFAULT_CONTEXT_LENGTHS (1.05M,
-        # matching the real direct-API value — Codex OAuth's 272k cap is
-        # provider-specific and must not leak here).
+        # matching the real direct-API value — the Codex-specific 544k floor
+        # is provider-specific and must not leak here).
         with patch("agent.model_metadata.fetch_model_metadata", return_value={}), \
              patch("agent.model_metadata.fetch_endpoint_model_metadata", return_value={}), \
              patch("agent.model_metadata.get_cached_context_length", return_value=None), \
@@ -422,16 +435,16 @@ class TestCodexOAuthContextLength:
                 provider="openrouter",
             )
         assert ctx == 1_050_000, (
-            f"Non-Codex gpt-5.5 resolved to {ctx}; Codex 272k override "
+            f"Non-Codex gpt-5.5 resolved to {ctx}; Codex 544k override "
             "leaked outside openai-codex provider"
         )
 
-    def test_stale_codex_cache_over_400k_is_invalidated(self, tmp_path, monkeypatch):
+    def test_stale_codex_cache_pre_fix_value_is_invalidated(self, tmp_path, monkeypatch):
         """Pre-PR #14935 builds cached gpt-5.5 at 1.05M (from models.dev)
         before the Codex-aware branch existed. Upgrading users keep that
         stale entry on disk and the cache-first lookup returns it forever.
-        Codex OAuth caps at 272k for every slug, so any cached Codex
-        entry >= 400k must be dropped and re-resolved via the live probe.
+        The local floor is now 544k for this family, so the 1.05M direct-API
+        leftover must still be dropped and re-resolved.
         """
         from agent import model_metadata as mm
 
@@ -463,17 +476,17 @@ class TestCodexOAuthContextLength:
                 provider="openai-codex",
             )
 
-        assert ctx == 272_000, f"Stale entry should have been re-resolved to 272k, got {ctx}"
+        assert ctx == 544_000, f"Stale entry should have been re-resolved to 544k, got {ctx}"
         # Live save was called with the fresh value
-        mock_save.assert_called_with("gpt-5.5", base_url, 272_000)
+        mock_save.assert_called_with("gpt-5.5", base_url, 544_000)
         # The stale entry was removed from disk; unrelated entries survived
         remaining = _yaml.safe_load(cache_file.read_text()).get("context_lengths", {})
         assert stale_key not in remaining, "Stale entry was not invalidated from the cache file"
         assert remaining.get(other_key) == 128_000, "Unrelated cache entries must not be touched"
 
-    def test_fresh_codex_cache_under_400k_is_respected(self, tmp_path, monkeypatch):
-        """Codex entries at the correct 272k must NOT be invalidated —
-        only stale pre-fix values (>= 400k) get dropped."""
+    def test_stale_codex_cache_below_local_floor_is_invalidated(self, tmp_path, monkeypatch):
+        """Older 272k Codex cache entries for the locally-expanded family must
+        be invalidated so the new 544k floor takes effect."""
         from agent import model_metadata as mm
 
         cache_file = tmp_path / "context_length_cache.yaml"
@@ -485,7 +498,37 @@ class TestCodexOAuthContextLength:
             f"gpt-5.5@{base_url}": 272_000,
         }}))
 
-        # If the invalidation incorrectly fired, this would be called; assert it isn't.
+        fake_response = MagicMock()
+        fake_response.status_code = 200
+        fake_response.json.return_value = {
+            "models": [{"slug": "gpt-5.5", "context_window": 272_000}]
+        }
+
+        with patch("agent.model_metadata.requests.get", return_value=fake_response) as mock_get, \
+             patch("agent.model_metadata.save_context_length") as mock_save:
+            ctx = mm.get_model_context_length(
+                model="gpt-5.5",
+                base_url=base_url,
+                api_key="fake-token",
+                provider="openai-codex",
+            )
+        assert ctx == 544_000
+        mock_get.assert_called_once()
+        mock_save.assert_called_with("gpt-5.5", base_url, 544_000)
+
+    def test_fresh_codex_cache_at_local_floor_is_respected(self, tmp_path, monkeypatch):
+        """Codex entries already at the local floor must not be invalidated."""
+        from agent import model_metadata as mm
+
+        cache_file = tmp_path / "context_length_cache.yaml"
+        monkeypatch.setattr(mm, "_get_context_cache_path", lambda: cache_file)
+
+        base_url = "https://chatgpt.com/backend-api/codex/"
+        import yaml as _yaml
+        cache_file.write_text(_yaml.dump({"context_lengths": {
+            f"gpt-5.5@{base_url}": 544_000,
+        }}))
+
         with patch("agent.model_metadata.requests.get") as mock_get:
             ctx = mm.get_model_context_length(
                 model="gpt-5.5",
@@ -493,7 +536,7 @@ class TestCodexOAuthContextLength:
                 api_key="fake-token",
                 provider="openai-codex",
             )
-        assert ctx == 272_000
+        assert ctx == 544_000
         mock_get.assert_not_called()
 
     def test_stale_invalidation_scoped_to_codex_provider(self, tmp_path, monkeypatch):

@@ -216,9 +216,10 @@ DEFAULT_CONTEXT_LENGTHS = {
     "claude": 200000,
     # OpenAI — GPT-5 family (most have 400k; specific overrides first)
     # Source: https://developers.openai.com/api/docs/models
-    # GPT-5.5 (launched Apr 23 2026) is 1.05M on the direct OpenAI API and
-    # ChatGPT Codex OAuth caps it at 272K; both paths resolve via their own
-    # provider-aware branches (_resolve_codex_oauth_context_length + models.dev).
+    # GPT-5.5 (launched Apr 23 2026) is 1.05M on the direct OpenAI API. The
+    # ChatGPT Codex OAuth route resolves through its own provider-aware branch
+    # (_resolve_codex_oauth_context_length), where this checkout carries a
+    # local floor override for the gpt-5.5 / gpt-5.4 / gpt-5.4-mini family.
     # This hardcoded value is only reached when every probe misses.
     "gpt-5.5": 1050000,
     "gpt-5.4-nano": 400000,           # 400k (not 1.05M like full 5.4)
@@ -1742,9 +1743,11 @@ def _query_anthropic_context_length(model: str, base_url: str, api_key: str) -> 
 
 # Known ChatGPT Codex OAuth context windows (observed via live
 # chatgpt.com/backend-api/codex/models probe, Apr 2026). These are the
-# `context_window` values, which are what Codex actually enforces — the
-# direct OpenAI API has larger limits for the same slugs, but Codex OAuth
-# caps lower (e.g. gpt-5.5 is 1.05M on the API, 272K on Codex).
+# baseline `context_window` values exposed by Codex's backend. This checkout
+# intentionally applies a local floor override for the gpt-5.5 / gpt-5.4 /
+# gpt-5.4-mini family after resolution, so those models can run at a doubled
+# 544K effective window locally unless the backend later advertises something
+# even higher.
 #
 # Used as a fallback when the live probe fails (no token, network error).
 # Longest keys first so substring match picks the most specific entry.
@@ -1766,18 +1769,44 @@ _CODEX_OAUTH_CONTEXT_FALLBACK: Dict[str, int] = {
     "gpt-5": 272_000,
 }
 
+# Local Codex-OAuth floor overrides. These are applied AFTER live /models
+# resolution and AFTER the fallback table so the named families get the
+# configured larger working window in this checkout, while still allowing a
+# future backend-side increase to win if it exceeds the floor.
+_CODEX_OAUTH_CONTEXT_MINIMUMS: Dict[str, int] = {
+    "gpt-5.4-mini": 544_000,
+    "gpt-5.5": 544_000,
+    "gpt-5.4": 544_000,
+}
+
 
 _codex_oauth_context_cache: Dict[str, int] = {}
 _codex_oauth_context_cache_time: float = 0.0
 _CODEX_OAUTH_CONTEXT_CACHE_TTL = 3600  # 1 hour
 
 
+def _codex_oauth_context_floor(model: str) -> Optional[int]:
+    """Return the local minimum context window for a Codex OAuth model."""
+    model_lower = _strip_provider_prefix(model).strip().lower()
+    if not model_lower:
+        return None
+    for slug, ctx in sorted(
+        _CODEX_OAUTH_CONTEXT_MINIMUMS.items(),
+        key=lambda x: len(x[0]),
+        reverse=True,
+    ):
+        if slug in model_lower:
+            return ctx
+    return None
+
+
 def _fetch_codex_oauth_context_lengths(access_token: str) -> Dict[str, int]:
     """Probe the ChatGPT Codex /models endpoint for per-slug context windows.
 
     Codex OAuth imposes its own context limits that differ from the direct
-    OpenAI API (e.g. gpt-5.5 is 1.05M on the API, 272K on Codex). The
-    `context_window` field in each model entry is the authoritative source.
+    OpenAI API. The `context_window` field in each model entry is the
+    backend-reported source, and this checkout may raise named families to a
+    higher local floor after probing.
 
     Returns a ``{slug: context_window}`` dict. Empty on failure.
     """
@@ -1830,20 +1859,23 @@ def _resolve_codex_oauth_context_length(
 
     Prefers a live probe of chatgpt.com/backend-api/codex/models (when we
     have a bearer token), then falls back to ``_CODEX_OAUTH_CONTEXT_FALLBACK``.
+    The local floor override is applied afterward for the named GPT-5.x family.
     """
     model_bare = _strip_provider_prefix(model).strip()
     if not model_bare:
         return None
+    floor = _codex_oauth_context_floor(model_bare)
 
     if access_token:
         live = _fetch_codex_oauth_context_lengths(access_token)
         if model_bare in live:
-            return live[model_bare]
+            ctx = live[model_bare]
+            return max(ctx, floor or 0)
         # Case-insensitive match in case casing drifts
         model_lower = model_bare.lower()
         for slug, ctx in live.items():
             if slug.lower() == model_lower:
-                return ctx
+                return max(ctx, floor or 0)
 
     # Fallback: longest-key-first substring match over hardcoded defaults.
     model_lower = model_bare.lower()
@@ -1851,9 +1883,9 @@ def _resolve_codex_oauth_context_length(
         _CODEX_OAUTH_CONTEXT_FALLBACK.items(), key=lambda x: len(x[0]), reverse=True
     ):
         if slug in model_lower:
-            return ctx
+            return max(ctx, floor or 0)
 
-    return None
+    return floor
 
 
 def _resolve_nous_context_length(
@@ -2023,19 +2055,25 @@ def get_model_context_length(
     if base_url and not _skip_persistent_context_cache(base_url, provider):
         cached = get_cached_context_length(model, base_url)
         if cached is not None:
-            # Invalidate stale Codex OAuth cache entries: pre-PR #14935 builds
-            # resolved gpt-5.x to the direct-API value (e.g. 1.05M) via
-            # models.dev and persisted it. Codex OAuth caps at 272K for every
-            # slug, so any cached Codex entry at or above 400K is a leftover
-            # from the old resolution path. Drop it and fall through to the
-            # live /models probe in step 5 below.
-            if provider == "openai-codex" and cached >= 400_000:
-                logger.info(
-                    "Dropping stale Codex cache entry %s@%s -> %s (pre-fix value); "
-                    "re-resolving via live /models probe",
-                    model, base_url, f"{cached:,}",
+            # Invalidate stale Codex OAuth cache entries. Two families exist:
+            #
+            # 1. Pre-fix direct-API leftovers (e.g. 1.05M from models.dev)
+            #    that should never stick on the Codex route.
+            # 2. Older lower Codex values for the locally-expanded 544K GPT-5.5 /
+            #    GPT-5.4 / GPT-5.4-mini family. Those caches must be re-resolved
+            #    so the new floor takes effect.
+            if provider == "openai-codex":
+                codex_floor = _codex_oauth_context_floor(model)
+                should_invalidate_codex_cache = (
+                    (codex_floor is not None and (cached < codex_floor or cached >= 1_000_000))
+                    or (codex_floor is None and cached >= 400_000)
                 )
-                _invalidate_cached_context_length(model, base_url)
+                if should_invalidate_codex_cache:
+                    logger.info(
+                        "Dropping stale Codex cache entry %s@%s -> %s; re-resolving via live /models probe",
+                        model, base_url, f"{cached:,}",
+                    )
+                    _invalidate_cached_context_length(model, base_url)
             # Invalidate stale 32k cache entries for Kimi-family models.
             elif cached <= 32768 and _model_name_suggests_kimi(model):
                 logger.info(
@@ -2221,9 +2259,9 @@ def get_model_context_length(
                 save_context_length(model, base_url, ctx)
             return ctx
     if effective_provider == "openai-codex":
-        # Codex OAuth enforces lower context limits than the direct OpenAI
-        # API for the same slug (e.g. gpt-5.5 is 1.05M on the API but 272K
-        # on Codex). Authoritative source is Codex's own /models endpoint.
+        # Codex OAuth exposes its own context limits for these slugs. We probe
+        # Codex's /models endpoint first, then apply this checkout's local
+        # floor override for the named GPT-5.x family.
         codex_ctx = _resolve_codex_oauth_context_length(model, access_token=api_key or "")
         if codex_ctx:
             if base_url:
