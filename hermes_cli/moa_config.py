@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from copy import deepcopy
 from typing import Any
 
@@ -19,6 +20,16 @@ DEFAULT_MOA_AGGREGATOR: dict[str, str] = {
     "provider": "openrouter",
     "model": "anthropic/claude-opus-4.8",
 }
+
+DEFAULT_NATIVE_ADVISOR: dict[str, Any] = {
+    "enabled": False,
+    "model": "claude-opus-4-8",
+    "max_tokens": 2048,
+    "max_uses": 3,
+    "caching": None,
+}
+
+logger = logging.getLogger(__name__)
 
 
 def _coerce_float_or_none(value: Any) -> float | None:
@@ -67,10 +78,47 @@ def _coerce_int_or_none(value: Any) -> int | None:
     return n if n > 0 else None
 
 
+def _coerce_non_negative_int(value: Any, default: int = 0) -> int:
+    n = _coerce_int(value, default)
+    return n if n > 0 else 0
+
+
 def _coerce_fanout(value: Any) -> str:
     """Normalize the fan-out cadence; unknown values fall back to default."""
     mode = str(value or "").strip().lower()
-    return mode if mode in {"per_iteration", "user_turn"} else "per_iteration"
+    if not mode:
+        return "per_iteration"
+    if mode in {"per_iteration", "user_turn", "on_demand"}:
+        return mode
+    logger.warning("unknown MoA fanout=%r; falling back to per_iteration", value)
+    return "per_iteration"
+
+
+def _coerce_native_advisor(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raw = {}
+    cfg = deepcopy(DEFAULT_NATIVE_ADVISOR)
+    cfg["enabled"] = bool(raw.get("enabled", cfg["enabled"]))
+    model = str(raw.get("model") or cfg["model"]).strip()
+    cfg["model"] = model or DEFAULT_NATIVE_ADVISOR["model"]
+    max_tokens = _coerce_int(raw.get("max_tokens"), cfg["max_tokens"])
+    if max_tokens < 1024:
+        logger.warning(
+            "native_advisor.max_tokens=%r is below 1024; clamping to 1024",
+            raw.get("max_tokens"),
+        )
+        max_tokens = 1024
+    cfg["max_tokens"] = max_tokens
+    cfg["max_uses"] = max(1, _coerce_int(raw.get("max_uses"), cfg["max_uses"]))
+    caching = raw.get("caching", cfg["caching"])
+    if isinstance(caching, dict):
+        ttl = str(caching.get("ttl") or "").strip()
+        cfg["caching"] = {"ttl": ttl} if ttl in {"5m", "1h"} else None
+    elif caching is None:
+        cfg["caching"] = None
+    else:
+        cfg["caching"] = None
+    return cfg
 
 
 def _clean_slot(slot: Any) -> dict[str, str] | None:
@@ -101,6 +149,12 @@ def _default_preset() -> dict[str, Any]:
         "max_tokens": 4096,
         "reference_max_tokens": None,
         "fanout": "per_iteration",
+        "nudge_turn": None,
+        "max_consults_per_turn": 0,
+        "max_consults_per_session": 0,
+        "advisor_brevity_hint": "",
+        "truncation_marker": True,
+        "native_advisor": deepcopy(DEFAULT_NATIVE_ADVISOR),
         "enabled": True,
     }
 
@@ -121,6 +175,15 @@ def _normalize_preset(raw: Any) -> dict[str, Any]:
         refs = deepcopy(DEFAULT_MOA_REFERENCE_MODELS)
 
     aggregator = _clean_slot(raw.get("aggregator")) or deepcopy(DEFAULT_MOA_AGGREGATOR)
+    fanout = _coerce_fanout(raw.get("fanout"))
+    nudge_turn = _coerce_int_or_none(raw.get("nudge_turn"))
+    max_consults_per_turn = _coerce_non_negative_int(raw.get("max_consults_per_turn"), 0)
+    max_consults_per_session = _coerce_non_negative_int(raw.get("max_consults_per_session"), 0)
+    if fanout != "on_demand":
+        if nudge_turn is not None:
+            logger.debug("MoA nudge_turn ignored unless fanout == 'on_demand'")
+        if max_consults_per_turn or max_consults_per_session:
+            logger.debug("MoA consult caps ignored unless fanout == 'on_demand'")
 
     return {
         "enabled": bool(raw.get("enabled", True)),
@@ -144,7 +207,15 @@ def _normalize_preset(raw: Any) -> dict[str, Any]:
         # advisors ONCE per user turn (the original MoA shape): the
         # aggregator gets their upfront plan-level advice, then acts alone
         # for the rest of the tool loop.
-        "fanout": _coerce_fanout(raw.get("fanout")),
+        "fanout": fanout,
+        # On-demand advisor controls. Defaults are inert and preserve the
+        # existing automatic fan-out cadences until a preset opts in.
+        "nudge_turn": nudge_turn,
+        "max_consults_per_turn": max_consults_per_turn,
+        "max_consults_per_session": max_consults_per_session,
+        "advisor_brevity_hint": str(raw.get("advisor_brevity_hint") or ""),
+        "truncation_marker": bool(raw.get("truncation_marker", True)),
+        "native_advisor": _coerce_native_advisor(raw.get("native_advisor")),
     }
 
 
@@ -192,6 +263,12 @@ def normalize_moa_config(raw: Any) -> dict[str, Any]:
         "max_tokens": active["max_tokens"],
         "reference_max_tokens": active.get("reference_max_tokens"),
         "fanout": active.get("fanout", "per_iteration"),
+        "nudge_turn": active.get("nudge_turn"),
+        "max_consults_per_turn": active.get("max_consults_per_turn", 0),
+        "max_consults_per_session": active.get("max_consults_per_session", 0),
+        "advisor_brevity_hint": active.get("advisor_brevity_hint", ""),
+        "truncation_marker": active.get("truncation_marker", True),
+        "native_advisor": deepcopy(active.get("native_advisor") or DEFAULT_NATIVE_ADVISOR),
         "enabled": active["enabled"],
     }
 
