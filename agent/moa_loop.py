@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import RLock
 from typing import Any, cast
 
 from agent.auxiliary_client import call_llm
@@ -26,6 +28,14 @@ logger = logging.getLogger(__name__)
 # references; this cap just protects against a pathologically large preset
 # opening dozens of sockets at once.
 _MAX_REFERENCE_WORKERS = 8
+
+# Session consultation accounting outlives any one MoA facade because model
+# switches and resumes rebuild the facade while retaining the same logical
+# Hermes session. Keep only the most recently active sessions so a long-lived
+# gateway process cannot accumulate this process-local state without bound.
+_MAX_TRACKED_CONSULT_SESSIONS = 1024
+_SESSION_CONSULT_COUNTS: OrderedDict[str, int] = OrderedDict()
+_SESSION_CONSULT_COUNTS_LOCK = RLock()
 
 CONSULT_ADVISOR_TOOL_NAME = "consult_advisor"
 _CONSULT_ADVISOR_CAP_REACHED = "[advisor cap reached - proceed with your own judgment]"
@@ -60,6 +70,44 @@ _CONSULT_ADVISOR_TOOL: dict[str, Any] = {
         },
     },
 }
+
+
+def _current_logical_session_id() -> str:
+    """Return the concurrency-safe durable Hermes session id, when bound."""
+    try:
+        from gateway.session_context import get_session_env
+
+        return str(get_session_env("HERMES_SESSION_ID", "") or "").strip()
+    except Exception:  # pragma: no cover - gateway helpers are always available
+        return ""
+
+
+def clear_moa_session_accounting(session_id: str | None = None) -> None:
+    """Clear one session's consult count, or every count when no id is given."""
+    with _SESSION_CONSULT_COUNTS_LOCK:
+        if session_id is None:
+            _SESSION_CONSULT_COUNTS.clear()
+            return
+        clean_session_id = str(session_id or "").strip()
+        if clean_session_id:
+            _SESSION_CONSULT_COUNTS.pop(clean_session_id, None)
+
+
+def _reserve_session_consult(session_id: str, max_consults: int) -> bool:
+    """Atomically reserve one consult against a real logical session."""
+    with _SESSION_CONSULT_COUNTS_LOCK:
+        current = _SESSION_CONSULT_COUNTS.get(session_id, 0)
+        if max_consults and current >= max_consults:
+            if session_id in _SESSION_CONSULT_COUNTS:
+                _SESSION_CONSULT_COUNTS.move_to_end(session_id)
+            return False
+
+        _SESSION_CONSULT_COUNTS[session_id] = current + 1
+        _SESSION_CONSULT_COUNTS.move_to_end(session_id)
+        limit = max(1, int(_MAX_TRACKED_CONSULT_SESSIONS))
+        while len(_SESSION_CONSULT_COUNTS) > limit:
+            _SESSION_CONSULT_COUNTS.popitem(last=False)
+        return True
 
 
 class _RefAccounting:
@@ -347,11 +395,15 @@ def _run_reference(
         except Exception:  # pragma: no cover - defensive
             pass
         _output_text = _extract_text(response) or "(empty response)"
-        if truncation_marker and max_tokens is not None and _response_was_truncated(response):
-            _output_text = (
-                f"{_output_text}\n"
-                f"[advisor output truncated at reference_max_tokens={max_tokens}]"
-            )
+        if truncation_marker and _response_was_truncated(response):
+            if max_tokens is None:
+                marker = "[advisor output truncated by provider]"
+            else:
+                marker = (
+                    "[advisor output truncated at "
+                    f"reference_max_tokens={max_tokens}]"
+                )
+            _output_text = f"{_output_text}\n{marker}"
         acct = _RefAccounting(
             usage,
             cost_usd,
@@ -800,18 +852,47 @@ def _append_consult_advisor_tool(tools: Any) -> list[dict[str, Any]]:
     return out
 
 
+_SYNTHETIC_USER_CONTROL_PREFIXES = (
+    "[System: Your previous tool call ",
+    "[System: The previous response was cut off by a network error mid-stream.",
+    "[System: Your previous response was truncated by the output length limit.",
+    "[System: Continue now. Execute the required tool calls and only send your ",
+    "Continue from the compressed conversation context above. This marker exists ",
+    "[Your active task list was preserved across context compression]",
+    "[Earlier conversation digest ",
+    "You've reached the maximum number of tool-calling iterations allowed. ",
+)
+
+
+def _is_synthetic_user_control(msg: dict[str, Any]) -> bool:
+    """Recognize internal recovery/control turns that are not new user intent."""
+    if msg.get("role") != "user":
+        return False
+    if any(
+        str(key).startswith("_")
+        and str(key).endswith("_synthetic")
+        and bool(value)
+        for key, value in msg.items()
+    ):
+        return True
+    content = msg.get("content")
+    if not isinstance(content, str):
+        return False
+    if _is_advisory_instruction(content):
+        return True
+    return content.startswith(_SYNTHETIC_USER_CONTROL_PREFIXES)
+
+
 def _turn_signature(messages: list[dict[str, Any]]) -> str:
-    """Hash the transcript prefix through the latest real user turn."""
-    last_user_idx = None
-    for idx, msg in enumerate(messages):
-        if msg.get("role") == "user":
-            last_user_idx = idx
-    if last_user_idx is None:
-        relevant = messages
-    else:
-        relevant = messages[: last_user_idx + 1]
+    """Hash ordered real user turns, ignoring internal mid-turn controls."""
+    real_user_turns = [
+        msg
+        for msg in messages
+        if msg.get("role") == "user" and not _is_synthetic_user_control(msg)
+    ]
     raw = "\u0000".join(
-        f"{m.get('role')}:{m.get('content')}" for m in relevant
+        f"{idx}:user:{msg.get('content')}"
+        for idx, msg in enumerate(real_user_turns)
     )
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
@@ -903,20 +984,52 @@ class MoAChatCompletions:
         # caller to stitch in the live session_id + resolved aggregator output
         # and flush to the trace file (only when moa.save_traces is on).
         self._pending_trace: Any = None
+        self._on_demand_state_lock = RLock()
         self._on_demand_turn_sig: str | None = None
         self._on_demand_iteration_count = 0
         self._consults_this_turn = 0
+        # Fallback only for direct facade use without a bound Hermes session.
+        # Real agent calls use the bounded process registry keyed by session id.
         self._consults_this_session = 0
         self._nudge_sent_for_turn = False
 
     def _ensure_on_demand_turn(self, messages: list[dict[str, Any]]) -> None:
         sig = _turn_signature(messages)
-        if sig == self._on_demand_turn_sig:
-            return
-        self._on_demand_turn_sig = sig
-        self._on_demand_iteration_count = 0
-        self._consults_this_turn = 0
-        self._nudge_sent_for_turn = False
+        with self._on_demand_state_lock:
+            if sig == self._on_demand_turn_sig:
+                return
+            self._on_demand_turn_sig = sig
+            self._on_demand_iteration_count = 0
+            self._consults_this_turn = 0
+            self._nudge_sent_for_turn = False
+
+    def _reserve_on_demand_consult(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_per_turn: int,
+        max_per_session: int,
+    ) -> bool:
+        """Reserve one turn + session consult before dispatching advisors."""
+        with self._on_demand_state_lock:
+            self._ensure_on_demand_turn(messages)
+            if max_per_turn and self._consults_this_turn >= max_per_turn:
+                return False
+
+            session_id = _current_logical_session_id()
+            if session_id:
+                if not _reserve_session_consult(session_id, max_per_session):
+                    return False
+            else:
+                if (
+                    max_per_session
+                    and self._consults_this_session >= max_per_session
+                ):
+                    return False
+                self._consults_this_session += 1
+
+            self._consults_this_turn += 1
+            return True
 
     def _current_preset(self) -> dict[str, Any]:
         from hermes_cli.config import load_config
@@ -981,12 +1094,13 @@ class MoAChatCompletions:
             return "[advisor unavailable: consult_advisor requires fanout=on_demand]"
 
         messages = list(api_messages or [])
-        self._ensure_on_demand_turn(messages)
         max_per_turn = int(preset.get("max_consults_per_turn") or 0)
         max_per_session = int(preset.get("max_consults_per_session") or 0)
-        if max_per_turn and self._consults_this_turn >= max_per_turn:
-            return _CONSULT_ADVISOR_CAP_REACHED
-        if max_per_session and self._consults_this_session >= max_per_session:
+        if not self._reserve_on_demand_consult(
+            messages,
+            max_per_turn=max_per_turn,
+            max_per_session=max_per_session,
+        ):
             return _CONSULT_ADVISOR_CAP_REACHED
 
         reference_models = preset.get("reference_models") or []
@@ -1004,8 +1118,6 @@ class MoAChatCompletions:
             max_tokens=reference_max_tokens,
             truncation_marker=bool(preset.get("truncation_marker", True)),
         )
-        self._consults_this_turn += 1
-        self._consults_this_session += 1
         self._add_pending_reference_accounting(reference_outputs)
         self._add_pending_trace_reference_outputs(
             preset=preset,
@@ -1159,17 +1271,21 @@ class MoAChatCompletions:
 
         agg_messages = [dict(m) for m in messages]
         if on_demand_active:
-            self._ensure_on_demand_turn(messages)
-            self._on_demand_iteration_count += 1
-            nudge_turn = preset.get("nudge_turn")
-            if (
-                nudge_turn
-                and not self._nudge_sent_for_turn
-                and self._consults_this_turn == 0
-                and self._on_demand_iteration_count >= int(nudge_turn)
-            ):
+            should_nudge = False
+            with self._on_demand_state_lock:
+                self._ensure_on_demand_turn(messages)
+                self._on_demand_iteration_count += 1
+                nudge_turn = preset.get("nudge_turn")
+                if (
+                    nudge_turn
+                    and not self._nudge_sent_for_turn
+                    and self._consults_this_turn == 0
+                    and self._on_demand_iteration_count >= int(nudge_turn)
+                ):
+                    self._nudge_sent_for_turn = True
+                    should_nudge = True
+            if should_nudge:
                 _attach_reference_guidance(agg_messages, _ON_DEMAND_NUDGE)
-                self._nudge_sent_for_turn = True
         else:
             ref_messages = _reference_messages(
                 messages,

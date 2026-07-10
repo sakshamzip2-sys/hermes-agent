@@ -31,6 +31,30 @@ DEFAULT_NATIVE_ADVISOR: dict[str, Any] = {
 
 logger = logging.getLogger(__name__)
 
+_TRUE_BOOLEAN_STRINGS = frozenset({"1", "true", "yes", "on"})
+_FALSE_BOOLEAN_STRINGS = frozenset({"0", "false", "no", "off"})
+
+
+def _coerce_bool(value: Any, default: bool, *, field: str) -> bool:
+    """Parse a config boolean without Python's truthy-string behavior."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _TRUE_BOOLEAN_STRINGS:
+            return True
+        if normalized in _FALSE_BOOLEAN_STRINGS:
+            return False
+    logger.warning(
+        "invalid boolean %s=%r; falling back to default=%s",
+        field,
+        value,
+        default,
+    )
+    return default
+
 
 def _coerce_float_or_none(value: Any) -> float | None:
     """Coerce to a float, or None when unset/blank/invalid.
@@ -98,7 +122,11 @@ def _coerce_native_advisor(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raw = {}
     cfg = deepcopy(DEFAULT_NATIVE_ADVISOR)
-    cfg["enabled"] = bool(raw.get("enabled", cfg["enabled"]))
+    cfg["enabled"] = _coerce_bool(
+        raw.get("enabled"),
+        cfg["enabled"],
+        field="native_advisor.enabled",
+    )
     model = str(raw.get("model") or cfg["model"]).strip()
     cfg["model"] = model or DEFAULT_NATIVE_ADVISOR["model"]
     max_tokens = _coerce_int(raw.get("max_tokens"), cfg["max_tokens"])
@@ -186,7 +214,7 @@ def _normalize_preset(raw: Any) -> dict[str, Any]:
             logger.debug("MoA consult caps ignored unless fanout == 'on_demand'")
 
     return {
-        "enabled": bool(raw.get("enabled", True)),
+        "enabled": _coerce_bool(raw.get("enabled"), True, field="enabled"),
         "reference_models": refs,
         "aggregator": aggregator,
         "reference_temperature": _coerce_float_or_none(raw.get("reference_temperature")),
@@ -214,7 +242,11 @@ def _normalize_preset(raw: Any) -> dict[str, Any]:
         "max_consults_per_turn": max_consults_per_turn,
         "max_consults_per_session": max_consults_per_session,
         "advisor_brevity_hint": str(raw.get("advisor_brevity_hint") or ""),
-        "truncation_marker": bool(raw.get("truncation_marker", True)),
+        "truncation_marker": _coerce_bool(
+            raw.get("truncation_marker"),
+            True,
+            field="truncation_marker",
+        ),
         "native_advisor": _coerce_native_advisor(raw.get("native_advisor")),
     }
 
