@@ -39,44 +39,45 @@ project-declared optional test dependencies `agent-client-protocol==0.9.0`,
 `mcp==1.26.0`, `starlette==1.0.1`, and `setuptools==81.0.0`.
 
 ```bash
-PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/hermes_cli/test_moa_config.py -q
+uv run --python 3.11 pytest tests/hermes_cli/test_moa_config.py -q
 # 26 passed in 0.80s
-PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/agent/test_moa_on_demand.py -q
+uv run --python 3.11 pytest tests/agent/test_moa_on_demand.py -q
 # 9 passed in 1.16s
-PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/agent/test_advisor_native.py -q
+uv run --python 3.11 pytest tests/agent/test_advisor_native.py -q
 # 13 passed in 0.18s
-PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/run_agent/test_moa_loop_mode.py -q
+uv run --python 3.11 pytest tests/run_agent/test_moa_loop_mode.py -q
 # 27 passed in 2.71s
-PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/tui_gateway/test_moa_reference_emit.py -q
+uv run --python 3.11 pytest tests/tui_gateway/test_moa_reference_emit.py -q
 # 3 passed in 0.21s
-PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/agent -q -k "anthropic and not live"
+uv run --python 3.11 pytest tests/agent -q -k "anthropic and not live"
 # 433 passed, 5108 deselected in 7.56s
-PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 python scripts/moa_ab.py --out /tmp/moa-advisor-matrix.json
+uv run --python 3.11 python scripts/moa_ab.py --out /tmp/moa-advisor-matrix.json
 # {"case_count": 3, "run_count": 12, "out": "/tmp/moa-advisor-matrix.json"}
 ```
 
 Broad local conversation verifier:
 
 ```bash
-PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 pytest tests/ -q -k "conversation"
+uv run --python 3.11 pytest tests/ -q -k "conversation"
 # 167 passed, 5 skipped, 42074 deselected, 17 warnings in 45.19s
 ```
 
 Completion loop:
 
 ```bash
-PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 python scripts/advisor_completion_loop.py --once
-# exit 0; committed advisor_completion_loop/STATE.md at fcb4a8e04
+uv run --python 3.11 python scripts/advisor_completion_loop.py --once
+# exit 0; recorded advisor_completion_loop/STATE.md
 ```
 
-Loop state after iteration 1:
+Historical result from iteration 1 (the tracked `STATE.md` is reset to a
+portable, unverified template between release checks):
 
 - `targeted_pass`: true
 - `conversation_pass`: true
 - `e2e_smoke_pass`: true
 - `blocked_reason`: none
 
-Maya deployment and VM verification:
+Historical Maya deployment and VM verification for the original handback:
 
 ```text
 oc-org/main push: 54a7170a6..75c2020f8

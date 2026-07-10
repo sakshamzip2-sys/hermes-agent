@@ -35,7 +35,6 @@ COMMANDS = [
 
 def run(cmd: list[str], timeout: int) -> dict:
     env = os.environ.copy()
-    env["PATH"] = "/Users/saksham/.hermes/bin:" + env.get("PATH", "")
     start = time.time()
     proc = subprocess.run(
         ["uv", "run", "--python", "3.11", *cmd],
@@ -50,8 +49,17 @@ def run(cmd: list[str], timeout: int) -> dict:
         "cmd": " ".join(cmd),
         "rc": proc.returncode,
         "seconds": round(time.time() - start, 2),
-        "output_tail": proc.stdout[-4000:],
+        "output_tail": sanitize_output(proc.stdout[-4000:]),
     }
+
+
+def sanitize_output(output: str) -> str:
+    """Keep recorded evidence portable and free of operator-specific paths."""
+    sanitized = output.replace(str(ROOT), "<repo>")
+    home = str(Path.home())
+    if home and home != "/":
+        sanitized = sanitized.replace(home, "~")
+    return sanitized
 
 
 def current_iteration() -> int:
@@ -136,14 +144,13 @@ actions.
 
 ## Scope
 In bounds:
-- `/Users/saksham/OpenComputerV2/wt-adv-integration`.
+- The repository checkout containing this script.
 - Advisor-layer code, tests, docs, harness, and low-risk local test-environment
   fixes needed to verify the branch.
 
 Out of bounds:
 - Pushes, deploys, Maya, service restarts, schema migrations, VM provisioning,
-  production changes, or edits to `/Users/saksham/OpenComputerV2/OpenComputerV2`
-  pre-existing dirty files.
+  production changes, or edits to unrelated pre-existing dirty files.
 
 ## Metrics
 - `targeted_pass`: {str(targeted).lower()}
@@ -171,17 +178,6 @@ Out of bounds:
         )
 
 
-def git_commit(message: str) -> None:
-    subprocess.run(["git", "add", "advisor_completion_loop"], cwd=ROOT, check=True)
-    diff = subprocess.run(
-        ["git", "diff", "--cached", "--quiet"],
-        cwd=ROOT,
-    )
-    if diff.returncode == 0:
-        return
-    subprocess.run(["git", "commit", "-m", message], cwd=ROOT, check=True)
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="Run exactly one iteration.")
@@ -197,7 +193,6 @@ def main(argv: list[str] | None = None) -> int:
         if results[-1]["rc"] != 0 and cmd[:2] == ["pytest", "tests/"]:
             break
     write_state(iteration, results, time.time() - start)
-    git_commit(f"chore(moa): record advisor completion loop iteration {iteration}")
     if args.once:
         return 0 if results and all(r["rc"] == 0 for r in results) else 1
     return 0

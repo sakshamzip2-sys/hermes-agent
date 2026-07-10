@@ -114,7 +114,7 @@ model calls or spend tokens.
 Run the bounded completion verifier:
 
 ```bash
-PATH=/Users/saksham/.hermes/bin:$PATH uv run --python 3.11 python scripts/advisor_completion_loop.py --once
+uv run --python 3.11 python scripts/advisor_completion_loop.py --once
 ```
 
 The loop records command results in `advisor_completion_loop/STATE.md`. Success
