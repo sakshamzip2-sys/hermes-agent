@@ -11,6 +11,7 @@ Handles loading and validating configuration for:
 import logging
 import os
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any, Callable
@@ -133,6 +134,19 @@ def _coerce_optional_positive_int(value: Any, key: str) -> Optional[int]:
 def _coerce_dict(value: Any) -> Dict[str, Any]:
     """Return *value* when it is a mapping, otherwise an empty dict."""
     return value if isinstance(value, dict) else {}
+
+
+def _coerce_platform_extra(value: Any, platform_name: str) -> Dict[str, Any]:
+    """Return a copy of a platform ``extra`` mapping, ignoring bad values."""
+    if isinstance(value, Mapping):
+        return dict(value)
+    logger.warning(
+        "Ignoring invalid platforms.%s.extra in gateway configuration "
+        "(expected mapping, got %s)",
+        platform_name,
+        type(value).__name__,
+    )
+    return {}
 
 
 def _normalize_unauthorized_dm_behavior(value: Any, default: str = "pair") -> str:
@@ -1138,11 +1152,18 @@ def load_gateway_config() -> GatewayConfig:
                     if not isinstance(existing, dict):
                         existing = {}
                     # Deep-merge extra dicts so gateway.json defaults survive
-                    merged_extra = {**existing.get("extra", {}), **plat_block.get("extra", {})}
+                    merged_extra = {
+                        **_coerce_platform_extra(
+                            existing.get("extra", {}), str(plat_name)
+                        ),
+                        **_coerce_platform_extra(
+                            plat_block.get("extra", {}), str(plat_name)
+                        ),
+                    }
                     if "enabled" in plat_block:
                         merged_extra["_enabled_explicit"] = True
                     merged = {**existing, **plat_block}
-                    if merged_extra:
+                    if "extra" in existing or "extra" in plat_block or merged_extra:
                         merged["extra"] = merged_extra
                     platforms_data[plat_name] = merged
 
@@ -1366,10 +1387,11 @@ def load_gateway_config() -> GatewayConfig:
             # the same way (#3979).
             _tl_require_mention = yaml_cfg.get("require_mention")
             if _tl_require_mention is not None:
-                _tg_section = yaml_cfg.get("telegram") or {}
+                _tg_section = _coerce_dict(yaml_cfg.get("telegram"))
                 if "require_mention" not in _tg_section:
-                    _tg_plat = platforms_data.setdefault(Platform.TELEGRAM.value, {})
-                    _tg_extra = _tg_plat.setdefault("extra", {})
+                    _, _tg_extra = _ensure_platform_extra_dict(
+                        platforms_data, Platform.TELEGRAM.value
+                    )
                     _tg_extra.setdefault("require_mention", _tl_require_mention)
                     # Also bridge to the TELEGRAM_REQUIRE_MENTION env var that the
                     # adapter reads at runtime.  This used to live in the telegram_cfg
