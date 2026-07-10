@@ -2538,6 +2538,24 @@ async def get_status(profile: Optional[str] = None):
 
     try:
         current_ver, latest_ver = check_config_version()
+
+        def _load_configured_gateway_platforms() -> set[str]:
+            from gateway.config import load_gateway_config
+
+            gateway_config = load_gateway_config()
+            return {
+                platform.value for platform in gateway_config.get_connected_platforms()
+            }
+
+        # Start cold, plugin-discovery-backed status work immediately in worker
+        # threads. The endpoint still awaits the same values before using them,
+        # but unrelated slow helpers no longer serialize behind config loading.
+        configured_gateway_platforms_task = asyncio.create_task(
+            asyncio.to_thread(_load_configured_gateway_platforms)
+        )
+        restart_drain_timeout_task = asyncio.create_task(
+            asyncio.to_thread(_resolve_restart_drain_timeout)
+        )
         # --- Gateway liveness detection ---
         # Try local PID check first (same-host).  If that fails and a remote
         # GATEWAY_HEALTH_URL is configured, probe the gateway over HTTP so the
@@ -2563,12 +2581,7 @@ async def get_status(profile: Optional[str] = None):
         gateway_updated_at = None
         configured_gateway_platforms: set[str] | None = None
         try:
-            from gateway.config import load_gateway_config
-
-            gateway_config = load_gateway_config()
-            configured_gateway_platforms = {
-                platform.value for platform in gateway_config.get_connected_platforms()
-            }
+            configured_gateway_platforms = await configured_gateway_platforms_task
         except Exception:
             configured_gateway_platforms = None
 
@@ -2640,9 +2653,7 @@ async def get_status(profile: Optional[str] = None):
         # exceeding the desktop handshake's 15s socket timeout.  After the
         # first call the module is in sys.modules and run_in_executor returns
         # in microseconds.
-        restart_drain_timeout = await asyncio.get_running_loop().run_in_executor(
-            None, _resolve_restart_drain_timeout
-        )
+        restart_drain_timeout = await restart_drain_timeout_task
 
         # Dashboard auth gate (Phase 7): surface whether the gate is engaged
         # and which providers are registered so ``oc status`` and the
