@@ -251,6 +251,7 @@ def _print_fast_version_info() -> None:
     # here to avoid a NameError on that fast path.
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
     print(f"OpenComputer Agent v{__version__} ({__release_date__})")
+    print(f"Project: {project_root}")
     print(f"Install directory: {project_root}")
     print(f"Python: {sys.version.split()[0]}")
 
@@ -12529,7 +12530,11 @@ def _try_termux_fast_cli_launch() -> bool:
                 max_turns=getattr(args, "max_turns", None),
                 allowed_tools=getattr(args, "allowed_tools", None),
                 disallowed_tools=getattr(args, "disallowed_tools", None),
-                usage_file=getattr(args, "usage_file", None),
+                **(
+                    {"usage_file": args.usage_file}
+                    if getattr(args, "usage_file", None) is not None
+                    else {}
+                ),
             )
         )
 
