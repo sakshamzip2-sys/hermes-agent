@@ -11556,30 +11556,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                         getattr(_hyg_agent, "_last_compaction_in_place", False)
                                     )
 
-                                    # Persist the compressed transcript BEFORE repointing
-                                    # the live session onto the new id, and treat a write
-                                    # failure as fatal — same ordering as the /compress
-                                    # command (gateway/slash_commands.py). If we repointed
-                                    # first (session_entry.session_id = new; _save()) and
-                                    # the canonical DB write then failed (ENOSPC, disk/IO
-                                    # error, lock contention past the retry budget),
-                                    # rewrite_transcript() catches it and returns False —
-                                    # leaving the routing entry pointing at a brand-new
-                                    # EMPTY session while the turn reports success. The
-                                    # user's entire conversation would then silently vanish
-                                    # on the next inbound message ("there's no prior
-                                    # content"). Writing first keeps the old history
-                                    # reachable (on rotation the entry still points at it;
-                                    # in place the original transcript is untouched).
-                                    #
-                                    # The rewrite runs when EITHER rotation produced a new
-                                    # id OR in-place compaction succeeded. It is skipped in
-                                    # the THIRD case (could NOT rotate AND not in-place):
-                                    # session_id is unchanged for a FAILURE reason and an
-                                    # unconditional rewrite would DELETE the original
-                                    # messages, replacing them with only the summary
-                                    # (permanent data loss, #21301/#44794/#39704).
-                                    if _hyg_rotated or _hyg_in_place:
+                                    # A rotated session needs a canonical transcript write.
+                                    # Persist it BEFORE repointing the live routing entry and
+                                    # fail closed if the write fails, otherwise an ENOSPC/IO
+                                    # error could leave the user routed to an empty session.
+                                    # In-place compaction must not be rewritten here:
+                                    # archive_and_compact() already preserved archived rows
+                                    # and inserted the new active set; rewrite_transcript()
+                                    # would delete those archived rows (#61145).
+                                    if _hyg_rotated:
                                         if not self.session_store.rewrite_transcript(
                                             _hyg_new_sid, _compressed
                                         ):
@@ -11588,15 +11573,24 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                                 f"for session {_hyg_new_sid}; keeping the "
                                                 "original session to avoid history loss"
                                             )
-                                        if _hyg_rotated:
-                                            session_entry.session_id = _hyg_new_sid
-                                            self.session_store._save()
-                                            await asyncio.to_thread(
-                                                self._sync_telegram_topic_binding,
-                                                source, session_entry,
-                                                reason="hygiene-compression",
-                                            )
+                                        session_entry.session_id = _hyg_new_sid
+                                        self.session_store._save()
+                                        await asyncio.to_thread(
+                                            self._sync_telegram_topic_binding,
+                                            source, session_entry,
+                                            reason="hygiene-compression",
+                                        )
                                         # Reset stored token count — transcript rewritten
+                                        session_entry.last_prompt_tokens = 0
+                                        history = _compressed
+                                        _new_count = len(_compressed)
+                                        _new_tokens = estimate_messages_tokens_rough(
+                                            _compressed
+                                        )
+                                    elif _hyg_in_place:
+                                        # archive_and_compact() already persisted the
+                                        # compacted transcript inside _compress_context.
+                                        # Reset counts to match the new active set.
                                         session_entry.last_prompt_tokens = 0
                                         history = _compressed
                                         _new_count = len(_compressed)
