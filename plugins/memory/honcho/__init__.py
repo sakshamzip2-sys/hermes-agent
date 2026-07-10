@@ -212,6 +212,8 @@ class HonchoMemoryProvider(MemoryProvider):
         self._prefetch_lock = threading.Lock()
         self._prefetch_thread: Optional[threading.Thread] = None
         self._sync_thread: Optional[threading.Thread] = None
+        self._pending_sync_turns: list[tuple[str, str]] = []
+        self._pending_sync_lock = threading.Lock()
 
         # B1: recall_mode — set during initialize from config
         self._recall_mode = "hybrid"  # "context", "tools", or "hybrid"
@@ -410,6 +412,7 @@ class HonchoMemoryProvider(MemoryProvider):
             def _run() -> None:
                 try:
                     self._do_session_init(cfg, init_session_id, **init_kwargs)
+                    self._drain_pending_sync_turns()
                     self._lazy_init_kwargs = None
                     self._lazy_init_session_id = None
                     self._init_error = ""
@@ -534,6 +537,7 @@ class HonchoMemoryProvider(MemoryProvider):
                 self._lazy_init_session_id or "hermes-default",
                 **self._lazy_init_kwargs,
             )
+            self._drain_pending_sync_turns()
             # Clear lazy refs
             self._lazy_init_kwargs = None
             self._lazy_init_session_id = None
@@ -900,6 +904,7 @@ class HonchoMemoryProvider(MemoryProvider):
     # Cap on the empty-streak backoff so a persistently silent backend
     # eventually settles on a ceiling instead of unbounded widening.
     _BACKOFF_MAX = 8
+    _MAX_PENDING_SYNC_TURNS = 100
 
     def _thread_is_live(self) -> bool:
         """Thread-alive guard that treats threads older than the stale
@@ -1211,31 +1216,47 @@ class HonchoMemoryProvider(MemoryProvider):
             ),
         }
 
-    def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
-        """Record the conversation turn in Honcho (non-blocking).
+    def _queue_pending_sync_turn(
+        self,
+        clean_user_content: str,
+        clean_assistant_content: str,
+    ) -> None:
+        """Hold completed turns until async session initialization is ready."""
+        with self._pending_sync_lock:
+            self._pending_sync_turns.append((clean_user_content, clean_assistant_content))
+            overflow = len(self._pending_sync_turns) - self._MAX_PENDING_SYNC_TURNS
+            if overflow > 0:
+                del self._pending_sync_turns[:overflow]
+                logger.warning(
+                    "Honcho pending sync queue exceeded %d turns; dropped %d oldest turn(s)",
+                    self._MAX_PENDING_SYNC_TURNS,
+                    overflow,
+                )
 
-        Messages exceeding the Honcho API limit (default 25k chars) are
-        split into multiple messages with continuation markers.
-        """
-        if self._cron_skipped:
-            return
-        if self._recall_mode == "tools" and not self._session_ready():
+    def _take_pending_sync_turns(self) -> list[tuple[str, str]]:
+        with self._pending_sync_lock:
+            turns = list(self._pending_sync_turns)
+            self._pending_sync_turns.clear()
+        return turns
+
+    def _start_sync_thread(self, turns: list[tuple[str, str]]) -> None:
+        if not turns:
             return
         if not self._session_ready():
-            self._start_session_init_background()
+            with self._pending_sync_lock:
+                self._pending_sync_turns = turns + self._pending_sync_turns
             return
 
-        msg_limit = self._config.message_max_chars if self._config else 25000
-        clean_user_content = sanitize_context(user_content or "").strip()
-        clean_assistant_content = sanitize_context(assistant_content or "").strip()
+        msg_limit = getattr(self._config, "message_max_chars", 25000) if self._config else 25000
 
         def _sync():
             try:
                 session = self._manager.get_or_create(self._session_key)
-                for chunk in self._chunk_message(clean_user_content, msg_limit):
-                    session.add_message("user", chunk)
-                for chunk in self._chunk_message(clean_assistant_content, msg_limit):
-                    session.add_message("assistant", chunk)
+                for clean_user_content, clean_assistant_content in turns:
+                    for chunk in self._chunk_message(clean_user_content, msg_limit):
+                        session.add_message("user", chunk)
+                    for chunk in self._chunk_message(clean_assistant_content, msg_limit):
+                        session.add_message("assistant", chunk)
                 self._manager._flush_session(session)
             except Exception as e:
                 logger.debug("Honcho sync_turn failed: %s", e)
@@ -1246,6 +1267,33 @@ class HonchoMemoryProvider(MemoryProvider):
             target=_sync, daemon=True, name="honcho-sync"
         )
         self._sync_thread.start()
+
+    def _drain_pending_sync_turns(self) -> None:
+        if not self._session_ready():
+            return
+        self._start_sync_thread(self._take_pending_sync_turns())
+
+    def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
+        """Record the conversation turn in Honcho (non-blocking).
+
+        Messages exceeding the Honcho API limit (default 25k chars) are
+        split into multiple messages with continuation markers.
+        """
+        if self._cron_skipped:
+            return
+        if self._recall_mode == "tools" and not self._session_ready():
+            return
+
+        clean_user_content = sanitize_context(user_content or "").strip()
+        clean_assistant_content = sanitize_context(assistant_content or "").strip()
+
+        if not self._session_ready():
+            self._queue_pending_sync_turn(clean_user_content, clean_assistant_content)
+            self._start_session_init_background()
+            self._drain_pending_sync_turns()
+            return
+
+        self._start_sync_thread([(clean_user_content, clean_assistant_content)])
 
     def on_memory_write(
         self,

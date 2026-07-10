@@ -1173,6 +1173,10 @@ class TestBedrockContextLength:
         from agent.bedrock_adapter import get_bedrock_context_length
         assert get_bedrock_context_length("anthropic.claude-sonnet-4-6-20250514-v1:0") == 200_000
 
+    def test_claude_sonnet_5(self):
+        from agent.bedrock_adapter import get_bedrock_context_length
+        assert get_bedrock_context_length("anthropic.claude-sonnet-5") == 1_000_000
+
     def test_nova_pro(self):
         from agent.bedrock_adapter import get_bedrock_context_length
         assert get_bedrock_context_length("amazon.nova-pro-v1:0") == 300_000

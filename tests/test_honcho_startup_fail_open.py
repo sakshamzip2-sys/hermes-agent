@@ -227,6 +227,63 @@ def test_honcho_sync_turn_waits_for_full_background_startup(monkeypatch):
     assert provider._session_initialized is True
 
 
+def test_honcho_sync_turn_drains_turn_queued_during_background_init(monkeypatch):
+    """A completed first turn must not be lost while async init is still running."""
+    provider = HonchoMemoryProvider()
+    cfg = _configured_hybrid_config()
+    release_init = threading.Event()
+
+    class RecordingSession:
+        def __init__(self):
+            self.messages = []
+
+        def add_message(self, role, content):
+            self.messages.append({"role": role, "content": content})
+
+    class RecordingManager:
+        def __init__(self):
+            self.session = RecordingSession()
+            self.flush_count = 0
+
+        def get_or_create(self, session_key):
+            assert session_key == "test-session"
+            return self.session
+
+        def _flush_session(self, session):
+            self.flush_count += 1
+
+    manager = RecordingManager()
+
+    monkeypatch.setattr(
+        "plugins.memory.honcho.client.HonchoClientConfig.from_global_config",
+        lambda: cfg,
+    )
+
+    def delayed_session_init(self, cfg, session_id, **kwargs):
+        release_init.wait(timeout=5)
+        self._manager = manager
+        self._session_key = "test-session"
+        self._session_initialized = True
+
+    monkeypatch.setattr(HonchoMemoryProvider, "_do_session_init", delayed_session_init)
+
+    provider.initialize("session-1", platform="cli")
+    provider.sync_turn("remember HONCHO_PROBE_FIRST_TURN", "ACK HONCHO_PROBE_FIRST_TURN")
+
+    release_init.set()
+    init_thread = getattr(provider, "_init_thread", None)
+    if init_thread:
+        init_thread.join(timeout=1)
+    if provider._sync_thread:
+        provider._sync_thread.join(timeout=1)
+
+    assert manager.flush_count == 1
+    assert manager.session.messages == [
+        {"role": "user", "content": "remember HONCHO_PROBE_FIRST_TURN"},
+        {"role": "assistant", "content": "ACK HONCHO_PROBE_FIRST_TURN"},
+    ]
+
+
 def test_honcho_system_prompt_advertises_active_while_background_init_runs(monkeypatch):
     """Prompt metadata should not require a completed network session."""
     provider = HonchoMemoryProvider()

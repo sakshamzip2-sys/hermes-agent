@@ -1102,6 +1102,45 @@ class HonchoSessionManager:
             logger.debug("Failed to fetch peer card from Honcho: %s", e)
             return []
 
+    @staticmethod
+    def _message_matches_query(content: str, query: str) -> bool:
+        content_l = (content or "").lower()
+        query_l = (query or "").strip().lower()
+        if not content_l or not query_l:
+            return False
+        if query_l in content_l:
+            return True
+        terms = [term for term in re.split(r"\W+", query_l) if len(term) >= 3]
+        return bool(terms) and any(term in content_l for term in terms)
+
+    def _format_recent_message_matches(
+        self,
+        session: HonchoSession,
+        query: str,
+        *,
+        max_messages: int = 6,
+        max_chars_per_message: int = 500,
+    ) -> str:
+        matches: list[dict[str, Any]] = []
+        for msg in reversed(session.messages):
+            content = str(msg.get("content") or "")
+            if self._message_matches_query(content, query):
+                matches.append(msg)
+                if len(matches) >= max_messages:
+                    break
+
+        if not matches:
+            return ""
+
+        lines = ["Recent session messages:"]
+        for msg in reversed(matches):
+            role = str(msg.get("role") or "unknown")
+            content = str(msg.get("content") or "")
+            if len(content) > max_chars_per_message:
+                content = content[:max_chars_per_message].rstrip() + " ..."
+            lines.append(f"{role}: {content}")
+        return "\n".join(lines)
+
     def search_context(
         self,
         session_key: str,
@@ -1138,6 +1177,9 @@ class HonchoSessionManager:
                 target=target,
             )
             parts = []
+            recent_matches = self._format_recent_message_matches(session, query)
+            if recent_matches:
+                parts.append(recent_matches)
             if ctx["representation"]:
                 parts.append(ctx["representation"])
             card = ctx["card"] or []

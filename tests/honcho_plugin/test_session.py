@@ -265,6 +265,24 @@ class TestPeerLookupHelpers:
             search_query="neuralancer",
         )
 
+    def test_search_context_includes_matching_recent_session_messages(self):
+        mgr, session = self._make_cached_manager()
+        session.add_message("user", "remember HONCHO_PROBE_RECENT_MATCH")
+        session.add_message("assistant", "ACK HONCHO_PROBE_RECENT_MATCH")
+        assistant_peer = MagicMock()
+        assistant_peer.context.return_value = SimpleNamespace(
+            representation="older profile text",
+            peer_card=[],
+        )
+        mgr._get_or_create_peer = MagicMock(return_value=assistant_peer)
+
+        result = mgr.search_context(session.key, "HONCHO_PROBE_RECENT_MATCH")
+
+        assert "Recent session messages" in result
+        assert "user: remember HONCHO_PROBE_RECENT_MATCH" in result
+        assert "assistant: ACK HONCHO_PROBE_RECENT_MATCH" in result
+        assert "older profile text" in result
+
     def test_search_context_unified_mode_uses_user_self_context(self):
         mgr, session = self._make_cached_manager()
         mgr._ai_observe_others = False

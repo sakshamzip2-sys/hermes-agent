@@ -1079,6 +1079,12 @@ class TestGetModelContextLength:
             )
             assert ctx == 1000000, f"Expected 1000000, got {ctx}"
 
+            ctx_sonnet5 = get_model_context_length(
+                "claude-sonnet-5",
+                base_url="https://my-gateway.example.com/v1/claude",
+            )
+            assert ctx_sonnet5 == 1000000, f"Expected 1000000, got {ctx_sonnet5}"
+
             # Another known model
             ctx2 = get_model_context_length(
                 "claude-sonnet-4-6",
