@@ -9,6 +9,7 @@ RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 GOAL="${GOAL:-Keep Hermes Kanban execution linked to a Linear human-visible mirror and prove a Linear-backed swarm attempt.}"
 LINEAR_TEAM_ID="${LINEAR_TEAM_ID:-5404cefa-e136-4083-adbe-16ba09598acd}"
 LINEAR_TEAM_KEY="${LINEAR_TEAM_KEY:-OC}"
+LINEAR_PROJECT="${LINEAR_PROJECT-auto}"
 LINEAR_PROJECT="${LINEAR_PROJECT:-Open Computer}"
 LOCAL_RUN_DIR="$LOOP_DIR/runs/$RUN_ID"
 LOCAL_EVIDENCE="$LOCAL_RUN_DIR/evidence.json"
@@ -28,6 +29,7 @@ echo "linear_project: $LINEAR_PROJECT"
 
 ssh -o BatchMode=yes "$MAYA_HOST" "mkdir -p '$REMOTE_DIR/runs/$RUN_ID'"
 scp -q "$LOOP_DIR/linear_swarm_runner.py" "$MAYA_HOST:$REMOTE_DIR/linear_swarm_runner.py"
+scp -q "$ROOT/scripts/linear_project_routing.py" "$MAYA_HOST:$REMOTE_DIR/linear_project_routing.py"
 scp -q "$LOCAL_GOAL" "$MAYA_HOST:$REMOTE_DIR/runs/$RUN_ID/goal.txt"
 
 set +e

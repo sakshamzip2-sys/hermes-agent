@@ -21,6 +21,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    from linear_project_routing import LinearProjectDecision, route_linear_project
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from linear_project_routing import LinearProjectDecision, route_linear_project
+
 
 KANBAN_TO_LINEAR_STATE = {
     "triage": "Backlog",
@@ -36,6 +42,7 @@ KANBAN_TO_LINEAR_STATE = {
 DEFAULT_LINEAR_TEAM_ID = "5404cefa-e136-4083-adbe-16ba09598acd"
 DEFAULT_LINEAR_TEAM_KEY = "OC"
 DEFAULT_LINEAR_PROJECT = "Open Computer"
+DEFAULT_LINEAR_PROJECT_MODE = "auto"
 
 SIDE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS links (
@@ -97,6 +104,16 @@ class TaskSnapshot:
     event_id: int
     event_kind: str
     event_payload: dict[str, Any] | None
+
+
+def project_decision_for_task(
+    task: TaskSnapshot,
+    project_override: str | None,
+) -> LinearProjectDecision:
+    return route_linear_project(
+        "\n".join(part for part in (task.title, task.body or "") if part),
+        project_override=project_override,
+    )
 
 
 def utc_ts() -> str:
@@ -1036,12 +1053,14 @@ def validate_existing_links(
             })
             continue
         linear_state = linear_state_for_kanban_status(task.status, state_overrides)
+        project_decision = project_decision_for_task(task, project)
+        selected_project = project_decision.project
         issue_key = link["linear_identifier"] or link["linear_issue_id"]
         readback = mcp_call(registry, "mcp__linear__get_issue", {"id": issue_key})
         issue = find_issue(readback) or {}
         actual_state = str(issue.get("state") or "")
         team_match = issue_team_matches(issue, team)
-        project_match = issue_project_matches(issue, project)
+        project_match = issue_project_matches(issue, selected_project)
         marker = f"Hermes-Kanban-Link: {board}/{task.id}"
         proof = write_run_proof_comment(
             registry,
@@ -1063,6 +1082,9 @@ def validate_existing_links(
             "description_has_marker": marker in json.dumps(readback, ensure_ascii=False),
             "linear_team_match": team_match,
             "linear_project_match": project_match,
+            "linear_project": selected_project,
+            "linear_project_matched_by": project_decision.matched_by,
+            "linear_project_dependencies": list(project_decision.dependent_projects),
             "linear_write_performed": bool(proof.get("verified")),
             "linear_run_marker_verified": bool(proof.get("verified")),
             "linear_write_proof": proof,
@@ -1272,23 +1294,31 @@ def run(args: argparse.Namespace) -> int:
         details["linked_reconcile_tasks"] = reconciled_link_tasks
         synced: list[dict[str, Any]] = []
         for task in tasks:
-            synced.append(
-                sync_task(
-                    registry,
-                    sidecar,
-                    team_id=str(team.get("id") or team.get("key") or team.get("name")),
-                    team=team,
-                    project=args.linear_project or None,
-                    board=args.board,
-                    task=task,
-                    run_id=args.run_id,
-                    state_overrides=state_overrides,
-                    comment=not args.no_comments,
-                    include_body=args.include_body,
-                    include_result=args.include_result,
-                    include_event_detail=args.include_event_detail,
-                )
+            project_decision = project_decision_for_task(
+                task,
+                args.linear_project or None,
             )
+            sync_result = sync_task(
+                registry,
+                sidecar,
+                team_id=str(team.get("id") or team.get("key") or team.get("name")),
+                team=team,
+                project=project_decision.project,
+                board=args.board,
+                task=task,
+                run_id=args.run_id,
+                state_overrides=state_overrides,
+                comment=not args.no_comments,
+                include_body=args.include_body,
+                include_result=args.include_result,
+                include_event_detail=args.include_event_detail,
+            )
+            sync_result["linear_project"] = project_decision.project
+            sync_result["linear_project_matched_by"] = project_decision.matched_by
+            sync_result["linear_project_dependencies"] = list(
+                project_decision.dependent_projects
+            )
+            synced.append(sync_result)
         if cursor_after > after:
             set_cursor(sidecar, args.board, cursor_after)
         linked_total = count_links(sidecar, args.board)
@@ -1401,7 +1431,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--board", default=os.environ.get("HERMES_KANBAN_BOARD", "default"))
     parser.add_argument("--linear-team-key", default=os.environ.get("LINEAR_TEAM_KEY", DEFAULT_LINEAR_TEAM_KEY))
     parser.add_argument("--linear-team-id", default=os.environ.get("LINEAR_TEAM_ID", DEFAULT_LINEAR_TEAM_ID))
-    parser.add_argument("--linear-project", default=os.environ.get("LINEAR_PROJECT", DEFAULT_LINEAR_PROJECT))
+    parser.add_argument(
+        "--linear-project",
+        default=os.environ.get("LINEAR_PROJECT", DEFAULT_LINEAR_PROJECT_MODE),
+    )
     parser.add_argument("--limit", type=int, default=int(os.environ.get("KANBAN_LINEAR_LIMIT", "50")))
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--state", required=True)

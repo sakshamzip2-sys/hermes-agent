@@ -30,6 +30,30 @@ systemctl restart hermes-gateway
 
 The Linear MCP tools are exposed through the normal MCP tool namespace after reload, usually with names prefixed by `mcp_linear_`. If those tools are missing, stop and report that Linear OAuth or MCP loading is incomplete instead of pretending the issue was updated. This workflow uses `mcp_linear_*` only; raw Linear GraphQL and copied API tokens are not valid proof paths.
 
+## Project Routing
+
+The `Open Computer` Linear team has four project buckets. Route by the
+repository that owns the primary code change:
+
+| Project | Primary owner | Scope |
+| --- | --- | --- |
+| `Workspace` | `workspace/` | Next.js `/app`, chat/dashboard UX, React, browser/noVNC UI, and frontend deployment |
+| `Open Computer` | `OpenComputerV2/` | Agent runtime, `oc` CLI, gateway, TUI/desktop, tools, skills, profiles, MCP, memory, sessions, and Maya orchestration |
+| `Infrastructure` | `oc-platform/` | Service API, OC Compute, VM lifecycle, auth, billing, Supabase, Hetzner, Cloudflare, App Runner, and Razorpay |
+| `OC Router` | `oc-router/` | Model/provider routing, aliases, credential pools, fallbacks, quotas, capacity, and router 400/429/503 failures |
+
+When a path is named, its repository owner wins. Otherwise route by the
+component that must change, not where the symptom appeared. For work that
+requires separate changes in multiple repositories, create one issue per
+repository and link them; do not duplicate the same issue across projects.
+Keep the coordinating issue in the project that owns the primary
+implementation. If ownership remains unclear after inspection, use `Open
+Computer` and add `ownership-needs-triage`.
+
+The Maya bridge and pipeline wrappers default to automatic routing through
+`scripts/linear_project_routing.py`. Set `LINEAR_PROJECT` to one of the four
+exact names only when a human intentionally overrides the classifier.
+
 ## Operating Contract
 
 Before starting work, read the Kanban task and linked Linear issue for the current goal. If no Linear issue exists, create or mirror one from the seed plan in `docs/linear/hermes-linear-orchestrator-seed.md`.

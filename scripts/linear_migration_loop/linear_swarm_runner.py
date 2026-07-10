@@ -18,11 +18,18 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    from linear_project_routing import route_linear_project
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from linear_project_routing import route_linear_project
+
 
 BLOCKER_NONE = ""
 DEFAULT_LINEAR_TEAM_ID = "5404cefa-e136-4083-adbe-16ba09598acd"
 DEFAULT_LINEAR_TEAM_KEY = "OC"
 DEFAULT_LINEAR_PROJECT = "Open Computer"
+DEFAULT_LINEAR_PROJECT_MODE = "auto"
 
 
 def utc_ts() -> str:
@@ -302,10 +309,20 @@ def main() -> int:
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--team-id", default=os.environ.get("LINEAR_TEAM_ID", DEFAULT_LINEAR_TEAM_ID))
     parser.add_argument("--team-key", default=os.environ.get("LINEAR_TEAM_KEY", DEFAULT_LINEAR_TEAM_KEY))
-    parser.add_argument("--project", default=os.environ.get("LINEAR_PROJECT", DEFAULT_LINEAR_PROJECT))
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("LINEAR_PROJECT", DEFAULT_LINEAR_PROJECT_MODE),
+    )
     parser.add_argument("--worker-timeout", type=int, default=int(os.environ.get("LINEAR_WORKER_TIMEOUT", "180")))
     parser.add_argument("--skip-execution", action="store_true")
     args = parser.parse_args()
+
+    project_requested = args.project
+    project_decision = route_linear_project(
+        args.goal,
+        project_override=project_requested,
+    )
+    args.project = project_decision.project
 
     hermes_home = Path(os.environ.get("HERMES_HOME", "/root/.hermes"))
     evidence_path = Path(args.evidence)
@@ -318,7 +335,10 @@ def main() -> int:
         "created_issues": [],
         "worker_results": [],
         "used_kanban": False,
-        "linear_project": args.project or None,
+        "linear_project_requested": project_requested,
+        "linear_project": project_decision.project,
+        "linear_project_matched_by": project_decision.matched_by,
+        "linear_project_dependencies": list(project_decision.dependent_projects),
     }
 
     mcp_test = run_cmd(["oc", "mcp", "test", "linear"], timeout=45, env={"HERMES_HOME_MODE": "0710"})
