@@ -149,6 +149,13 @@ def test_hygiene_rewrite_transcript_return_is_checked_before_repoint():
 
     class _Walk(ast.NodeVisitor):
         def _is_rewrite_call(self, node):
+            # After the async session-store merge the call is
+            # ``await ...rewrite_transcript(...)`` — an ast.Await wrapping the
+            # ast.Call. Unwrap it so both the guard (`if not await <call>`) and
+            # the bare-discard (`await <call>` as a statement) classifications
+            # still recognize the underlying call.
+            if isinstance(node, ast.Await):
+                node = node.value
             return (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
