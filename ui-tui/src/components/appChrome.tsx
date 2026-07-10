@@ -714,7 +714,7 @@ export function TranscriptScrollbar({ scrollRef, t }: TranscriptScrollbarProps) 
   const thumb = scrollable ? Math.max(1, Math.round((vp * vp) / total)) : vp
   const travel = Math.max(1, vp - thumb)
   const thumbTop = scrollable ? Math.round((pos / Math.max(1, total - vp)) * travel) : 0
-  const thumbColor = grab !== null ? t.color.primary : hover ? t.color.accent : t.color.border
+  const thumbColor = grab !== null ? t.color.brandPrimary : hover ? t.color.accent : t.color.border
   const trackColor = hover ? t.color.border : t.color.muted
 
   const jump = (row: number, offset: number) => {

@@ -39,7 +39,7 @@ export function OverlayScrollbar({
 
   const vBar = (n: number) => (n > 0 ? `${'│\n'.repeat(n - 1)}│` : '')
   const thumbBody = `${'┃\n'.repeat(Math.max(0, thumb - 1))}┃`
-  const thumbColor = grab !== null ? t.color.primary : t.color.accent
+  const thumbColor = grab !== null ? t.color.brandPrimary : t.color.accent
   const trackColor = hover ? t.color.border : t.color.muted
 
   const jump = (row: number, offset: number) => {

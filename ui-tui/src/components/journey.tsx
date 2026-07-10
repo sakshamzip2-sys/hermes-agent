@@ -137,7 +137,7 @@ export function Journey({ gw, onClose, t }: JourneyProps) {
   const chartRows = Math.max(5, Math.min(MAX_CHART_ROWS, Math.floor(rows * 0.32)))
   const page = Math.max(4, rows - 6)
 
-  const palette = deriveStarmapPalette(t.color.primary, t.color.text)
+  const palette = deriveStarmapPalette(t.color.brandPrimary, t.color.text)
 
   const [data, setData] = useState<FramesResponse | null>(null)
   const [err, setErr] = useState('')
@@ -447,7 +447,7 @@ export function Journey({ gw, onClose, t }: JourneyProps) {
     <Box alignItems="stretch" flexDirection="column" flexGrow={1} paddingX={1} paddingY={1}>
       <Box flexDirection="column" marginBottom={1}>
         <Text wrap="truncate-end">
-          <Text bold color={t.color.primary}>
+          <Text bold color={t.color.brandPrimary}>
             ✦ Journey
           </Text>
           <Text color={t.color.muted}>  learned skills &amp; memories over time</Text>
@@ -549,7 +549,7 @@ function TreeLine({ active, palette, row, t }: { active: boolean; palette: Starm
 function Shell({ children, t }: { children: React.ReactNode; t: Theme }) {
   return (
     <Box flexDirection="column" paddingX={1} paddingY={1}>
-      <Text bold color={t.color.primary}>
+      <Text bold color={t.color.brandPrimary}>
         ✦ Journey
       </Text>
       {children}

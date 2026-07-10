@@ -74,11 +74,11 @@ function CompactBanner({ cols, t }: { cols: number; t: Theme }) {
 
   return (
     <Box flexDirection="column" height={3} marginBottom={1} opaque width={w}>
-      <Text bold color={t.color.primary}>
+      <Text bold color={t.color.brandPrimary}>
         {ruleIn(t.brand.name, w)}
       </Text>
       <Text color={t.color.muted}>{centerIn(TAG_FULL, w)}</Text>
-      <Text color={t.color.primary}>{'─'.repeat(w)}</Text>
+      <Text color={t.color.brandPrimary}>{'─'.repeat(w)}</Text>
     </Box>
   )
 }
@@ -114,7 +114,7 @@ export function Banner({ maxWidth, t }: { maxWidth?: number; t: Theme }) {
 
   return (
     <Box flexDirection="column" marginBottom={1}>
-      <Text bold color={t.color.primary} wrap="truncate-end">
+      <Text bold color={t.color.brandPrimary} wrap="truncate-end">
         {t.brand.icon} {name}
       </Text>
       <Text color={t.color.muted} wrap="truncate-end">
@@ -310,7 +310,7 @@ export function SessionPanel({ info, maxWidth, sid, t }: SessionPanelProps) {
       <Box flexDirection="column" width={w}>
         {wide ? (
           <Box justifyContent="center" marginBottom={1}>
-            <Text bold color={t.color.primary}>
+            <Text bold color={t.color.brandPrimary}>
               {t.brand.name}
               {info.version ? ` v${info.version}` : ''}
               {info.release_date ? ` (${info.release_date})` : ''}
@@ -427,7 +427,7 @@ export function Panel({ sections, t, title }: PanelProps) {
   return (
     <Box borderColor={t.color.border} borderStyle="round" flexDirection="column" paddingX={2} paddingY={1}>
       <Box justifyContent="center" marginBottom={1}>
-        <Text bold color={t.color.primary}>
+        <Text bold color={t.color.brandPrimary}>
           {title}
         </Text>
       </Box>

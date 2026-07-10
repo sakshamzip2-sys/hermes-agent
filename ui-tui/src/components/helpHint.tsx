@@ -23,7 +23,7 @@ export function HelpHint({ t }: { t: Theme }) {
     <Box alignItems="flex-start" bottom="100%" flexDirection="column" left={0} position="absolute" right={0}>
       <Box
         alignSelf="flex-start"
-        borderColor={t.color.primary}
+        borderColor={t.color.brandPrimary}
         borderStyle="round"
         flexDirection="column"
         marginBottom={1}
@@ -31,7 +31,7 @@ export function HelpHint({ t }: { t: Theme }) {
         paddingX={1}
       >
         <Text>
-          <Text bold color={t.color.primary}>
+          <Text bold color={t.color.brandPrimary}>
             ? quick help
           </Text>
           <Text color={t.color.muted}>{'  ·  type /help for the full panel  ·  backspace to dismiss'}</Text>

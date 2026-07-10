@@ -212,7 +212,7 @@ export function FloatingOverlays({
           <Box flexDirection="column" paddingX={1} paddingY={1}>
             {overlay.pager.title && (
               <Box justifyContent="center" marginBottom={1}>
-                <Text bold color={theme.color.primary}>
+                <Text bold color={theme.color.brandPrimary}>
                   {overlay.pager.title}
                 </Text>
               </Box>
@@ -234,7 +234,7 @@ export function FloatingOverlays({
       )}
 
       {!!completions.length && (
-        <FloatBox color={theme.color.primary}>
+        <FloatBox color={theme.color.brandPrimary}>
           <Box flexDirection="column" width={Math.max(28, cols - 6)}>
             {completions.slice(start, start + viewportSize).map((item, i) => {
               const active = start + i === compIdx

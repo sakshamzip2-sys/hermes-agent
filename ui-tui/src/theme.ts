@@ -1,5 +1,8 @@
 export interface ThemeColors {
+  /** Legacy public token retained for skin/config compatibility. */
   primary: string
+  /** Primary color used by OpenComputer's visible brand chrome. */
+  brandPrimary: string
   accent: string
   border: string
   text: string
@@ -85,6 +88,7 @@ const ANSI_LIGHT_MIN_SATURATION = 0.22
 const ANSI_MUTED_BUCKET = 245
 
 const ANSI_NORMALIZED_FOREGROUNDS: readonly (keyof ThemeColors)[] = [
+  'brandPrimary',
   'text',
   'label',
   'ok',
@@ -253,7 +257,8 @@ const cleanPromptSymbol = (s: string | undefined, fallback: string) => {
 
 export const DARK_THEME: Theme = {
   color: {
-    primary: '#FF5FAF',
+    primary: '#FFD700',
+    brandPrimary: '#FF5FAF',
     accent: '#FF2E97',
     border: '#C71585',
     text: '#FFD6EC',
@@ -302,6 +307,7 @@ export const DARK_THEME: Theme = {
 export const LIGHT_THEME: Theme = {
   color: {
     primary: '#8B6914',
+    brandPrimary: '#8B6914',
     accent: '#A0651C',
     border: '#7A4F1F',
     text: '#3D2F13',
@@ -533,6 +539,7 @@ export function fromSkin(
     {
       color: {
         primary: c('ui_primary') ?? c('banner_title') ?? d.color.primary,
+        brandPrimary: c('ui_primary') ?? c('banner_title') ?? d.color.brandPrimary,
         accent,
         border: c('ui_border') ?? c('banner_border') ?? d.color.border,
         text: c('ui_text') ?? c('banner_text') ?? d.color.text,

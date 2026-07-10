@@ -187,8 +187,13 @@ export function transcriptGutterWidth(role: Role, userPrompt: string) {
 }
 
 export function transcriptBodyWidth(totalCols: number, role: Role, userPrompt: string, termuxMode = false) {
-  const horizontalReserve = termuxMode ? 2 : 4
-  const available = Math.max(1, totalCols - transcriptGutterWidth(role, userPrompt) - horizontalReserve)
+  const contentAfterPadding = totalCols - transcriptGutterWidth(role, userPrompt) - 2
+  // A two-column scrollbar gutter prevents reflow when the transcript starts
+  // scrolling. On narrow panes it would only force extra wrapping while the
+  // desktop minimum width clamps the result anyway, so reserve it once there
+  // is enough content width to preserve.
+  const scrollbarReserve = !termuxMode && contentAfterPadding >= 24 ? 2 : 0
+  const available = Math.max(1, contentAfterPadding - scrollbarReserve)
 
   if (termuxMode) {
     // On narrow / unusual aspect-ratio mobile panes, forcing a wide minimum
