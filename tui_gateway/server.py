@@ -2141,6 +2141,16 @@ def _resolve_session_source(explicit: str | None) -> str:
     return _resolve_session_platform()
 
 
+def _resolve_resume_source(params: dict, stored_session: dict | None) -> str:
+    """Preserve the stored surface unless the resuming caller overrides it."""
+    explicit = str(params.get("source") or "").strip()
+    if explicit:
+        return _resolve_session_source(explicit)
+
+    stored = str((stored_session or {}).get("source") or "").strip()
+    return _resolve_session_source(stored or None)
+
+
 def _resolve_agent_platform(source: str | None) -> str:
     return _resolve_session_source(source)
 
@@ -5631,7 +5641,7 @@ def _(rid, params: dict) -> dict:
     # (resume_session_id keeps the upgrade on the stored conversation).
     if is_truthy_value(params.get("lazy", False)):
         sid = uuid.uuid4().hex[:8]
-        source = _resolve_session_source(str(params.get("source") or "").strip() or None)
+        source = _resolve_resume_source(params, found)
         lease, limit_message = _claim_active_session_slot(
             target, live_session_id=sid, surface=source
         )
@@ -5695,7 +5705,7 @@ def _(rid, params: dict) -> dict:
     # session's persisted runtime identity, and is a real (upgradable) session.
     if not is_truthy_value(params.get("eager_build", False)):
         sid = uuid.uuid4().hex[:8]
-        source = _resolve_session_source(str(params.get("source") or "").strip() or None)
+        source = _resolve_resume_source(params, found)
         lease, limit_message = _claim_active_session_slot(
             target, live_session_id=sid, surface=source
         )
@@ -5768,7 +5778,7 @@ def _(rid, params: dict) -> dict:
     # _session_resume_lock across it would stall session.close on the main
     # dispatch thread (it's not a _LONG_HANDLER), blocking fast-path RPCs.
     sid = uuid.uuid4().hex[:8]
-    source = _resolve_session_source(str(params.get("source") or "").strip() or None)
+    source = _resolve_resume_source(params, found)
     lease, limit_message = _claim_active_session_slot(
         target, live_session_id=sid, surface=source
     )

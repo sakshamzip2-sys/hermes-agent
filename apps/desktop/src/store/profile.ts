@@ -12,6 +12,7 @@ import {
   storedStringRecord
 } from '@/lib/storage'
 import { $gateway, ensureGatewayForProfile } from '@/store/gateway'
+import { $activeGatewayProfile } from '@/store/profile-state'
 import { setConnection } from '@/store/session'
 import { resetStarmapGraph } from '@/store/starmap'
 import type { ProfileInfo } from '@/types/hermes'
@@ -148,7 +149,7 @@ export async function switchProfile(name: string): Promise<void> {
 
 // The profile the live gateway WebSocket is currently connected to. Initialized
 // to the primary (window) backend's profile on boot.
-export const $activeGatewayProfile = atom<string>('default')
+export { $activeGatewayProfile } from '@/store/profile-state'
 
 // Profile for the NEXT new chat (chosen via the new-chat picker). null = primary
 // / default, so single-profile users are unaffected.

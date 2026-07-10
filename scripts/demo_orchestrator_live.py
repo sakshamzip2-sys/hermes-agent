@@ -60,7 +60,7 @@ def main() -> int:
     _hr("3. SIGKILL the real worker")
     if pid:
         try:
-            os.kill(int(pid), signal.SIGKILL)
+            os.kill(int(pid), getattr(signal, "SIGKILL", signal.SIGTERM))
             print(f"killed pid={pid}")
         except ProcessLookupError:
             print(f"pid {pid} already gone")

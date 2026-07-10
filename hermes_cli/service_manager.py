@@ -500,7 +500,7 @@ def _seed_supervise_skeleton(svc_dir: Path) -> None:
             # cannot stick on such a dir, so fall back to the caller's
             # primary group before applying the final mode.
             try:
-                os.chown(path, -1, os.getgid())
+                os.chown(path, -1, getattr(os, "getgid", lambda: -1)())
             except OSError:
                 pass
         path.chmod(mode)

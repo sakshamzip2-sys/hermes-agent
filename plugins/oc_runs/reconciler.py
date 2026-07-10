@@ -23,10 +23,11 @@ slow-annotation) events into the spine, idempotently (dedupe per run + action).
 
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
+
+import psutil
 
 from . import db as spine_db
 from . import events
@@ -65,38 +66,25 @@ class Verdict:
 
 
 def default_pid_alive(pid: Optional[int], start_time: Optional[float] = None) -> bool:
-    """Real liveness probe. Uses psutil for pid + start-time validation when
-    available (so a reused pid reads as dead); falls back to os.kill liveness."""
+    """Real liveness probe with pid plus process start-time validation."""
     if not pid:
         return False
     try:
-        import psutil  # type: ignore
-
+        p = psutil.Process(int(pid))
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.Error:
+        return psutil.pid_exists(int(pid))
+    if start_time is not None:
         try:
-            p = psutil.Process(int(pid))
-        except psutil.NoSuchProcess:
-            return False
-        if start_time is not None:
-            try:
-                if abs(p.create_time() - float(start_time)) > 1.0:
-                    return False  # pid reused by a different process
-            except Exception:
-                pass
-        try:
-            return p.is_running() and p.status() != psutil.STATUS_ZOMBIE
+            if abs(p.create_time() - float(start_time)) > 1.0:
+                return False  # pid reused by a different process
         except Exception:
-            return True
-    except Exception:
-        # psutil unavailable: liveness-only (no start-time validation).
-        try:
-            os.kill(int(pid), 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True  # exists but not ours
-        except Exception:
-            return False
+            pass
+    try:
+        return p.is_running() and p.status() != psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return True
 
 
 def classify(

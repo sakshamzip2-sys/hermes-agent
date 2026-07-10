@@ -55,7 +55,7 @@ export function ModelPickerDialog({
 
   const modelOptions = useQuery({
     queryKey: ['model-options', sessionId || 'global'],
-    queryFn: () => requestModelOptions({ gateway: gw, sessionId }),
+    queryFn: () => requestModelOptions({ explicitOnly: true, gateway: gw, sessionId }),
     enabled: open
   })
 

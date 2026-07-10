@@ -57,13 +57,13 @@ def _save_config(config: dict):
     """Save config to disk, stripping volatile fields."""
     clean = {k: v for k, v in config.items() if k not in STRIP_KEYS}
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(clean, indent=2))
+    CONFIG_PATH.write_text(json.dumps(clean, indent=2), encoding="utf-8")
 
 
 def _load_config() -> dict | None:
     """Load config from disk. Returns None if missing."""
     if CONFIG_PATH.exists():
-        return json.loads(CONFIG_PATH.read_text())
+        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     return None
 
 

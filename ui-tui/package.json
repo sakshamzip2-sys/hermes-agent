@@ -7,6 +7,7 @@
     "dev": "npm run build --prefix packages/hermes-ink && tsx --watch src/entry.tsx",
     "start": "tsx src/entry.tsx",
     "build": "node scripts/build.mjs",
+    "pretest": "npm run build --prefix packages/hermes-ink",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint src/ packages/",
     "lint:fix": "eslint src/ packages/ --fix",
@@ -16,7 +17,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@opencomputer/ink": "file:./packages/hermes-ink",
+    "@hermes/ink": "file:./packages/hermes-ink",
     "@nanostores/react": "^1.1.0",
     "ink": "^6.8.0",
     "ink-text-input": "^6.0.0",

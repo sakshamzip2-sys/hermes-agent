@@ -13,6 +13,7 @@ export interface PaneRegisterDefaults {
 }
 
 const STORAGE_KEY = 'hermes.desktop.paneStates.v1'
+const DIMENSIONS_STORAGE_KEY = 'hermes.desktop.paneDimensions.v1'
 
 function isSnapshot(value: unknown): value is PaneStateSnapshot {
   if (!value || typeof value !== 'object') {
@@ -34,10 +35,50 @@ function isSnapshot(value: unknown): value is PaneStateSnapshot {
   return widthOk && heightOk
 }
 
+function loadDimensions(): Record<string, Pick<PaneStateSnapshot, 'heightOverride' | 'widthOverride'>> {
+  try {
+    const raw = window.localStorage.getItem(DIMENSIONS_STORAGE_KEY)
+
+    if (!raw) {
+      return {}
+    }
+
+    const parsed = JSON.parse(raw) as unknown
+
+    if (!parsed || typeof parsed !== 'object') {
+      return {}
+    }
+
+    const out: Record<string, Pick<PaneStateSnapshot, 'heightOverride' | 'widthOverride'>> = {}
+
+    for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') {
+        continue
+      }
+
+      const row = value as Record<string, unknown>
+      const widthOverride =
+        typeof row.widthOverride === 'number' && Number.isFinite(row.widthOverride) ? row.widthOverride : undefined
+      const heightOverride =
+        typeof row.heightOverride === 'number' && Number.isFinite(row.heightOverride) ? row.heightOverride : undefined
+
+      if (widthOverride !== undefined || heightOverride !== undefined) {
+        out[id] = { widthOverride, heightOverride }
+      }
+    }
+
+    return out
+  } catch {
+    return {}
+  }
+}
+
 function load(): Record<string, PaneStateSnapshot> {
   if (typeof window === 'undefined') {
     return {}
   }
+
+  const dimensions = loadDimensions()
 
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY)
@@ -50,7 +91,12 @@ function load(): Record<string, PaneStateSnapshot> {
 
         for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
           if (isSnapshot(value)) {
-            out[id] = { open: value.open, widthOverride: value.widthOverride, heightOverride: value.heightOverride }
+            const dimension = dimensions[id]
+            out[id] = {
+              open: value.open,
+              widthOverride: dimension?.widthOverride ?? value.widthOverride,
+              heightOverride: dimension?.heightOverride ?? value.heightOverride
+            }
           }
         }
 
@@ -64,14 +110,32 @@ function load(): Record<string, PaneStateSnapshot> {
   return {}
 }
 
-// Persists both open state and resize width; load() validates each snapshot.
+// Keep the original open-state payload stable while persisting optional resize
+// dimensions separately. This also migrates dimensions from older combined rows.
 function persist(states: Record<string, PaneStateSnapshot>) {
   if (typeof window === 'undefined') {
     return
   }
 
+  const openStates: Record<string, { open: boolean }> = {}
+  const dimensions: Record<string, { heightOverride?: number; widthOverride?: number }> = {}
+
+  for (const [id, state] of Object.entries(states)) {
+    openStates[id] = { open: state.open }
+
+    if (state.widthOverride !== undefined || state.heightOverride !== undefined) {
+      dimensions[id] = { widthOverride: state.widthOverride, heightOverride: state.heightOverride }
+    }
+  }
+
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(states))
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(openStates))
+
+    if (Object.keys(dimensions).length > 0) {
+      window.localStorage.setItem(DIMENSIONS_STORAGE_KEY, JSON.stringify(dimensions))
+    } else {
+      window.localStorage.removeItem(DIMENSIONS_STORAGE_KEY)
+    }
   } catch {
     // Storage failures are nonfatal.
   }

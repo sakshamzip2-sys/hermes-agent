@@ -122,6 +122,14 @@ function widthBetween(value: string, start: number, end: number) {
 export function cursorLayout(value: string, cursor: number, cols: number) {
   const pos = Math.max(0, Math.min(cursor, value.length))
   const w = Math.max(1, cols)
+
+  if (pos === value.length) {
+    const rendered = wrapAnsi(value, w, { hard: true, trim: false }).split('\n')
+    const last = rendered[rendered.length - 1] ?? ''
+
+    return { column: stringWidth(last), line: rendered.length - 1 }
+  }
+
   const lines = visualLines(value, w)
   let lineIndex = 0
 

@@ -548,8 +548,8 @@ export function fromSkin(
         warn: c('ui_warn') ?? d.color.warn,
 
         prompt: c('prompt') ?? c('banner_text') ?? d.color.prompt,
-        sessionLabel: c('session_label') ?? muted,
-        sessionBorder: c('session_border') ?? muted,
+        sessionLabel: c('session_label') ?? (hasSkinColors ? muted : d.color.sessionLabel),
+        sessionBorder: c('session_border') ?? (hasSkinColors ? muted : d.color.sessionBorder),
 
         statusBg: d.color.statusBg,
         statusFg: d.color.statusFg,

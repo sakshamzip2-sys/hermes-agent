@@ -72,3 +72,11 @@ export function hostnameOf(value: string): string {
     return value
   }
 }
+
+export function hostnameOnly(value: string): string {
+  try {
+    return new URL(value).hostname
+  } catch {
+    return value
+  }
+}

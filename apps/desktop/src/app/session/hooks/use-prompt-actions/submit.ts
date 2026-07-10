@@ -295,10 +295,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             // backend loop (#55578 symptom d) rejects the submit even though
             // the stored session is fine — resume + retry instead of erroring
             // out and losing the session binding.
-            const resumed = await requestGateway<{ session_id: string }>('session.resume', {
-              session_id: selectedStoredSessionIdRef.current,
-              source: 'desktop'
-            })
+            const resumed = await requestGateway<{ session_id: string }>(
+              'session.resume',
+              isSessionNotFoundError(firstErr)
+                ? { session_id: selectedStoredSessionIdRef.current, source: 'desktop' }
+                : { session_id: selectedStoredSessionIdRef.current }
+            )
 
             const recoveredId = resumed?.session_id
 

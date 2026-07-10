@@ -15,7 +15,7 @@ export const HERMES_CONFIG_KEY = ['hermes-config-record'] as const
 
 // staleTime 0 → serve cache instantly, background-revalidate on every mount.
 export const useHermesConfigRecord = () =>
-  useQuery({ queryKey: HERMES_CONFIG_KEY, queryFn: getHermesConfigRecord, staleTime: 0 })
+  useQuery({ queryKey: HERMES_CONFIG_KEY, queryFn: getHermesConfigRecord, staleTime: 0 }, queryClient)
 
 export const setHermesConfigCache = writeCache<HermesConfigRecord>(HERMES_CONFIG_KEY)
 

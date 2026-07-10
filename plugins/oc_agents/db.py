@@ -24,6 +24,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional
 
+import psutil
+
 # The run-event spine (Feature B). Emission is best-effort and defensive: if the
 # oc_runs plugin is ever absent, oc_agents keeps working with no spine events
 # (graceful degrade, matches the migration-ordering open item). Events are
@@ -454,15 +456,7 @@ def delete_session(session_id: str) -> bool:
 def _pid_alive(pid: Optional[int]) -> bool:
     if not pid:
         return False
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # exists but not ours
-    except Exception:
-        return False
+    return psutil.pid_exists(int(pid))
 
 
 def reconcile_liveness() -> int:

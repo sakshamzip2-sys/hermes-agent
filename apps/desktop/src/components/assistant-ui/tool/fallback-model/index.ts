@@ -14,7 +14,7 @@ import {
   prettyJson,
   unwrapToolPayload
 } from './format'
-import { findFirstUrl, hostnameOf, looksLikePath, looksLikeUrl } from './targets'
+import { findFirstUrl, hostnameOf, hostnameOnly, looksLikePath, looksLikeUrl } from './targets'
 import type {
   CountMetric,
   MessageRunningStateSlice,
@@ -917,7 +917,7 @@ function toolSubtitle(
       firstStringField(resultRecord, ['url']) ||
       findFirstUrl(argsRecord, resultRecord)
 
-    return url ? hostnameOf(url) : 'Navigated in browser'
+    return url ? hostnameOnly(url) : 'Navigated in browser'
   }
 
   if (toolName === 'browser_snapshot') {
@@ -1281,13 +1281,13 @@ function dynamicTitle(
 
       return titledAction(
         failAction,
-        translateNow('assistant.tool.titleTemplates.actionTarget', failAction, hostnameOf(url))
+        translateNow('assistant.tool.titleTemplates.actionTarget', failAction, hostnameOnly(url))
       )
     }
 
     const action = verb(translateNow('assistant.tool.actions.opening'), translateNow('assistant.tool.actions.opened'))
 
-    return titledAction(action, translateNow('assistant.tool.titleTemplates.actionTarget', action, hostnameOf(url)))
+    return titledAction(action, translateNow('assistant.tool.titleTemplates.actionTarget', action, hostnameOnly(url)))
   }
 
   if (part.toolName === 'web_search') {

@@ -401,6 +401,9 @@ redundant-cast = "ignore"
 
 [tool.ruff]
 preview = true  # required for PLW1514 (unspecified-encoding) — preview rule
+# Vendored security-skill snapshots include code targeting newer interpreters
+# and are preserved byte-for-byte; exclude them before Ruff parses the files.
+extend-exclude = ["vendor"]
 
 [tool.ruff.lint]
 # All other lints are intentionally disabled (see comment history on this

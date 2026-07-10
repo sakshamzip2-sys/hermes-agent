@@ -7956,10 +7956,8 @@ def _worker_privilege_drop(profile_arg, kanban_cfg=None):
     """
     if _IS_WINDOWS:
         return None
-    try:
-        is_root = (os.geteuid() == 0)
-    except AttributeError:  # pragma: no cover - non-POSIX
-        return None
+    effective_uid = getattr(os, "geteuid", lambda: -1)()
+    is_root = effective_uid == 0
     config_load_failed = False
     if kanban_cfg is None:
         try:
@@ -7998,7 +7996,7 @@ def _worker_privilege_drop(profile_arg, kanban_cfg=None):
         _log.warning(
             "kanban worker_uid_map maps %r -> %r but the dispatcher is not root "
             "(euid=%s); cannot drop privileges, worker runs unchanged.",
-            profile_arg, username, os.geteuid(),
+            profile_arg, username, effective_uid,
         )
         return None
     import pwd

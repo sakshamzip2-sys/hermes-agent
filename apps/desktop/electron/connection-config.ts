@@ -167,7 +167,11 @@ function profileRemoteOverride(config, profile) {
     return null
   }
 
-  const url = String(entry.url || '').trim()
+  const url = String(entry.url || '')
+    .trim()
+    // OpenComputer's branded remote prefix maps to the backend's stable,
+    // internal Hermes mount. Keep arbitrary custom path prefixes untouched.
+    .replace(/\/oc\/?$/, '/hermes')
 
   if (!url) {
     return null

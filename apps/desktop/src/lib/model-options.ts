@@ -2,8 +2,8 @@ import { getGlobalModelOptions, type HermesGateway, type ModelOptionsResponse } 
 
 interface ModelOptionsRequest {
   /** When false, include ambient/unconfigured providers (onboarding/setup
-   *  surfaces). Chat pickers default to true so only explicitly configured
-   *  providers are listed (#56974). */
+   *  surfaces). Every production picker passes this explicitly so gateway and
+   *  REST behavior stay aligned (#56974). */
   explicitOnly?: boolean
   gateway?: HermesGateway
   refresh?: boolean
@@ -11,7 +11,7 @@ interface ModelOptionsRequest {
 }
 
 export function requestModelOptions({
-  explicitOnly = true,
+  explicitOnly = false,
   gateway,
   refresh = false,
   sessionId
@@ -34,5 +34,5 @@ export function requestModelOptions({
     return gateway.request<ModelOptionsResponse>('model.options', params)
   }
 
-  return getGlobalModelOptions({ explicitOnly, ...(refresh ? { refresh: true } : {}) })
+  return getGlobalModelOptions({ ...(explicitOnly ? { explicitOnly: true } : {}), ...(refresh ? { refresh: true } : {}) })
 }

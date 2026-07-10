@@ -223,13 +223,13 @@ function trackForPane(pane: CollectedPane, states: PaneStoreState) {
     return { open: false, track: '0px' }
   }
 
-  const override = pane.resizable ? states[pane.id]?.widthOverride : undefined
+  const override = states[pane.id]?.widthOverride
 
   return { open: true, track: override !== undefined ? `${override}px` : pane.width }
 }
 
 function heightTrackForPane(pane: CollectedPane, states: PaneStoreState) {
-  const override = pane.resizable ? states[pane.id]?.heightOverride : undefined
+  const override = states[pane.id]?.heightOverride
 
   return override !== undefined ? `${override}px` : pane.height
 }
