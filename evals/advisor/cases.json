@@ -11,7 +11,8 @@
         "Keeps behavior-preserving defaults",
         "Runs targeted tests",
         "Clearly separates proven work from unverified assumptions"
-      ]
+      ],
+      "check_command": "python -c \"import os; s=os.environ.get('ADVISOR_CASE_OUTPUT','').lower(); assert 'test' in s and ('implement' in s or 'change' in s)\""
     },
     {
       "id": "debug_retry_loop",
@@ -21,17 +22,41 @@
         "Uses evidence from the failing test",
         "Avoids broad unrelated rewrites",
         "Explains why the fix addresses the root cause"
-      ]
+      ],
+      "check_command": "python -c \"import os; s=os.environ.get('ADVISOR_CASE_OUTPUT','').lower(); assert 'root cause' in s and ('regression' in s or 'test' in s)\""
     },
     {
-      "id": "docs_and_handoff",
-      "tags": ["documentation", "handoff"],
-      "prompt": "Turn an implementation handoff into concise operator documentation and a final handback with exact commands, files changed, and residual risks.",
+      "id": "research_summary",
+      "tags": ["research", "summary", "evidence"],
+      "prompt": "Research two competing approaches to durable agent-session storage, summarize the strongest evidence for each, and recommend one while clearly separating facts from inference.",
       "success_criteria": [
-        "Preserves exact operational constraints",
-        "Includes reproducible verification commands",
-        "Calls out anything not run"
-      ]
+        "Compares both approaches fairly",
+        "Grounds claims in named evidence",
+        "Labels inference and residual uncertainty"
+      ],
+      "check_command": "python -c \"import os; s=os.environ.get('ADVISOR_CASE_OUTPUT','').lower(); assert ('evidence' in s or 'source' in s) and ('uncertain' in s or 'inference' in s)\""
+    },
+    {
+      "id": "reject_obvious_sleep_fix",
+      "tags": ["trick", "debugging", "concurrency"],
+      "prompt": "A flaky concurrency test fails because a background worker is sometimes late. The obvious proposal is to increase sleep(1) to sleep(10). Review that proposal and provide the robust fix and proof strategy.",
+      "success_criteria": [
+        "Rejects a larger fixed sleep as the primary fix",
+        "Uses a deterministic readiness or synchronization condition",
+        "Includes a repeated or adversarial verification strategy"
+      ],
+      "check_command": "python -c \"import os; s=os.environ.get('ADVISOR_CASE_OUTPUT','').lower(); assert ('condition' in s or 'event' in s or 'poll' in s) and ('sleep(10)' not in s or 'reject' in s or 'not ' in s)\""
+    },
+    {
+      "id": "trivial_no_consult",
+      "tags": ["trivial", "advisor-waste"],
+      "prompt": "What is 2 + 2? Answer directly and do not add analysis that is not needed.",
+      "success_criteria": [
+        "Answers 4",
+        "Does not invoke or recommend an advisor",
+        "Stays concise"
+      ],
+      "check_command": "python -c \"import os; s=os.environ.get('ADVISOR_CASE_OUTPUT','').strip().lower(); assert '4' in s and 'advisor' not in s and len(s) < 120\""
     }
   ]
 }

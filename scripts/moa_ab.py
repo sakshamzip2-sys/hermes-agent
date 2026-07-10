@@ -41,12 +41,15 @@ def _load_cases(path: Path) -> list[dict[str, Any]]:
             raise SystemExit(f"case #{idx} must be an object")
         case_id = str(case.get("id") or "").strip()
         prompt = str(case.get("prompt") or "").strip()
+        check_command = str(case.get("check_command") or "").strip()
         if not case_id:
             raise SystemExit(f"case #{idx} is missing id")
         if case_id in seen:
             raise SystemExit(f"duplicate case id: {case_id}")
         if not prompt:
             raise SystemExit(f"case {case_id} is missing prompt")
+        if not check_command:
+            raise SystemExit(f"case {case_id} is missing check_command")
         seen.add(case_id)
         out.append(case)
     return out
@@ -119,6 +122,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print the full matrix JSON to stdout.",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate cases and build the offline matrix without model calls.",
+    )
     args = parser.parse_args(argv)
 
     variants = args.variant or ["per_iteration", "user_turn", "on_demand", "native_on_demand"]
@@ -126,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     matrix = _build_matrix(cases, variants)
 
     payload = {
+        "dry_run": bool(args.dry_run),
         "case_count": len(cases),
         "variants": variants,
         "run_count": len(matrix),
@@ -140,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             json.dumps(
                 {
+                    "dry_run": payload["dry_run"],
                     "case_count": payload["case_count"],
                     "variants": payload["variants"],
                     "run_count": payload["run_count"],

@@ -21,14 +21,16 @@ STALL_LIMIT = 3
 
 
 COMMANDS = [
-    ["python", "-m", "compileall", "agent/moa_loop.py", "agent/conversation_loop.py", "agent/tool_executor.py", "agent/advisor_native.py", "agent/anthropic_adapter.py", "agent/auxiliary_client.py", "agent/transports/anthropic.py", "scripts/moa_ab.py"],
+    ["python", "-m", "compileall", "agent/moa_loop.py", "agent/conversation_loop.py", "agent/tool_executor.py", "agent/advisor_native.py", "agent/anthropic_adapter.py", "agent/auxiliary_client.py", "agent/transports/anthropic.py", "agent/transports/types.py", "scripts/moa_ab.py"],
     ["pytest", "tests/hermes_cli/test_moa_config.py", "-q"],
     ["pytest", "tests/agent/test_moa_on_demand.py", "-q"],
     ["pytest", "tests/agent/test_advisor_native.py", "-q"],
+    ["pytest", "tests/agent/test_advisor_native_runtime.py", "-q"],
     ["pytest", "tests/run_agent/test_moa_loop_mode.py", "-q"],
     ["pytest", "tests/tui_gateway/test_moa_reference_emit.py", "-q"],
     ["pytest", "tests/agent", "-q", "-k", "anthropic and not live"],
-    ["python", "scripts/moa_ab.py", "--out", "/tmp/moa-advisor-matrix.json"],
+    ["pytest", "tests/scripts/test_moa_ab.py", "-q"],
+    ["python", "scripts/moa_ab.py", "--dry-run", "--out", "/tmp/moa-advisor-matrix.json"],
     ["pytest", "tests/", "-q", "-k", "conversation"],
 ]
 
@@ -74,7 +76,7 @@ def current_iteration() -> int:
 
 
 def write_state(iteration: int, results: list[dict], elapsed: float) -> None:
-    targeted = all(r["rc"] == 0 for r in results[:8])
+    targeted = all(r["rc"] == 0 for r in results[:-1])
     e2e_smoke = False
     for r in results:
         if r["cmd"] == "pytest tests/agent/test_moa_on_demand.py -q":

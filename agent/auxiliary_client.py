@@ -1230,13 +1230,23 @@ class AsyncCodexAuxiliaryClient:
 class _AnthropicCompletionsAdapter:
     """OpenAI-client-compatible adapter for Anthropic Messages API."""
 
-    def __init__(self, real_client: Any, model: str, is_oauth: bool = False):
+    def __init__(
+        self,
+        real_client: Any,
+        model: str,
+        is_oauth: bool = False,
+        base_url: str = "",
+    ):
         self._client = real_client
         self._model = model
         self._is_oauth = is_oauth
+        self._base_url = str(base_url or "")
 
     def create(self, **kwargs) -> Any:
+        from dataclasses import asdict
+
         from agent.anthropic_adapter import build_anthropic_kwargs, create_anthropic_message
+        from agent.advisor_native import advisor_iterations, normalize_advisor_blocks
         from agent.transports import get_transport
 
         messages = kwargs.get("messages", [])
@@ -1244,6 +1254,11 @@ class _AnthropicCompletionsAdapter:
         tools = kwargs.get("tools")
         tool_choice = kwargs.get("tool_choice")
         native_advisor = kwargs.get("native_advisor")
+        client_base_url = self._base_url or str(
+            getattr(self._client, "base_url", "")
+            or getattr(self._client, "_base_url", "")
+            or ""
+        )
         # ZAI's Anthropic-compatible endpoint rejects max_tokens on vision
         # models (glm-4v-flash etc.) with error code 1210.  When the caller
         # signals this by setting _skip_zai_max_tokens in kwargs, omit it.
@@ -1272,6 +1287,7 @@ class _AnthropicCompletionsAdapter:
             reasoning_config=None,
             tool_choice=normalized_tool_choice,
             is_oauth=self._is_oauth,
+            base_url=client_base_url or None,
             native_advisor=native_advisor,
         )
         # Opus 4.7+ rejects any non-default temperature/top_p/top_k; only set
@@ -1282,30 +1298,122 @@ class _AnthropicCompletionsAdapter:
             if not _forbids_sampling_params(model):
                 anthropic_kwargs["temperature"] = temperature
 
-        response = create_anthropic_message(self._client, anthropic_kwargs)
         _transport = get_transport("anthropic_messages")
-        _nr = _transport.normalize_response(
-            response, strip_tool_prefix=self._is_oauth
-        )
+        responses = []
+        normalized_responses = []
+        resume_messages = list(anthropic_kwargs.get("messages") or [])
+        max_pause_resumes = 8
+        while True:
+            response = create_anthropic_message(self._client, anthropic_kwargs)
+            responses.append(response)
+            _nr = _transport.normalize_response(
+                response, strip_tool_prefix=self._is_oauth
+            )
+            normalized_responses.append(_nr)
+            turn_info = _nr.advisor_turn_info or {}
+            pending = bool(turn_info.get("pending"))
+            if getattr(response, "stop_reason", None) != "pause_turn" or not pending:
+                break
+            if len(responses) > max_pause_resumes:
+                logger.warning(
+                    "Native advisor remained pending after %d pause_turn resumes; "
+                    "returning the last response without another automatic retry.",
+                    max_pause_resumes,
+                )
+                break
+            paused_blocks = _nr.anthropic_content_blocks
+            if not paused_blocks:
+                logger.warning(
+                    "Native advisor returned pause_turn without replayable content; "
+                    "the executor turn will continue without an automatic resume."
+                )
+                break
+            resume_messages = [
+                *resume_messages,
+                {"role": "assistant", "content": paused_blocks},
+            ]
+            anthropic_kwargs = {
+                **anthropic_kwargs,
+                "messages": resume_messages,
+            }
+
+        if len(normalized_responses) > 1:
+            combined_blocks = [
+                block
+                for normalized in normalized_responses
+                for block in (normalized.anthropic_content_blocks or [])
+            ]
+            combined_text = [
+                normalized.content
+                for normalized in normalized_responses
+                if normalized.content
+            ]
+            combined_reasoning = [
+                normalized.reasoning
+                for normalized in normalized_responses
+                if normalized.reasoning
+            ]
+            provider_data = dict(_nr.provider_data or {})
+            if combined_blocks:
+                provider_data["anthropic_content_blocks"] = combined_blocks
+                provider_data["advisor_turn_info"] = asdict(
+                    normalize_advisor_blocks(combined_blocks)
+                )
+            combined_iterations = [
+                iteration
+                for item in responses
+                for iteration in advisor_iterations(getattr(item, "usage", None))
+            ]
+            provider_data["advisor_iterations"] = combined_iterations
+            _nr.provider_data = provider_data
+            _nr.content = "\n".join(combined_text) if combined_text else None
+            _nr.reasoning = (
+                "\n\n".join(combined_reasoning) if combined_reasoning else None
+            )
 
         # ToolCall already duck-types as OpenAI shape (.type, .function.name,
-        # .function.arguments) via properties, so no wrapping needed.
-        assistant_message = SimpleNamespace(
-            content=_nr.content,
-            tool_calls=_nr.tool_calls,
-            reasoning=_nr.reasoning,
-        )
+        # .function.arguments) via properties, so the normalized response can
+        # serve directly as the OpenAI-compatible assistant message. This also
+        # keeps Anthropic replay blocks and advisor metadata attached.
+        assistant_message = _nr
         finish_reason = _nr.finish_reason
 
+        raw_usages = [
+            getattr(item, "usage", None)
+            for item in responses
+            if getattr(item, "usage", None) is not None
+        ]
         usage = None
-        if hasattr(response, "usage") and response.usage:
-            prompt_tokens = getattr(response.usage, "input_tokens", 0) or 0
-            completion_tokens = getattr(response.usage, "output_tokens", 0) or 0
-            total_tokens = getattr(response.usage, "total_tokens", 0) or (prompt_tokens + completion_tokens)
+        if raw_usages:
+            input_tokens = sum(
+                int(getattr(item, "input_tokens", 0) or 0) for item in raw_usages
+            )
+            completion_tokens = sum(
+                int(getattr(item, "output_tokens", 0) or 0) for item in raw_usages
+            )
+            cache_read_tokens = sum(
+                int(getattr(item, "cache_read_input_tokens", 0) or 0)
+                for item in raw_usages
+            )
+            cache_write_tokens = sum(
+                int(getattr(item, "cache_creation_input_tokens", 0) or 0)
+                for item in raw_usages
+            )
+            prompt_tokens = input_tokens + cache_read_tokens + cache_write_tokens
+            iterations = [
+                iteration
+                for item in raw_usages
+                for iteration in advisor_iterations(item)
+            ]
             usage = SimpleNamespace(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
+                total_tokens=prompt_tokens + completion_tokens,
+                input_tokens=input_tokens,
+                output_tokens=completion_tokens,
+                cache_read_input_tokens=cache_read_tokens,
+                cache_creation_input_tokens=cache_write_tokens,
+                iterations=iterations,
             )
 
         choice = SimpleNamespace(
@@ -1317,6 +1425,7 @@ class _AnthropicCompletionsAdapter:
             choices=[choice],
             model=model,
             usage=usage,
+            stop_reason=getattr(response, "stop_reason", None),
         )
 
 
@@ -1330,7 +1439,12 @@ class AnthropicAuxiliaryClient:
 
     def __init__(self, real_client: Any, model: str, api_key: str, base_url: str, is_oauth: bool = False):
         self._real_client = real_client
-        adapter = _AnthropicCompletionsAdapter(real_client, model, is_oauth=is_oauth)
+        adapter = _AnthropicCompletionsAdapter(
+            real_client,
+            model,
+            is_oauth=is_oauth,
+            base_url=base_url,
+        )
         self.chat = _AnthropicChatShim(adapter)
         self.api_key = api_key
         self.base_url = base_url
@@ -6530,13 +6644,12 @@ def call_llm(
     if _is_anthropic_compat_endpoint(resolved_provider, _client_base):
         kwargs["messages"] = _convert_openai_images_to_anthropic(kwargs["messages"])
 
-    _native_anthropic_advisor_route = (
-        native_advisor
-        and resolved_api_mode == "anthropic_messages"
-        and (
-            _normalize_aux_provider(resolved_provider) == "anthropic"
-            or base_url_host_matches(_client_base, "api.anthropic.com")
-        )
+    from agent.advisor_native import is_native_advisor_route
+
+    _native_anthropic_advisor_route = native_advisor and is_native_advisor_route(
+        _normalize_aux_provider(resolved_provider),
+        resolved_api_mode,
+        _client_base,
     )
     if _native_anthropic_advisor_route:
         kwargs["native_advisor"] = native_advisor

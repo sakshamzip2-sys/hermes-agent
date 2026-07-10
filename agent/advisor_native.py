@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from utils import base_url_host_matches
+
 ADVISOR_BETA = "advisor-tool-2026-03-01"
 ADVISOR_TOOL_TYPE = "advisor_20260301"
 ADVISOR_TOOL_NAME = "advisor"
@@ -149,12 +151,29 @@ def build_advisor_tool(advisor_config: dict[str, Any]) -> dict[str, Any]:
     return tool
 
 
-def _merge_beta_header(extra_headers: Any) -> dict[str, str]:
+def is_native_advisor_route(
+    provider: str | None,
+    api_mode: str | None,
+    base_url: str | None,
+) -> bool:
+    """Return whether a resolved runtime can use Anthropic's advisor tool."""
+    return str(api_mode or "").strip().lower() == "anthropic_messages" and (
+        str(provider or "").strip().lower() == "anthropic"
+        or base_url_host_matches(base_url, "api.anthropic.com")
+    )
+
+
+def _merge_beta_header(
+    extra_headers: Any,
+    beta_headers: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, str]:
     headers = dict(extra_headers or {})
     existing = str(headers.get("anthropic-beta") or "").strip()
     parts = [p.strip() for p in existing.split(",") if p.strip()]
-    if ADVISOR_BETA not in parts:
-        parts.append(ADVISOR_BETA)
+    for beta in [*(beta_headers or []), ADVISOR_BETA]:
+        clean_beta = str(beta or "").strip()
+        if clean_beta and clean_beta not in parts:
+            parts.append(clean_beta)
     headers["anthropic-beta"] = ",".join(parts)
     return headers
 
@@ -164,6 +183,8 @@ def apply_native_advisor_to_kwargs(
     *,
     executor_model: str,
     advisor_config: dict[str, Any] | None,
+    beta_headers: list[str] | tuple[str, ...] | None = None,
+    pair_validated: bool = False,
 ) -> bool:
     """Mutate Anthropic Messages kwargs to enable the native advisor tool.
 
@@ -174,7 +195,8 @@ def apply_native_advisor_to_kwargs(
     if not cfg.get("enabled", False):
         return False
     tool = build_advisor_tool(cfg)
-    validate_advisor_pair(executor_model, tool["model"])
+    if not pair_validated:
+        validate_advisor_pair(executor_model, tool["model"])
 
     tools = list(kwargs.get("tools") or [])
     tools = [
@@ -188,7 +210,10 @@ def apply_native_advisor_to_kwargs(
     ]
     tools.append(tool)
     kwargs["tools"] = tools
-    kwargs["extra_headers"] = _merge_beta_header(kwargs.get("extra_headers"))
+    kwargs["extra_headers"] = _merge_beta_header(
+        kwargs.get("extra_headers"),
+        beta_headers,
+    )
     return True
 
 
@@ -196,16 +221,20 @@ def normalize_advisor_blocks(content: Any) -> AdvisorTurnInfo:
     blocks = content if isinstance(content, list) else []
     server_uses = 0
     results = 0
+    server_use_ids: list[str] = []
+    result_ids: set[str] = set()
     errors: list[str] = []
     truncated = False
     for block in blocks:
         block_type = _get(block, "type")
         if block_type == "server_tool_use" and _get(block, "name") == ADVISOR_TOOL_NAME:
             server_uses += 1
+            server_use_ids.append(str(_get(block, "id") or ""))
             continue
         if block_type != "advisor_tool_result":
             continue
         results += 1
+        result_ids.add(str(_get(block, "tool_use_id") or ""))
         result_content = _get(block, "content", {})
         result_type = _get(result_content, "type")
         if result_type == "advisor_tool_result_error":
@@ -218,8 +247,25 @@ def normalize_advisor_blocks(content: Any) -> AdvisorTurnInfo:
         consult_count=server_uses,
         error_codes=errors,
         truncated=truncated,
-        pending=server_uses > results,
+        pending=(
+            any(server_use_id not in result_ids for server_use_id in server_use_ids)
+            if all(server_use_ids)
+            else server_uses > results
+        ),
     )
+
+
+def advisor_history_is_pending(messages: list[dict[str, Any]]) -> bool:
+    """Return whether stored history contains an unmatched advisor server use."""
+    blocks: list[Any] = []
+    for message in messages:
+        for key in ("anthropic_content_blocks", "content"):
+            value = message.get(key)
+            if isinstance(value, list):
+                blocks.extend(value)
+                if key == "anthropic_content_blocks":
+                    break
+    return normalize_advisor_blocks(blocks).pending
 
 
 def _plain(value: Any) -> Any:
@@ -230,6 +276,35 @@ def _plain(value: Any) -> Any:
     if hasattr(value, "__dict__"):
         return {str(k): _plain(v) for k, v in vars(value).items()}
     return value
+
+
+def sanitize_advisor_block(block: Any) -> dict[str, Any] | None:
+    """Return the request-safe native advisor block, preserving opaque content."""
+    plain = _plain(block)
+    if not isinstance(plain, dict):
+        return None
+    block_type = plain.get("type")
+    if block_type == "server_tool_use" and plain.get("name") == ADVISOR_TOOL_NAME:
+        return {
+            "type": "server_tool_use",
+            "id": str(plain.get("id") or ""),
+            "name": ADVISOR_TOOL_NAME,
+            "input": plain.get("input") if isinstance(plain.get("input"), dict) else {},
+        }
+    if block_type != "advisor_tool_result":
+        return None
+    content = plain.get("content")
+    if not isinstance(content, dict) or content.get("type") not in {
+        "advisor_result",
+        "advisor_redacted_result",
+        "advisor_tool_result_error",
+    }:
+        return None
+    return {
+        "type": "advisor_tool_result",
+        "tool_use_id": str(plain.get("tool_use_id") or ""),
+        "content": content,
+    }
 
 
 def advisor_iterations(usage: Any) -> list[dict[str, Any]]:
@@ -247,21 +322,44 @@ def advisor_iterations(usage: Any) -> list[dict[str, Any]]:
 
 def strip_advisor_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Remove native advisor blocks when the advisor tool is no longer present."""
+    def _strip_blocks(blocks: Any) -> Any:
+        if not isinstance(blocks, list):
+            return blocks
+        kept = []
+        for block in blocks:
+            block_type = _get(block, "type")
+            if block_type == "advisor_tool_result":
+                continue
+            if block_type == "server_tool_use" and _get(block, "name") == ADVISOR_TOOL_NAME:
+                continue
+            kept.append(block)
+        return kept
+
     stripped: list[dict[str, Any]] = []
     for message in messages:
         msg = dict(message)
-        content = msg.get("content")
-        if isinstance(content, list):
-            kept = []
-            for block in content:
-                block_type = _get(block, "type")
-                if block_type == "advisor_tool_result":
-                    continue
-                if block_type == "server_tool_use" and _get(block, "name") == ADVISOR_TOOL_NAME:
-                    continue
-                kept.append(block)
-            if not kept and msg.get("role") == "assistant":
+        for key in (
+            "content",
+            "anthropic_content_blocks",
+            "_anthropic_content_blocks",
+        ):
+            original = msg.get(key)
+            if not isinstance(original, list):
                 continue
-            msg["content"] = kept
+            kept = _strip_blocks(original)
+            if kept:
+                msg[key] = kept
+            else:
+                msg.pop(key, None)
+
+        if msg.get("role") == "assistant":
+            has_content = bool(msg.get("content"))
+            has_replay_blocks = bool(msg.get("anthropic_content_blocks"))
+            has_tool_calls = bool(msg.get("tool_calls"))
+            has_reasoning = bool(
+                msg.get("reasoning_details") or msg.get("reasoning_content")
+            )
+            if not (has_content or has_replay_blocks or has_tool_calls or has_reasoning):
+                continue
         stripped.append(msg)
     return stripped

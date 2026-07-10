@@ -85,8 +85,15 @@ class AnthropicTransport(ProviderTransport):
         to OpenAI finish_reason, and collects reasoning_details in provider_data.
         """
         import json
+        from dataclasses import asdict
+
         from agent.anthropic_adapter import _to_plain_data, _sanitize_replay_block
-        from agent.transports.types import ToolCall
+        from agent.advisor_native import (
+            advisor_iterations,
+            normalize_advisor_blocks,
+            sanitize_advisor_block,
+        )
+        from agent.transports.types import ToolCall, Usage
 
         strip_tool_prefix = kwargs.get("strip_tool_prefix", False)
         _MCP_PREFIX = "mcp__"
@@ -116,6 +123,8 @@ class AnthropicTransport(ProviderTransport):
                 # back as request input on replay → HTTP 400 "Extra inputs are
                 # not permitted". Defence-in-depth with the replay-side sanitize.
                 clean_block = _sanitize_replay_block(block_dict)
+                if clean_block is None:
+                    clean_block = sanitize_advisor_block(block_dict)
                 if clean_block is not None:
                     ordered_blocks.append(clean_block)
             if block.type == "text":
@@ -180,15 +189,61 @@ class AnthropicTransport(ProviderTransport):
             isinstance(b, dict) and b.get("type") == "tool_use"
             for b in ordered_blocks
         )
-        if _has_signed_thinking and _has_tool_use:
+        _has_native_advisor = any(
+            isinstance(b, dict)
+            and (
+                b.get("type") == "advisor_tool_result"
+                or (
+                    b.get("type") == "server_tool_use"
+                    and b.get("name") == "advisor"
+                )
+            )
+            for b in ordered_blocks
+        )
+        if (_has_signed_thinking and _has_tool_use) or _has_native_advisor:
             provider_data["anthropic_content_blocks"] = ordered_blocks
+
+        raw_usage = getattr(response, "usage", None)
+        normalized_usage = None
+        if raw_usage is not None:
+            input_tokens = int(getattr(raw_usage, "input_tokens", 0) or 0)
+            output_tokens = int(getattr(raw_usage, "output_tokens", 0) or 0)
+            cache_read = int(
+                getattr(raw_usage, "cache_read_input_tokens", 0) or 0
+            )
+            cache_write = int(
+                getattr(raw_usage, "cache_creation_input_tokens", 0) or 0
+            )
+            prompt_tokens = input_tokens + cache_read + cache_write
+            normalized_usage = Usage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=output_tokens,
+                total_tokens=prompt_tokens + output_tokens,
+                cached_tokens=cache_read,
+            )
+
+        if _has_native_advisor:
+            turn_info = normalize_advisor_blocks(ordered_blocks)
+            iterations = advisor_iterations(raw_usage)
+            provider_data["advisor_turn_info"] = asdict(turn_info)
+            provider_data["advisor_iterations"] = iterations
+            provider_data["anthropic_stop_reason"] = getattr(
+                response, "stop_reason", None
+            )
+            if turn_info.error_codes:
+                import logging
+
+                logging.getLogger(__name__).debug(
+                    "Native advisor returned non-fatal error code(s): %s",
+                    ", ".join(turn_info.error_codes),
+                )
 
         return NormalizedResponse(
             content="\n".join(text_parts) if text_parts else None,
             tool_calls=tool_calls or None,
             finish_reason=finish_reason,
             reasoning="\n\n".join(reasoning_parts) if reasoning_parts else None,
-            usage=None,
+            usage=normalized_usage,
             provider_data=provider_data or None,
         )
 

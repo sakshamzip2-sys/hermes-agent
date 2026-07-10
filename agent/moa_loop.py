@@ -35,6 +35,10 @@ _MAX_REFERENCE_WORKERS = 8
 # gateway process cannot accumulate this process-local state without bound.
 _MAX_TRACKED_CONSULT_SESSIONS = 1024
 _SESSION_CONSULT_COUNTS: OrderedDict[str, int] = OrderedDict()
+_NATIVE_ADVISOR_PAIR_VALIDATIONS: OrderedDict[
+    tuple[str, str, str],
+    str | None,
+] = OrderedDict()
 _SESSION_CONSULT_COUNTS_LOCK = RLock()
 
 CONSULT_ADVISOR_TOOL_NAME = "consult_advisor"
@@ -87,10 +91,14 @@ def clear_moa_session_accounting(session_id: str | None = None) -> None:
     with _SESSION_CONSULT_COUNTS_LOCK:
         if session_id is None:
             _SESSION_CONSULT_COUNTS.clear()
+            _NATIVE_ADVISOR_PAIR_VALIDATIONS.clear()
             return
         clean_session_id = str(session_id or "").strip()
         if clean_session_id:
             _SESSION_CONSULT_COUNTS.pop(clean_session_id, None)
+            for key in list(_NATIVE_ADVISOR_PAIR_VALIDATIONS):
+                if key[0] == clean_session_id:
+                    _NATIVE_ADVISOR_PAIR_VALIDATIONS.pop(key, None)
 
 
 def _reserve_session_consult(session_id: str, max_consults: int) -> bool:
@@ -108,6 +116,83 @@ def _reserve_session_consult(session_id: str, max_consults: int) -> bool:
         while len(_SESSION_CONSULT_COUNTS) > limit:
             _SESSION_CONSULT_COUNTS.popitem(last=False)
         return True
+
+
+def _touch_session_consult_count_locked(session_id: str, count: int) -> None:
+    _SESSION_CONSULT_COUNTS[session_id] = max(0, int(count))
+    _SESSION_CONSULT_COUNTS.move_to_end(session_id)
+    limit = max(1, int(_MAX_TRACKED_CONSULT_SESSIONS))
+    while len(_SESSION_CONSULT_COUNTS) > limit:
+        _SESSION_CONSULT_COUNTS.popitem(last=False)
+
+
+def _reserve_session_consult_budget(
+    session_id: str,
+    max_consults: int,
+    requested: int,
+) -> int:
+    """Reserve native server-tool capacity without allowing concurrent overshoot."""
+    if max_consults <= 0:
+        return 0
+    with _SESSION_CONSULT_COUNTS_LOCK:
+        current = _SESSION_CONSULT_COUNTS.get(session_id, 0)
+        granted = min(max(1, int(requested)), max(0, max_consults - current))
+        _touch_session_consult_count_locked(session_id, current + granted)
+        return granted
+
+
+def _finalize_session_consult_budget(
+    session_id: str,
+    reserved: int,
+    actual: int,
+) -> None:
+    with _SESSION_CONSULT_COUNTS_LOCK:
+        current = _SESSION_CONSULT_COUNTS.get(session_id, 0)
+        completed = min(max(0, int(actual)), max(0, int(reserved)))
+        _touch_session_consult_count_locked(
+            session_id,
+            max(0, current - max(0, int(reserved))) + completed,
+        )
+
+
+def _record_session_consults(session_id: str, actual: int) -> None:
+    count = max(0, int(actual))
+    if not count:
+        return
+    with _SESSION_CONSULT_COUNTS_LOCK:
+        current = _SESSION_CONSULT_COUNTS.get(session_id, 0)
+        _touch_session_consult_count_locked(session_id, current + count)
+
+
+def _validate_native_advisor_pair_once(
+    session_id: str,
+    executor_model: str,
+    advisor_model: str,
+) -> tuple[bool, str | None, bool]:
+    """Validate once per logical session/model pair and cache the outcome."""
+    from agent.advisor_native import AdvisorPairError, validate_advisor_pair
+
+    key = (session_id, executor_model, advisor_model)
+    if session_id:
+        with _SESSION_CONSULT_COUNTS_LOCK:
+            if key in _NATIVE_ADVISOR_PAIR_VALIDATIONS:
+                error = _NATIVE_ADVISOR_PAIR_VALIDATIONS[key]
+                _NATIVE_ADVISOR_PAIR_VALIDATIONS.move_to_end(key)
+                return error is None, error, False
+    try:
+        validate_advisor_pair(executor_model, advisor_model)
+        error = None
+    except AdvisorPairError as exc:
+        error = str(exc)
+
+    if session_id:
+        with _SESSION_CONSULT_COUNTS_LOCK:
+            _NATIVE_ADVISOR_PAIR_VALIDATIONS[key] = error
+            _NATIVE_ADVISOR_PAIR_VALIDATIONS.move_to_end(key)
+            limit = max(1, int(_MAX_TRACKED_CONSULT_SESSIONS))
+            while len(_NATIVE_ADVISOR_PAIR_VALIDATIONS) > limit:
+                _NATIVE_ADVISOR_PAIR_VALIDATIONS.popitem(last=False)
+    return error is None, error, True
 
 
 class _RefAccounting:
@@ -993,6 +1078,194 @@ class MoAChatCompletions:
         self._consults_this_session = 0
         self._nudge_sent_for_turn = False
 
+    @staticmethod
+    def _native_advisor_route_active(
+        preset: dict[str, Any],
+        runtime: dict[str, Any],
+    ) -> bool:
+        from agent.advisor_native import is_native_advisor_route
+
+        config = preset.get("native_advisor")
+        provider = str(runtime.get("provider") or "").strip().lower()
+        api_mode = runtime.get("api_mode")
+        if not api_mode and provider == "anthropic":
+            api_mode = "anthropic_messages"
+        return bool(
+            preset.get("enabled", True)
+            and isinstance(config, dict)
+            and config.get("enabled", False)
+            and is_native_advisor_route(
+                provider,
+                api_mode,
+                runtime.get("base_url"),
+            )
+        )
+
+    def _prepare_native_advisor(
+        self,
+        preset: dict[str, Any],
+        *,
+        route_active: bool,
+        messages: list[dict[str, Any]],
+        runtime: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, str, int]:
+        config = preset.get("native_advisor")
+        if not isinstance(config, dict):
+            return None, "", 0
+        prepared = deepcopy(config)
+        if not route_active:
+            return prepared, "", 0
+
+        from agent.advisor_native import advisor_history_is_pending
+
+        session_id = _current_logical_session_id()
+        pair_valid, pair_error, first_validation = (
+            _validate_native_advisor_pair_once(
+                session_id,
+                str(runtime.get("model") or ""),
+                str(prepared.get("model") or ""),
+            )
+        )
+        if not pair_valid:
+            prepared["enabled"] = False
+            if first_validation:
+                logger.warning(
+                    "Native advisor disabled for this session: %s. "
+                    "The executor turn will continue without advisor support.",
+                    pair_error,
+                )
+            return prepared, session_id, 0
+        prepared["_pair_validated"] = True
+
+        max_per_session = int(preset.get("max_consults_per_session") or 0)
+        if max_per_session <= 0:
+            return prepared, session_id, 0
+
+        if advisor_history_is_pending(messages):
+            # The consultation was already counted when the mixed client-tool
+            # turn emitted server_tool_use. Keep the tool present so Anthropic
+            # can deliver that pending result, but do not reserve new budget.
+            prepared["max_uses"] = 1
+            return prepared, session_id, 0
+
+        requested = max(1, int(prepared.get("max_uses") or 1))
+        if session_id:
+            reserved = _reserve_session_consult_budget(
+                session_id,
+                max_per_session,
+                requested,
+            )
+        else:
+            with self._on_demand_state_lock:
+                remaining = max(0, max_per_session - self._consults_this_session)
+                reserved = min(requested, remaining)
+                self._consults_this_session += reserved
+
+        if reserved <= 0:
+            prepared["enabled"] = False
+        else:
+            prepared["max_uses"] = reserved
+        return prepared, session_id, reserved
+
+    def _finalize_native_advisor(
+        self,
+        response: Any,
+        *,
+        runtime: dict[str, Any],
+        route_active: bool,
+        session_id: str,
+        reserved: int,
+    ) -> None:
+        if not route_active:
+            return
+
+        info: Any = None
+        try:
+            info = response.choices[0].message.advisor_turn_info
+        except (AttributeError, IndexError, TypeError):
+            info = None
+        if isinstance(info, dict):
+            consult_count = max(0, int(info.get("consult_count") or 0))
+            error_codes = info.get("error_codes") or []
+        else:
+            consult_count = max(0, int(getattr(info, "consult_count", 0) or 0))
+            error_codes = getattr(info, "error_codes", []) or []
+        if error_codes:
+            logger.debug(
+                "Native advisor returned non-fatal error code(s): %s",
+                ", ".join(str(code) for code in error_codes),
+            )
+
+        if session_id:
+            if reserved:
+                _finalize_session_consult_budget(
+                    session_id,
+                    reserved,
+                    consult_count,
+                )
+            else:
+                _record_session_consults(session_id, consult_count)
+        elif reserved:
+            with self._on_demand_state_lock:
+                self._consults_this_session = max(
+                    0,
+                    self._consults_this_session - reserved,
+                ) + min(consult_count, reserved)
+        else:
+            with self._on_demand_state_lock:
+                self._consults_this_session += consult_count
+
+        self._add_native_advisor_accounting(response, runtime=runtime)
+
+    def _add_native_advisor_accounting(
+        self,
+        response: Any,
+        *,
+        runtime: dict[str, Any],
+    ) -> None:
+        from types import SimpleNamespace
+
+        from agent.advisor_native import advisor_iterations
+        from agent.usage_pricing import (
+            CanonicalUsage,
+            estimate_usage_cost,
+            normalize_usage,
+        )
+
+        raw_usage = getattr(response, "usage", None)
+        iterations = advisor_iterations(raw_usage)
+        if not iterations:
+            return
+
+        combined_usage = CanonicalUsage()
+        combined_cost: Any = None
+        for iteration in iterations:
+            usage = normalize_usage(
+                SimpleNamespace(**iteration),
+                provider="anthropic",
+                api_mode="anthropic_messages",
+            )
+            combined_usage = combined_usage + usage
+            try:
+                cost = estimate_usage_cost(
+                    str(iteration.get("model") or ""),
+                    usage,
+                    provider="anthropic",
+                    base_url=runtime.get("base_url"),
+                    api_key=runtime.get("api_key"),
+                )
+                if cost.amount_usd is not None:
+                    combined_cost = (combined_cost or 0) + cost.amount_usd
+            except Exception:  # pragma: no cover - accounting never breaks a turn
+                pass
+
+        current_usage = self._pending_reference_usage or CanonicalUsage()
+        self._pending_reference_usage = current_usage + combined_usage
+        if combined_cost is not None:
+            self._pending_reference_cost = (
+                self._pending_reference_cost or 0
+            ) + combined_cost
+
     def _ensure_on_demand_turn(self, messages: list[dict[str, Any]]) -> None:
         sig = _turn_signature(messages)
         with self._on_demand_state_lock:
@@ -1044,6 +1317,9 @@ class MoAChatCompletions:
             return set()
         if not preset.get("enabled", True):
             return set()
+        runtime = _slot_runtime(preset.get("aggregator") or {})
+        if self._native_advisor_route_active(preset, runtime):
+            return set()
         if str(preset.get("fanout") or "").strip().lower() != "on_demand":
             return set()
         return {CONSULT_ADVISOR_TOOL_NAME}
@@ -1090,6 +1366,9 @@ class MoAChatCompletions:
         preset = self._current_preset()
         if not preset.get("enabled", True):
             return "[advisor unavailable: MoA preset is disabled]"
+        runtime = _slot_runtime(preset.get("aggregator") or {})
+        if self._native_advisor_route_active(preset, runtime):
+            return "[advisor unavailable: this preset uses the native Anthropic advisor]"
         if str(preset.get("fanout") or "").strip().lower() != "on_demand":
             return "[advisor unavailable: consult_advisor requires fanout=on_demand]"
 
@@ -1227,6 +1506,11 @@ class MoAChatCompletions:
         messages = list(api_kwargs.get("messages") or [])
         reference_models = preset.get("reference_models") or []
         aggregator = preset.get("aggregator") or {}
+        aggregator_runtime = _slot_runtime(aggregator)
+        native_route_active = self._native_advisor_route_active(
+            preset,
+            aggregator_runtime,
+        )
         # Expose the resolved aggregator slot so session cost accounting can
         # price the aggregator's acting turn at its REAL model/provider. The
         # agent's model/provider on the MoA path are the virtual preset name
@@ -1257,6 +1541,12 @@ class MoAChatCompletions:
 
         fanout_mode = str(preset.get("fanout") or "per_iteration").strip().lower()
         on_demand_active = preset.get("enabled", True) and fanout_mode == "on_demand"
+
+        # A qualifying native advisor is the preset's one advisory mechanism.
+        # Do not also fan out client-side references or expose consult_advisor.
+        if native_route_active:
+            reference_models = []
+            on_demand_active = False
 
         # When the preset is disabled, skip the reference fan-out and let the
         # configured aggregator act alone — it is the preset's acting model, so
@@ -1420,14 +1710,45 @@ class MoAChatCompletions:
             "messages": agg_messages,
             "temperature": aggregator_temperature,
             **stream_kwargs,
-            **_slot_runtime(aggregator),
+            **aggregator_runtime,
         }
         for key in ("max_tokens", "tools", "extra_body"):
             if agg_kwargs.get(key) is not None:
                 call_kwargs[key] = agg_kwargs[key]
-        if preset.get("native_advisor") is not None:
-            call_kwargs["native_advisor"] = preset["native_advisor"]
-        _agg_response = call_llm(**call_kwargs)
+        native_config, native_session_id, native_reserved = (
+            self._prepare_native_advisor(
+                preset,
+                route_active=native_route_active,
+                messages=messages,
+                runtime=aggregator_runtime,
+            )
+        )
+        if native_config is not None:
+            call_kwargs["native_advisor"] = native_config
+        try:
+            _agg_response = call_llm(**call_kwargs)
+        except Exception:
+            if native_route_active:
+                if native_session_id and native_reserved:
+                    _finalize_session_consult_budget(
+                        native_session_id,
+                        native_reserved,
+                        0,
+                    )
+                elif native_reserved:
+                    with self._on_demand_state_lock:
+                        self._consults_this_session = max(
+                            0,
+                            self._consults_this_session - native_reserved,
+                        )
+            raise
+        self._finalize_native_advisor(
+            _agg_response,
+            runtime=aggregator_runtime,
+            route_active=native_route_active,
+            session_id=native_session_id,
+            reserved=native_reserved,
+        )
         # Non-streaming path (quiet mode / eval / subagents): the aggregator
         # output is available inline, so capture it into the pending trace now.
         # Streaming path: the aggregator's raw token stream is returned to the

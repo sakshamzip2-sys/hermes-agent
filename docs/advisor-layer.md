@@ -13,8 +13,9 @@ Important keys:
 - `fanout`: `per_iteration`, `user_turn`, or `on_demand`.
 - `nudge_turn`: in `on_demand`, append a one-time reminder before this model
   iteration if the executor has not consulted advisors yet.
-- `max_consults_per_turn` and `max_consults_per_session`: client-side caps for
-  `consult_advisor`.
+- `max_consults_per_turn`: client-side cap for `consult_advisor`.
+- `max_consults_per_session`: shared logical-session cap for client-side and
+  native advisor consultations.
 - `advisor_brevity_hint`: appended only to the advisory view's synthetic final
   user instruction.
 - `truncation_marker`: when true, capped reference outputs that stop because of
@@ -83,6 +84,13 @@ the config through `call_llm`. The request is shaped only if the resolved route
 is native Anthropic Messages (`provider: anthropic` or `api.anthropic.com`).
 OpenRouter and other Anthropic-compatible gateways are left untouched.
 
+On a qualifying route, the native server tool replaces client-side reference
+fan-out and the `consult_advisor` virtual tool for that preset. An unsupported
+executor/advisor model pair is validated once per logical session, logged once,
+and the executor proceeds without an advisor. Disabling the advisor or reaching
+the session cap removes both the tool and every native advisor block from
+history, as required by the Anthropic protocol.
+
 The native helper adds:
 
 - tool type `advisor_20260301` with name `advisor`.
@@ -91,6 +99,20 @@ The native helper adds:
 - `max_tokens` clamping to the documented minimum of 1024.
 - optional advisor-side prompt caching payload.
 
+Native `server_tool_use` and `advisor_tool_result` blocks are stored and replayed
+in their original order. Plaintext and redacted results remain opaque; encrypted
+content is never parsed. A `pause_turn` with a dangling advisor use is resumed
+by replaying the assistant blocks with the same tool and beta headers. A mixed
+turn that also calls a client tool is not auto-resumed: the normal tool result
+is sent first, and the pending advisor remains enabled on the next request even
+when that consultation reached the session cap.
+
+Advisor entries in `usage.iterations` are added to reported advisor token usage
+and priced at each entry's own model rate. Advisor result error codes are debug
+notes and never fail the executor turn. The existing Anthropic streaming helper
+continues to aggregate the SDK stream into a final message; no advisor-specific
+SSE delta handling is added, and the advisor result remains one content block.
+
 The one-shot `/moa` synthesis helper is intentionally unchanged in this pass.
 
 ## Harness
@@ -98,7 +120,7 @@ The one-shot `/moa` synthesis helper is intentionally unchanged in this pass.
 Build the offline A/B matrix:
 
 ```bash
-python scripts/moa_ab.py --out /tmp/moa-advisor-matrix.json
+python scripts/moa_ab.py --dry-run --out /tmp/moa-advisor-matrix.json
 ```
 
 Variants:

@@ -1957,6 +1957,10 @@ def _convert_assistant_message(m: Dict[str, Any]) -> Dict[str, Any]:
         for b in ordered_blocks:
             clean = _sanitize_replay_block(b)
             if clean is None:
+                from agent.advisor_native import sanitize_advisor_block
+
+                clean = sanitize_advisor_block(b)
+            if clean is None:
                 continue
             if clean.get("type") == "tool_use":
                 # Override raw (un-redacted) input with the redacted copy when
@@ -2500,8 +2504,35 @@ def build_anthropic_kwargs(
     Currently only supported on native Anthropic endpoints (not third-party
     compatible ones).
     """
+    from agent.advisor_native import (
+        AdvisorPairError,
+        build_advisor_tool,
+        strip_advisor_history,
+        validate_advisor_pair,
+    )
+
+    effective_native_advisor: Optional[Dict[str, Any]] = None
+    if isinstance(native_advisor, dict) and native_advisor.get("enabled", False):
+        try:
+            advisor_tool = build_advisor_tool(native_advisor)
+            pair_validated = bool(native_advisor.get("_pair_validated", False))
+            if not pair_validated:
+                validate_advisor_pair(model, advisor_tool["model"])
+            effective_native_advisor = native_advisor
+        except AdvisorPairError as exc:
+            logger.warning(
+                "Native advisor disabled for this session: %s. "
+                "The executor turn will continue without advisor support.",
+                exc,
+            )
+
+    request_messages = (
+        messages
+        if effective_native_advisor is not None
+        else strip_advisor_history(messages)
+    )
     system, anthropic_messages = convert_messages_to_anthropic(
-        messages, base_url=base_url, model=model
+        request_messages, base_url=base_url, model=model
     )
     anthropic_tools = convert_tools_to_anthropic(tools) if tools else []
 
@@ -2689,13 +2720,27 @@ def build_anthropic_kwargs(
         betas.append(_FAST_MODE_BETA)
         kwargs["extra_headers"] = {"anthropic-beta": ",".join(betas)}
 
-    if native_advisor:
+    if effective_native_advisor is not None:
         from agent.advisor_native import apply_native_advisor_to_kwargs
 
+        beta_headers: list[str] = []
+        if base_url is not None or is_oauth or fast_mode:
+            beta_headers.extend(
+                _common_betas_for_base_url(
+                    base_url,
+                    drop_context_1m_beta=drop_context_1m_beta,
+                )
+            )
+        if is_oauth:
+            beta_headers.extend(_OAUTH_ONLY_BETAS)
         apply_native_advisor_to_kwargs(
             kwargs,
             executor_model=model,
-            advisor_config=native_advisor,
+            advisor_config=effective_native_advisor,
+            beta_headers=beta_headers,
+            pair_validated=bool(
+                effective_native_advisor.get("_pair_validated", False)
+            ),
         )
 
     return kwargs
