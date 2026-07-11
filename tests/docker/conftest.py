@@ -14,8 +14,10 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -33,6 +35,50 @@ def _docker_available() -> bool:
         )
         return r.returncode == 0
     except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def _docker_image_exists(tag: str) -> bool:
+    result = subprocess.run(
+        ["docker", "image", "inspect", tag],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _repo_source_id(repo_root: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", repo_root, "rev-parse", "HEAD"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode == 0:
+        return result.stdout.strip()
+    dockerfile = Path(repo_root) / "Dockerfile"
+    stat = dockerfile.stat()
+    return f"{dockerfile}:{stat.st_mtime_ns}:{stat.st_size}"
+
+
+def _build_lock_paths(tag: str) -> tuple[Path, Path]:
+    safe_tag = "".join(char if char.isalnum() else "_" for char in tag)
+    root = Path(tempfile.gettempdir())
+    return (
+        root / f"{safe_tag}.docker-build.lock",
+        root / f"{safe_tag}.docker-build.stamp",
+    )
+
+
+def _stamp_matches(path: Path, source_id: str) -> bool:
+    try:
+        return path.read_text(encoding="utf-8").strip() == source_id
+    except FileNotFoundError:
         return False
 
 
@@ -61,13 +107,28 @@ def built_image() -> str:
     repo_root = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "..", ".."),
     )
-    result = subprocess.run(
-        ["docker", "build", "-t", IMAGE_TAG, repo_root],
-        capture_output=True, text=True, timeout=1200,
-    )
-    assert result.returncode == 0, (
-        f"docker build failed:\n{result.stderr[-2000:]}"
-    )
+    source_id = _repo_source_id(repo_root)
+    lock_path, stamp_path = _build_lock_paths(IMAGE_TAG)
+    if _stamp_matches(stamp_path, source_id) and _docker_image_exists(IMAGE_TAG):
+        return IMAGE_TAG
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("w", encoding="utf-8") as lock:
+        try:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except ImportError:
+            pass
+        if _stamp_matches(stamp_path, source_id) and _docker_image_exists(IMAGE_TAG):
+            return IMAGE_TAG
+        result = subprocess.run(
+            ["docker", "build", "-t", IMAGE_TAG, repo_root],
+            capture_output=True, text=True, timeout=1200,
+        )
+        assert result.returncode == 0, (
+            f"docker build failed:\n{result.stderr[-2000:]}"
+        )
+        stamp_path.write_text(f"{source_id}\n", encoding="utf-8")
     return IMAGE_TAG
 
 
