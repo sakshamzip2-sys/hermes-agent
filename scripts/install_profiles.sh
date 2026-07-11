@@ -30,7 +30,6 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$script_dir/.." && pwd)
 templates_dir="$repo_root/profile_templates"
 repo_python="$repo_root/.venv/bin/python"
-repo_activate="$repo_root/.venv/bin/activate"
 
 refresh_engineering=0
 if [ "${1:-}" = "--refresh-engineering-control-plane" ]; then
@@ -58,29 +57,11 @@ if [ ! -d "$templates_dir" ]; then
 fi
 
 preflight_repo_venv() {
-  if [ ! -x "$repo_python" ] || [ ! -f "$repo_activate" ]; then
+  if [ ! -x "$repo_python" ]; then
     echo "error: run 'uv sync' in the operator checkout before installing profiles" >&2
     return 1
   fi
-  (
-    VIRTUAL_ENV=
-    export VIRTUAL_ENV
-    # uv's activation script may reference shell-provided variables such as
-    # OSTYPE. The installer itself runs with nounset, but sourced third-party
-    # activation scripts are not guaranteed to be nounset-clean.
-    set +u
-    . "$repo_activate"
-    set -u
-    if [ "${VIRTUAL_ENV:-}" != "$repo_root/.venv" ]; then
-      echo "error: repo-local virtualenv activation is stale or broken" >&2
-      exit 1
-    fi
-    activated_python=$(command -v python 2>/dev/null || true)
-    if [ "$activated_python" != "$repo_python" ]; then
-      echo "error: repo-local virtualenv activation does not select .venv/bin/python" >&2
-      exit 1
-    fi
-    "$repo_python" - "$repo_root" <<'PY'
+  "$repo_python" - "$repo_root" <<'PY'
 import sys
 from pathlib import Path
 
@@ -89,7 +70,6 @@ if Path(sys.prefix).resolve() != expected:
     print("error: repo-local virtualenv interpreter is stale or broken", file=sys.stderr)
     raise SystemExit(1)
 PY
-  )
 }
 
 find_engineering_executable() {
