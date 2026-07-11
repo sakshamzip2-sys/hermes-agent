@@ -181,37 +181,10 @@ def _repo_source_id(repo_root: str) -> str:
             timeout=120,
             check=False,
         )
-        untracked = subprocess.run(
-            ["git", "-C", repo_root, "ls-files", "--others", "--exclude-standard", "-z"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-        untracked_digest = hashlib.sha256()
-        if untracked.returncode == 0:
-            root = Path(repo_root)
-            for raw_path in untracked.stdout.split(b"\0"):
-                if not raw_path:
-                    continue
-                untracked_digest.update(raw_path)
-                untracked_digest.update(b"\0")
-                path = root / os.fsdecode(raw_path)
-                try:
-                    if path.is_file():
-                        untracked_digest.update(_hash_file(path))
-                    else:
-                        untracked_digest.update(b"not-file")
-                except OSError as exc:
-                    untracked_digest.update(f"read-error:{type(exc).__name__}".encode())
-        else:
-            untracked_digest.update(b"untracked-error")
         dirty_digest = hashlib.sha256(
             (status.stdout if status.returncode == 0 else b"status-error")
             + b"\0"
             + (diff.stdout if diff.returncode == 0 else b"diff-error")
-            + b"\0"
-            + untracked_digest.digest()
             + b"\0"
             + _docker_context_digest(repo_root)
         ).hexdigest()
