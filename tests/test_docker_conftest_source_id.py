@@ -173,7 +173,38 @@ def test_docker_context_double_star_negation_reincludes_descendants(
     (repo / "ignored.txt").write_text("second ignored\n", encoding="utf-8")
     assert _repo_source_id(str(repo)) == first_source
     (repo / "keep.txt").write_text("second root keep\n", encoding="utf-8")
+    second_source = _repo_source_id(str(repo))
+    assert second_source != first_source
+    (nested / "keep.txt").write_text("second nested keep\n", encoding="utf-8")
+    assert _repo_source_id(str(repo)) != second_source
+
+
+def test_docker_context_directory_only_pattern_does_not_ignore_same_named_file(
+    tmp_path: Path,
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _run("git", "init", "-q", cwd=repo)
+    _run("git", "config", "user.name", "Docker Source Test", cwd=repo)
+    _run("git", "config", "user.email", "docker-source@example.invalid", cwd=repo)
+    (repo / "Dockerfile").write_text("FROM scratch\nCOPY . /app\n", encoding="utf-8")
+    (repo / ".dockerignore").write_text("runtime/\n.git\n", encoding="utf-8")
+    _run("git", "add", "Dockerfile", ".dockerignore", cwd=repo)
+    _run("git", "commit", "-qm", "base", cwd=repo)
+
+    runtime_file = repo / "runtime"
+    runtime_file.write_text("first file\n", encoding="utf-8")
+    first_source = _repo_source_id(str(repo))
+    runtime_file.write_text("second file\n", encoding="utf-8")
     assert _repo_source_id(str(repo)) != first_source
+
+    runtime_file.unlink()
+    runtime_dir = repo / "runtime"
+    runtime_dir.mkdir()
+    (runtime_dir / "ignored.txt").write_text("first ignored\n", encoding="utf-8")
+    ignored_source = _repo_source_id(str(repo))
+    (runtime_dir / "ignored.txt").write_text("second ignored\n", encoding="utf-8")
+    assert _repo_source_id(str(repo)) == ignored_source
 
 
 def test_docker_context_digest_is_stable_for_walk_order(

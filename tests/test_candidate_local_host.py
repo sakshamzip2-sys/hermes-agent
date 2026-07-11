@@ -328,9 +328,12 @@ def test_operator_suites_never_execute_candidate_owned_runner_scripts():
     for commands in local_host._SUITES.values():
         for command in commands:
             assert not any(argument.startswith("scripts/") for argument in command)
+            assert not any(argument.startswith("/workspace/scripts/") for argument in command)
             assert "tests" not in set(command)
             assert "." not in set(command)
-            assert "/operator/pyproject.toml" in command
+            assert "/operator/pyproject.toml" in command or (
+                command[:2] == ("@python", "/operator/scripts/eng_eval_local_smoke.py")
+            )
             assert "bash" not in command[:1]
 
 
@@ -349,8 +352,8 @@ def test_local_sandbox_binds_operator_harness_read_only(tmp_path: Path):
     assert "--ro-bind" in sandbox
     assert str(host.operator_root) in sandbox
     assert "/operator" in sandbox
-    assert "/operator/tests/test_eng_eval_cli.py" in sandbox
-    assert "pythonpath=/workspace" in sandbox
+    assert "/operator/scripts/eng_eval_local_smoke.py" in sandbox
+    assert "/workspace/tests" not in sandbox
 
     assert host.release(lease).confirmed_absent is True
 
@@ -540,21 +543,25 @@ def test_operator_gate_uses_pinned_config_and_tests_not_candidate_controlled(tmp
         host._resolve_operator_command(local_host._SUITES["opencomputer.evaluator"][0]),
     )
 
-    # The authoritative operator gate is pinned to operator config and operator
-    # tests; a candidate cannot redirect it at its own config or test tree.
-    assert "/operator/pyproject.toml" in op_cmd
-    assert "--rootdir=/operator" in op_cmd
-    assert "/operator/tests/test_candidate_evaluation.py" in op_cmd
+    # The authoritative operator gate is pinned to an operator smoke runner; a
+    # candidate cannot redirect it at its own config, runner, or test tree.
+    assert "/operator/scripts/eng_eval_local_smoke.py" in op_cmd
     assert "/workspace/pyproject.toml" not in op_cmd
+    assert "/workspace/scripts" not in op_cmd
     assert "/workspace/tests" not in op_cmd
     assert host.release(lease).confirmed_absent is True
 
 
-def test_local_operator_pytest_runs_with_trusted_junit_and_identifies_operator_harness_bytes(
+def test_local_operator_pytest_fails_closed_as_untrusted_same_process_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     operator = _operator_repo(tmp_path / "operator")
     request, bundle, artifact = _fixture(tmp_path)
+    monkeypatch.setitem(
+        local_host._SUITES,
+        request.suite,
+        ((sys.executable, "-m", "pytest", "--version"),),
+    )
     host = LocalBundleHost(
         bundle,
         artifact,
@@ -563,12 +570,6 @@ def test_local_operator_pytest_runs_with_trusted_junit_and_identifies_operator_h
         sandbox_binary=_fake_sandbox_binary(),
     )
 
-    def fake_run(command, *, cwd, timeout):
-        _write_junit_for_command(command, cwd=cwd)
-        return (0, "operator ok")
-
-    monkeypatch.setattr(local_host, "_run", fake_run)
-
     lease = host.acquire(request)
     execution = host.execute(lease, request)
     host.release(lease)
@@ -576,9 +577,9 @@ def test_local_operator_pytest_runs_with_trusted_junit_and_identifies_operator_h
     assert f"OC_OPERATOR_HARNESS_SHA256 {host._operator_sha256}" in execution.output
     assert len(host._operator_sha256) == 64
     assert "## operator-check" in execution.output
-    assert execution.command_exit_codes == (0, 0)
-    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" not in execution.output
-    assert "OC_EVAL_PYTEST_JUNIT operator-0.xml verified" in execution.output
+    assert execution.command_exit_codes == (91,)
+    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in execution.output
+    assert "OC_EVAL_PYTEST_JUNIT" not in execution.output
 
 
 def test_operator_pytest_without_junit_evidence_fails_eval(
@@ -586,6 +587,11 @@ def test_operator_pytest_without_junit_evidence_fails_eval(
 ):
     operator = _operator_repo(tmp_path / "operator")
     request, bundle, artifact = _fixture(tmp_path)
+    monkeypatch.setitem(
+        local_host._SUITES,
+        request.suite,
+        ((sys.executable, "-m", "pytest", "--version"),),
+    )
     host = LocalBundleHost(
         bundle,
         artifact,
@@ -606,10 +612,10 @@ def test_operator_pytest_without_junit_evidence_fails_eval(
 
     assert report.status is EvaluationStatus.FAILED
     assert report.reason_code == "suite_failed"
-    assert any("-m pytest" in command for command in ran)
+    assert ran == []
     evidence = Path(report.evidence.path).read_text(encoding="utf-8")
-    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" not in evidence
-    assert "OC_EVAL_PYTEST_EVIDENCE_INVALID missing_junitxml" in evidence
+    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in evidence
+    assert "OC_EVAL_PYTEST_EVIDENCE_INVALID" not in evidence
 
 
 def test_clean_local_operator_suite_can_approve_candidate(
@@ -638,7 +644,7 @@ def test_clean_local_operator_suite_can_approve_candidate(
     assert report.reason_code == "passed"
     assert report.ready_for_human_approval is True
     evidence = Path(report.evidence.path).read_text(encoding="utf-8")
-    assert "OC_EVAL_PYTEST_JUNIT operator-0.xml verified" in evidence
+    assert "operator suite passed" in evidence
 
 
 def test_failing_candidate_added_test_fails_eval_even_when_operator_passes(

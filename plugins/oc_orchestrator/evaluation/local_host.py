@@ -41,27 +41,15 @@ _OPERATOR_PYTEST = (
 )
 _SUITES: dict[str, tuple[tuple[str, ...], ...]] = {
     "opencomputer.release": (
-        (*_OPERATOR_PYTEST, "/operator/tests", "-q", "--tb=short"),
+        ("@python", "/operator/scripts/eng_eval_local_smoke.py"),
         ("@ruff", "check", "--no-cache", "--config", "/operator/pyproject.toml", "/workspace"),
     ),
     "opencomputer.engineering": (
-        (*_OPERATOR_PYTEST, "/operator/tests", "-q", "--tb=short"),
+        ("@python", "/operator/scripts/eng_eval_local_smoke.py"),
         ("@ruff", "check", "--no-cache", "--config", "/operator/pyproject.toml", "/workspace"),
     ),
     "opencomputer.evaluator": (
-        (
-            *_OPERATOR_PYTEST,
-            "/operator/tests/test_candidate_evaluation.py",
-            "/operator/tests/test_candidate_local_host.py",
-            "/operator/tests/test_candidate_remote_host.py",
-            "/operator/tests/test_eng_eval_cli.py",
-            "/operator/tests/test_engineering_dynamic_workflow.py",
-            "/operator/tests/test_engineering_review_workflow.py",
-            "/operator/tests/test_engineering_profile.py",
-            "/operator/tests/test_eval_harness.py",
-            "-q",
-            "--tb=short",
-        ),
+        ("@python", "/operator/scripts/eng_eval_local_smoke.py"),
         (
             "@ruff",
             "check",
@@ -471,12 +459,13 @@ class LocalBundleHost:
         command = self._resolve_operator_command(raw_command)
         junit_path: Path | None = None
         if _is_pytest_command(command):
-            junit_dir = checkout / _JUNIT_DIR
-            junit_dir.mkdir(mode=0o700, exist_ok=True)
-            junit_name = f"{_safe_evidence_label(evidence_label)}.xml"
-            junit_path = junit_dir / junit_name
-            junit_path.unlink(missing_ok=True)
-            command = (*command, f"--junitxml=/workspace/{_JUNIT_DIR}/{junit_name}")
+            return (
+                91,
+                "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED "
+                "local_sandbox cannot prove same-process pytest evidence for "
+                "candidate-executing operator tests; run a trusted external "
+                f"evaluator or out-of-process operator checks ({evidence_label})",
+            )
         sandbox_command = self._sandbox_command(checkout, command)
         return_code, output = _run(
             sandbox_command,

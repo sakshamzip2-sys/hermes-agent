@@ -51,19 +51,26 @@ def _read_dockerignore_patterns(repo_root: str) -> list[tuple[str, bool, bool]]:
     return patterns
 
 
-def _dockerignore_matches(pattern: str, *, dir_only: bool, rel_path: str) -> bool:
+def _dockerignore_matches(
+    pattern: str,
+    *,
+    dir_only: bool,
+    rel_path: str,
+    is_dir: bool,
+) -> bool:
     parts = rel_path.split("/")
     if "/" not in pattern:
-        if any(fnmatch.fnmatchcase(part, pattern) for part in parts):
-            return True
-        if not dir_only and fnmatch.fnmatchcase(parts[-1], pattern):
-            return True
-        return False
-    return (
-        _dockerignore_segment_match(pattern, rel_path)
-        or _dockerignore_segment_match(f"{pattern}/**", rel_path)
-        or rel_path.startswith(f"{pattern}/")
+        matched_parts = parts if not dir_only or is_dir else parts[:-1]
+        return any(fnmatch.fnmatchcase(part, pattern) for part in matched_parts)
+
+    exact = _dockerignore_segment_match(pattern, rel_path)
+    ancestor = any(
+        _dockerignore_segment_match(pattern, "/".join(parts[:index]))
+        for index in range(1, len(parts))
     )
+    if dir_only:
+        return (is_dir and exact) or ancestor
+    return exact or ancestor
 
 
 def _dockerignore_segment_match(pattern: str, rel_path: str) -> bool:
@@ -92,10 +99,17 @@ def _dockerignore_segment_match(pattern: str, rel_path: str) -> bool:
 def _docker_context_included(
     rel_path: str,
     patterns: list[tuple[str, bool, bool]],
+    *,
+    is_dir: bool,
 ) -> bool:
     included = True
     for pattern, negated, dir_only in patterns:
-        if _dockerignore_matches(pattern, dir_only=dir_only, rel_path=rel_path):
+        if _dockerignore_matches(
+            pattern,
+            dir_only=dir_only,
+            rel_path=rel_path,
+            is_dir=is_dir,
+        ):
             included = negated
     return included
 
@@ -133,7 +147,7 @@ def _docker_context_digest(repo_root: str) -> bytes:
         for dirname in dirs:
             path = current_path / dirname
             rel = path.relative_to(root).as_posix()
-            if _docker_context_included(rel, patterns) or _negation_can_reinclude_child(
+            if _docker_context_included(rel, patterns, is_dir=True) or _negation_can_reinclude_child(
                 rel,
                 patterns,
             ):
@@ -142,7 +156,7 @@ def _docker_context_digest(repo_root: str) -> bytes:
         for dirname in dirs:
             path = current_path / dirname
             rel = path.relative_to(root).as_posix()
-            if not _docker_context_included(rel, patterns):
+            if not _docker_context_included(rel, patterns, is_dir=True):
                 continue
             path_mode = stat.S_IMODE(path.lstat().st_mode)
             digest.update(rel.encode())
@@ -154,7 +168,7 @@ def _docker_context_digest(repo_root: str) -> bytes:
         for filename in sorted(files):
             path = current_path / filename
             rel = path.relative_to(root).as_posix()
-            if not _docker_context_included(rel, patterns):
+            if not _docker_context_included(rel, patterns, is_dir=False):
                 continue
             path_mode = stat.S_IMODE(path.lstat().st_mode)
             digest.update(rel.encode())
