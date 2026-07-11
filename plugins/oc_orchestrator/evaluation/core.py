@@ -77,6 +77,23 @@ def _validate_digest(value: str, name: str, pattern: re.Pattern[str]) -> None:
         raise ValueError(f"{name} must be a lowercase hexadecimal digest")
 
 
+def _pid_exists(pid: int) -> bool:
+    try:
+        import psutil  # type: ignore
+
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        if os.name == "nt":
+            return False
+        try:
+            os.kill(pid, 0)  # windows-footgun: ok - POSIX fallback after Windows gate
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+
 def candidate_code_digest(repository: str, base_sha: str, commit_sha: str, tree_sha: str) -> str:
     """Canonical digest available before bundle and artifact creation."""
     if not _REPOSITORY_RE.fullmatch(repository):
@@ -763,12 +780,8 @@ class FileEvaluationStore:
         pid = claim.get("pid")
         if not isinstance(pid, int) or pid <= 0:
             return False
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if not _pid_exists(pid):
             return False
-        except PermissionError:
-            return True
         expected_start = claim.get("process_start")
         actual_start = cls._process_start(pid)
         if isinstance(expected_start, str) and expected_start and actual_start:

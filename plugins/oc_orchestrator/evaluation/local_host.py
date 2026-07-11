@@ -226,6 +226,13 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _current_euid() -> int:
+    getter = getattr(os, "geteuid", None)
+    if getter is None:
+        raise ValueError("POSIX ownership checks are required for local evaluation")
+    return int(getter())
+
+
 def _run(command: tuple[str, ...], *, cwd: Path, timeout: int) -> tuple[int, str]:
     with tempfile.TemporaryFile() as output:
         try:
@@ -335,7 +342,7 @@ class LocalBundleHost:
             raise ValueError("local evaluation workspace root must not be a symlink")
         self.workspace_root = raw_workspace_root.resolve()
         metadata = self.workspace_root.stat()
-        if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+        if metadata.st_uid != _current_euid() or metadata.st_mode & 0o077:
             raise ValueError("local evaluation workspace root ownership or mode is unsafe")
         self.workspace_root.chmod(0o700)
         self._roots: dict[str, Path] = {}

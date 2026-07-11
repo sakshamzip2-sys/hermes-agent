@@ -60,6 +60,13 @@ _CLAUDE_PROFILE_ENV_KEYS = {
 }
 
 
+def _current_euid() -> int:
+    getter = getattr(os, "geteuid", None)
+    if getter is None:
+        raise ValueError("POSIX ownership checks are required for engineering review")
+    return int(getter())
+
+
 @dataclass(frozen=True)
 class ReviewRuntime:
     profile_home: Path
@@ -82,7 +89,8 @@ def _trusted_regular_file(
     if not path.is_absolute() or path.is_symlink():
         raise ValueError(f"{label} is missing or unsafe")
     metadata = path.lstat()
-    allowed_owners = {os.geteuid()} if owner_only else {0, os.geteuid()}
+    current_euid = _current_euid()
+    allowed_owners = {current_euid} if owner_only else {0, current_euid}
     unsafe_mode = 0o077 if owner_only else 0o022
     if (
         not stat.S_ISREG(metadata.st_mode)
@@ -104,9 +112,10 @@ def _trusted_executable(value: Any, *, label: str) -> Path:
     if parent.is_symlink():
         raise ValueError(f"{label} parent is unsafe")
     parent_metadata = parent.stat()
+    current_euid = _current_euid()
     if (
         not stat.S_ISDIR(parent_metadata.st_mode)
-        or parent_metadata.st_uid not in {0, os.geteuid()}
+        or parent_metadata.st_uid not in {0, current_euid}
         or parent_metadata.st_mode & 0o022
     ):
         raise ValueError(f"{label} parent ownership or mode is unsafe")
@@ -127,9 +136,10 @@ def _load_operator_runtime() -> ReviewRuntime:
     if runtime_dir.is_symlink():
         raise ValueError("review runtime directory is unsafe")
     runtime_metadata = runtime_dir.stat()
+    current_euid = _current_euid()
     if (
         not stat.S_ISDIR(runtime_metadata.st_mode)
-        or runtime_metadata.st_uid != os.geteuid()
+        or runtime_metadata.st_uid != current_euid
         or runtime_metadata.st_mode & 0o022
     ):
         raise ValueError("review runtime directory ownership or mode is unsafe")
@@ -169,7 +179,7 @@ def _load_operator_runtime() -> ReviewRuntime:
     operator_metadata = operator_root.stat()
     if (
         not stat.S_ISDIR(operator_metadata.st_mode)
-        or operator_metadata.st_uid not in {0, os.geteuid()}
+        or operator_metadata.st_uid not in {0, current_euid}
         or operator_metadata.st_mode & 0o022
     ):
         raise ValueError("engineering operator checkout ownership or mode is unsafe")
@@ -179,7 +189,7 @@ def _load_operator_runtime() -> ReviewRuntime:
     git_metadata = git_marker.lstat()
     if (
         not (stat.S_ISREG(git_metadata.st_mode) or stat.S_ISDIR(git_metadata.st_mode))
-        or git_metadata.st_uid not in {0, os.geteuid()}
+        or git_metadata.st_uid not in {0, current_euid}
         or git_metadata.st_mode & 0o022
     ):
         raise ValueError("engineering operator Git metadata is unsafe")
@@ -223,7 +233,7 @@ def _load_operator_runtime() -> ReviewRuntime:
     _trusted_regular_file(workflow, label="review workflow template")
     workflow_parent = workflow.parent.stat()
     if (
-        workflow_parent.st_uid not in {0, os.geteuid()}
+        workflow_parent.st_uid not in {0, current_euid}
         or workflow_parent.st_mode & 0o022
     ):
         raise ValueError("review workflow directory ownership or mode is unsafe")
@@ -231,7 +241,7 @@ def _load_operator_runtime() -> ReviewRuntime:
     if profile_home.is_symlink() or not profile_home.is_dir():
         raise ValueError("engineering profile home is unsafe")
     profile_metadata = profile_home.stat()
-    if profile_metadata.st_uid != os.geteuid() or profile_metadata.st_mode & 0o022:
+    if profile_metadata.st_uid != current_euid or profile_metadata.st_mode & 0o022:
         raise ValueError("engineering profile home ownership or mode is unsafe")
     return ReviewRuntime(
         profile_home=profile_home,
@@ -560,7 +570,7 @@ def parse_workflow_trace(
     if not output_path.is_absolute() or output_path.is_symlink() or not output_path.is_file():
         raise ValueError("Workflow output artifact is missing or unsafe")
     output_stat = output_path.stat()
-    if output_stat.st_uid != os.geteuid() or output_stat.st_mode & 0o022:
+    if output_stat.st_uid != _current_euid() or output_stat.st_mode & 0o022:
         raise ValueError("Workflow output artifact ownership or mode is unsafe")
     try:
         output_bytes = output_path.read_bytes()

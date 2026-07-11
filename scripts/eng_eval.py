@@ -132,6 +132,13 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _current_euid() -> int:
+    getter = getattr(os, "geteuid", None)
+    if getter is None:
+        raise ValueError("POSIX ownership checks are required for engineering evaluation")
+    return int(getter())
+
+
 def _validate_digest(value: str, *, label: str, size: int = 64) -> None:
     if len(value) != size or any(character not in "0123456789abcdef" for character in value):
         raise ValueError(f"{label} must be a lowercase sha256 digest")
@@ -154,7 +161,7 @@ def _installed_workflow_sha256(hermes_home: Path) -> str:
     if workflow.is_symlink() or not workflow.is_file():
         raise ValueError("installed engineering review workflow is missing or unsafe")
     metadata = workflow.stat()
-    if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022:
+    if metadata.st_uid != _current_euid() or metadata.st_mode & 0o022:
         raise ValueError("installed engineering review workflow ownership or mode is unsafe")
     return _file_sha256(workflow)
 
@@ -239,7 +246,7 @@ def load_review_receipt(path: Path, *, hermes_home: Path, kind: str) -> ReviewRe
     if not candidate.is_file():
         raise ValueError("review receipt does not exist")
     metadata = candidate.stat()
-    if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+    if metadata.st_uid != _current_euid() or metadata.st_mode & 0o077:
         raise ValueError("review receipt ownership or mode is unsafe")
     payload = json.loads(candidate.read_text(encoding="utf-8"))
     if not isinstance(payload, dict) or set(payload) != _RECEIPT_KEYS:
