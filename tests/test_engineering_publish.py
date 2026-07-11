@@ -1,0 +1,484 @@
+"""Direct tests for scripts/engineering_publish.py, the symlink-safe, transactional
+publisher for the engineering control plane.
+
+These tests exercise the publisher module in-process against throwaway pytest
+``tmp_path`` trees. They NEVER touch a real ~/.hermes/profiles tree: every
+``dest``/``staging`` root is a tmp_path directory. They prove the security
+property the module exists for -- full ancestor pinning against symlink
+redirection -- plus transactional rollback and idempotent recovery.
+
+The subprocess/end-to-end behaviour of scripts/install_profiles.sh (preflight,
+staging, migration, exact skill set) is covered separately by
+tests/test_install_profiles.py; this file focuses on the publication core.
+"""
+
+import errno
+import importlib.util
+import os
+import shutil
+import socket
+import stat
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MODULE_PATH = REPO_ROOT / "scripts" / "engineering_publish.py"
+
+_spec = importlib.util.spec_from_file_location("engineering_publish", MODULE_PATH)
+engineering_publish = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(engineering_publish)
+
+Publisher = engineering_publish.Publisher
+SKILLS = engineering_publish.SKILLS
+DIRECTORIES = engineering_publish.DIRECTORIES
+
+# Canonical staged content/mode per destination-relative leaf. _build_staging
+# writes exactly this, and the success assertions read it back.
+STAGED_SPEC = {
+    "runtime/eng_review_workflow": (b"staged review launcher\n", 0o755),
+    "runtime/eng_eval": (b"staged eval launcher\n", 0o755),
+    "runtime/operator-root": (b"/staged/root\n", 0o600),
+    "runtime/review-runtime.json": (b'{"staged":1}\n', 0o600),
+    "skills/eng-review/workflows/engineering-review.js": (b"staged workflow\n", 0o644),
+    "skills/eng-pipeline/SKILL.md": (b"staged eng-pipeline\n", 0o644),
+    "skills/eng-review/SKILL.md": (b"staged eng-review\n", 0o644),
+    "skills/eng-security/SKILL.md": (b"staged eng-security\n", 0o644),
+    "skills/eng-eval/SKILL.md": (b"staged eng-eval\n", 0o644),
+    "config.yaml": (b"model: staged\n", 0o640),
+}
+
+PUBS = engineering_publish._publications(True)
+LEAF_LABELS = [dest_rel for _src, dest_rel in PUBS]
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+
+
+def _write(path: Path, data: bytes, mode: int) -> None:
+    path.write_bytes(data)
+    os.chmod(path, mode)
+
+
+def _build_staging(dest: Path, name: str = ".engineering-control-plane.test",
+                   with_config: bool = True) -> Path:
+    """Create a staging tree mirroring what install_profiles.sh stages."""
+    staging = dest / name
+    staging.mkdir(parents=True)
+    for src_rel, dest_rel in engineering_publish._publications(with_config):
+        content, mode = STAGED_SPEC[dest_rel]
+        target = staging / src_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _write(target, content, mode)
+    return staging
+
+
+def _seed_operator(dest: Path, with_dirs: bool = True, with_config: bool = True) -> Path:
+    """Seed an operator-owned engineering profile tree."""
+    dest.mkdir(parents=True, exist_ok=True)
+    _write(dest / "SOUL.md", b"operator soul\n", 0o644)
+    if with_config:
+        _write(dest / "config.yaml", b"model: operator\n", 0o640)
+    if not with_dirs:
+        return dest
+    runtime = dest / "runtime"
+    runtime.mkdir()
+    _write(runtime / "eng_review_workflow", b"OPERATOR review launcher\n", 0o755)
+    _write(runtime / "eng_eval", b"OPERATOR eval launcher\n", 0o755)
+    _write(runtime / "operator-root", b"OPERATOR root\n", 0o600)
+    _write(runtime / "review-runtime.json", b'{"operator":1}\n', 0o600)
+    workflows = dest / "skills" / "eng-review" / "workflows"
+    workflows.mkdir(parents=True)
+    _write(workflows / "engineering-review.js", b"OPERATOR workflow\n", 0o644)
+    for skill in SKILLS:
+        skill_dir = dest / "skills" / skill
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        _write(skill_dir / "SKILL.md", f"OPERATOR {skill}\n".encode(), 0o644)
+    # An operator-owned skill outside the refresh manifest must survive untouched.
+    operator_skill = dest / "skills" / "eng-plan"
+    operator_skill.mkdir(parents=True, exist_ok=True)
+    _write(operator_skill / "SKILL.md", b"OPERATOR eng-plan (owned)\n", 0o644)
+    return dest
+
+
+def _snapshot(root: Path, exclude: tuple[str, ...] = ()) -> dict:
+    snapshot: dict = {}
+    for path in sorted(Path(root).rglob("*")):
+        rel = path.relative_to(root)
+        if rel.parts and rel.parts[0] in exclude:
+            continue
+        metadata = path.lstat()
+        mode = stat.S_IMODE(metadata.st_mode)
+        if stat.S_ISLNK(metadata.st_mode):
+            snapshot[str(rel)] = ("link", mode, os.readlink(path))
+        elif stat.S_ISREG(metadata.st_mode):
+            snapshot[str(rel)] = ("file", mode, path.read_bytes())
+        elif stat.S_ISDIR(metadata.st_mode):
+            snapshot[str(rel)] = ("dir", mode, None)
+        elif stat.S_ISFIFO(metadata.st_mode):
+            snapshot[str(rel)] = ("fifo", mode, None)
+        elif stat.S_ISSOCK(metadata.st_mode):
+            snapshot[str(rel)] = ("sock", mode, None)
+        else:
+            snapshot[str(rel)] = ("other", mode, None)
+    return snapshot
+
+
+def _rollback_temps(root: Path) -> list[str]:
+    found = []
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            if ".rollback." in name:
+                found.append(os.path.join(dirpath, name))
+    return found
+
+
+def _assert_published(dest: Path, with_config: bool = True) -> None:
+    for _src_rel, dest_rel in engineering_publish._publications(with_config):
+        content, mode = STAGED_SPEC[dest_rel]
+        target = dest / dest_rel
+        assert target.is_file() and not target.is_symlink(), f"{dest_rel} not published"
+        assert target.read_bytes() == content, f"{dest_rel} content wrong"
+        assert stat.S_IMODE(target.lstat().st_mode) == mode, f"{dest_rel} mode wrong"
+
+
+def _assert_operator_preserved(dest: Path) -> None:
+    assert (dest / "SOUL.md").read_bytes() == b"operator soul\n"
+    assert (dest / "skills" / "eng-plan" / "SKILL.md").read_bytes() == (
+        b"OPERATOR eng-plan (owned)\n"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# success + idempotency
+# --------------------------------------------------------------------------- #
+
+
+def test_success_publishes_all_and_preserves_modes(tmp_path):
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    staging = _build_staging(dest)
+
+    rc = Publisher(dest, staging, with_config=True).run()
+
+    assert rc == 0
+    _assert_published(dest)
+    _assert_operator_preserved(dest)
+    assert _rollback_temps(dest) == [], "rollback slots must be cleaned on success"
+
+
+def test_publishes_into_freshly_created_dirs(tmp_path):
+    dest = tmp_path / "engineering"
+    _seed_operator(dest, with_dirs=False)  # only SOUL.md + config.yaml exist
+    staging = _build_staging(dest)
+
+    rc = Publisher(dest, staging, with_config=True).run()
+
+    assert rc == 0
+    _assert_published(dest)
+    for relpath in DIRECTORIES:
+        target = dest / relpath
+        assert target.is_dir() and not target.is_symlink()
+    assert _rollback_temps(dest) == []
+
+
+def test_idempotent_reruns_preserve_content_and_operator_files(tmp_path):
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+
+    first = Publisher(dest, _build_staging(dest, name=".stg-1"), with_config=True).run()
+    assert first == 0
+    _assert_published(dest)
+
+    second = Publisher(dest, _build_staging(dest, name=".stg-2"), with_config=True).run()
+    assert second == 0
+    _assert_published(dest)
+    _assert_operator_preserved(dest)
+    assert _rollback_temps(dest) == []
+
+
+def test_no_live_profile_paths_referenced(tmp_path):
+    """Guard: the module never resolves a real home/profiles path on its own."""
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    publisher = Publisher(dest, _build_staging(dest), with_config=True)
+    assert str(tmp_path) in publisher.dest
+    assert str(tmp_path) in publisher.staging
+
+
+# --------------------------------------------------------------------------- #
+# ancestor pinning (the P2 fix)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("ancestor", DIRECTORIES)
+def test_ancestor_symlink_rejected_at_every_depth_without_mutation(tmp_path, ancestor):
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    attacker = tmp_path / "attacker" / ancestor.replace("/", "_")
+    attacker.mkdir(parents=True)
+    # Pre-build the sub-structure an attacker would need to capture writes, so a
+    # naive immediate-parent check could be fooled if the ancestor were followed.
+    if ancestor in ("skills", "skills/eng-review"):
+        (attacker / "workflows").mkdir(parents=True, exist_ok=True)
+
+    victim = dest / ancestor
+    shutil.rmtree(victim)
+    victim.symlink_to(attacker, target_is_directory=True)
+
+    staging = _build_staging(dest)
+    before = _snapshot(dest, exclude=(staging.name,))
+
+    result = Publisher(dest, staging, with_config=True).run()
+
+    assert result == 1
+    assert _snapshot(dest, exclude=(staging.name,)) == before, "ancestor symlink caused mutation"
+    # Nothing was written through the symlink into the attacker-controlled tree
+    # (only the empty scaffold dirs pre-created above may exist).
+    assert not any(p.is_file() for p in attacker.rglob("*")), (
+        "publication was redirected through an ancestor symlink"
+    )
+    assert _rollback_temps(dest) == []
+
+
+def test_ancestor_symlink_emits_unsafe_label(tmp_path, capfd):
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    attacker = tmp_path / "attacker"
+    attacker.mkdir()
+    victim = dest / "skills" / "eng-review"
+    shutil.rmtree(victim)
+    victim.symlink_to(attacker, target_is_directory=True)
+
+    result = Publisher(dest, _build_staging(dest), with_config=True).run()
+
+    assert result == 1
+    err = capfd.readouterr().err
+    assert "unsafe" in err
+    assert "skills/eng-review" in err
+    assert str(dest) not in err, "absolute paths must not leak into the error message"
+
+
+def test_dest_root_symlink_rejected(tmp_path, capfd):
+    real_root = tmp_path / "real-engineering"
+    _seed_operator(real_root)
+    staging = _build_staging(real_root)
+    symlinked_dest = tmp_path / "engineering"
+    symlinked_dest.symlink_to(real_root, target_is_directory=True)
+
+    # Pass the staging path via the symlinked dest; open_roots must refuse dest.
+    result = Publisher(symlinked_dest, symlinked_dest / staging.name, with_config=True).run()
+
+    assert result == 1
+    err = capfd.readouterr().err
+    assert "unsafe" in err
+    assert "engineering profile directory" in err
+    # The real tree behind the symlink must be untouched.
+    for _src_rel, dest_rel in PUBS:
+        content, _mode = STAGED_SPEC[dest_rel]
+        assert (real_root / dest_rel).read_bytes() != content
+
+
+def test_symlink_swap_after_validation_is_defeated_by_fd_pinning(tmp_path):
+    """A TOCTOU swap of a validated ancestor cannot redirect a pinned write."""
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    staging = _build_staging(dest)
+    attacker = tmp_path / "attacker"
+    attacker.mkdir()
+
+    publisher = Publisher(dest, staging, with_config=True)
+    publisher.open_roots()
+    publisher.ensure_dirs()
+    publisher.validate_targets()
+
+    # Swap the already-validated `runtime` directory for a symlink to an
+    # attacker-controlled tree, mid-publication. Rename the real directory aside
+    # (as a real attacker would) so its inode stays live and pinned.
+    moved = dest / "runtime_moved"
+    os.rename(dest / "runtime", moved)
+    (dest / "runtime").symlink_to(attacker, target_is_directory=True)
+
+    publisher.publish()
+    publisher.close()
+
+    # The launcher landed in the ORIGINAL (pinned) inode, now reached via the
+    # renamed path -- never through the attacker symlink.
+    published, _mode = STAGED_SPEC["runtime/eng_eval"]
+    assert (moved / "eng_eval").read_bytes() == published
+    assert not any(p.is_file() for p in attacker.rglob("*")), (
+        "write was redirected by a mid-run symlink swap"
+    )
+    assert (dest / "runtime").is_symlink()
+
+
+# --------------------------------------------------------------------------- #
+# unsafe target leaves
+# --------------------------------------------------------------------------- #
+
+
+def _plant_unsafe_leaf(dest: Path, relpath: str, kind: str, tmp_path: Path):
+    victim = dest / relpath
+    if victim.is_symlink() or victim.is_file():
+        victim.unlink()
+    elif victim.is_dir():
+        shutil.rmtree(victim)
+    victim.parent.mkdir(parents=True, exist_ok=True)
+    keep = None
+    if kind == "directory":
+        victim.mkdir()
+    elif kind == "resolving_symlink":
+        target = tmp_path / "leaf-targets" / relpath.replace("/", "_")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"redirected\n")
+        victim.symlink_to(target)
+    elif kind == "dangling_symlink":
+        victim.symlink_to(victim.parent / f"{victim.name}.missing")
+    elif kind == "fifo":
+        os.mkfifo(victim)
+    elif kind == "socket":
+        # AF_UNIX paths are capped (~104 bytes on macOS); bind by a short
+        # relative name from the leaf's own directory so the socket node lands
+        # exactly at ``victim`` without a live symlink or temp file elsewhere.
+        sock = socket.socket(socket.AF_UNIX)
+        cwd = os.getcwd()
+        os.chdir(victim.parent)
+        try:
+            sock.bind(victim.name)
+        finally:
+            os.chdir(cwd)
+        keep = sock
+    elif kind == "device":
+        try:
+            os.mknod(victim, stat.S_IFCHR | 0o600, os.makedev(1, 3))
+        except (PermissionError, OSError):
+            pytest.skip("device nodes require elevated privileges")
+    else:  # pragma: no cover - guard
+        raise AssertionError(kind)
+    return keep
+
+
+@pytest.mark.parametrize("relpath", LEAF_LABELS)
+@pytest.mark.parametrize(
+    "kind",
+    ["directory", "resolving_symlink", "dangling_symlink", "fifo", "socket", "device"],
+)
+def test_unsafe_target_leaf_rejected_without_mutation(tmp_path, relpath, kind):
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    keep = _plant_unsafe_leaf(dest, relpath, kind, tmp_path)
+    try:
+        staging = _build_staging(dest)
+        before = _snapshot(dest, exclude=(staging.name,))
+
+        result = Publisher(dest, staging, with_config=True).run()
+
+        assert result == 1
+        assert _snapshot(dest, exclude=(staging.name,)) == before
+        assert _rollback_temps(dest) == []
+    finally:
+        if keep is not None:
+            keep.close()
+
+
+def test_unsafe_leaf_emits_regular_file_message(tmp_path, capfd):
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    _plant_unsafe_leaf(dest, "runtime/eng_eval", "resolving_symlink", tmp_path)
+
+    result = Publisher(dest, _build_staging(dest), with_config=True).run()
+
+    assert result == 1
+    err = capfd.readouterr().err
+    assert "unsafe" in err
+    assert "runtime/eng_eval" in err
+    assert "regular file" in err
+    assert str(dest) not in err
+
+
+# --------------------------------------------------------------------------- #
+# transactional rollback + recovery
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("fail_step", range(1, len(PUBS) + 1))
+def test_move_failure_at_each_step_rolls_back_fully(tmp_path, monkeypatch, fail_step):
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    before = _snapshot(dest)
+    staging = _build_staging(dest)
+
+    real_move = Publisher._atomic_move
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == fail_step:
+            raise OSError(errno.EIO, "injected move failure")
+        return real_move(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", flaky)
+
+    result = Publisher(dest, staging, with_config=True).run()
+
+    assert result == 1
+    assert calls["n"] == fail_step, "injection did not fire on the expected step"
+    assert _snapshot(dest, exclude=(staging.name,)) == before, "partial published state after failure"
+    assert _rollback_temps(dest) == []
+
+
+def test_move_failure_rolls_back_created_directories(tmp_path, monkeypatch):
+    dest = tmp_path / "engineering"
+    _seed_operator(dest, with_dirs=False)  # only SOUL.md + config.yaml
+    before = _snapshot(dest)
+    staging = _build_staging(dest)
+
+    real_move = Publisher._atomic_move
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 5:  # fail on the deep workflow publish
+            raise OSError(errno.EIO, "injected move failure")
+        return real_move(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", flaky)
+
+    result = Publisher(dest, staging, with_config=True).run()
+
+    assert result == 1
+    # Every directory the publisher created must be removed again on rollback.
+    assert _snapshot(dest, exclude=(staging.name,)) == before
+    for relpath in DIRECTORIES:
+        assert not (dest / relpath).exists(), f"created dir {relpath} not rolled back"
+    assert _rollback_temps(dest) == []
+
+
+def test_reverts_then_recovers_on_a_clean_rerun(tmp_path, monkeypatch):
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    operator = _snapshot(dest)
+
+    real_move = Publisher._atomic_move
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 3:  # fail mid-run on the first attempt only
+            raise OSError(errno.EIO, "injected move failure")
+        return real_move(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", flaky)
+
+    failed = Publisher(dest, _build_staging(dest, name=".stg-fail"), with_config=True).run()
+    assert failed == 1
+    assert _snapshot(dest, exclude=(".stg-fail",)) == operator, "first run left partial state"
+
+    # A fresh, un-injected rerun must recover to the fully published tree.
+    recovered = Publisher(dest, _build_staging(dest, name=".stg-ok"), with_config=True).run()
+    assert recovered == 0
+    _assert_published(dest)
+    _assert_operator_preserved(dest)
+    assert _rollback_temps(dest) == []
