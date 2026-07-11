@@ -11,6 +11,7 @@ the repo's Dockerfile once per session.
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import os
 import shutil
@@ -26,11 +27,108 @@ IMAGE_TAG = os.environ.get("HERMES_TEST_IMAGE", "hermes-agent-harness:latest")
 DEFAULT_READY_TIMEOUT_S = 30.0
 
 
+def _read_dockerignore_patterns(repo_root: str) -> list[tuple[str, bool, bool]]:
+    path = Path(repo_root) / ".dockerignore"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+
+    patterns: list[tuple[str, bool, bool]] = []
+    for raw in lines:
+        pattern = raw.strip()
+        if not pattern or pattern.startswith("#"):
+            continue
+        negated = pattern.startswith("!")
+        if negated:
+            pattern = pattern[1:].strip()
+        pattern = pattern.lstrip("/")
+        dir_only = pattern.endswith("/")
+        pattern = pattern.rstrip("/")
+        if pattern:
+            patterns.append((pattern, negated, dir_only))
+    return patterns
+
+
+def _dockerignore_matches(pattern: str, *, dir_only: bool, rel_path: str) -> bool:
+    parts = rel_path.split("/")
+    if "/" not in pattern:
+        if any(fnmatch.fnmatchcase(part, pattern) for part in parts):
+            return True
+        if not dir_only and fnmatch.fnmatchcase(parts[-1], pattern):
+            return True
+        return False
+    return (
+        fnmatch.fnmatchcase(rel_path, pattern)
+        or fnmatch.fnmatchcase(rel_path, f"{pattern}/**")
+        or rel_path.startswith(f"{pattern}/")
+    )
+
+
+def _docker_context_included(
+    rel_path: str,
+    patterns: list[tuple[str, bool, bool]],
+) -> bool:
+    included = True
+    for pattern, negated, dir_only in patterns:
+        if _dockerignore_matches(pattern, dir_only=dir_only, rel_path=rel_path):
+            included = negated
+    return included
+
+
+def _negation_can_reinclude_child(
+    rel_dir: str,
+    patterns: list[tuple[str, bool, bool]],
+) -> bool:
+    prefix = f"{rel_dir}/"
+    for pattern, negated, _dir_only in patterns:
+        if not negated:
+            continue
+        if pattern.startswith(prefix) or rel_dir.startswith(f"{pattern}/"):
+            return True
+    return False
+
+
 def _hash_file(path: Path) -> bytes:
     digest = hashlib.sha256()
     with path.open("rb") as file:
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(chunk)
+    return digest.digest()
+
+
+def _docker_context_digest(repo_root: str) -> bytes:
+    root = Path(repo_root)
+    patterns = _read_dockerignore_patterns(repo_root)
+    digest = hashlib.sha256()
+    for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        current_path = Path(current)
+        kept_dirs: list[str] = []
+        for dirname in dirs:
+            path = current_path / dirname
+            rel = path.relative_to(root).as_posix()
+            if _docker_context_included(rel, patterns) or _negation_can_reinclude_child(
+                rel,
+                patterns,
+            ):
+                kept_dirs.append(dirname)
+        dirs[:] = kept_dirs
+
+        for filename in sorted(files):
+            path = current_path / filename
+            rel = path.relative_to(root).as_posix()
+            if not _docker_context_included(rel, patterns):
+                continue
+            digest.update(rel.encode())
+            digest.update(b"\0")
+            if path.is_symlink():
+                digest.update(b"symlink\0")
+                digest.update(os.readlink(path).encode())
+            elif path.is_file():
+                digest.update(b"file\0")
+                digest.update(_hash_file(path))
+            else:
+                digest.update(b"other\0")
     return digest.digest()
 
 
@@ -114,6 +212,8 @@ def _repo_source_id(repo_root: str) -> str:
             + (diff.stdout if diff.returncode == 0 else b"diff-error")
             + b"\0"
             + untracked_digest.digest()
+            + b"\0"
+            + _docker_context_digest(repo_root)
         ).hexdigest()
         return f"{head.stdout.strip()}:{dirty_digest}"
     dockerfile = Path(repo_root) / "Dockerfile"
