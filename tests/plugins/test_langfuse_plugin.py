@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import logging
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -671,6 +672,36 @@ class TestPlaceholderKeyDetection:
         warnings = [r for r in caplog.records if r.levelname == "WARNING"
                     and r.name == self.LOGGER_NAME]
         assert warnings == []
+
+    def test_valid_credentials_lazy_install_missing_sdk(self, monkeypatch, caplog):
+        """Configured Langfuse should self-heal a missing SDK through lazy deps."""
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("HERMES_LANGFUSE_PUBLIC_KEY", "pk-lf-real-public-xyz")
+        monkeypatch.setenv("HERMES_LANGFUSE_SECRET_KEY", "sk-lf-real-secret-xyz")
+
+        plugin = self._fresh_plugin()
+        monkeypatch.setattr(plugin, "Langfuse", None, raising=False)
+        _FakeLangfuse.instances.clear()
+
+        fake_module = types.ModuleType("langfuse")
+        fake_module.Langfuse = _FakeLangfuse
+        fake_module.propagate_attributes = object()
+        monkeypatch.setitem(sys.modules, "langfuse", fake_module)
+
+        calls = []
+        import tools.lazy_deps as lazy_deps
+        monkeypatch.setattr(
+            lazy_deps,
+            "ensure",
+            lambda feature, *, prompt=True: calls.append((feature, prompt)),
+        )
+
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER_NAME):
+            client = plugin._get_langfuse()
+
+        assert isinstance(client, _FakeLangfuse)
+        assert calls == [("observability.langfuse", False)]
+        assert "SDK unavailable" not in caplog.text
 
     def test_valid_prefixes_do_not_trigger_placeholder_warning(self, monkeypatch, caplog):
         """Real Langfuse keys (``pk-lf-…`` / ``sk-lf-…``) must pass the

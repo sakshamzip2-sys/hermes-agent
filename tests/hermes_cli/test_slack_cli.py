@@ -1,6 +1,8 @@
 """Tests for Slack CLI helpers."""
 
 import argparse
+import json
+from pathlib import Path
 
 from hermes_cli.slack_cli import _build_full_manifest
 from hermes_cli.subcommands.slack import build_slack_parser
@@ -59,6 +61,18 @@ class TestSlackFullManifest:
         assert "message.mpim" in bot_events
         # mpim:history is the scope message.mpim requires (per Slack docs);
         # mpim:read mirrors im:read for conversations.info classification.
+        assert "mpim:history" in bot_scopes
+        assert "mpim:read" in bot_scopes
+
+    def test_checked_in_manifest_includes_group_dm_surface(self):
+        """The repository manifest must not lag behind the CLI generator."""
+        manifest_path = Path(__file__).resolve().parents[2] / "slack-app-manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+
+        bot_scopes = manifest["oauth_config"]["scopes"]["bot"]
+        bot_events = manifest["settings"]["event_subscriptions"]["bot_events"]
+
+        assert "message.mpim" in bot_events
         assert "mpim:history" in bot_scopes
         assert "mpim:read" in bot_scopes
 

@@ -146,6 +146,22 @@ def _validate_langfuse_key(env_name: str, value: str) -> Optional[str]:
     )
 
 
+def _ensure_langfuse_sdk() -> bool:
+    """Lazy-install and import the Langfuse SDK when credentials are configured."""
+    global Langfuse, propagate_attributes
+    try:
+        from tools.lazy_deps import ensure as _lazy_ensure
+        _lazy_ensure("observability.langfuse", prompt=False)
+        from langfuse import Langfuse as _Langfuse, propagate_attributes as _propagate_attributes
+    except Exception as exc:
+        logger.warning("Langfuse plugin: SDK unavailable, traces will NOT be emitted: %s", exc)
+        return False
+
+    Langfuse = _Langfuse
+    propagate_attributes = _propagate_attributes
+    return True
+
+
 def _get_langfuse() -> Optional[Langfuse]:
     """Return a cached Langfuse client, or ``None`` if unavailable.
 
@@ -161,15 +177,24 @@ def _get_langfuse() -> Optional[Langfuse]:
     if _LANGFUSE_CLIENT is not None:
         return _LANGFUSE_CLIENT
 
-    if Langfuse is None:
-        _LANGFUSE_CLIENT = _INIT_FAILED
-        return None
-
     public_key = _env("HERMES_LANGFUSE_PUBLIC_KEY") or _env("LANGFUSE_PUBLIC_KEY")
     secret_key = _env("HERMES_LANGFUSE_SECRET_KEY") or _env("LANGFUSE_SECRET_KEY")
     if not (public_key and secret_key):
         _LANGFUSE_CLIENT = _INIT_FAILED
         return None
+
+    if Langfuse is None:
+        missing_sdk_issues = [
+            msg
+            for msg in (
+                _validate_langfuse_key("HERMES_LANGFUSE_PUBLIC_KEY", public_key),
+                _validate_langfuse_key("HERMES_LANGFUSE_SECRET_KEY", secret_key),
+            )
+            if msg
+        ]
+        if missing_sdk_issues or not _ensure_langfuse_sdk():
+            _LANGFUSE_CLIENT = _INIT_FAILED
+            return None
 
     # Reject placeholder credentials with a one-shot warning so the
     # operator sees the misconfiguration instead of silently shipping a
