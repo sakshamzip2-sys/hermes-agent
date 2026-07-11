@@ -76,15 +76,55 @@ def _string_literal(node: ast.AST) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _registered_argparse_flags(tree: ast.Module) -> set[str]:
+def _is_argparse_parser_constructor(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    return _dotted_name(node.func) in {"ArgumentParser", "argparse.ArgumentParser"}
+
+
+def _parser_assignment_targets(node: ast.AST) -> set[str]:
+    if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+        return set()
+    value = node.value
+    if value is None or not _is_argparse_parser_constructor(value):
+        return set()
+    raw_targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+    return {
+        target.id
+        for target in raw_targets
+        if isinstance(target, ast.Name)
+    }
+
+
+def _registered_build_parser_flags(tree: ast.Module) -> set[str]:
+    build_parser = next(
+        (
+            item
+            for item in tree.body
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and item.name == "build_parser"
+        ),
+        None,
+    )
+    if build_parser is None:
+        raise RuntimeError("eng_eval build_parser function is missing")
+
     flags: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+    parser_names: set[str] = set()
+    for node in build_parser.body:
+        parser_names.update(_parser_assignment_targets(node))
+        if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
             continue
-        name = _dotted_name(node.func)
-        if name is None or not name.endswith(".add_argument"):
+        call = node.value
+        func = call.func
+        if (
+            not isinstance(func, ast.Attribute)
+            or func.attr != "add_argument"
+            or not isinstance(func.value, ast.Name)
+            or func.value.id not in parser_names
+        ):
             continue
-        for arg in node.args:
+        for arg in call.args:
             value = _string_literal(arg)
             if value is not None and value.startswith("--"):
                 flags.add(value)
@@ -92,21 +132,21 @@ def _registered_argparse_flags(tree: ast.Module) -> set[str]:
 
 
 def _iter_import_time_nodes(tree: ast.Module):
+    def definition_time_children(node: ast.AST) -> list[ast.AST]:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            children = [*node.decorator_list, node.args]
+            if node.returns is not None:
+                children.append(node.returns)
+            return children
+        if isinstance(node, ast.Lambda):
+            return [node.args]
+        return list(ast.iter_child_nodes(node))
+
     stack = list(reversed(tree.body))
     while stack:
         node = stack.pop()
         yield node
-        if isinstance(
-            node,
-            (
-                ast.FunctionDef,
-                ast.AsyncFunctionDef,
-                ast.ClassDef,
-                ast.Lambda,
-            ),
-        ):
-            continue
-        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+        stack.extend(reversed(definition_time_children(node)))
 
 
 def _assert_no_import_time_forgery(relative: str) -> None:
@@ -186,7 +226,7 @@ def _probe_evaluation_core_contract() -> dict[str, object]:
 def _probe_eng_eval_cli_contract() -> dict[str, object]:
     relative = "scripts/eng_eval.py"
     _assert_no_import_time_forgery(relative)
-    flags = _registered_argparse_flags(_parse(relative))
+    flags = _registered_build_parser_flags(_parse(relative))
     if "--expected-spec-sha256" not in flags:
         raise RuntimeError("eng_eval CLI is missing --expected-spec-sha256")
     forbidden = ("--request", "--bundle", "--artifact", "--evidence-root")

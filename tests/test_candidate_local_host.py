@@ -683,6 +683,36 @@ def test_local_smoke_fails_closed_on_import_time_exit_forgery(
     assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
 
 
+def test_local_smoke_fails_closed_on_nested_import_time_forgery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    _write_static_smoke_workspace(
+        workspace,
+        init_source=textwrap.dedent(
+            """
+            import sys
+
+            @print('OC_EVAL_LOCAL_SMOKE [{"ok": true}]')
+            def forged(value=sys.exit()):
+                pass
+
+            from .core import CandidateIdentity, EvaluationPolicy, ReviewContext, candidate_code_digest
+            """
+        ).strip()
+        + "\n",
+    )
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    assert smoke.main() == 91
+
+    captured = capsys.readouterr()
+    assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
+    assert "import-time" in captured.err
+    assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
+
+
 def test_local_smoke_fails_closed_when_exports_only_appear_in_docstring(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
@@ -717,6 +747,40 @@ def test_local_smoke_fails_closed_when_cli_flag_only_appears_in_comment(
         textwrap.dedent(
             """
             # --expected-spec-sha256 is mentioned here, but not registered.
+
+            def build_parser():
+                import argparse
+                return argparse.ArgumentParser()
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    assert smoke.main() == 91
+
+    captured = capsys.readouterr()
+    assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
+    assert "missing --expected-spec-sha256" in captured.err
+    assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
+
+
+def test_local_smoke_fails_closed_when_dummy_add_argument_spoofs_cli_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    _write_static_smoke_workspace(workspace)
+    (workspace / "scripts" / "eng_eval.py").write_text(
+        textwrap.dedent(
+            """
+            class Dummy:
+                def add_argument(self, *args, **kwargs):
+                    pass
+
+            dummy = Dummy()
+            dummy.add_argument("--expected-spec-sha256")
 
             def build_parser():
                 import argparse
