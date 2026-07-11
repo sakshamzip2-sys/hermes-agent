@@ -97,17 +97,15 @@ def _start_tool_registry_preload(logger, *, delay_s: float = 0.0) -> None:
     global _tool_registry_preload_thread
     if _tool_registry_preload_thread is not None:
         return
-    deadline = time.monotonic() + 7.0
 
     def _load() -> None:
         global _preloaded_tool_definitions, _preloaded_mcp_complete
         try:
             if delay_s > 0:
                 time.sleep(delay_s)
+            mcp_complete = _wait_for_mcp_inventory(timeout=7.0)
             model_tools = importlib.import_module("model_tools")
             tools = model_tools.get_tool_definitions(quiet_mode=True)
-            remaining = max(0.0, deadline - time.monotonic())
-            mcp_complete = _wait_for_mcp_inventory(timeout=remaining)
             if _configured_mcp_toolsets():
                 tools = model_tools.get_tool_definitions(quiet_mode=True)
             _preloaded_mcp_complete = mcp_complete
