@@ -20,6 +20,7 @@ test runner at ``scripts/run_tests.sh``.
 """
 
 import asyncio
+import gc
 import os
 import socket
 import sys
@@ -435,6 +436,51 @@ def _hermetic_environment(tmp_path, monkeypatch):
 def _isolate_hermes_home(_hermetic_environment):
     """Alias preserved for any test that yields this name explicitly."""
     return None
+
+
+@pytest.fixture(autouse=True)
+def _reset_hermes_logging_between_tests(_hermetic_environment):
+    """Close per-test Hermes log handlers before they exhaust process FDs.
+
+    ``setup_logging()`` is process-global, while ``HERMES_HOME`` is per-test in
+    this suite. Tests that initialize agents/gateways therefore create rotating
+    handlers for that test's temporary ``logs/`` directory. Without teardown,
+    the async logging listener keeps each file descriptor open until process
+    exit, and monolithic pytest runs eventually fail with ``EMFILE`` while a
+    later fixture tries to create a tempdir. Reset only Hermes' own queued file
+    handlers; pytest's capture/logging handlers are left alone.
+    """
+    yield
+    try:
+        import hermes_logging
+
+        hermes_logging._reset_queued_handlers()
+        hermes_logging._logging_initialized = False
+        hermes_logging.clear_session_context()
+    except Exception:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _collect_cycles_under_fd_pressure():
+    """Collect cyclic test objects before leaked descriptors starve fixtures.
+
+    Several tests create SQLite-backed session stores through mock-heavy object
+    graphs. CPython closes those DB handles when the graph is collected, but a
+    long monolithic pytest process can reach the OS file-descriptor limit before
+    the cyclic GC decides to run. Keep the common path cheap: count descriptors
+    after each test and only force collection when pressure is already high.
+    """
+    yield
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        fd_count = len(os.listdir("/proc/self/fd"))
+    except OSError:
+        gc.collect()
+        return
+    if fd_count >= 256:
+        gc.collect()
 
 
 # ── Module-level state reset — replaced by per-file process isolation ──────
