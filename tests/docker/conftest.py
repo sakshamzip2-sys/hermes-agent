@@ -15,6 +15,7 @@ import fnmatch
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -112,14 +113,17 @@ def _docker_context_digest(repo_root: str) -> bytes:
                 patterns,
             ):
                 kept_dirs.append(dirname)
-        dirs[:] = kept_dirs
+        dirs[:] = sorted(kept_dirs)
 
         for filename in sorted(files):
             path = current_path / filename
             rel = path.relative_to(root).as_posix()
             if not _docker_context_included(rel, patterns):
                 continue
+            path_mode = stat.S_IMODE(path.lstat().st_mode)
             digest.update(rel.encode())
+            digest.update(b"\0")
+            digest.update(f"{path_mode:o}".encode())
             digest.update(b"\0")
             if path.is_symlink():
                 digest.update(b"symlink\0")
