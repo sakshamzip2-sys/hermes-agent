@@ -34,6 +34,7 @@ from tools.delegate_tool import (
     _strip_blocked_tools,
     _resolve_child_credential_pool,
     _resolve_delegation_credentials,
+    _task_runtime_override,
     _inherit_parent_base_url,
 )
 
@@ -1312,6 +1313,30 @@ class TestDelegationCredentialResolution(unittest.TestCase):
         )
         self.assertEqual(creds["request_overrides"], {"extra_body": {"store": False}})
         self.assertEqual(creds["max_output_tokens"], 3072)
+
+    @patch("hermes_cli.runtime_provider.resolve_runtime_provider")
+    def test_task_runtime_override_preserves_named_custom_provider(self, mock_resolve):
+        mock_resolve.return_value = {
+            "provider": "custom",
+            "model": "real-model",
+            "base_url": "https://gateway.example/v1",
+            "api_key": "gateway-key",
+            "api_mode": "chat_completions",
+        }
+        inherited = {
+            "model": "parent-model",
+            "provider": "openrouter",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": "parent-key",
+            "api_mode": "chat_completions",
+        }
+
+        creds = _task_runtime_override(inherited, model="real-model", provider="gateway")
+
+        self.assertEqual(creds["provider"], "gateway")
+        self.assertEqual(creds["model"], "real-model")
+        self.assertEqual(creds["base_url"], "https://gateway.example/v1")
+        mock_resolve.assert_called_once_with(requested="gateway", target_model="real-model")
 
     @patch("hermes_cli.runtime_provider.resolve_runtime_provider")
     def test_standard_provider_not_overwritten_by_configured_name(self, mock_resolve):

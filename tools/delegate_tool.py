@@ -3453,7 +3453,7 @@ def _task_runtime_override(creds: dict, *, model: Optional[str], provider: Optio
             rt = resolve_runtime_provider(requested=provider, target_model=model)
             return {
                 "model": model or rt.get("model"),
-                "provider": rt.get("provider"),
+                "provider": provider if rt.get("provider") == _RUNTIME_PROVIDER_CUSTOM else rt.get("provider"),
                 "base_url": rt.get("base_url"),
                 "api_key": rt.get("api_key"),
                 "api_mode": rt.get("api_mode"),

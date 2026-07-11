@@ -186,6 +186,28 @@ def test_local_host_checks_exact_bundle_runs_fixed_suite_and_removes_checkout(
     assert not root.exists()
 
 
+def test_local_host_uses_pinned_git_when_path_is_untrusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    request, bundle, artifact = _fixture(tmp_path)
+    operator = _operator_repo(tmp_path / "operator")
+    git = shutil.which("git")
+    assert git is not None
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+        git_executable=git,
+    )
+    monkeypatch.setenv("PATH", str(tmp_path / "definitely-missing"))
+
+    lease = host.acquire(request)
+    assert host._observed[lease.id].commit_sha == request.candidate.commit_sha
+    assert host.release(lease).confirmed_absent is True
+
+
 def test_local_host_rejects_tampered_artifact_before_creating_a_lease(tmp_path: Path):
     request, bundle, artifact = _fixture(tmp_path)
     artifact.write_bytes(artifact.read_bytes() + b"tampered")

@@ -360,7 +360,7 @@ class LocalBundleHost:
             if artifact_digest != request.candidate.artifact_sha256:
                 raise ValueError("copied candidate artifact digest does not match the request")
             clone = subprocess.run(
-                ("git", "clone", "--no-checkout", str(bundle_copy), str(checkout)),
+                (self._git_executable, "clone", "--no-checkout", str(bundle_copy), str(checkout)),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -370,7 +370,7 @@ class LocalBundleHost:
             if clone.returncode != 0:
                 raise RuntimeError(f"bundle clone failed: {clone.stderr.strip()}")
             checkout_result = subprocess.run(
-                ("git", "checkout", "--detach", request.candidate.commit_sha),
+                (self._git_executable, "checkout", "--detach", request.candidate.commit_sha),
                 cwd=checkout,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -589,15 +589,14 @@ class LocalBundleHost:
         if _file_sha256(self.artifact_path) != request.candidate.artifact_sha256:
             raise ValueError("candidate artifact digest does not match the request")
 
-    @staticmethod
-    def _verify_checkout(checkout: Path, request: EvaluationRequest) -> tuple[str, str]:
+    def _verify_checkout(self, checkout: Path, request: EvaluationRequest) -> tuple[str, str]:
         values: dict[str, str] = {}
         for name, revision in (
             ("commit", "HEAD"),
             ("tree", "HEAD^{tree}"),
         ):
             result = subprocess.run(
-                ("git", "rev-parse", revision),
+                (self._git_executable, "rev-parse", revision),
                 cwd=checkout,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -613,7 +612,7 @@ class LocalBundleHost:
         if values["tree"] != request.candidate.tree_sha:
             raise ValueError("checked-out tree does not match the candidate")
         base = subprocess.run(
-            ("git", "merge-base", "--is-ancestor", request.candidate.base_sha, "HEAD"),
+            (self._git_executable, "merge-base", "--is-ancestor", request.candidate.base_sha, "HEAD"),
             cwd=checkout,
             stdin=subprocess.DEVNULL,
             capture_output=True,
