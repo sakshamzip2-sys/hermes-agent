@@ -20,6 +20,7 @@ from collections.abc import Iterator
 import pytest
 
 IMAGE_TAG = os.environ.get("HERMES_TEST_IMAGE", "hermes-agent-harness:latest")
+DEFAULT_READY_TIMEOUT_S = 30.0
 
 
 def _docker_available() -> bool:
@@ -135,10 +136,22 @@ def docker_exec_sh(
     )
 
 
+def docker_ready_timeout(default: float = DEFAULT_READY_TIMEOUT_S) -> float:
+    """Return the docker cont-init readiness timeout for this test run."""
+    raw = os.environ.get("HERMES_DOCKER_READY_TIMEOUT")
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 def wait_for_container_ready(
     container: str,
     *,
-    deadline_s: float = 30.0,
+    deadline_s: float | None = None,
     interval_s: float = 0.25,
 ) -> None:
     """Poll until the container has finished s6 cont-init (stage2 + reconcile).
@@ -150,10 +163,11 @@ def wait_for_container_ready(
     cont-init chain (UID remap, chown, config seeding, skills sync,
     browser discovery, config migration) has run.
 
-    Raises ``TimeoutError`` if the container never becomes ready — much
-    better than a fixed ``time.sleep()`` that either wastes time on fast
-    machines or flakes on slow ones.
+    Raises ``TimeoutError`` if the container never becomes ready. Set
+    ``HERMES_DOCKER_READY_TIMEOUT`` to raise the default deadline on
+    slower CI/VM runners.
     """
+    deadline_s = docker_ready_timeout() if deadline_s is None else deadline_s
     end = time.monotonic() + deadline_s
     while time.monotonic() < end:
         r = docker_exec(
@@ -188,7 +202,8 @@ def start_container(
         timeout: ``docker run`` subprocess timeout.
 
     Returns the container name. Raises on ``docker run`` failure or if
-    the container never finishes cont-init within 30s.
+    the container never finishes cont-init within the configured readiness
+    deadline.
     """
     args = ["docker", "run", "-d", "--name", name]
     for e in env:
