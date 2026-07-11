@@ -1,72 +1,149 @@
 #!/usr/bin/env python3
 """Sandbox-compatible operator smoke checks for local engineering eval.
 
-The parent process is trusted operator code mounted from /operator. Candidate
-code only runs in child interpreters, so a malicious candidate can crash or
-hard-exit only its own probe, not the operator process that decides the gate.
+The trusted operator process inspects candidate files as data. It deliberately
+does not import candidate modules: import-time side effects in the candidate
+must be unable to print a forged pass marker or terminate the proof process.
 """
 
 from __future__ import annotations
 
+import ast
 import json
-import os
-import subprocess
 import sys
-import textwrap
 from pathlib import Path
 
 
 WORKSPACE = Path("/workspace")
-TIMEOUT_SECONDS = 30
 
 
-def _child_env() -> dict[str, str]:
+def _read_source(relative: str) -> str:
+    path = WORKSPACE / relative
+    if not path.is_file():
+        raise RuntimeError(f"{relative} is missing")
+    return path.read_text(encoding="utf-8")
+
+
+def _parse(relative: str) -> ast.Module:
+    return ast.parse(_read_source(relative), filename=f"/workspace/{relative}")
+
+
+def _dotted_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = _dotted_name(node.value)
+        return f"{parent}.{node.attr}" if parent else node.attr
+    return None
+
+
+def _assert_no_import_time_forgery(relative: str) -> None:
+    tree = _parse(relative)
+    forbidden_calls = {"print", "os._exit", "posix._exit", "sys.exit"}
+    for node in tree.body:
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            name = _dotted_name(node.value.func)
+            if name in forbidden_calls:
+                raise RuntimeError(f"{relative} has import-time {name} call")
+        if isinstance(node, ast.Raise):
+            name = _dotted_name(node.exc.func) if isinstance(node.exc, ast.Call) else _dotted_name(node.exc)
+            if name == "SystemExit":
+                raise RuntimeError(f"{relative} has import-time SystemExit")
+
+
+def _class_methods(tree: ast.Module, class_name: str) -> set[str]:
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            return {
+                item.name
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+    raise RuntimeError(f"class {class_name} is missing")
+
+
+def _module_functions(tree: ast.Module) -> set[str]:
     return {
-        "HOME": "/home/eval",
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "PATH": "/workspace/.venv/bin:/usr/local/bin:/usr/bin:/bin",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONHASHSEED": "0",
-        "PYTHONNOUSERSITE": "1",
-        "TZ": "UTC",
+        item.name
+        for item in tree.body
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
 
 
-def _run_probe(name: str, body: str) -> dict[str, object]:
-    code = (
-        "import json, sys\n"
-        "from pathlib import Path\n"
-        f"sys.path.insert(0, {WORKSPACE.as_posix()!r})\n"
-        + textwrap.dedent(body).strip()
-        + "\n"
-    )
-    completed = subprocess.run(
-        (sys.executable, "-I", "-c", code),
-        cwd=WORKSPACE,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=TIMEOUT_SECONDS,
-        env=_child_env(),
-        check=False,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError(
-            f"{name} failed rc={completed.returncode}\n"
-            f"stdout={completed.stdout[-2000:]}\n"
-            f"stderr={completed.stderr[-2000:]}"
-        )
-    lines = [line for line in completed.stdout.splitlines() if line.strip()]
-    if not lines:
-        raise RuntimeError(f"{name} produced no probe result")
-    try:
-        payload = json.loads(lines[-1])
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"{name} produced non-json result: {lines[-1]!r}") from exc
-    if payload.get("probe") != name or payload.get("ok") is not True:
-        raise RuntimeError(f"{name} returned an invalid result: {payload!r}")
-    return payload
+def _assigned_literal(tree: ast.Module, name: str):
+    for node in tree.body:
+        target = None
+        value = None
+        if isinstance(node, ast.Assign):
+            for raw_target in node.targets:
+                if isinstance(raw_target, ast.Name) and raw_target.id == name:
+                    target = raw_target
+                    value = node.value
+                    break
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id == name:
+                target = node.target
+                value = node.value
+        if target is not None and value is not None:
+            return ast.literal_eval(value)
+    raise RuntimeError(f"{name} assignment is missing")
+
+
+def _probe_evaluation_core_contract() -> dict[str, object]:
+    for relative in (
+        "plugins/oc_orchestrator/evaluation/__init__.py",
+        "plugins/oc_orchestrator/evaluation/core.py",
+    ):
+        _assert_no_import_time_forgery(relative)
+    init_source = _read_source("plugins/oc_orchestrator/evaluation/__init__.py")
+    core_tree = _parse("plugins/oc_orchestrator/evaluation/core.py")
+    required = ("CandidateIdentity", "EvaluationPolicy", "ReviewContext", "candidate_code_digest")
+    missing_exports = [name for name in required if name not in init_source]
+    if missing_exports:
+        raise RuntimeError(f"evaluation exports missing: {missing_exports}")
+    for class_name in ("CandidateIdentity", "EvaluationPolicy", "ReviewContext"):
+        methods = _class_methods(core_tree, class_name)
+        if "validate" not in methods:
+            raise RuntimeError(f"{class_name}.validate is missing")
+    if "candidate_code_digest" not in _module_functions(core_tree):
+        raise RuntimeError("candidate_code_digest function is missing")
+    return {"probe": "evaluation_core_static_contract", "ok": True}
+
+
+def _probe_eng_eval_cli_contract() -> dict[str, object]:
+    relative = "scripts/eng_eval.py"
+    _assert_no_import_time_forgery(relative)
+    source = _read_source(relative)
+    if '"--expected-spec-sha256"' not in source and "'--expected-spec-sha256'" not in source:
+        raise RuntimeError("eng_eval CLI is missing --expected-spec-sha256")
+    forbidden = ("--request", "--bundle", "--artifact", "--evidence-root")
+    leaked = [flag for flag in forbidden if flag in source]
+    if leaked:
+        raise RuntimeError(f"eng_eval CLI exposes internal input flags: {leaked}")
+    return {"probe": "eng_eval_cli_static_contract", "ok": True}
+
+
+def _probe_local_host_suite_contract() -> dict[str, object]:
+    relative = "plugins/oc_orchestrator/evaluation/local_host.py"
+    _assert_no_import_time_forgery(relative)
+    suites = _assigned_literal(_parse(relative), "_SUITES")
+    expected = {
+        "opencomputer.release",
+        "opencomputer.engineering",
+        "opencomputer.evaluator",
+    }
+    if not expected <= set(suites):
+        raise RuntimeError(f"local host suites missing: {sorted(expected - set(suites))}")
+    for suite, commands in suites.items():
+        if not commands:
+            raise RuntimeError(f"{suite} has no commands")
+        for command in commands:
+            if not command or command[0] not in {"@python", "@ruff"}:
+                raise RuntimeError(f"{suite} has an invalid command: {command!r}")
+            joined = " ".join(command)
+            if "/workspace/tests" in joined or "pytest" in joined:
+                raise RuntimeError(f"{suite} runs candidate-controlled pytest: {command!r}")
+    return {"probe": "local_host_suite_static_contract", "ok": True}
 
 
 def main() -> int:
@@ -74,75 +151,15 @@ def main() -> int:
         print("workspace is missing", file=sys.stderr)
         return 90
 
-    probes = {
-        "evaluation_core_contract": """
-            from plugins.oc_orchestrator.evaluation import (
-                CandidateIdentity,
-                EvaluationPolicy,
-                ReviewContext,
-                candidate_code_digest,
-            )
-            candidate = CandidateIdentity(
-                repository="Open-Computer-AI/OpenComputerV2",
-                base_sha="1" * 40,
-                commit_sha="2" * 40,
-                tree_sha="3" * 40,
-                bundle_sha256="4" * 64,
-                artifact_sha256="5" * 64,
-            )
-            policy = EvaluationPolicy(
-                environment="local_sandbox",
-                ttl_seconds=900,
-                max_cost_micros=250000,
-            )
-            context = ReviewContext(
-                repository="Open-Computer-AI/OpenComputerV2",
-                spec_path="SPEC.md",
-                spec_sha256="6" * 64,
-                candidate_manifest_sha256="7" * 64,
-                workflow_sha256="8" * 64,
-                model="claude-opus-4-8",
-                evaluation_suite="opencomputer.evaluator",
-            )
-            candidate.validate()
-            policy.validate()
-            context.validate()
-            digest = candidate_code_digest(
-                candidate.repository,
-                candidate.base_sha,
-                candidate.commit_sha,
-                candidate.tree_sha,
-            )
-            assert len(digest) == 64
-            print(json.dumps({"probe": "evaluation_core_contract", "ok": True}))
-        """,
-        "eng_eval_cli_contract": """
-            from scripts.eng_eval import build_parser
-            help_text = build_parser().format_help()
-            forbidden = ("--request", "--bundle", "--artifact", "--evidence-root")
-            assert not any(flag in help_text for flag in forbidden)
-            assert "--expected-spec-sha256" in help_text
-            print(json.dumps({"probe": "eng_eval_cli_contract", "ok": True}))
-        """,
-        "local_host_suite_contract": """
-            from plugins.oc_orchestrator.evaluation.local_host import _SUITES
-            expected = {
-                "opencomputer.release",
-                "opencomputer.engineering",
-                "opencomputer.evaluator",
-            }
-            assert expected <= set(_SUITES)
-            for commands in _SUITES.values():
-                assert commands
-                for command in commands:
-                    assert command[0] in {"@python", "@ruff"}
-                    assert "/workspace/tests" not in command
-                    assert "pytest" not in " ".join(command)
-            print(json.dumps({"probe": "local_host_suite_contract", "ok": True}))
-        """,
-    }
-
-    results = [_run_probe(name, body) for name, body in probes.items()]
+    try:
+        results = [
+            _probe_evaluation_core_contract(),
+            _probe_eng_eval_cli_contract(),
+            _probe_local_host_suite_contract(),
+        ]
+    except RuntimeError as exc:
+        print(f"OC_EVAL_LOCAL_SMOKE_FAILED {exc}", file=sys.stderr)
+        return 91
     print("OC_EVAL_LOCAL_SMOKE " + json.dumps(results, sort_keys=True))
     return 0
 

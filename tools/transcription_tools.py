@@ -1396,8 +1396,9 @@ def _transcribe_mistral(file_path: str, model_name: str) -> Dict[str, Any]:
 
     try:
         try:
-            from tools.lazy_deps import ensure as _lazy_ensure
-            _lazy_ensure("stt.mistral", prompt=False)
+            if "mistralai" not in os.sys.modules and "mistralai.client" not in os.sys.modules:
+                from tools.lazy_deps import ensure as _lazy_ensure
+                _lazy_ensure("stt.mistral", prompt=False)
         except ImportError:
             pass
         from mistralai.client import Mistral

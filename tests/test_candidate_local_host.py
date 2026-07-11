@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import shutil
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,7 @@ from plugins.oc_orchestrator.evaluation import (
 
 
 ATTESTATION_KEY = base64.urlsafe_b64encode(b"local-host-review-attestation-key!").decode()
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _fake_sandbox_binary() -> str:
@@ -550,6 +553,134 @@ def test_operator_gate_uses_pinned_config_and_tests_not_candidate_controlled(tmp
     assert "/workspace/scripts" not in op_cmd
     assert "/workspace/tests" not in op_cmd
     assert host.release(lease).confirmed_absent is True
+
+
+def _load_local_smoke_module():
+    spec = importlib.util.spec_from_file_location(
+        "eng_eval_local_smoke_under_test",
+        REPO_ROOT / "scripts" / "eng_eval_local_smoke.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_static_smoke_workspace(root: Path, *, init_source: str | None = None) -> None:
+    eval_dir = root / "plugins" / "oc_orchestrator" / "evaluation"
+    eval_dir.mkdir(parents=True)
+    scripts_dir = root / "scripts"
+    scripts_dir.mkdir()
+    (eval_dir / "__init__.py").write_text(
+        init_source
+        or "from .core import CandidateIdentity, EvaluationPolicy, ReviewContext, candidate_code_digest\n",
+        encoding="utf-8",
+    )
+    (eval_dir / "core.py").write_text(
+        textwrap.dedent(
+            """
+            class CandidateIdentity:
+                def validate(self):
+                    pass
+
+            class EvaluationPolicy:
+                def validate(self):
+                    pass
+
+            class ReviewContext:
+                def validate(self):
+                    pass
+
+            def candidate_code_digest(repository, base_sha, commit_sha, tree_sha):
+                return "0" * 64
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (scripts_dir / "eng_eval.py").write_text(
+        textwrap.dedent(
+            """
+            def build_parser():
+                import argparse
+                parser = argparse.ArgumentParser()
+                parser.add_argument("--expected-spec-sha256", required=True)
+                return parser
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    (eval_dir / "local_host.py").write_text(
+        textwrap.dedent(
+            """
+            _SUITES = {
+                "opencomputer.release": (
+                    ("@python", "/operator/scripts/eng_eval_local_smoke.py"),
+                    ("@ruff", "check", "--config", "/operator/pyproject.toml", "/workspace"),
+                ),
+                "opencomputer.engineering": (
+                    ("@python", "/operator/scripts/eng_eval_local_smoke.py"),
+                ),
+                "opencomputer.evaluator": (
+                    ("@python", "/operator/scripts/eng_eval_local_smoke.py"),
+                    (
+                        "@ruff",
+                        "check",
+                        "--config",
+                        "/operator/pyproject.toml",
+                        "/workspace/plugins/oc_orchestrator/evaluation",
+                        "/workspace/scripts",
+                    ),
+                ),
+            }
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_local_smoke_static_contract_passes_without_importing_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    _write_static_smoke_workspace(workspace)
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    assert smoke.main() == 0
+
+    captured = capsys.readouterr()
+    assert "OC_EVAL_LOCAL_SMOKE " in captured.out
+    assert "static_contract" in captured.out
+
+
+def test_local_smoke_fails_closed_on_import_time_exit_forgery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    _write_static_smoke_workspace(
+        workspace,
+        init_source=textwrap.dedent(
+            """
+            import os
+            print('OC_EVAL_LOCAL_SMOKE [{"ok": true, "probe": "evaluation_core_static_contract"}]')
+            os._exit(0)
+            from .core import CandidateIdentity, EvaluationPolicy, ReviewContext, candidate_code_digest
+            """
+        ).strip()
+        + "\n",
+    )
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    assert smoke.main() == 91
+
+    captured = capsys.readouterr()
+    assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
+    assert "import-time" in captured.err
+    assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
 
 
 def test_local_operator_pytest_fails_closed_as_untrusted_same_process_evidence(

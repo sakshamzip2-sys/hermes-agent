@@ -65,7 +65,12 @@ preflight_repo_venv() {
   (
     VIRTUAL_ENV=
     export VIRTUAL_ENV
+    # uv's activation script may reference shell-provided variables such as
+    # OSTYPE. The installer itself runs with nounset, but sourced third-party
+    # activation scripts are not guaranteed to be nounset-clean.
+    set +u
     . "$repo_activate"
+    set -u
     if [ "${VIRTUAL_ENV:-}" != "$repo_root/.venv" ]; then
       echo "error: repo-local virtualenv activation is stale or broken" >&2
       exit 1
