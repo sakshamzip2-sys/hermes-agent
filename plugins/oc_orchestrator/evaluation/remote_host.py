@@ -95,6 +95,22 @@ ulimit -f 524288
 ulimit -n 1024
 ulimit -u 512 2>/dev/null || true
 ulimit -v 4194304 2>/dev/null || true
+final_rc=0
+
+record_rc() {
+  rc=$1
+  if [ "$rc" -ne 0 ] && [ "$final_rc" -eq 0 ]; then
+    final_rc=$rc
+  fi
+}
+
+run_and_record() {
+  set +e
+  "$@"
+  rc=$?
+  set -e
+  record_rc "$rc"
+}
 
 run_operator_pytest() {
   label=$1
@@ -122,21 +138,23 @@ run_candidate_tests() {
 
 case "$suite" in
   opencomputer.release)
-    run_operator_pytest opencomputer-release -c "$operator/pyproject.toml" \
+    run_and_record run_operator_pytest opencomputer-release -c "$operator/pyproject.toml" \
       --rootdir="$operator" --import-mode=importlib -o "pythonpath=$checkout" \
       "$operator/tests" -q --tb=short
-    /opt/opencomputer-eval/.venv/bin/ruff check --no-cache --config "$operator/pyproject.toml" "$checkout"
-    run_candidate_tests
+    echo "## ruff"
+    run_and_record /opt/opencomputer-eval/.venv/bin/ruff check --no-cache --config "$operator/pyproject.toml" "$checkout"
+    run_and_record run_candidate_tests
     ;;
   opencomputer.engineering)
-    run_operator_pytest opencomputer-engineering -c "$operator/pyproject.toml" \
+    run_and_record run_operator_pytest opencomputer-engineering -c "$operator/pyproject.toml" \
       --rootdir="$operator" --import-mode=importlib -o "pythonpath=$checkout" \
       "$operator/tests" -q --tb=short
-    /opt/opencomputer-eval/.venv/bin/ruff check --no-cache --config "$operator/pyproject.toml" "$checkout"
-    run_candidate_tests
+    echo "## ruff"
+    run_and_record /opt/opencomputer-eval/.venv/bin/ruff check --no-cache --config "$operator/pyproject.toml" "$checkout"
+    run_and_record run_candidate_tests
     ;;
   opencomputer.evaluator)
-    run_operator_pytest opencomputer-evaluator -c "$operator/pyproject.toml" \
+    run_and_record run_operator_pytest opencomputer-evaluator -c "$operator/pyproject.toml" \
       --rootdir="$operator" --import-mode=importlib -o "pythonpath=$checkout" \
       "$operator/tests/test_candidate_evaluation.py" \
       "$operator/tests/test_candidate_local_host.py" \
@@ -146,15 +164,17 @@ case "$suite" in
       "$operator/tests/test_engineering_review_workflow.py" \
       "$operator/tests/test_engineering_profile.py" \
       "$operator/tests/test_eval_harness.py" -q --tb=short
-    /opt/opencomputer-eval/.venv/bin/ruff check --no-cache --config "$operator/pyproject.toml" \
+    echo "## ruff"
+    run_and_record /opt/opencomputer-eval/.venv/bin/ruff check --no-cache --config "$operator/pyproject.toml" \
       "$checkout/plugins/oc_orchestrator/evaluation" "$checkout/scripts"
-    run_candidate_tests
+    run_and_record run_candidate_tests
     ;;
   *)
     echo "suite is not allowlisted"
     exit 90
     ;;
 esac
+exit "$final_rc"
 """
 
 

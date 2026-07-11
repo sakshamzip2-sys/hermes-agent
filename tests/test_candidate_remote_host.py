@@ -603,6 +603,10 @@ def test_remote_setup_and_suite_are_separate_and_bound_to_base_and_head():
     assert "run_operator_pytest opencomputer-release" in _REMOTE_SUITE_SCRIPT
     assert "run_operator_pytest opencomputer-engineering" in _REMOTE_SUITE_SCRIPT
     assert "run_operator_pytest opencomputer-evaluator" in _REMOTE_SUITE_SCRIPT
+    assert "run_and_record run_operator_pytest" in _REMOTE_SUITE_SCRIPT
+    assert "run_and_record /opt/opencomputer-eval/.venv/bin/ruff" in _REMOTE_SUITE_SCRIPT
+    assert "run_and_record run_candidate_tests" in _REMOTE_SUITE_SCRIPT
+    assert 'exit "$final_rc"' in _REMOTE_SUITE_SCRIPT
 
 
 def test_remote_operator_pytest_fails_closed_without_trusted_runner():
@@ -622,6 +626,80 @@ def test_remote_operator_pytest_fails_closed_without_trusted_runner():
     assert "OC_EVAL_PYTEST_JUNIT" not in body
     assert "OC_EVAL_PYTEST_EVIDENCE_INVALID" not in body
     assert "validate_pytest_junit" not in script
+
+
+def test_remote_suite_continues_collecting_evidence_after_operator_pytest_fails_closed(
+    tmp_path: Path,
+):
+    root = tmp_path / "remote"
+    checkout = root / "candidate"
+    operator = root / "operator"
+    checkout.mkdir(parents=True)
+    operator.mkdir()
+    (operator / "pyproject.toml").write_text("[project]\nname = \"operator\"\n", encoding="utf-8")
+    (operator / "tests").mkdir()
+    (operator / "tests" / "test_operator.py").write_text(
+        "def test_operator():\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    subprocess.run(("git", "init", "-q"), cwd=checkout, check=True)
+    subprocess.run(("git", "config", "user.name", "Eval Test"), cwd=checkout, check=True)
+    subprocess.run(("git", "config", "user.email", "eval@example.invalid"), cwd=checkout, check=True)
+    (checkout / "pkg.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(("git", "add", "."), cwd=checkout, check=True)
+    subprocess.run(("git", "commit", "-qm", "base"), cwd=checkout, check=True)
+    base = subprocess.run(
+        ("git", "rev-parse", "HEAD"),
+        cwd=checkout,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    (checkout / "tests").mkdir()
+    (checkout / "tests" / "test_candidate_added.py").write_text(
+        "def test_candidate_added():\n    assert True\n",
+        encoding="utf-8",
+    )
+    subprocess.run(("git", "add", "."), cwd=checkout, check=True)
+    subprocess.run(("git", "commit", "-qm", "candidate"), cwd=checkout, check=True)
+    head = subprocess.run(
+        ("git", "rev-parse", "HEAD"),
+        cwd=checkout,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    script = (
+        "remote_ruff() { echo RUFF_RAN \"$@\"; return 0; }\n"
+        + (
+            _REMOTE_SUITE_SCRIPT.replace(
+                "ulimit -u 512 2>/dev/null || true",
+                ":",
+            ).replace(
+                "/opt/opencomputer-eval/.venv/bin/ruff check",
+                "remote_ruff",
+            )
+        )
+    )
+    script_path = tmp_path / "remote-suite.sh"
+    script_path.write_text(script, encoding="utf-8")
+
+    result = subprocess.run(
+        ("bash", str(script_path), str(root), base, head, "opencomputer.release"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 91
+    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in result.stdout
+    assert "## ruff" in result.stdout
+    assert "RUFF_RAN" in result.stdout
+    assert "## candidate-tests" in result.stdout
+    assert "tests/test_candidate_added.py" in result.stdout
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in result.stdout
 
 
 def test_remote_candidate_gate_fails_closed_without_trusted_evidence():
