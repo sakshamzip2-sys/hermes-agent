@@ -114,6 +114,17 @@ def _docker_context_digest(repo_root: str) -> bytes:
             ):
                 kept_dirs.append(dirname)
         dirs[:] = sorted(kept_dirs)
+        for dirname in dirs:
+            path = current_path / dirname
+            rel = path.relative_to(root).as_posix()
+            if not _docker_context_included(rel, patterns):
+                continue
+            path_mode = stat.S_IMODE(path.lstat().st_mode)
+            digest.update(rel.encode())
+            digest.update(b"\0")
+            digest.update(f"{path_mode:o}".encode())
+            digest.update(b"\0")
+            digest.update(b"dir\0")
 
         for filename in sorted(files):
             path = current_path / filename
