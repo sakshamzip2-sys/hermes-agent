@@ -334,3 +334,47 @@ def test_runner_gives_each_file_an_isolated_basetemp(tmp_path: Path) -> None:
     assert len(paths) == 2, proc.stdout
     assert len(set(paths)) == 2
     assert all("hermes-pytest-" in path for path in paths)
+
+
+def test_split_form_basetemp_passes_through_to_pytest(tmp_path: Path) -> None:
+    """A bare split-form ``--basetemp /path`` remains a pytest argument."""
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    handoff = tmp_path / "tmp-path.txt"
+    (probe_dir / "test_basetemp_probe.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n\n"
+        "def test_records_tmp_path(tmp_path):\n"
+        "    Path(os.environ['TMP_PATH_HANDOFF']).write_text(str(tmp_path))\n",
+        encoding="utf-8",
+    )
+    explicit_base = tmp_path / "explicit-basetemp"
+    env = os.environ.copy()
+    env["TMP_PATH_HANDOFF"] = str(handoff)
+    repo_root = Path(__file__).resolve().parent.parent
+    runner = repo_root / "scripts" / "run_tests_parallel.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(runner),
+            "--paths",
+            str(probe_dir),
+            "-j",
+            "1",
+            "--file-timeout",
+            "30",
+            "--basetemp",
+            str(explicit_base),
+            "-q",
+        ],
+        cwd=repo_root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+
+    assert proc.returncode == 0, proc.stdout
+    assert "No test files to run" not in proc.stdout
+    assert handoff.read_text(encoding="utf-8").startswith(str(explicit_base))

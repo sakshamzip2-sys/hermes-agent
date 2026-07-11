@@ -18,7 +18,7 @@ def test_tools_overview_waits_for_preload_and_uses_model_tool_defs(monkeypatch):
         def is_alive(self):
             return self._alive
 
-        def join(self):
+        def join(self, timeout=None):
             self.joined = True
             self._alive = False
 
@@ -46,3 +46,57 @@ def test_tools_overview_waits_for_preload_and_uses_model_tool_defs(monkeypatch):
     assert "assembled_visible_tool" in output
     assert "[assembled]" in output
     assert "showing discovered tools so far" not in output
+
+
+def test_tools_overview_returns_discovered_mcp_before_preload_finishes(monkeypatch):
+    from tools.registry import registry
+    from tui_gateway import slash_worker
+
+    class SlowPreloadThread:
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            return None
+
+    monkeypatch.setattr(slash_worker, "_tool_registry_preload_thread", SlowPreloadThread())
+    monkeypatch.setattr(slash_worker, "_preloaded_tool_definitions", None)
+    monkeypatch.setattr(slash_worker, "_TOOLS_PRELOAD_WAIT_S", 1.0)
+    monkeypatch.setattr(
+        slash_worker,
+        "_configured_mcp_toolsets",
+        lambda: {"mcp-profileprobe"},
+    )
+    monkeypatch.setattr(
+        slash_worker,
+        "_mcp_toolsets_ready",
+        lambda expected: expected == {"mcp-profileprobe"},
+    )
+    monkeypatch.setattr(
+        slash_worker,
+        "_wait_for_mcp_inventory",
+        lambda timeout=7.0: True,
+    )
+    monkeypatch.setattr(
+        slash_worker,
+        "_registry_tool_definitions_for_toolsets",
+        lambda toolsets=None: [
+            {
+                "function": {
+                    "name": "mcp__profileprobe__hermes_61922_profile_probe",
+                    "description": "Profile-local MCP probe.",
+                }
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        registry,
+        "get_toolset_for_tool",
+        lambda name: "mcp-profileprobe",
+    )
+
+    output = slash_worker._render_tools_overview()
+
+    assert "mcp__profileprobe__hermes_61922_profile_probe" in output
+    assert "[mcp-profileprobe]" in output
+    assert "showing discovered tools so far" in output

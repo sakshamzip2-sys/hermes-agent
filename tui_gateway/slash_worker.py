@@ -52,6 +52,9 @@ def _env_float(name: str, default: float) -> float:
 
 _WATCHDOG_POLL_S = max(0.05, _env_float("HERMES_SLASH_WATCHDOG_POLL_S", 2.0))
 _ORPHAN_GRACE_S = max(0.0, _env_float("HERMES_SLASH_WATCHDOG_GRACE_S", 5.0))
+_TOOLS_PRELOAD_WAIT_S = max(
+    0.0, _env_float("HERMES_SLASH_TOOLS_PRELOAD_WAIT_S", 8.0)
+)
 _in_flight = threading.Event()  # set while a command is executing
 
 
@@ -121,10 +124,11 @@ def _start_tool_registry_preload(logger, *, delay_s: float = 0.0) -> None:
     thread.start()
 
 
-def _wait_for_tool_registry_preload() -> None:
+def _wait_for_tool_registry_preload(timeout: float | None = None) -> bool:
     thread = _tool_registry_preload_thread
     if thread is not None and thread.is_alive():
-        thread.join()
+        thread.join(timeout=timeout)
+    return thread is None or not thread.is_alive()
 
 
 def _configured_mcp_toolsets() -> set[str]:
@@ -153,6 +157,22 @@ def _mcp_toolsets_ready(expected_toolsets: set[str]) -> bool:
     except Exception:
         return False
     return expected_toolsets.issubset(registered_toolsets)
+
+
+def _registry_tool_definitions_for_toolsets(
+    toolsets: set[str] | None = None,
+) -> list[dict]:
+    from tools.registry import registry
+
+    if toolsets:
+        names = {
+            name
+            for toolset in toolsets
+            for name in registry.get_tool_names_for_toolset(toolset)
+        }
+    else:
+        names = set(registry.get_all_tool_names())
+    return registry.get_definitions(names, quiet=True)
 
 
 def _wait_for_mcp_inventory(timeout: float = 7.0) -> bool:
@@ -214,15 +234,38 @@ def _is_bare_tools_command(command: str) -> bool:
 
 def _render_tools_overview() -> str:
     """Render bare /tools without constructing a full HermesCLI instance."""
-    _wait_for_tool_registry_preload()
-    from model_tools import get_tool_definitions, get_toolset_for_tool
+    expected_toolsets = _configured_mcp_toolsets()
+    deadline = time.monotonic() + _TOOLS_PRELOAD_WAIT_S
+    preload_complete = _wait_for_tool_registry_preload(timeout=0)
+    while not preload_complete:
+        if expected_toolsets and _mcp_toolsets_ready(expected_toolsets):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        preload_complete = _wait_for_tool_registry_preload(
+            timeout=min(0.05, remaining),
+        )
 
-    tools = _preloaded_tool_definitions
-    if tools is None:
-        mcp_complete = _wait_for_mcp_inventory(timeout=7.0)
-        tools = get_tool_definitions(quiet_mode=True)
+    if preload_complete:
+        from model_tools import get_tool_definitions, get_toolset_for_tool
+
+        tools = _preloaded_tool_definitions
+        if tools is None:
+            mcp_complete = _wait_for_mcp_inventory(timeout=7.0)
+            tools = get_tool_definitions(quiet_mode=True)
+        else:
+            mcp_complete = _preloaded_mcp_complete
     else:
-        mcp_complete = _preloaded_mcp_complete
+        remaining = max(0.0, deadline - time.monotonic())
+        mcp_complete = _wait_for_mcp_inventory(timeout=min(0.5, remaining))
+        tools = _registry_tool_definitions_for_toolsets(
+            expected_toolsets if expected_toolsets else None
+        )
+
+        from tools.registry import registry
+
+        get_toolset_for_tool = registry.get_toolset_for_tool
     if not tools:
         return "(;_;) No tools available"
 
@@ -251,7 +294,10 @@ def _render_tools_overview() -> str:
             lines.append(f"    * {name:<20} - {desc}")
         lines.append("")
 
-    if not mcp_complete:
+    if not preload_complete:
+        lines.append("  Tool registry is still warming; showing discovered tools so far.")
+        lines.append("")
+    elif not mcp_complete:
         lines.append("  MCP discovery is still warming; late tools may appear shortly.")
         lines.append("")
     lines.append(f"  Total: {len(tools)} tools  ヽ(^o^)ノ")

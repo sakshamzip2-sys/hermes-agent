@@ -705,8 +705,11 @@ def main() -> int:
         "-j", "--jobs", "--paths", "--include-integration",
         "--file-timeout", "--slice", "--generate-slices", "--files",
     }
-    # pytest short flags that consume the NEXT token as their value.
-    PYTEST_VALUE_FLAGS = {"-k", "-m", "-p", "-o", "-c", "-r", "-W"}
+    # pytest flags that consume the NEXT token as their value.
+    PYTEST_VALUE_FLAGS = {
+        "-k", "-m", "-p", "-o", "-c", "-r", "-W",
+        "--basetemp",
+    }
 
     def _is_our_flag(tok: str) -> bool:
         # Match exact (``-j``, ``--paths``), ``=``-joined (``--paths=x``),
