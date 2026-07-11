@@ -1,0 +1,212 @@
+#!/usr/bin/python3 -I
+"""Launch the operator-pinned engineering evaluation control plane."""
+
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+
+METADATA_NAME = "review-runtime.json"
+METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
+METADATA_KEYS = {
+    "schema_version",
+    "operator_root",
+    "git_executable",
+    "claude_executable",
+    "bwrap_executable",
+    "ssh_executable",
+    "scp_executable",
+}
+SAFE_EXECUTABLE = re.compile(r"^/[A-Za-z0-9._/@%+=:,~-]+$")
+UNSAFE_PRELAUNCH_ENV = {
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "PYTHONHOME",
+    "PYTHONPATH",
+}
+PRESERVED_ENV = {
+    "LANG",
+    "LC_ALL",
+    "OC_REVIEW_ATTESTATION_KEY",
+    "TERM",
+    "TZ",
+    "OC_EVAL_API_TOKEN",
+    "OC_EVAL_SSH_KEY_FILE",
+}
+# OC_EVAL_API_URL is deliberately NOT preserved: the eval API URL is
+# authoritative operator policy read from trusted profile config, never from the
+# caller environment, so a scoped eval token cannot be redirected to an
+# attacker-controlled endpoint.
+
+
+def fail() -> None:
+    print("trusted engineering evaluation runtime is unavailable", file=sys.stderr)
+    raise SystemExit(78)
+
+
+def regular_file(
+    path: Path,
+    *,
+    owner_only: bool = False,
+    executable: bool = False,
+) -> bool:
+    if not path.is_absolute() or path.is_symlink():
+        return False
+    metadata = path.lstat()
+    owners = {os.geteuid()} if owner_only else {0, os.geteuid()}
+    unsafe_mode = 0o077 if owner_only else 0o022
+    return bool(
+        stat.S_ISREG(metadata.st_mode)
+        and metadata.st_uid in owners
+        and not metadata.st_mode & unsafe_mode
+        and (not executable or metadata.st_mode & 0o111)
+    )
+
+
+def trusted_executable(value: object) -> bool:
+    if not isinstance(value, str) or not SAFE_EXECUTABLE.fullmatch(value):
+        return False
+    path = Path(value)
+    if (
+        path.resolve(strict=True) != path
+        or not regular_file(path, executable=True)
+        or path.parent.is_symlink()
+    ):
+        return False
+    parent = path.parent.stat()
+    return bool(
+        stat.S_ISDIR(parent.st_mode)
+        and parent.st_uid in {0, os.geteuid()}
+        and not parent.st_mode & 0o022
+    )
+
+
+def trusted_python(path: Path) -> bool:
+    if not path.is_absolute() or path.parent.is_symlink():
+        return False
+    link = path.lstat()
+    if stat.S_ISLNK(link.st_mode):
+        if link.st_uid not in {0, os.geteuid()}:
+            return False
+    elif not stat.S_ISREG(link.st_mode):
+        return False
+    parent = path.parent.stat()
+    if (
+        not stat.S_ISDIR(parent.st_mode)
+        or parent.st_uid not in {0, os.geteuid()}
+        or parent.st_mode & 0o022
+    ):
+        return False
+    return trusted_executable(os.fspath(path.resolve(strict=True)))
+
+
+try:
+    if any(os.environ.get(key) for key in UNSAFE_PRELAUNCH_ENV):
+        fail()
+    launcher = Path(__file__).absolute()
+    if launcher.is_symlink() or not regular_file(launcher):
+        fail()
+    runtime_dir = launcher.parent.resolve(strict=True)
+    runtime_metadata = runtime_dir.stat()
+    if (
+        runtime_dir.is_symlink()
+        or runtime_metadata.st_uid != os.geteuid()
+        or runtime_metadata.st_mode & 0o022
+    ):
+        fail()
+
+    metadata_path = runtime_dir / METADATA_NAME
+    if not regular_file(metadata_path, owner_only=True):
+        fail()
+    payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != METADATA_KEYS
+        or payload.get("schema_version") != 1
+        or not trusted_executable(payload.get("git_executable"))
+        or not trusted_executable(payload.get("claude_executable"))
+        or not trusted_executable(payload.get("bwrap_executable"))
+        or not trusted_executable(payload.get("ssh_executable"))
+        or not trusted_executable(payload.get("scp_executable"))
+    ):
+        fail()
+
+    root_file = runtime_dir / "operator-root"
+    if not regular_file(root_file, owner_only=True):
+        fail()
+    root_lines = root_file.read_text(encoding="utf-8").splitlines()
+    if not root_lines:
+        fail()
+    root_value = root_lines[0].strip()
+    if not root_value or not Path(root_value).is_absolute():
+        fail()
+
+    operator_value = payload.get("operator_root")
+    if not isinstance(operator_value, str) or not Path(operator_value).is_absolute():
+        fail()
+    operator_root = Path(operator_value)
+    if Path(root_value).resolve(strict=True) != operator_root.resolve(strict=True):
+        fail()
+    operator_metadata = operator_root.stat()
+    git_marker = operator_root / ".git"
+    git_metadata = git_marker.lstat()
+    if (
+        operator_root.is_symlink()
+        or operator_root.resolve(strict=True) != operator_root
+        or not stat.S_ISDIR(operator_metadata.st_mode)
+        or operator_metadata.st_uid not in {0, os.geteuid()}
+        or operator_metadata.st_mode & 0o022
+        or git_marker.is_symlink()
+        or not git_marker.exists()
+        or not (stat.S_ISREG(git_metadata.st_mode) or stat.S_ISDIR(git_metadata.st_mode))
+        or git_metadata.st_uid not in {0, os.geteuid()}
+        or git_metadata.st_mode & 0o022
+    ):
+        fail()
+
+    runner = operator_root / "scripts" / "eng_eval.py"
+    python = operator_root / ".venv" / "bin" / "python"
+    runner_parent = runner.parent.stat()
+    if (
+        runner.resolve(strict=True) != runner
+        or not regular_file(runner)
+        or runner_parent.st_uid not in {0, os.geteuid()}
+        or runner_parent.st_mode & 0o022
+        or not trusted_python(python)
+    ):
+        fail()
+
+    profile_home = runtime_dir.parent
+    profile_metadata = profile_home.stat()
+    if (
+        profile_home.is_symlink()
+        or not stat.S_ISDIR(profile_metadata.st_mode)
+        or profile_metadata.st_uid != os.geteuid()
+        or profile_metadata.st_mode & 0o022
+    ):
+        fail()
+
+    trusted_paths = {
+        os.fspath(Path(value).parent)
+        for key, value in payload.items()
+        if key.endswith("_executable") and isinstance(value, str)
+    }
+    trusted_paths.add(os.fspath(python.resolve(strict=True).parent))
+    environment = {key: os.environ[key] for key in PRESERVED_ENV if key in os.environ}
+    environment["HOME"] = os.fspath(profile_home)
+    environment["HERMES_HOME"] = os.fspath(profile_home)
+    environment[METADATA_ENV] = os.fspath(metadata_path)
+    environment["PATH"] = ":".join(sorted(trusted_paths))
+    os.execve(
+        os.fspath(python),
+        (os.fspath(python), "-I", os.fspath(runner), *sys.argv[1:]),
+        environment,
+    )
+except (json.JSONDecodeError, OSError, ValueError):
+    fail()

@@ -25,32 +25,41 @@ structured verdict, BEFORE the eval stage, so architectural drift is caught chea
    terminal(command="git -C <worktree> --no-pager diff <base>...HEAD", workdir="<worktree>",
    timeout=60). Read `SPEC.md` (the parent-of-parent plan handoff names it).
 
-2. **Delegate the review to Claude Code, read-only, with the reviewer agent def.** The
-   canonical reviewer definition is version-controlled at `.hermes/agents/reviewer.md`;
-   the OPERATIVE definition is passed INLINE via `--agents` so it travels with the
-   invocation into any target repo (a repo-local `.claude/agents/reviewer.md` is a
-   local-only convenience and is gitignored in this repo):
+2. **Delegate through the version-controlled dynamic Workflow (`engineering-review.js`),
+   read-only.** The
+   workflow first binds the exact candidate, then fans out independent eight-file batch
+   reviewers that each apply all four review lenses, gives every proposed finding to a
+   fresh adversarial verifier, and lets a held-out synthesizer gate the result. Dead or
+   missing verifier output is unverified and
+   blocks PASS. `MAX_CHANGED_FILES` and the CLI budget cap the fan-out and spend:
 
-   terminal(command="claude -p 'Review this change against its spec and return exactly
-   one verdict PASS, REVISE, or REJECT with concrete file:line reasons. Treat tests as
-   immutable — a weakened or deleted test is an automatic REJECT. SPEC: <SPEC.md>. DIFF:
-   <diff>.' --agents '{\"reviewer\": {\"description\": \"Independent diff-vs-spec reviewer\",
-   \"prompt\": \"You are an independent reviewer; read only; verdict PASS/REVISE/REJECT
-   with file:line reasons; tests are immutable.\"}}' --agent reviewer --model
-   claude-opus-4-8 --effort xhigh --allowedTools 'Read Glob Grep Bash(git diff*)'
-   --output-format json --max-budget-usd 2 --no-session-persistence",
-   workdir="<worktree>", timeout=180)
+   terminal(command="\"$HERMES_HOME/runtime/eng_review_workflow\" --repo <worktree> --repository
+   <owner/name> --base <full-base-sha> --head <full-head-sha> --spec SPEC.md --kind review
+   --model claude-opus-4-8 --max-budget-usd 4 --timeout 600",
+   workdir="<worktree>", timeout=660)
 
-   Pin `--model claude-opus-4-8 --effort xhigh` here (and in eng-security) so
-   review/security use the requested Claude Code default instead of relying on ambient
-   CLI state.
+   The wrapper resolves full Git SHAs, requires a clean tree, hashes the spec and binary
+   diff, enforces a 32-file candidate bound, batches material files into groups of eight,
+   renders those immutable values into the Workflow, and re-checks them afterward. Only
+   then does it HMAC-attest one receipt bound to the whole candidate, spec hash,
+   workflow hash, model, and eval suite rather than to an individual batch.
+   It invokes Claude with `ultracode:`, `Workflow Read Glob Grep`, inspection-only git,
+   `--effort xhigh`, `--max-budget-usd`, and no session persistence. The attestation key
+   is removed from Claude's environment.
 
-   Parse the verdict and `total_cost_usd` (post cost to the blackboard).
+   The launcher and workflow template both come from the already-installed engineering
+   profile/operator checkout, never from the candidate branch. A candidate that changes
+   the review/eval control plane cannot self-attest that change; it requires an
+   out-of-band fresh review before operators install the new runtime.
+
+   Parse the verdict plus `spec_sha256`, `workflow_sha256`, `model`,
+   `evaluation_suite`, and `receipt_path` (post cost and these context values to the
+   blackboard so eval can verify the same planner handoff).
 
 3. **Act on the verdict.**
    - **PASS**: complete your card with a handoff summary carrying the verdict and the
      specific things you checked. The security stage runs next.
-   - **REVISE / REJECT**: do NOT complete green. Block your card
+   - **REVISE / REJECT / BLOCKED**: do NOT complete green. Block your card
      (`kanban_block`/`oc kanban block <id>`) with the concrete issues as the reason and
      let the coordinator route a bounded fix (this counts against the eval-fail cap).
      A wrong PASS is worse than an over-cautious REVISE.
@@ -69,7 +78,7 @@ structured verdict, BEFORE the eval stage, so architectural drift is caught chea
 1. **Independent + read-only** — different context/model from the builder; you never edit.
 2. **Diff against the spec** — judge what was asked, not your own preference.
 3. **Tests are immutable** — a weakened test is an automatic REJECT.
-4. **Concrete verdict** — PASS / REVISE / REJECT with file:line reasons; your verdict
+4. **Concrete verdict** — PASS / REVISE / REJECT / BLOCKED with file:line reasons; your verdict
    gates progress, so a wrong PASS is the worst outcome.
 5. **Block, do not fix** — on REVISE/REJECT, block the card with reasons; the bounded
    fix is routed by the coordinator, counted against the eval-fail cap.

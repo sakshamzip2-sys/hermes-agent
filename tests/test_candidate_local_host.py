@@ -1,0 +1,547 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from plugins.oc_orchestrator.evaluation import (
+    CandidateIdentity,
+    EvaluationPolicy,
+    EvaluationRequest,
+    ReviewContext,
+    build_review_receipt,
+)
+from plugins.oc_orchestrator.evaluation import local_host
+from plugins.oc_orchestrator.evaluation.local_host import LocalBundleHost
+from plugins.oc_orchestrator.evaluation import (
+    EvaluationStatus,
+    FileEvaluationStore,
+    evaluate_candidate,
+)
+
+
+ATTESTATION_KEY = base64.urlsafe_b64encode(b"local-host-review-attestation-key!").decode()
+
+
+def _fake_sandbox_binary() -> str:
+    return shutil.which("true") or sys.executable
+
+
+def _real_bwrap_or_skip() -> str:
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        pytest.skip("bubblewrap is required for the real local sandbox isolation check")
+    return bwrap
+
+
+def _run(*command: str, cwd: Path) -> str:
+    result = subprocess.run(
+        command,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _context(candidate: CandidateIdentity, suite: str) -> ReviewContext:
+    return ReviewContext(
+        repository=candidate.repository,
+        spec_path="SPEC.md",
+        spec_sha256="6" * 64,
+        candidate_manifest_sha256="7" * 64,
+        workflow_sha256="8" * 64,
+        model="claude-opus-4-8",
+        evaluation_suite=suite,
+    )
+
+
+def _receipts(candidate: CandidateIdentity, context: ReviewContext):
+    return tuple(
+        build_review_receipt(
+            kind=kind,
+            candidate_code_digest=candidate.code_digest,
+            context=context,
+            checks=[{"name": kind, "passed": True, "evidence": "verified"}],
+            attestation_key=ATTESTATION_KEY,
+        )
+        for kind in ("review", "security")
+    )
+
+
+def _request_for(
+    candidate: CandidateIdentity,
+    *,
+    suite: str = "opencomputer.evaluator",
+) -> EvaluationRequest:
+    context = _context(candidate, suite)
+    return EvaluationRequest(
+        run_id="eval-local-host-001",
+        candidate=candidate,
+        suite=suite,
+        review_context=context,
+        review_receipts=_receipts(candidate, context),
+        policy=EvaluationPolicy(
+            environment="local_sandbox",
+            ttl_seconds=300,
+            max_cost_micros=1,
+        ),
+    )
+
+
+def _fixture(tmp_path: Path) -> tuple[EvaluationRequest, Path, Path]:
+    repository = tmp_path / "source"
+    repository.mkdir()
+    _run("git", "init", "-q", cwd=repository)
+    _run("git", "config", "user.name", "Eval Test", cwd=repository)
+    _run("git", "config", "user.email", "eval@example.invalid", cwd=repository)
+    tracked = repository / "tracked.txt"
+    tracked.write_text("exact candidate\n", encoding="utf-8")
+    _run("git", "add", "tracked.txt", cwd=repository)
+    _run("git", "commit", "-qm", "candidate", cwd=repository)
+
+    commit = _run("git", "rev-parse", "HEAD", cwd=repository)
+    tree = _run("git", "rev-parse", "HEAD^{tree}", cwd=repository)
+    bundle = tmp_path / "candidate.bundle"
+    artifact = tmp_path / "candidate.tar"
+    _run("git", "bundle", "create", str(bundle), "HEAD", cwd=repository)
+    _run("git", "archive", "--format=tar", "-o", str(artifact), "HEAD", cwd=repository)
+
+    candidate = CandidateIdentity(
+        repository="Open-Computer-AI/OpenComputerV2",
+        base_sha=commit,
+        commit_sha=commit,
+        tree_sha=tree,
+        bundle_sha256=_sha256(bundle),
+        artifact_sha256=_sha256(artifact),
+    )
+    request = _request_for(candidate)
+    return request, bundle, artifact
+
+
+def test_local_host_checks_exact_bundle_runs_fixed_suite_and_removes_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    request, bundle, artifact = _fixture(tmp_path)
+    monkeypatch.setitem(
+        local_host._SUITES,
+        request.suite,
+        ((sys.executable, "-c", "print('candidate suite ran')"),),
+    )
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    monkeypatch.setattr(local_host, "_run", lambda *_args, **_kwargs: (0, "candidate suite ran"))
+
+    lease = host.acquire(request)
+    root = host._roots[lease.id]
+    execution = host.execute(lease, request)
+    cleanup = host.release(lease)
+
+    assert execution.candidate_digest == request.candidate.digest
+    assert execution.command_exit_codes == (0,)
+    assert "candidate suite ran" in execution.output
+    assert cleanup.confirmed_absent is True
+    assert not root.exists()
+
+
+def test_local_host_rejects_tampered_artifact_before_creating_a_lease(tmp_path: Path):
+    request, bundle, artifact = _fixture(tmp_path)
+    artifact.write_bytes(artifact.read_bytes() + b"tampered")
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+
+    with pytest.raises(ValueError, match="artifact digest"):
+        host.acquire(request)
+
+    assert host._roots == {}
+
+
+def test_local_host_rejects_unlisted_suite_but_still_allows_cleanup(tmp_path: Path):
+    request, bundle, artifact = _fixture(tmp_path)
+    request = _request_for(request.candidate, suite="attacker.command")
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    lease = host.acquire(request)
+
+    with pytest.raises(ValueError, match="not allowlisted"):
+        host.execute(lease, request)
+
+    assert host.release(lease).confirmed_absent is True
+
+
+def test_local_host_removes_partial_checkout_after_candidate_tree_mismatch(tmp_path: Path):
+    request, bundle, artifact = _fixture(tmp_path)
+    bad_candidate = CandidateIdentity(
+        repository=request.candidate.repository,
+        base_sha=request.candidate.base_sha,
+        commit_sha=request.candidate.commit_sha,
+        tree_sha="f" * 40,
+        bundle_sha256=request.candidate.bundle_sha256,
+        artifact_sha256=request.candidate.artifact_sha256,
+    )
+    bad_request = _request_for(bad_candidate, suite=request.suite)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+
+    with pytest.raises(ValueError, match="tree does not match"):
+        host.acquire(bad_request)
+
+    assert host._roots == {}
+
+
+def test_local_sandbox_hides_host_files_secrets_and_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    request, bundle, artifact = _fixture(tmp_path)
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("must stay hidden\n", encoding="utf-8")
+    monkeypatch.setenv("OC_REVIEW_ATTESTATION_KEY", "must-not-enter-candidate")
+    probe = (
+        "import os, socket; from pathlib import Path; "
+        f"print('outside=' + str(Path({str(outside)!r}).exists())); "
+        "print('secret=' + str(os.getenv('OC_REVIEW_ATTESTATION_KEY'))); "
+        "s=socket.socket(); print('network=' + str(s.connect_ex(('1.1.1.1', 53))))"
+    )
+    monkeypatch.setitem(local_host._SUITES, request.suite, ((sys.executable, "-c", probe),))
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        sandbox_binary=_real_bwrap_or_skip(),
+    )
+    lease = host.acquire(request)
+
+    execution = host.execute(lease, request)
+    cleanup = host.release(lease)
+
+    assert "outside=False" in execution.output
+    assert "secret=None" in execution.output
+    assert "network=0" not in execution.output
+    assert cleanup.confirmed_absent is True
+
+
+def test_local_host_executes_private_input_snapshots_not_mutable_source_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    request, bundle, artifact = _fixture(tmp_path)
+    monkeypatch.setitem(
+        local_host._SUITES,
+        request.suite,
+        ((sys.executable, "-c", "print('snapshot ran')"),),
+    )
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    monkeypatch.setattr(local_host, "_run", lambda *_args, **_kwargs: (0, "snapshot ran"))
+    lease = host.acquire(request)
+    bundle.write_bytes(b"source path changed after acquire")
+    artifact.write_bytes(b"source path changed after acquire")
+
+    execution = host.execute(lease, request)
+    cleanup = host.release(lease)
+
+    assert execution.candidate_digest == request.candidate.digest
+    assert "snapshot ran" in execution.output
+    assert cleanup.confirmed_absent is True
+
+
+def test_operator_suites_never_execute_candidate_owned_runner_scripts():
+    for commands in local_host._SUITES.values():
+        for command in commands:
+            assert not any(argument.startswith("scripts/") for argument in command)
+            assert "tests" not in set(command)
+            assert "." not in set(command)
+            assert "/operator/pyproject.toml" in command
+            assert "bash" not in command[:1]
+
+
+def test_local_sandbox_binds_operator_harness_read_only(tmp_path: Path):
+    request, bundle, artifact = _fixture(tmp_path)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    lease = host.acquire(request)
+    command = host._resolve_operator_command(local_host._SUITES["opencomputer.evaluator"][0])
+    sandbox = host._sandbox_command(host._roots[lease.id] / "candidate", command)
+
+    assert "--ro-bind" in sandbox
+    assert str(host.operator_root) in sandbox
+    assert "/operator" in sandbox
+    assert "/operator/tests/test_eng_eval_cli.py" in sandbox
+    assert "pythonpath=/workspace" in sandbox
+
+    assert host.release(lease).confirmed_absent is True
+
+
+def test_local_cleanup_can_recover_after_process_memory_is_lost(tmp_path: Path):
+    request, bundle, artifact = _fixture(tmp_path)
+    workspace_root = tmp_path / "workspaces"
+    first = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=workspace_root,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    lease = first.acquire(request)
+    root = first._roots[lease.id]
+
+    restarted = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=workspace_root,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    cleanup = restarted.recover(request)
+
+    assert cleanup.attempted is True
+    assert cleanup.confirmed_absent is True
+    assert not root.exists()
+
+
+# --- Regression coverage: operator snapshot + supplemental candidate-test gate -
+#
+# These use a private temp operator repo (never the default checkout) so they are
+# independent of the runner's working-tree cleanliness.
+
+
+def _operator_repo(path: Path) -> Path:
+    path.mkdir(parents=True)
+    _run("git", "init", "-q", cwd=path)
+    _run("git", "config", "user.name", "Eval Test", cwd=path)
+    _run("git", "config", "user.email", "eval@example.invalid", cwd=path)
+    (path / "pyproject.toml").write_text('[project]\nname = "operator"\n', encoding="utf-8")
+    (path / ".gitignore").write_text(".env\n", encoding="utf-8")
+    tests = path / "tests"
+    tests.mkdir()
+    (tests / "test_operator_ok.py").write_text(
+        "def test_operator_ok():\n    assert True\n",
+        encoding="utf-8",
+    )
+    _run("git", "add", ".", cwd=path)
+    _run("git", "commit", "-qm", "operator", cwd=path)
+    return path
+
+
+def _candidate_with_added_test(tmp_path: Path, *, failing: bool) -> tuple[EvaluationRequest, Path, Path]:
+    repo = tmp_path / "candidate-src"
+    repo.mkdir()
+    _run("git", "init", "-q", cwd=repo)
+    _run("git", "config", "user.name", "Eval Test", cwd=repo)
+    _run("git", "config", "user.email", "eval@example.invalid", cwd=repo)
+    (repo / "pkg.py").write_text("VALUE = 1\n", encoding="utf-8")
+    tests = repo / "tests"
+    tests.mkdir()
+    (tests / "test_base.py").write_text("def test_base():\n    assert True\n", encoding="utf-8")
+    _run("git", "add", ".", cwd=repo)
+    _run("git", "commit", "-qm", "base", cwd=repo)
+    base = _run("git", "rev-parse", "HEAD", cwd=repo)
+    body = "    assert False\n" if failing else "    assert True\n"
+    (tests / "test_candidate_accept.py").write_text(
+        f"def test_candidate_accept():\n{body}",
+        encoding="utf-8",
+    )
+    _run("git", "add", ".", cwd=repo)
+    _run("git", "commit", "-qm", "candidate", cwd=repo)
+    head = _run("git", "rev-parse", "HEAD", cwd=repo)
+    tree = _run("git", "rev-parse", "HEAD^{tree}", cwd=repo)
+    bundle = tmp_path / "candidate.bundle"
+    artifact = tmp_path / "candidate.tar"
+    _run("git", "bundle", "create", str(bundle), "HEAD", cwd=repo)
+    _run("git", "archive", "--format=tar", "-o", str(artifact), "HEAD", cwd=repo)
+    candidate = CandidateIdentity(
+        repository="Open-Computer-AI/OpenComputerV2",
+        base_sha=base,
+        commit_sha=head,
+        tree_sha=tree,
+        bundle_sha256=_sha256(bundle),
+        artifact_sha256=_sha256(artifact),
+    )
+    return _request_for(candidate), bundle, artifact
+
+
+def test_local_operator_snapshot_excludes_ignored_env_and_git(tmp_path: Path):
+    operator = _operator_repo(tmp_path / "operator")
+    (operator / ".env").write_text("OC_EVAL_API_TOKEN=super-secret\n", encoding="utf-8")
+    assert (operator / ".git").exists()
+    bundle = tmp_path / "candidate.bundle"
+    artifact = tmp_path / "candidate.tar"
+    bundle.write_bytes(b"bundle")
+    artifact.write_bytes(b"artifact")
+
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+
+    snapshot = host.operator_root
+    assert snapshot.resolve() != operator.resolve()
+    assert (snapshot / "pyproject.toml").is_file()
+    assert not (snapshot / ".env").exists()
+    assert not (snapshot / ".git").exists()
+    assert len(host._operator_sha256) == 64
+
+
+def test_dirty_operator_checkout_blocks_local_evaluation(tmp_path: Path):
+    operator = _operator_repo(tmp_path / "operator")
+    # An uncommitted modification to a tracked file makes the checkout dirty.
+    (operator / "pyproject.toml").write_text('[project]\nname = "tampered"\n', encoding="utf-8")
+    bundle = tmp_path / "candidate.bundle"
+    artifact = tmp_path / "candidate.tar"
+    bundle.write_bytes(b"bundle")
+    artifact.write_bytes(b"artifact")
+
+    with pytest.raises(RuntimeError, match="must be clean"):
+        LocalBundleHost(
+            bundle,
+            artifact,
+            workspace_root=tmp_path / "workspaces",
+            operator_root=operator,
+            sandbox_binary=_fake_sandbox_binary(),
+        )
+
+
+def test_operator_gate_uses_pinned_config_and_tests_not_candidate_controlled(tmp_path: Path):
+    operator = _operator_repo(tmp_path / "operator")
+    request, bundle, artifact = _fixture(tmp_path)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    lease = host.acquire(request)
+    op_cmd = host._sandbox_command(
+        host._roots[lease.id] / "candidate",
+        host._resolve_operator_command(local_host._SUITES["opencomputer.evaluator"][0]),
+    )
+
+    # The authoritative operator gate is pinned to operator config and operator
+    # tests; a candidate cannot redirect it at its own config or test tree.
+    assert "/operator/pyproject.toml" in op_cmd
+    assert "--rootdir=/operator" in op_cmd
+    assert "/operator/tests/test_candidate_evaluation.py" in op_cmd
+    assert "/workspace/pyproject.toml" not in op_cmd
+    assert "/workspace/tests" not in op_cmd
+    assert host.release(lease).confirmed_absent is True
+
+
+def test_local_execution_output_identifies_operator_harness_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    operator = _operator_repo(tmp_path / "operator")
+    request, bundle, artifact = _fixture(tmp_path)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    monkeypatch.setattr(local_host, "_run", lambda *_args, **_kwargs: (0, "operator ok"))
+
+    lease = host.acquire(request)
+    execution = host.execute(lease, request)
+    host.release(lease)
+
+    assert f"OC_OPERATOR_HARNESS_SHA256 {host._operator_sha256}" in execution.output
+    assert len(host._operator_sha256) == 64
+    assert "## operator-check" in execution.output
+
+
+def test_failing_candidate_added_test_fails_eval_even_when_operator_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    operator = _operator_repo(tmp_path / "operator")
+    request, bundle, artifact = _candidate_with_added_test(tmp_path, failing=True)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+
+    def fake_run(command, *, cwd, timeout):
+        # The operator suite (pinned tests + ruff) passes; only the candidate's
+        # added acceptance test fails.
+        if "test_candidate_accept.py" in " ".join(command):
+            return (1, "candidate acceptance test failed")
+        return (0, "operator suite passed")
+
+    monkeypatch.setattr(local_host, "_run", fake_run)
+    store = FileEvaluationStore(tmp_path / "store", review_attestation_key=ATTESTATION_KEY)
+
+    report = evaluate_candidate(request, host=host, store=store)
+
+    assert report.status is EvaluationStatus.FAILED
+    assert report.reason_code == "suite_failed"
+    evidence = Path(report.evidence.path).read_text(encoding="utf-8")
+    assert "candidate-tests" in evidence
+
+
+def test_passing_candidate_added_test_runs_as_a_gate_and_allows_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    operator = _operator_repo(tmp_path / "operator")
+    request, bundle, artifact = _candidate_with_added_test(tmp_path, failing=False)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    ran: list[str] = []
+
+    def fake_run(command, *, cwd, timeout):
+        ran.append(" ".join(command))
+        return (0, "ok")
+
+    monkeypatch.setattr(local_host, "_run", fake_run)
+    store = FileEvaluationStore(tmp_path / "store", review_attestation_key=ATTESTATION_KEY)
+
+    report = evaluate_candidate(request, host=host, store=store)
+
+    assert report.status is EvaluationStatus.PASSED
+    assert report.ready_for_human_approval is True
+    # The candidate's added acceptance test really executed as a mandatory gate,
+    # under the operator pytest config.
+    assert any("test_candidate_accept.py" in cmd for cmd in ran)
+    assert any("/operator/pyproject.toml" in cmd for cmd in ran)

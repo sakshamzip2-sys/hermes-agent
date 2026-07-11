@@ -1,0 +1,516 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from scripts.eng_review_workflow import (
+    _claude_failure_detail,
+    build_manifest,
+    parse_workflow_trace,
+    render_workflow,
+    validate_workflow_result,
+)
+
+
+WORKFLOW = (
+    Path(__file__).resolve().parents[1]
+    / "profile_templates"
+    / "engineering"
+    / "skills"
+    / "eng-review"
+    / "workflows"
+    / "engineering-review.js"
+)
+
+
+def _git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ("git", *args),
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def _repo(tmp_path: Path, changed_files: int = 1) -> tuple[Path, str, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Review Test")
+    _git(repo, "config", "user.email", "review@example.invalid")
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-qm", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "SPEC.md").write_text("# Acceptance\n\n- prove it\n", encoding="utf-8")
+    for index in range(changed_files):
+        (repo / f"change-{index}.txt").write_text(f"change {index}\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "candidate")
+    return repo, base, _git(repo, "rev-parse", "HEAD")
+
+
+def _workflow_stream(
+    tmp_path: Path,
+    *,
+    extra_tool: dict[str, object] | None = None,
+) -> tuple[str, Path, str]:
+    rendered = tmp_path / "workflow.js"
+    rendered_workflow = "return { verdict: 'PASS' }\n"
+    rendered.write_text(rendered_workflow, encoding="utf-8")
+    output_file = tmp_path / "workflow.output"
+    output_file.write_text(
+        json.dumps(
+            {
+                "agentCount": 2,
+                "workflowProgress": [
+                    {"type": "workflow_phase", "index": 1, "title": "Review"}
+                ],
+                "result": {"verdict": "PASS"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    output_file.chmod(0o600)
+    tool_id = "toolu_workflow"
+    events = [
+        {
+            "type": "system",
+            "subtype": "init",
+            "cwd": str(tmp_path),
+            "tools": ["Workflow", "Read", "Glob", "Grep", "Bash"],
+            "mcp_servers": [],
+            "slash_commands": [],
+            "skills": [],
+            "plugins": [],
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": tool_id,
+                        "name": "Workflow",
+                        "input": {"scriptPath": str(rendered)},
+                    }
+                ]
+            },
+        },
+        {
+            "type": "system",
+            "subtype": "task_started",
+            "tool_use_id": tool_id,
+            "prompt": rendered_workflow,
+        },
+        {
+            "type": "system",
+            "subtype": "task_progress",
+            "tool_use_id": tool_id,
+            "description": "Review phase running",
+        },
+        {
+            "type": "system",
+            "subtype": "task_notification",
+            "tool_use_id": tool_id,
+            "status": "completed",
+            "output_file": str(output_file),
+        },
+        {"type": "result", "subtype": "success", "is_error": False},
+    ]
+    if extra_tool is not None:
+        events.insert(
+            4,
+            {"type": "assistant", "message": {"content": [extra_tool]}},
+        )
+    return "\n".join(json.dumps(event) for event in events), rendered, rendered_workflow
+
+
+def test_manifest_deterministically_binds_repo_diff_spec_and_tree(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
+
+    manifest = build_manifest(
+        repo=repo,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=head,
+        spec=Path("SPEC.md"),
+    )
+
+    assert manifest["base"] == base
+    assert manifest["head"] == head
+    assert manifest["tree"] == _git(repo, "rev-parse", "HEAD^{tree}")
+    assert manifest["totalChangedFiles"] == 2
+    assert manifest["materialFiles"] == ["SPEC.md", "change-0.txt"]
+    assert len(manifest["manifestSha256"]) == 64
+    assert len(manifest["candidateCodeDigest"]) == 64
+
+
+def test_rendered_workflow_contains_exact_manifest_and_no_placeholder(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
+    manifest = build_manifest(
+        repo=repo,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=head,
+        spec=Path("SPEC.md"),
+    )
+
+    rendered = render_workflow(
+        WORKFLOW.read_text(encoding="utf-8"),
+        manifest,
+        git_executable="/operator/bin/git",
+    )
+
+    assert "__OC_REVIEW_" not in rendered
+    assert manifest["manifestSha256"] in rendered
+    assert base in rendered
+    assert head in rendered
+    assert "/operator/bin/git" in rendered
+
+
+def test_wrapper_rejects_dirty_or_oversized_candidate(tmp_path: Path):
+    repo, base, head = _repo(tmp_path / "dirty")
+    (repo / "dirty.txt").write_text("not committed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be clean"):
+        build_manifest(
+            repo=repo,
+            repository="Open-Computer-AI/OpenComputerV2",
+            base=base,
+            head=head,
+            spec=Path("SPEC.md"),
+        )
+
+    bounded_repo, bounded_base, bounded_head = _repo(
+        tmp_path / "bounded", changed_files=18
+    )
+    bounded_manifest = build_manifest(
+        repo=bounded_repo,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=bounded_base,
+        head=bounded_head,
+        spec=Path("SPEC.md"),
+    )
+    assert bounded_manifest["totalChangedFiles"] == 19
+
+    large_repo, large_base, large_head = _repo(tmp_path / "large", changed_files=32)
+    with pytest.raises(ValueError, match="split it into reviews"):
+        build_manifest(
+            repo=large_repo,
+            repository="Open-Computer-AI/OpenComputerV2",
+            base=large_base,
+            head=large_head,
+            spec=Path("SPEC.md"),
+        )
+
+
+def test_result_binding_and_fail_open_accounting_are_enforced(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
+    manifest = build_manifest(
+        repo=repo,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=head,
+        spec=Path("SPEC.md"),
+    )
+    valid = {
+        "candidateManifestSha256": manifest["manifestSha256"],
+        "verdict": "PASS",
+        "verifiedFindings": [],
+        "unverified": [],
+    }
+    validate_workflow_result(valid, manifest)
+
+    with pytest.raises(ValueError, match="not bound"):
+        validate_workflow_result({**valid, "candidateManifestSha256": "0" * 64}, manifest)
+    with pytest.raises(ValueError, match="contains findings"):
+        validate_workflow_result({**valid, "unverified": [{"reason": "agent died"}]}, manifest)
+
+
+def test_claude_failure_detail_uses_stdout_and_redacts_secrets():
+    completed = subprocess.CompletedProcess(
+        args=["claude"],
+        returncode=1,
+        stdout=json.dumps(
+            {
+                "api_error_status": 403,
+                "result": "subscription access disabled; token=do-not-leak",
+            }
+        ),
+        stderr="",
+    )
+
+    detail = _claude_failure_detail(completed)
+
+    assert "403" in detail
+    assert "subscription access disabled" in detail
+    assert "do-not-leak" not in detail
+    assert "[REDACTED]" in detail
+
+
+def test_spoofed_final_json_without_workflow_trace_is_rejected(tmp_path: Path):
+    rendered = tmp_path / "workflow.js"
+    rendered.write_text("return { verdict: 'PASS' }\n", encoding="utf-8")
+    spoof = json.dumps(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": {"verdict": "PASS"},
+        }
+    )
+
+    with pytest.raises(ValueError, match="initialization|Workflow tool trace"):
+        parse_workflow_trace(
+            spoof,
+            rendered_path=rendered,
+            rendered_workflow=rendered.read_text(encoding="utf-8"),
+            expected_cwd=tmp_path,
+            minimum_agents=1,
+        )
+
+
+def test_workflow_trace_rejects_extra_top_level_read_even_when_artifact_passes(
+    tmp_path: Path,
+):
+    stream, rendered, rendered_workflow = _workflow_stream(
+        tmp_path,
+        extra_tool={
+            "type": "tool_use",
+            "id": "toolu_read",
+            "name": "Read",
+            "input": {"file_path": "/etc/passwd"},
+        },
+    )
+
+    with pytest.raises(ValueError, match="top-level tool"):
+        parse_workflow_trace(
+            stream,
+            rendered_path=rendered,
+            rendered_workflow=rendered_workflow,
+            expected_cwd=tmp_path,
+            minimum_agents=2,
+        )
+
+
+def test_workflow_trace_preserves_legitimate_progress_events(tmp_path: Path):
+    stream, rendered, rendered_workflow = _workflow_stream(tmp_path)
+
+    result, trace = parse_workflow_trace(
+        stream,
+        rendered_path=rendered,
+        rendered_workflow=rendered_workflow,
+        expected_cwd=tmp_path,
+        minimum_agents=2,
+    )
+
+    assert result == {"verdict": "PASS"}
+    assert trace["event_count"] == 6
+
+
+def test_workflow_trace_rejects_a_symlink_alias_for_the_rendered_path(tmp_path: Path):
+    stream, rendered, rendered_workflow = _workflow_stream(tmp_path)
+    alias = tmp_path / "workflow-alias.js"
+    alias.symlink_to(rendered)
+    events = [json.loads(line) for line in stream.splitlines()]
+    events[1]["message"]["content"][0]["input"]["scriptPath"] = str(alias)
+
+    with pytest.raises(ValueError, match="rendered workflow path"):
+        parse_workflow_trace(
+            "\n".join(json.dumps(event) for event in events),
+            rendered_path=rendered,
+            rendered_workflow=rendered_workflow,
+            expected_cwd=tmp_path,
+            minimum_agents=2,
+        )
+
+
+def test_wrapper_has_no_public_workflow_override():
+    completed = subprocess.run(
+        (
+            os.sys.executable,
+            str(Path(__file__).resolve().parents[1] / "scripts" / "eng_review_workflow.py"),
+            "--help",
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "--workflow" not in completed.stdout
+
+
+# --- Regression coverage: location-independent receipt context + model binding -
+from plugins.oc_orchestrator.evaluation.core import ReviewContext  # noqa: E402
+
+
+def _review_context_from_manifest(manifest: dict) -> ReviewContext:
+    return ReviewContext(
+        repository=manifest["repository"],
+        spec_path=manifest["spec"],
+        spec_sha256=manifest["specSha256"],
+        candidate_manifest_sha256=manifest["manifestSha256"],
+        workflow_sha256="8" * 64,
+        model="claude-opus-4-8",
+        evaluation_suite="opencomputer.engineering",
+    )
+
+
+def test_equivalent_worktrees_yield_identical_receipt_context_digest(tmp_path: Path):
+    repo_a, base, head = _repo(tmp_path / "a")
+    repo_b = tmp_path / "b" / "clone"
+    repo_b.parent.mkdir(parents=True)
+    subprocess.run(
+        ("git", "clone", "-q", str(repo_a), str(repo_b)),
+        check=True,
+        capture_output=True,
+    )
+
+    manifest_a = build_manifest(
+        repo=repo_a,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=head,
+        spec=Path("SPEC.md"),
+    )
+    manifest_b = build_manifest(
+        repo=repo_b,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=head,
+        spec=Path("SPEC.md"),
+    )
+
+    # Different absolute worktree paths, identical candidate identity.
+    assert manifest_a["worktree"] != manifest_b["worktree"]
+    assert manifest_a["manifestSha256"] == manifest_b["manifestSha256"]
+    # The receipt context (what review/security receipts are bound to) matches,
+    # so receipts issued in one worktree validate in an equivalent one.
+    assert _review_context_from_manifest(manifest_a) == _review_context_from_manifest(manifest_b)
+
+
+def test_different_candidate_bytes_change_the_manifest_digest(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
+    manifest = build_manifest(
+        repo=repo,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=head,
+        spec=Path("SPEC.md"),
+    )
+
+    (repo / "change-0.txt").write_text("mutated candidate bytes\n", encoding="utf-8")
+    _git(repo, "commit", "-aqm", "mutate")
+    mutated_head = _git(repo, "rev-parse", "HEAD")
+    mutated = build_manifest(
+        repo=repo,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=mutated_head,
+        spec=Path("SPEC.md"),
+    )
+
+    assert mutated["manifestSha256"] != manifest["manifestSha256"]
+    assert mutated["diffSha256"] != manifest["diffSha256"]
+
+
+def test_workflow_trace_rejects_a_mismatched_initialization_model(tmp_path: Path):
+    stream, rendered, rendered_workflow = _workflow_stream(tmp_path)
+    events = [json.loads(line) for line in stream.splitlines()]
+    events[0]["model"] = "claude-haiku-4-5"  # init reports a cheaper model than requested
+    tampered = "\n".join(json.dumps(event) for event in events)
+
+    with pytest.raises(ValueError, match="model other than the requested"):
+        parse_workflow_trace(
+            tampered,
+            rendered_path=rendered,
+            rendered_workflow=rendered_workflow,
+            expected_cwd=tmp_path,
+            minimum_agents=2,
+            expected_model="claude-opus-4-8",
+        )
+
+
+def test_workflow_trace_rejects_a_missing_initialization_model(tmp_path: Path):
+    # Regression (fail-open guard): the init event omits ``model`` entirely. The
+    # trace never proves the requested model ran, so the receipt must NOT be
+    # mintable -- reject before any receipt context is built.
+    stream, rendered, rendered_workflow = _workflow_stream(tmp_path)
+    events = [json.loads(line) for line in stream.splitlines()]
+    assert "model" not in events[0]  # the init event carries no model field
+    tampered = "\n".join(json.dumps(event) for event in events)
+
+    with pytest.raises(ValueError, match="model other than the requested"):
+        parse_workflow_trace(
+            tampered,
+            rendered_path=rendered,
+            rendered_workflow=rendered_workflow,
+            expected_cwd=tmp_path,
+            minimum_agents=2,
+            expected_model="claude-opus-4-8",
+        )
+
+
+def test_workflow_trace_rejects_a_null_initialization_model(tmp_path: Path):
+    # Regression (fail-open guard): the init event reports ``model: null``.
+    stream, rendered, rendered_workflow = _workflow_stream(tmp_path)
+    events = [json.loads(line) for line in stream.splitlines()]
+    events[0]["model"] = None
+    tampered = "\n".join(json.dumps(event) for event in events)
+
+    with pytest.raises(ValueError, match="model other than the requested"):
+        parse_workflow_trace(
+            tampered,
+            rendered_path=rendered,
+            rendered_workflow=rendered_workflow,
+            expected_cwd=tmp_path,
+            minimum_agents=2,
+            expected_model="claude-opus-4-8",
+        )
+
+
+def test_workflow_trace_rejects_an_empty_initialization_model(tmp_path: Path):
+    # Regression (fail-open guard): the init event reports ``model: ""``.
+    stream, rendered, rendered_workflow = _workflow_stream(tmp_path)
+    events = [json.loads(line) for line in stream.splitlines()]
+    events[0]["model"] = ""
+    tampered = "\n".join(json.dumps(event) for event in events)
+
+    with pytest.raises(ValueError, match="model other than the requested"):
+        parse_workflow_trace(
+            tampered,
+            rendered_path=rendered,
+            rendered_workflow=rendered_workflow,
+            expected_cwd=tmp_path,
+            minimum_agents=2,
+            expected_model="claude-opus-4-8",
+        )
+
+
+def test_workflow_trace_binds_the_matching_initialization_model(tmp_path: Path):
+    stream, rendered, rendered_workflow = _workflow_stream(tmp_path)
+    events = [json.loads(line) for line in stream.splitlines()]
+    events[0]["model"] = "claude-opus-4-8"
+    matched = "\n".join(json.dumps(event) for event in events)
+
+    result, trace = parse_workflow_trace(
+        matched,
+        rendered_path=rendered,
+        rendered_workflow=rendered_workflow,
+        expected_cwd=tmp_path,
+        minimum_agents=2,
+        expected_model="claude-opus-4-8",
+    )
+
+    assert result == {"verdict": "PASS"}
+    assert trace["observed_model"] == "claude-opus-4-8"

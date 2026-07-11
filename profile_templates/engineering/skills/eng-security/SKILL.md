@@ -24,34 +24,33 @@ finding blocks the chain and cannot be overridden from any agent context.
    worktree: `git --no-pager diff <base>...HEAD`, plus any changed `requirements`/
    `pyproject`/`package.json`/lockfiles.
 
-2. **Delegate to Claude Code with the security-reviewer agent def** (strong model,
-   read-only tools). The canonical definition is version-controlled at
-   `.hermes/agents/security-reviewer.md`; the OPERATIVE definition is passed INLINE via
-   `--agents` so it travels with the invocation into any target repo (a repo-local
-   `.claude/agents/security-reviewer.md` is a local-only convenience, gitignored here):
+2. **Delegate through the version-controlled dynamic Workflow (`engineering-review.js`),
+   read-only.** Its
+   security boundary lens traces untrusted input through authz, commands, files, URLs,
+   deserialization, logs, and dependencies. Every proposed finding is handed to a
+   fresh adversarial verifier; missing evidence blocks the stage rather than failing
+   open:
 
-   terminal(command="claude -p 'Security-review this diff. Report each finding with
-   file:line, severity (critical/high/medium/low), and the concrete fix. Cover:
-   injection (SQL/command/template/path), authn/authz gaps, secrets or credentials in
-   code or logs, unsafe deserialization (pickle/yaml.load/eval), SSRF, unsafe file
-   handling, and dependency risk (new/updated deps, known-vuln versions). Return a
-   verdict: PASS (no critical/high) or BLOCK (any critical/high, listed). SPEC: <SPEC>.
-   DIFF: <diff>. DEPS: <changed manifests>.' --agents '{\"security-reviewer\":
-   {\"description\": \"Scoped security reviewer\", \"prompt\": \"You are a security
-   reviewer; read only; find injection/authz/secrets/deserialization/deps issues; verdict
-   PASS or BLOCK.\"}}' --agent security-reviewer --model claude-opus-4-8 --effort
-   xhigh --allowedTools 'Read Glob Grep Bash(git diff*)' --output-format json
-   --max-budget-usd 2 --no-session-persistence", workdir="<worktree>", timeout=180)
+   terminal(command="\"$HERMES_HOME/runtime/eng_review_workflow\" --repo <worktree> --repository
+   <owner/name> --base <full-base-sha> --head <full-head-sha> --spec SPEC.md --kind security
+   --model claude-opus-4-8 --max-budget-usd 5 --timeout 600",
+   workdir="<worktree>", timeout=660)
 
-   Pin `--model claude-opus-4-8 --effort xhigh` (as in eng-review) so the security
-   stage uses the requested Claude Code default instead of ambient CLI state.
+   The wrapper deterministically binds the full candidate before invoking Claude with
+   `ultracode:`, `Workflow Read Glob Grep`, inspection-only git, `--effort xhigh`,
+   `--max-budget-usd`, and no session persistence. It re-checks the candidate after the
+   workflow and only HMAC-attests a clean PASS bound to the candidate, spec hash,
+   workflow hash, model, and eval suite; Claude never receives the attestation key.
 
-   Parse the verdict + `total_cost_usd` (post cost to the blackboard).
+   Parse the verdict plus `spec_sha256`, `workflow_sha256`, `model`,
+   `evaluation_suite`, and `receipt_path` (post cost and these context values to the
+   blackboard).
 
 3. **Act on the verdict.**
    - **PASS** (no critical/high): complete your card with a handoff summary listing what
      you checked and any low/medium notes. The eval stage runs next.
-   - **BLOCK** (any critical/high): do NOT complete green. Block your card with the
+   - **REJECT / REVISE / BLOCKED**: normalize these workflow verdicts to **BLOCK** and
+     do NOT complete green. Block your card with the
      findings as the reason. This is a hard stop — the chain does not proceed to eval or
      deploy on an unresolved critical/high finding, and no agent may override it. The
      coordinator routes a bounded fix (counts against the eval-fail cap).

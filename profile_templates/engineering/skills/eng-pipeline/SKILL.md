@@ -37,12 +37,15 @@ plan -> build -> review -> security -> eval -> deploy-approval -> deploy-execute
 - **build** (`engineering`, `eng-build`): Codex implements the spec on a feature branch,
   bounded fix loop.
 - **review** (`engineering`, `eng-review`): Claude Code diffs the branch against the
-  spec; verdict PASS / REVISE / REJECT.
+  spec through a bounded dynamic workflow: independent lenses, adversarial finding
+  verification, and held-out synthesis; verdict PASS / REVISE / REJECT / BLOCKED.
 - **security** (`engineering`, `eng-security`): Claude Code security review (injection,
-  authz, secrets, deserialization, deps).
+  authz, secrets, deserialization, deps) through the same read-only workflow boundary.
 - **eval** (`engineering`, `eng-eval`, different model): re-runs the deterministic gate
-  itself and grades against the planner's acceptance criteria. The maker never grades
-  itself — this worker is a different process, a different model, and a fresh context.
+  itself and grades against the planner's acceptance criteria. When explicitly enabled,
+  it may also obtain a bounded ephemeral lease to run the exact candidate and confirm
+  cleanup. That receipt only feeds the human gate; it cannot release. The maker never
+  grades itself — this worker is a different process, a different model, and a fresh context.
 - **deploy-approval** (UNASSIGNED — the human gate): parked; a human completes it.
 - **deploy-execute** (`engineering-ops`, `eng-deploy`): runs the one allowlisted deploy
   script. Prod credentials live ONLY in the `engineering-ops` membrane.

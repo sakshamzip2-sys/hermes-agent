@@ -1,0 +1,860 @@
+#!/usr/bin/env python3
+"""Run the bounded dynamic review against a deterministically pinned candidate."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from plugins.oc_orchestrator.evaluation import (  # noqa: E402
+    build_review_receipt,
+    candidate_code_digest,
+    redact_evaluation_text,
+)
+from plugins.oc_orchestrator.evaluation.core import ReviewContext  # noqa: E402
+
+
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_MAX_CHANGED_FILES = 32
+_FILE_BATCH_SIZE = 8
+_EVALUATION_SUITE = "opencomputer.engineering"
+_CLAUDE_TOOLS = {"Workflow", "Read", "Glob", "Grep", "Bash"}
+_MANIFEST_JSON_TOKEN = "__OC_REVIEW_MANIFEST_JSON__"
+_MANIFEST_SHA_TOKEN = "__OC_REVIEW_MANIFEST_SHA256__"
+_GIT_EXECUTABLE_TOKEN = "__OC_REVIEW_GIT_EXECUTABLE__"
+_RUNTIME_METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
+_RUNTIME_METADATA_KEYS = {
+    "schema_version",
+    "operator_root",
+    "git_executable",
+    "claude_executable",
+    "bwrap_executable",
+    "ssh_executable",
+    "scp_executable",
+}
+_SAFE_EXECUTABLE_RE = re.compile(r"^/[A-Za-z0-9._/@%+=:,~-]+$")
+_SAFE_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
+_CLAUDE_PROFILE_ENV_KEYS = {
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+}
+
+
+@dataclass(frozen=True)
+class ReviewRuntime:
+    profile_home: Path
+    operator_root: Path
+    workflow: Path
+    git_executable: Path
+    claude_executable: Path
+    bwrap_executable: Path
+    ssh_executable: Path
+    scp_executable: Path
+
+
+def _trusted_regular_file(
+    path: Path,
+    *,
+    label: str,
+    owner_only: bool = False,
+    executable: bool = False,
+) -> None:
+    if not path.is_absolute() or path.is_symlink():
+        raise ValueError(f"{label} is missing or unsafe")
+    metadata = path.lstat()
+    allowed_owners = {os.geteuid()} if owner_only else {0, os.geteuid()}
+    unsafe_mode = 0o077 if owner_only else 0o022
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid not in allowed_owners
+        or metadata.st_mode & unsafe_mode
+        or (executable and not metadata.st_mode & 0o111)
+    ):
+        raise ValueError(f"{label} ownership or mode is unsafe")
+
+
+def _trusted_executable(value: Any, *, label: str) -> Path:
+    if not isinstance(value, str) or not _SAFE_EXECUTABLE_RE.fullmatch(value):
+        raise ValueError(f"{label} path is not an absolute safe path")
+    path = Path(value)
+    if path.resolve(strict=True) != path:
+        raise ValueError(f"{label} path contains a symlink")
+    _trusted_regular_file(path, label=label, executable=True)
+    parent = path.parent
+    if parent.is_symlink():
+        raise ValueError(f"{label} parent is unsafe")
+    parent_metadata = parent.stat()
+    if (
+        not stat.S_ISDIR(parent_metadata.st_mode)
+        or parent_metadata.st_uid not in {0, os.geteuid()}
+        or parent_metadata.st_mode & 0o022
+    ):
+        raise ValueError(f"{label} parent ownership or mode is unsafe")
+    return path
+
+
+def _load_operator_runtime() -> ReviewRuntime:
+    raw_metadata_path = os.environ.pop(_RUNTIME_METADATA_ENV, "")
+    metadata_path = Path(raw_metadata_path)
+    if not raw_metadata_path or not metadata_path.is_absolute():
+        raise ValueError("review wrapper must be invoked through the installed launcher")
+    _trusted_regular_file(
+        metadata_path,
+        label="review runtime metadata",
+        owner_only=True,
+    )
+    runtime_dir = metadata_path.parent
+    if runtime_dir.is_symlink():
+        raise ValueError("review runtime directory is unsafe")
+    runtime_metadata = runtime_dir.stat()
+    if (
+        not stat.S_ISDIR(runtime_metadata.st_mode)
+        or runtime_metadata.st_uid != os.geteuid()
+        or runtime_metadata.st_mode & 0o022
+    ):
+        raise ValueError("review runtime directory ownership or mode is unsafe")
+    try:
+        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("review runtime metadata is unreadable") from exc
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != _RUNTIME_METADATA_KEYS
+        or payload.get("schema_version") != 1
+    ):
+        raise ValueError("review runtime metadata has an invalid schema")
+
+    root_file = runtime_dir / "operator-root"
+    _trusted_regular_file(root_file, label="operator root pin", owner_only=True)
+    root_lines = root_file.read_text(encoding="utf-8").splitlines()
+    if not root_lines:
+        raise ValueError("engineering operator root is invalid")
+    root_value = root_lines[0].strip()
+    if not root_value or not Path(root_value).is_absolute():
+        raise ValueError("engineering operator root is invalid")
+
+    operator_value = payload.get("operator_root")
+    if not isinstance(operator_value, str) or not Path(operator_value).is_absolute():
+        raise ValueError("engineering operator root is invalid")
+    operator_root = Path(operator_value)
+    if Path(root_value).resolve(strict=True) != operator_root.resolve(strict=True):
+        raise ValueError("engineering operator root metadata is not pinned")
+    canonical_operator_root = operator_root.resolve(strict=True)
+    if (
+        operator_root.is_symlink()
+        or canonical_operator_root != operator_root
+        or canonical_operator_root != REPO_ROOT.resolve()
+    ):
+        raise ValueError("engineering operator root is not the pinned checkout")
+    operator_metadata = operator_root.stat()
+    if (
+        not stat.S_ISDIR(operator_metadata.st_mode)
+        or operator_metadata.st_uid not in {0, os.geteuid()}
+        or operator_metadata.st_mode & 0o022
+    ):
+        raise ValueError("engineering operator checkout ownership or mode is unsafe")
+    git_marker = operator_root / ".git"
+    if git_marker.is_symlink() or not git_marker.exists():
+        raise ValueError("engineering operator checkout is not a Git worktree")
+    git_metadata = git_marker.lstat()
+    if (
+        not (stat.S_ISREG(git_metadata.st_mode) or stat.S_ISDIR(git_metadata.st_mode))
+        or git_metadata.st_uid not in {0, os.geteuid()}
+        or git_metadata.st_mode & 0o022
+    ):
+        raise ValueError("engineering operator Git metadata is unsafe")
+
+    git_executable = _trusted_executable(payload.get("git_executable"), label="Git executable")
+    claude_executable = _trusted_executable(
+        payload.get("claude_executable"),
+        label="Claude executable",
+    )
+    bwrap_executable = _trusted_executable(
+        payload.get("bwrap_executable"),
+        label="bubblewrap executable",
+    )
+    ssh_executable = _trusted_executable(payload.get("ssh_executable"), label="SSH executable")
+    scp_executable = _trusted_executable(payload.get("scp_executable"), label="SCP executable")
+    root_result = subprocess.run(
+        (os.fspath(git_executable), "-C", os.fspath(operator_root), "rev-parse", "--show-toplevel"),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if root_result.returncode != 0:
+        raise ValueError("engineering operator checkout could not be verified")
+    actual_root = Path(root_result.stdout.strip()).resolve()
+    if actual_root != operator_root.resolve():
+        raise ValueError("engineering operator checkout root is invalid")
+
+    workflow = (
+        operator_root
+        / "profile_templates"
+        / "engineering"
+        / "skills"
+        / "eng-review"
+        / "workflows"
+        / "engineering-review.js"
+    )
+    if workflow.resolve(strict=True) != workflow:
+        raise ValueError("review workflow template path is unsafe")
+    _trusted_regular_file(workflow, label="review workflow template")
+    workflow_parent = workflow.parent.stat()
+    if (
+        workflow_parent.st_uid not in {0, os.geteuid()}
+        or workflow_parent.st_mode & 0o022
+    ):
+        raise ValueError("review workflow directory ownership or mode is unsafe")
+    profile_home = runtime_dir.parent
+    if profile_home.is_symlink() or not profile_home.is_dir():
+        raise ValueError("engineering profile home is unsafe")
+    profile_metadata = profile_home.stat()
+    if profile_metadata.st_uid != os.geteuid() or profile_metadata.st_mode & 0o022:
+        raise ValueError("engineering profile home ownership or mode is unsafe")
+    return ReviewRuntime(
+        profile_home=profile_home,
+        operator_root=operator_root,
+        workflow=workflow,
+        git_executable=git_executable,
+        claude_executable=claude_executable,
+        bwrap_executable=bwrap_executable,
+        ssh_executable=ssh_executable,
+        scp_executable=scp_executable,
+    )
+
+
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def _load_profile_env(profile_home: Path, allowed_keys: set[str]) -> dict[str, str]:
+    path = profile_home / ".env"
+    if not path.exists():
+        return {}
+    _trusted_regular_file(path, label="profile environment", owner_only=True)
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key not in allowed_keys or not _SAFE_ENV_KEY_RE.fullmatch(key):
+            continue
+        value = value.strip()
+        if (
+            len(value) >= 2
+            and value[0] == value[-1]
+            and value[0] in {"'", '"'}
+        ):
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def _git(
+    repo: Path,
+    *args: str,
+    check: bool = True,
+    executable: str | Path = "git",
+) -> subprocess.CompletedProcess[bytes]:
+    result = subprocess.run(
+        (os.fspath(executable), *args),
+        cwd=repo,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    if check and result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"git {' '.join(args)} failed: {detail}")
+    return result
+
+
+def _resolve_commit(repo: Path, revision: str, *, git_executable: str | Path) -> str:
+    value = _git(
+        repo,
+        "rev-parse",
+        "--verify",
+        f"{revision}^{{commit}}",
+        executable=git_executable,
+    ).stdout.decode().strip()
+    if not _SHA_RE.fullmatch(value):
+        raise ValueError(f"revision {revision!r} did not resolve to a full commit")
+    return value
+
+
+def build_manifest(
+    *,
+    repo: Path,
+    repository: str,
+    base: str,
+    head: str,
+    spec: Path,
+    git_executable: str | Path = "git",
+) -> dict[str, Any]:
+    repo = repo.resolve()
+    if not (repo / ".git").exists():
+        raise ValueError("review repository is not a Git worktree")
+    base_sha = _resolve_commit(repo, base, git_executable=git_executable)
+    head_sha = _resolve_commit(repo, head, git_executable=git_executable)
+    current_head = _resolve_commit(repo, "HEAD", git_executable=git_executable)
+    if current_head != head_sha:
+        raise ValueError("review head does not match the checked-out HEAD")
+    if (
+        _git(
+            repo,
+            "merge-base",
+            "--is-ancestor",
+            base_sha,
+            head_sha,
+            check=False,
+            executable=git_executable,
+        ).returncode
+        != 0
+    ):
+        raise ValueError("review base is not an ancestor of head")
+    if _git(
+        repo,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        executable=git_executable,
+    ).stdout:
+        raise ValueError("review worktree must be clean so the candidate is exact")
+
+    spec_path = spec if spec.is_absolute() else repo / spec
+    if spec_path.is_symlink():
+        raise ValueError("review spec must not be a symlink")
+    spec_path = spec_path.resolve()
+    try:
+        spec_relative = spec_path.relative_to(repo).as_posix()
+    except ValueError as exc:
+        raise ValueError("review spec must be inside the candidate repository") from exc
+    if not spec_path.is_file():
+        raise ValueError("review spec does not exist")
+
+    changed_raw = _git(
+        repo,
+        "diff",
+        "--name-only",
+        "-z",
+        f"{base_sha}...{head_sha}",
+        executable=git_executable,
+    ).stdout
+    changed_files = [item.decode("utf-8") for item in changed_raw.split(b"\0") if item]
+    if not changed_files:
+        raise ValueError("candidate has no changed files to review")
+    if len(changed_files) > _MAX_CHANGED_FILES:
+        raise ValueError(
+            f"candidate changes {len(changed_files)} files; split it into reviews of at most "
+            f"{_MAX_CHANGED_FILES} files"
+        )
+    diff = _git(
+        repo,
+        "diff",
+        "--binary",
+        f"{base_sha}...{head_sha}",
+        executable=git_executable,
+    ).stdout
+    tree_sha = _git(
+        repo,
+        "rev-parse",
+        f"{head_sha}^{{tree}}",
+        executable=git_executable,
+    ).stdout.decode().strip()
+    if not _SHA_RE.fullmatch(tree_sha):
+        raise ValueError("candidate tree did not resolve to a full SHA")
+
+    manifest: dict[str, Any] = {
+        "schemaVersion": 1,
+        "repository": repository,
+        "base": base_sha,
+        "head": head_sha,
+        "tree": tree_sha,
+        "candidateCodeDigest": candidate_code_digest(
+            repository,
+            base_sha,
+            head_sha,
+            tree_sha,
+        ),
+        "spec": spec_relative,
+        "specSha256": hashlib.sha256(spec_path.read_bytes()).hexdigest(),
+        "diffSha256": hashlib.sha256(diff).hexdigest(),
+        "materialFiles": changed_files,
+        "totalChangedFiles": len(changed_files),
+    }
+    # The manifest digest binds only location-independent candidate identity
+    # (repo/base/head/tree/spec/diff/files). Two clean worktrees with identical
+    # content therefore produce the same digest, so review and security receipts
+    # validate across equivalent checkouts at different absolute paths.
+    manifest["manifestSha256"] = hashlib.sha256(_canonical_json(manifest)).hexdigest()
+    # The absolute worktree path is the runtime binding the rendered workflow
+    # uses to inspect the candidate. It is added AFTER the digest so a relocated
+    # (but otherwise identical) worktree never perturbs the receipt context.
+    manifest["worktree"] = str(repo)
+    return manifest
+
+
+def render_workflow(
+    template: str,
+    manifest: dict[str, Any],
+    *,
+    git_executable: str | Path = "git",
+) -> str:
+    if (
+        template.count(_MANIFEST_JSON_TOKEN) != 1
+        or template.count(_MANIFEST_SHA_TOKEN) != 1
+        or template.count(_GIT_EXECUTABLE_TOKEN) != 1
+    ):
+        raise ValueError("workflow template does not contain exactly one candidate binding")
+    manifest_json = _canonical_json(manifest).decode("utf-8")
+    escaped_manifest = json.dumps(manifest_json, ensure_ascii=True)[1:-1]
+    escaped_git = json.dumps(os.fspath(git_executable), ensure_ascii=True)[1:-1]
+    return (
+        template.replace(_MANIFEST_JSON_TOKEN, escaped_manifest)
+        .replace(_MANIFEST_SHA_TOKEN, manifest["manifestSha256"])
+        .replace(_GIT_EXECUTABLE_TOKEN, escaped_git)
+    )
+
+
+def parse_workflow_result(stdout: str) -> dict[str, Any]:
+    try:
+        envelope = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Claude workflow output was not JSON") from exc
+    value: Any = envelope
+    if isinstance(envelope, dict) and "result" in envelope:
+        value = envelope["result"]
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Claude workflow result was not structured JSON") from exc
+    if not isinstance(value, dict):
+        raise ValueError("Claude workflow result was not an object")
+    return value
+
+
+def parse_workflow_trace(
+    stdout: str,
+    *,
+    rendered_path: Path,
+    rendered_workflow: str,
+    expected_cwd: Path,
+    minimum_agents: int,
+    expected_model: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Claude stream contained a non-JSON event") from exc
+        if not isinstance(event, dict):
+            raise ValueError("Claude stream contained a non-object event")
+        events.append(event)
+
+    init_events = [
+        event
+        for event in events
+        if event.get("type") == "system" and event.get("subtype") == "init"
+    ]
+    if len(init_events) != 1:
+        raise ValueError("Claude stream omitted its unique initialization event")
+    init = init_events[0]
+    if set(init.get("tools") or []) != _CLAUDE_TOOLS:
+        raise ValueError("Claude initialized with an unexpected tool surface")
+    if any(init.get(key) for key in ("mcp_servers", "slash_commands", "skills", "plugins")):
+        raise ValueError("Claude initialized with unexpected customizations")
+    # Bind the model Claude actually initialized with. The receipt attests that
+    # the review ran on the requested model; a stream reporting a different
+    # model (e.g. a cheaper fallback) must not be able to mint that receipt.
+    observed_model = init.get("model")
+    if observed_model is not None and not isinstance(observed_model, str):
+        raise ValueError("Claude initialization reported a non-string model")
+    # Fail closed: when a specific model was requested, the trace MUST prove it
+    # actually initialized on that exact model. A missing key, ``null``, or ``""``
+    # model field is treated identically to a mismatch -- an UNPROVEN model must
+    # never mint the receipt, which would otherwise attest the requested model on
+    # faith the stream never established.
+    if expected_model is not None and not (
+        isinstance(observed_model, str)
+        and observed_model
+        and observed_model == expected_model
+    ):
+        raise ValueError("Claude initialized with a model other than the requested one")
+    try:
+        actual_cwd = Path(str(init.get("cwd", ""))).resolve()
+    except OSError as exc:
+        raise ValueError("Claude initialization cwd was invalid") from exc
+    if actual_cwd != expected_cwd.resolve():
+        raise ValueError("Claude ran outside the operator-owned review directory")
+
+    top_level_tool_uses: list[dict[str, Any]] = []
+    for event in events:
+        if event.get("type") != "assistant":
+            continue
+        message = event.get("message")
+        if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+            continue
+        for item in message["content"]:
+            if isinstance(item, dict) and item.get("type") == "tool_use":
+                top_level_tool_uses.append(item)
+    if len(top_level_tool_uses) != 1 or top_level_tool_uses[0].get("name") != "Workflow":
+        raise ValueError("Claude stream must contain exactly one top-level tool call: Workflow")
+    workflow_use = top_level_tool_uses[0]
+    tool_use_id = str(workflow_use.get("id", ""))
+    if not tool_use_id:
+        raise ValueError("Workflow tool trace omitted its tool id")
+    tool_input = workflow_use.get("input")
+    script_path = tool_input.get("scriptPath") if isinstance(tool_input, dict) else None
+    if not isinstance(script_path, str) or Path(script_path) != rendered_path:
+        raise ValueError("Workflow tool trace did not use the rendered workflow path")
+
+    starts = [
+        event
+        for event in events
+        if event.get("type") == "system"
+        and event.get("subtype") == "task_started"
+        and event.get("tool_use_id") == tool_use_id
+    ]
+    if len(starts) != 1 or starts[0].get("prompt") != rendered_workflow:
+        raise ValueError("Workflow task trace did not bind the exact rendered workflow")
+
+    notifications = [
+        event
+        for event in events
+        if event.get("type") == "system"
+        and event.get("subtype") == "task_notification"
+        and event.get("tool_use_id") == tool_use_id
+    ]
+    if len(notifications) != 1 or notifications[0].get("status") != "completed":
+        raise ValueError("Workflow tool trace did not complete successfully")
+    output_path = Path(str(notifications[0].get("output_file", "")))
+    if not output_path.is_absolute() or output_path.is_symlink() or not output_path.is_file():
+        raise ValueError("Workflow output artifact is missing or unsafe")
+    output_stat = output_path.stat()
+    if output_stat.st_uid != os.geteuid() or output_stat.st_mode & 0o022:
+        raise ValueError("Workflow output artifact ownership or mode is unsafe")
+    try:
+        output_bytes = output_path.read_bytes()
+        output = json.loads(output_bytes)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("Workflow output artifact was unreadable") from exc
+    if not isinstance(output, dict) or not isinstance(output.get("result"), dict):
+        raise ValueError("Workflow output artifact omitted its structured result")
+    agent_count = output.get("agentCount")
+    if not isinstance(agent_count, int) or agent_count < minimum_agents:
+        raise ValueError("Workflow output did not prove the required dynamic agent fan-out")
+    if not isinstance(output.get("workflowProgress"), list) or not output["workflowProgress"]:
+        raise ValueError("Workflow output omitted phase progress")
+
+    final_events = [event for event in events if event.get("type") == "result"]
+    if (
+        len(final_events) != 1
+        or final_events[0].get("subtype") != "success"
+        or final_events[0].get("is_error") is not False
+    ):
+        raise ValueError("Claude stream did not finish successfully")
+    trace = {
+        "agent_count": agent_count,
+        "event_count": len(events),
+        "stream_sha256": hashlib.sha256(stdout.encode("utf-8")).hexdigest(),
+        "workflow_output_sha256": hashlib.sha256(output_bytes).hexdigest(),
+        "tool_use_id": tool_use_id,
+        "claude_code_version": init.get("claude_code_version"),
+        "observed_model": observed_model if isinstance(observed_model, str) else None,
+    }
+    return output["result"], trace
+
+
+def _claude_failure_detail(completed: subprocess.CompletedProcess[str]) -> str:
+    raw = completed.stderr.strip() or completed.stdout.strip()
+    if not raw:
+        return "no diagnostic output"
+    bounded = raw[:16384]
+    try:
+        payload = json.loads(bounded)
+    except json.JSONDecodeError:
+        detail = bounded
+    else:
+        if isinstance(payload, dict):
+            detail = json.dumps(
+                {
+                    key: payload[key]
+                    for key in (
+                        "subtype",
+                        "api_error_status",
+                        "result",
+                        "errors",
+                        "terminal_reason",
+                    )
+                    if key in payload
+                },
+                sort_keys=True,
+            )
+        else:
+            detail = bounded
+    return redact_evaluation_text(detail)[:4096]
+
+
+def validate_workflow_result(result: dict[str, Any], manifest: dict[str, Any]) -> None:
+    if result.get("candidateManifestSha256") != manifest["manifestSha256"]:
+        raise ValueError("workflow result is not bound to the deterministic candidate manifest")
+    if result.get("verdict") not in {"PASS", "REVISE", "REJECT", "BLOCKED"}:
+        raise ValueError("workflow returned an unknown verdict")
+    if not isinstance(result.get("verifiedFindings"), list) or not isinstance(
+        result.get("unverified"), list
+    ):
+        raise ValueError("workflow result omitted verification accounting")
+    if result["verdict"] == "PASS" and (result["verifiedFindings"] or result["unverified"]):
+        raise ValueError("workflow PASS contains findings or unverified claims")
+
+
+def _write_receipt(receipt: Any, destination: Path) -> str:
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(destination.parent, 0o700)
+    data = _canonical_json(asdict(receipt)) + b"\n"
+    temp = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, destination)
+        os.chmod(destination, 0o600)
+    finally:
+        temp.unlink(missing_ok=True)
+    return hashlib.sha256(data).hexdigest()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--repository", required=True)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--spec", type=Path, default=Path("SPEC.md"))
+    parser.add_argument("--kind", choices=("review", "security"), required=True)
+    parser.add_argument("--model", default="claude-opus-4-8")
+    parser.add_argument("--max-budget-usd", type=float, default=None)
+    parser.add_argument("--timeout", type=int, default=600)
+    args = parser.parse_args()
+
+    try:
+        runtime = _load_operator_runtime()
+        repo = args.repo.resolve()
+        manifest = build_manifest(
+            repo=repo,
+            repository=args.repository,
+            base=args.base,
+            head=args.head,
+            spec=args.spec,
+            git_executable=runtime.git_executable,
+        )
+        budget = args.max_budget_usd or (4.0 if args.kind == "review" else 5.0)
+        if not 0 < budget <= 10:
+            raise ValueError("review workflow budget must be between 0 and 10 USD")
+        attestation_key = os.environ.get("OC_REVIEW_ATTESTATION_KEY")
+        if not attestation_key:
+            raise ValueError("OC_REVIEW_ATTESTATION_KEY is required")
+
+        workflow_bytes = runtime.workflow.read_bytes()
+        workflow_sha256 = hashlib.sha256(workflow_bytes).hexdigest()
+        rendered = render_workflow(
+            workflow_bytes.decode("utf-8"),
+            manifest,
+            git_executable=runtime.git_executable,
+        )
+        with tempfile.TemporaryDirectory(prefix="oc-review-workflow-") as directory:
+            rendered_path = Path(directory) / "engineering-review.js"
+            rendered_path.write_text(rendered, encoding="utf-8")
+            rendered_path.chmod(0o600)
+            prompt = (
+                "ultracode: Use the Workflow tool to run the already-rendered workflow at "
+                f"{rendered_path}. Do not create or substitute another workflow. Return only its "
+                "structured result. The repository is read-only."
+            )
+            command = [
+                os.fspath(runtime.claude_executable),
+                "-p",
+                prompt,
+                "--model",
+                args.model,
+                "--effort",
+                "xhigh",
+                "--tools",
+                "Workflow,Read,Glob,Grep,Bash",
+                "--allowedTools",
+                "Workflow",
+                "Read",
+                "Glob",
+                "Grep",
+                f"Bash({runtime.git_executable} -C * diff*)",
+                f"Bash({runtime.git_executable} -C * show*)",
+                f"Bash({runtime.git_executable} -C * status*)",
+                "--permission-mode",
+                "dontAsk",
+                "--setting-sources",
+                "local",
+                "--disable-slash-commands",
+                "--strict-mcp-config",
+                "--mcp-config",
+                '{"mcpServers":{}}',
+                "--no-chrome",
+                "--add-dir",
+                str(repo),
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--max-budget-usd",
+                str(budget),
+                "--no-session-persistence",
+            ]
+            child_env = _load_profile_env(runtime.profile_home, _CLAUDE_PROFILE_ENV_KEYS)
+            child_env.update(
+                {
+                    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+                    "HOME": os.fspath(runtime.profile_home),
+                    "HERMES_HOME": os.fspath(runtime.profile_home),
+                    "LANG": os.environ.get("LANG", "C.UTF-8"),
+                    "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+                    "PATH": os.pathsep.join(
+                        dict.fromkeys((os.fspath(runtime.git_executable.parent), "/usr/bin", "/bin"))
+                    ),
+                    "TZ": os.environ.get("TZ", "UTC"),
+                }
+            )
+            completed = subprocess.run(
+                command,
+                cwd=rendered_path.parent,
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=args.timeout,
+                check=False,
+            )
+            if completed.returncode != 0:
+                raise ValueError(
+                    f"Claude workflow failed with exit {completed.returncode}: "
+                    f"{_claude_failure_detail(completed)}"
+                )
+            result, workflow_trace = parse_workflow_trace(
+                completed.stdout,
+                rendered_path=rendered_path,
+                rendered_workflow=rendered,
+                expected_cwd=rendered_path.parent,
+                minimum_agents=math.ceil(manifest["totalChangedFiles"] / _FILE_BATCH_SIZE) + 1,
+                expected_model=args.model,
+            )
+        validate_workflow_result(result, manifest)
+        if build_manifest(
+            repo=repo,
+            repository=args.repository,
+            base=manifest["base"],
+            head=manifest["head"],
+            spec=args.spec,
+            git_executable=runtime.git_executable,
+        ) != manifest:
+            raise ValueError("candidate changed while the workflow was running")
+        if result["verdict"] != "PASS":
+            print(json.dumps(result, sort_keys=True))
+            return 1
+
+        receipt = build_review_receipt(
+            kind=args.kind,
+            candidate_code_digest=manifest["candidateCodeDigest"],
+            context=ReviewContext(
+                repository=manifest["repository"],
+                spec_path=manifest["spec"],
+                spec_sha256=manifest["specSha256"],
+                candidate_manifest_sha256=manifest["manifestSha256"],
+                workflow_sha256=workflow_sha256,
+                model=args.model,
+                evaluation_suite=_EVALUATION_SUITE,
+            ),
+            checks=[
+                {
+                    "name": "deterministic-candidate-manifest",
+                    "passed": True,
+                    "evidence": manifest["manifestSha256"],
+                },
+                {
+                    "name": "dynamic-workflow-pass",
+                    "passed": True,
+                    "evidence": workflow_trace["workflow_output_sha256"],
+                },
+                {
+                    "name": "claude-initialization-model",
+                    "passed": True,
+                    "evidence": workflow_trace.get("observed_model") or args.model,
+                },
+            ],
+            details={
+                "manifest": manifest,
+                "workflow_result": result,
+                "workflow_trace": workflow_trace,
+            },
+            attestation_key=attestation_key,
+        )
+        receipt_path = (
+            runtime.profile_home
+            / "review-receipts"
+            / f"{manifest['manifestSha256']}-{args.kind}.json"
+        )
+        receipt_sha = _write_receipt(receipt, receipt_path)
+        print(
+            json.dumps(
+                {
+                    "verdict": "PASS",
+                    "candidate_manifest_sha256": manifest["manifestSha256"],
+                    "evaluation_suite": _EVALUATION_SUITE,
+                    "model": args.model,
+                    "receipt_path": str(receipt_path),
+                    "receipt_sha256": receipt_sha,
+                    "spec_path": manifest["spec"],
+                    "spec_sha256": manifest["specSha256"],
+                    "workflow_sha256": workflow_sha256,
+                },
+                sort_keys=True,
+            )
+        )
+        return 0
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(
+            json.dumps({"verdict": "BLOCKED", "error": redact_evaluation_text(str(exc))}),
+            file=sys.stderr,
+        )
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
