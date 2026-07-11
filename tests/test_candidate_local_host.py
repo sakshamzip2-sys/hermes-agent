@@ -55,6 +55,33 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _write_junit_for_command(
+    command: tuple[str, ...],
+    *,
+    cwd: Path,
+    tests: int = 1,
+    failures: int = 0,
+    errors: int = 0,
+) -> None:
+    for item in command:
+        if item.startswith("--junitxml="):
+            target = item.split("=", 1)[1]
+            if target.startswith("/workspace/"):
+                path = cwd / "candidate" / target.removeprefix("/workspace/")
+            else:
+                path = Path(target)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    f'<testsuite name="mock" tests="{tests}" '
+                    f'failures="{failures}" errors="{errors}" skipped="0"></testsuite>'
+                ),
+                encoding="utf-8",
+            )
+            return
+
+
 def _context(candidate: CandidateIdentity, suite: str) -> ReviewContext:
     return ReviewContext(
         repository=candidate.repository,
@@ -474,7 +501,11 @@ def test_local_execution_output_identifies_operator_harness_bytes(
         operator_root=operator,
         sandbox_binary=_fake_sandbox_binary(),
     )
-    monkeypatch.setattr(local_host, "_run", lambda *_args, **_kwargs: (0, "operator ok"))
+    def fake_run(command, *, cwd, timeout):
+        _write_junit_for_command(command, cwd=cwd)
+        return (0, "operator ok")
+
+    monkeypatch.setattr(local_host, "_run", fake_run)
 
     lease = host.acquire(request)
     execution = host.execute(lease, request)
@@ -483,6 +514,30 @@ def test_local_execution_output_identifies_operator_harness_bytes(
     assert f"OC_OPERATOR_HARNESS_SHA256 {host._operator_sha256}" in execution.output
     assert len(host._operator_sha256) == 64
     assert "## operator-check" in execution.output
+    assert "OC_EVAL_PYTEST_JUNIT operator-0.xml verified" in execution.output
+
+
+def test_zero_exit_pytest_without_junit_evidence_fails_eval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    operator = _operator_repo(tmp_path / "operator")
+    request, bundle, artifact = _fixture(tmp_path)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    monkeypatch.setattr(local_host, "_run", lambda *_args, **_kwargs: (0, "pytest exited early"))
+    store = FileEvaluationStore(tmp_path / "store", review_attestation_key=ATTESTATION_KEY)
+
+    report = evaluate_candidate(request, host=host, store=store)
+
+    assert report.status is EvaluationStatus.FAILED
+    assert report.reason_code == "suite_failed"
+    evidence = Path(report.evidence.path).read_text(encoding="utf-8")
+    assert "OC_EVAL_PYTEST_EVIDENCE_INVALID missing_junitxml" in evidence
 
 
 def test_failing_candidate_added_test_fails_eval_even_when_operator_passes(
@@ -503,6 +558,7 @@ def test_failing_candidate_added_test_fails_eval_even_when_operator_passes(
         # added acceptance test fails.
         if "test_candidate_accept.py" in " ".join(command):
             return (1, "candidate acceptance test failed")
+        _write_junit_for_command(command, cwd=cwd)
         return (0, "operator suite passed")
 
     monkeypatch.setattr(local_host, "_run", fake_run)
@@ -532,6 +588,7 @@ def test_passing_candidate_added_test_runs_as_a_gate_and_allows_pass(
 
     def fake_run(command, *, cwd, timeout):
         ran.append(" ".join(command))
+        _write_junit_for_command(command, cwd=cwd)
         return (0, "ok")
 
     monkeypatch.setattr(local_host, "_run", fake_run)

@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -92,6 +93,7 @@ _CANDIDATE_PYTEST = (
     "pythonpath=/workspace",
 )
 _TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test)\.py$")
+_JUNIT_DIR = ".oc-eval-junit"
 
 
 @dataclass(frozen=True)
@@ -251,6 +253,47 @@ def _run(command: tuple[str, ...], *, cwd: Path, timeout: int) -> tuple[int, str
         return return_code, text
 
 
+def _safe_evidence_label(value: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", value).strip(".-")
+    return safe or "gate"
+
+
+def _is_pytest_command(command: tuple[str, ...]) -> bool:
+    if not command:
+        return False
+    if Path(command[0]).name.startswith("pytest"):
+        return True
+    return any(
+        item == "-m" and index + 1 < len(command) and command[index + 1] == "pytest"
+        for index, item in enumerate(command)
+    )
+
+
+def _validate_pytest_junit(path: Path) -> str | None:
+    """Return an error string when a zero-exit pytest gate lacks final evidence."""
+    if not path.is_file():
+        return "missing_junitxml"
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError:
+        return "malformed_junitxml"
+
+    suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+    total = failures = errors = 0
+    for suite in suites:
+        try:
+            total += int(suite.attrib.get("tests", "0") or "0")
+            failures += int(suite.attrib.get("failures", "0") or "0")
+            errors += int(suite.attrib.get("errors", "0") or "0")
+        except ValueError:
+            return "invalid_junitxml_counts"
+    if total <= 0:
+        return "empty_junitxml"
+    if failures or errors:
+        return "junitxml_contains_failures"
+    return None
+
+
 class LocalBundleHost:
     """Clone a signed-off git bundle into a disposable directory and run a fixed suite."""
 
@@ -368,13 +411,25 @@ class LocalBundleHost:
         # The operator-harness digest identifies the exact committed bytes mounted
         # at /operator, aligning local evidence with the remote harness proof.
         outputs: list[str] = [f"OC_OPERATOR_HARNESS_SHA256 {self._operator_sha256}"]
-        for raw_command in commands:
-            return_code, output = self._run_sandboxed(checkout, root, raw_command, request)
+        for index, raw_command in enumerate(commands):
+            return_code, output = self._run_sandboxed(
+                checkout,
+                root,
+                raw_command,
+                request,
+                evidence_label=f"operator-{index}",
+            )
             exit_codes.append(return_code)
             outputs.append(f"## operator-check\n$ {' '.join(raw_command)}\n{output}")
         candidate_command = self._candidate_test_command(lease.id)
         if candidate_command is not None:
-            return_code, output = self._run_sandboxed(checkout, root, candidate_command, request)
+            return_code, output = self._run_sandboxed(
+                checkout,
+                root,
+                candidate_command,
+                request,
+                evidence_label="candidate-tests",
+            )
             exit_codes.append(return_code)
             outputs.append(f"## candidate-tests\n$ {' '.join(candidate_command)}\n{output}")
         observed = self._observed[lease.id]
@@ -390,8 +445,18 @@ class LocalBundleHost:
         root: Path,
         raw_command: tuple[str, ...],
         request: EvaluationRequest,
+        *,
+        evidence_label: str,
     ) -> tuple[int, str]:
         command = self._resolve_operator_command(raw_command)
+        junit_path: Path | None = None
+        if _is_pytest_command(command):
+            junit_dir = checkout / _JUNIT_DIR
+            junit_dir.mkdir(mode=0o700, exist_ok=True)
+            junit_name = f"{_safe_evidence_label(evidence_label)}.xml"
+            junit_path = junit_dir / junit_name
+            junit_path.unlink(missing_ok=True)
+            command = (*command, f"--junitxml=/workspace/{_JUNIT_DIR}/{junit_name}")
         sandbox_command = self._sandbox_command(checkout, command)
         return_code, output = _run(
             sandbox_command,
@@ -400,6 +465,14 @@ class LocalBundleHost:
         )
         if output.lstrip().startswith("bwrap:"):
             raise RuntimeError(f"local sandbox failed: {output.strip()}")
+        if junit_path is not None and return_code == 0:
+            evidence_error = _validate_pytest_junit(junit_path)
+            if evidence_error is not None:
+                return (
+                    90,
+                    f"{output}\nOC_EVAL_PYTEST_EVIDENCE_INVALID {evidence_error}",
+                )
+            output = f"{output}\nOC_EVAL_PYTEST_JUNIT {junit_path.name} verified"
         return return_code, output
 
     def release(self, lease: HostLease) -> CleanupReceipt:
