@@ -94,17 +94,21 @@ def _start_tool_registry_preload(logger, *, delay_s: float = 0.0) -> None:
     global _tool_registry_preload_thread
     if _tool_registry_preload_thread is not None:
         return
+    deadline = time.monotonic() + 7.0
 
     def _load() -> None:
         global _preloaded_tool_definitions, _preloaded_mcp_complete
         try:
             if delay_s > 0:
                 time.sleep(delay_s)
-            _preloaded_mcp_complete = _wait_for_mcp_inventory(timeout=7.0)
             model_tools = importlib.import_module("model_tools")
-            _preloaded_tool_definitions = model_tools.get_tool_definitions(
-                quiet_mode=True
-            )
+            tools = model_tools.get_tool_definitions(quiet_mode=True)
+            remaining = max(0.0, deadline - time.monotonic())
+            mcp_complete = _wait_for_mcp_inventory(timeout=remaining)
+            if _configured_mcp_toolsets():
+                tools = model_tools.get_tool_definitions(quiet_mode=True)
+            _preloaded_mcp_complete = mcp_complete
+            _preloaded_tool_definitions = tools
         except Exception:
             logger.debug("Slash worker tool registry preload failed", exc_info=True)
 
@@ -164,12 +168,12 @@ def _wait_for_mcp_inventory(timeout: float = 7.0) -> bool:
     deadline = time.monotonic() + timeout
     while True:
         if _mcp_toolsets_ready(expected_toolsets):
-            return join_mcp_discovery(timeout=0)
+            return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return join_mcp_discovery(timeout=0)
+            return _mcp_toolsets_ready(expected_toolsets)
         if join_mcp_discovery(timeout=min(0.1, remaining)):
-            return True
+            return _mcp_toolsets_ready(expected_toolsets)
 
 
 def _start_parent_death_watchdog(original_ppid, parent_create_time) -> None:
