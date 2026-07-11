@@ -89,68 +89,18 @@ commit_sha=$3
 suite=$4
 checkout="$root/candidate"
 operator="$root/operator"
-junit_root="$root/junit"
 cd "$checkout" || exit 90
-mkdir -m 700 -p "$junit_root" || exit 90
 ulimit -c 0
 ulimit -f 524288
 ulimit -n 1024
 ulimit -u 512 2>/dev/null || true
 ulimit -v 4194304 2>/dev/null || true
 
-validate_pytest_junit() {
-  path=$1
-  /opt/opencomputer-eval/.venv/bin/python - "$path" <<'PY'
-import sys
-import xml.etree.ElementTree as ET
-from pathlib import Path
-
-path = Path(sys.argv[1])
-if not path.is_file():
-    print("missing_junitxml")
-    raise SystemExit(1)
-try:
-    root = ET.parse(path).getroot()
-except ET.ParseError:
-    print("malformed_junitxml")
-    raise SystemExit(1)
-suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
-total = failures = errors = 0
-for suite in suites:
-    try:
-        total += int(suite.attrib.get("tests", "0") or "0")
-        failures += int(suite.attrib.get("failures", "0") or "0")
-        errors += int(suite.attrib.get("errors", "0") or "0")
-    except ValueError:
-        print("invalid_junitxml_counts")
-        raise SystemExit(1)
-if total <= 0:
-    print("empty_junitxml")
-    raise SystemExit(1)
-if failures or errors:
-    print("junitxml_contains_failures")
-    raise SystemExit(1)
-PY
-}
-
 run_operator_pytest() {
   label=$1
   shift
-  junit="$junit_root/$label.xml"
-  rm -f "$junit"
-  set +e
-  /opt/opencomputer-eval/.venv/bin/python -I -m pytest --junitxml="$junit" "$@"
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ]; then
-    if error=$(validate_pytest_junit "$junit"); then
-      echo "OC_EVAL_PYTEST_JUNIT $label.xml verified"
-    else
-      echo "OC_EVAL_PYTEST_EVIDENCE_INVALID $error"
-      return 90
-    fi
-  fi
-  return "$rc"
+  echo "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED remote_sandbox cannot prove same-process pytest evidence for candidate-executing operator tests; run a trusted external evaluator or out-of-process operator checks ($label)"
+  return 91
 }
 
 # Supplemental candidate-test gate. Candidate-owned pytest code can forge or

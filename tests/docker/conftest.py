@@ -11,6 +11,7 @@ the repo's Dockerfile once per session.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -51,7 +52,7 @@ def _docker_image_exists(tag: str) -> bool:
 
 
 def _repo_source_id(repo_root: str) -> str:
-    result = subprocess.run(
+    head = subprocess.run(
         ["git", "-C", repo_root, "rev-parse", "HEAD"],
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -59,8 +60,27 @@ def _repo_source_id(repo_root: str) -> str:
         timeout=30,
         check=False,
     )
-    if result.returncode == 0:
-        return result.stdout.strip()
+    if head.returncode == 0:
+        status = subprocess.run(
+            ["git", "-C", repo_root, "status", "--porcelain=v1", "-z"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        diff = subprocess.run(
+            ["git", "-C", repo_root, "diff", "--binary", "HEAD", "--"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        dirty_digest = hashlib.sha256(
+            (status.stdout if status.returncode == 0 else b"status-error")
+            + b"\0"
+            + (diff.stdout if diff.returncode == 0 else b"diff-error")
+        ).hexdigest()
+        return f"{head.stdout.strip()}:{dirty_digest}"
     dockerfile = Path(repo_root) / "Dockerfile"
     stat = dockerfile.stat()
     return f"{dockerfile}:{stat.st_mtime_ns}:{stat.st_size}"

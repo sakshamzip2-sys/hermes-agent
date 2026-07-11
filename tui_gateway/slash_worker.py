@@ -254,6 +254,13 @@ def _render_tools_overview() -> str:
             tools = get_tool_definitions(quiet_mode=True)
         else:
             mcp_complete = _preloaded_mcp_complete
+            if (
+                not mcp_complete
+                and expected_toolsets
+                and _mcp_toolsets_ready(expected_toolsets)
+            ):
+                mcp_complete = _wait_for_mcp_inventory(timeout=0)
+                tools = get_tool_definitions(quiet_mode=True)
     else:
         remaining = max(0.0, deadline - time.monotonic())
         mcp_complete = _wait_for_mcp_inventory(timeout=min(0.5, remaining))

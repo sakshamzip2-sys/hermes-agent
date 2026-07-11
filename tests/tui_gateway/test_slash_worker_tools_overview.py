@@ -102,6 +102,48 @@ def test_tools_overview_returns_discovered_mcp_before_preload_finishes(monkeypat
     assert "showing discovered tools so far" in output
 
 
+def test_tools_overview_refreshes_stale_preload_after_mcp_becomes_ready(monkeypatch):
+    from tui_gateway import slash_worker
+
+    fake_model_tools = types.SimpleNamespace(
+        get_tool_definitions=lambda quiet_mode=True: [
+            {
+                "function": {
+                    "name": "late_mcp_tool",
+                    "description": "Appeared after MCP discovery completed.",
+                }
+            }
+        ],
+        get_toolset_for_tool=lambda name: "mcp-late",
+    )
+
+    monkeypatch.setattr(slash_worker, "_tool_registry_preload_thread", None)
+    monkeypatch.setattr(
+        slash_worker,
+        "_preloaded_tool_definitions",
+        [
+            {
+                "function": {
+                    "name": "early_builtin_tool",
+                    "description": "Preloaded before MCP was ready.",
+                }
+            }
+        ],
+    )
+    monkeypatch.setattr(slash_worker, "_preloaded_mcp_complete", False)
+    monkeypatch.setattr(slash_worker, "_configured_mcp_toolsets", lambda: {"mcp-late"})
+    monkeypatch.setattr(slash_worker, "_mcp_toolsets_ready", lambda expected: expected == {"mcp-late"})
+    monkeypatch.setattr(slash_worker, "_wait_for_mcp_inventory", lambda timeout=7.0: True)
+    monkeypatch.setitem(sys.modules, "model_tools", fake_model_tools)
+
+    output = slash_worker._render_tools_overview()
+
+    assert "late_mcp_tool" in output
+    assert "[mcp-late]" in output
+    assert "early_builtin_tool" not in output
+    assert "MCP discovery is still warming" not in output
+
+
 def test_tools_overview_reports_warming_when_fallback_registry_is_empty(monkeypatch):
     from tui_gateway import slash_worker
 

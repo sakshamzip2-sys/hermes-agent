@@ -462,6 +462,14 @@ class LocalBundleHost:
         evidence_label: str,
     ) -> tuple[int, str]:
         command = self._resolve_operator_command(raw_command)
+        if _is_pytest_command(command):
+            return (
+                91,
+                "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED "
+                "local_sandbox cannot prove same-process pytest evidence for "
+                "candidate-executing operator tests; run a trusted external "
+                "evaluator or out-of-process operator checks",
+            )
         junit_path: Path | None = None
         if _is_pytest_command(command):
             junit_dir = checkout / _JUNIT_DIR

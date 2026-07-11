@@ -599,41 +599,29 @@ def test_remote_setup_and_suite_are_separate_and_bound_to_base_and_head():
     assert "pythonpath=$checkout" in _REMOTE_SUITE_SCRIPT
     assert "pytest tests" not in _REMOTE_SUITE_SCRIPT
     assert "ruff check --no-cache ." not in _REMOTE_SUITE_SCRIPT
-    assert "/opt/opencomputer-eval/.venv/bin/python -I -m pytest" in _REMOTE_SUITE_SCRIPT
+    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in _REMOTE_SUITE_SCRIPT
     assert "run_operator_pytest opencomputer-release" in _REMOTE_SUITE_SCRIPT
     assert "run_operator_pytest opencomputer-engineering" in _REMOTE_SUITE_SCRIPT
     assert "run_operator_pytest opencomputer-evaluator" in _REMOTE_SUITE_SCRIPT
 
 
-def test_remote_operator_pytest_requires_final_junit_evidence():
-    # Remote operator tests execute candidate code through the operator suite.
-    # They need the same final-evidence guard as the local sandbox so a malicious
-    # candidate cannot os._exit(0) before pytest writes its normal report and get
-    # classified as a clean pass.
+def test_remote_operator_pytest_fails_closed_without_trusted_runner():
+    # Remote operator pytest executes candidate code in the same interpreter
+    # pytest would use to emit success evidence. A malicious candidate can forge
+    # in-process reports, so the remote sandbox must fail closed until a trusted
+    # out-of-process evaluator is available.
     script = _REMOTE_SUITE_SCRIPT
     marker = "run_operator_pytest() {"
     start = script.index(marker)
     body = script[start : script.index("\n}\n", start) + len("\n}\n")]
 
-    assert '--junitxml="$junit"' in body
-    assert "validate_pytest_junit" in body
-    assert "OC_EVAL_PYTEST_JUNIT" in body
-    assert "OC_EVAL_PYTEST_EVIDENCE_INVALID" in body
-    assert "return 90" in body
-    assert "set +e" in body
-    assert "set -e" in body
-
-    validation_region = script[
-        script.index("validate_pytest_junit() {") : script.index("run_operator_pytest() {")
-    ]
-    for reason in (
-        "missing_junitxml",
-        "malformed_junitxml",
-        "invalid_junitxml_counts",
-        "empty_junitxml",
-        "junitxml_contains_failures",
-    ):
-        assert reason in validation_region
+    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in body
+    assert "remote_sandbox cannot prove same-process pytest evidence" in body
+    assert "return 91" in body
+    assert '--junitxml="$junit"' not in body
+    assert "OC_EVAL_PYTEST_JUNIT" not in body
+    assert "OC_EVAL_PYTEST_EVIDENCE_INVALID" not in body
+    assert "validate_pytest_junit" not in script
 
 
 def test_remote_candidate_gate_fails_closed_without_trusted_evidence():
