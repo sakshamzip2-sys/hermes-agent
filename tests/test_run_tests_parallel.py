@@ -277,3 +277,60 @@ def test_positional_path_not_treated_as_flag(tmp_path: Path) -> None:
     # Discovery found the probe file (2 tests), proving the positional path
     # was consumed as a root, not forwarded to pytest as a bad flag.
     assert "test_flagprobe.py" in proc.stdout, proc.stdout
+
+
+def test_runner_gives_each_file_an_isolated_basetemp(tmp_path: Path) -> None:
+    """Parallel pytest subprocesses must not share pytest's numbered tmp root.
+
+    Pytest's default ``/tmp/pytest-of-$USER/pytest-N`` base is process-global:
+    when many independent pytest subprocesses start concurrently, a newer one
+    may prune an older numbered directory that another subprocess still uses
+    for ``tmp_path``. The runner should pass an explicit per-file basetemp
+    under a runner-owned root so broad parallel runs cannot delete each other's
+    fixtures.
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    runner = repo_root / "scripts" / "run_tests_parallel.py"
+    probe_dir = tmp_path / "probe"
+    probe_dir.mkdir()
+    handoff = tmp_path / "tmp-paths.txt"
+    probe_src = textwrap.dedent(
+        """
+        import os
+        from pathlib import Path
+
+        def test_records_tmp_path(tmp_path):
+            with Path(os.environ["TMP_PATH_HANDOFF"]).open("a", encoding="utf-8") as f:
+                f.write(str(tmp_path) + "\\n")
+        """
+    ).strip()
+    (probe_dir / "test_tmp_a.py").write_text(probe_src + "\n", encoding="utf-8")
+    (probe_dir / "test_tmp_b.py").write_text(probe_src + "\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    env["TMP_PATH_HANDOFF"] = str(handoff)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(runner),
+            "--paths",
+            str(probe_dir),
+            "-j",
+            "2",
+            "--file-timeout",
+            "30",
+            "-q",
+        ],
+        cwd=repo_root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=60,
+    )
+
+    assert proc.returncode == 0, proc.stdout
+    paths = [line.strip() for line in handoff.read_text(encoding="utf-8").splitlines()]
+    assert len(paths) == 2, proc.stdout
+    assert len(set(paths)) == 2
+    assert all("hermes-pytest-" in path for path in paths)

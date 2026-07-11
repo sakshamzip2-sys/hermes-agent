@@ -40,10 +40,14 @@ Exit code: 0 if every file's pytest exited 0; 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, Future
@@ -224,6 +228,7 @@ def _run_one_file(
     pytest_args: List[str],
     repo_root: Path,
     file_timeout: float,
+    basetemp_root: Path | None = None,
 ) -> Tuple[Path, int, str, dict[str, int], float]:
     """Run ``python -m pytest <file> <pytest_args>`` in a fresh subprocess.
 
@@ -250,7 +255,20 @@ def _run_one_file(
     orphan onto PID 1. This outer timeout exists only to
     bound a pathologically slow or hung file as a whole.
     """
-    cmd = [sys.executable, "-m", "pytest", str(file), *pytest_args]
+    passthrough_args = list(pytest_args)
+    if basetemp_root is not None and not any(
+        arg == "--basetemp" or arg.startswith("--basetemp=")
+        for arg in passthrough_args
+    ):
+        try:
+            rel = str(file.resolve().relative_to(repo_root.resolve()))
+        except ValueError:
+            rel = str(file.resolve())
+        safe_rel = re.sub(r"[^A-Za-z0-9_.-]+", "_", rel).strip("_")[:96] or "test"
+        digest = hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12]
+        passthrough_args.append(f"--basetemp={basetemp_root / f'{safe_rel}-{digest}'}")
+
+    cmd = [sys.executable, "-m", "pytest", str(file), *passthrough_args]
     
     subproc_start = time.monotonic()
     # launch the pytest process
@@ -816,6 +834,14 @@ def main() -> int:
             flush=True,
         )
 
+    # Give every per-file pytest subprocess its own explicit basetemp under a
+    # runner-owned directory. Without this, concurrent pytest processes all use
+    # /tmp/pytest-of-USER/pytest-N; each process may prune older numbered dirs
+    # while another still has tmp_path fixtures open there.
+    basetemp_root = Path(
+        tempfile.mkdtemp(prefix="hermes-pytest-", dir=os.environ.get("TMPDIR") or None)
+    )
+
     # Capture and print on completion (out-of-order is fine — keeps the
     # terminal clean rather than interleaving N parallel pytest outputs).
     failures: List[Tuple[Path, str, Dict[str, int]]] = []
@@ -871,20 +897,28 @@ def main() -> int:
             if rc != 0:
                 _print_inline_failure(fpath, output, repo_root, pytest_passthrough)
 
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures: List[Future] = []
-        for file in files:
-            t0 = time.monotonic()
-            fut = pool.submit(
-                _run_one_file, file, pytest_passthrough, repo_root, args.file_timeout
-            )
-            fut.add_done_callback(lambda f, file=file, t0=t0: _on_done(file, t0, f))
-            futures.append(fut)
-        # Block until everything's done. ThreadPoolExecutor.__exit__ waits
-        # for all submitted work, but doing it explicitly here makes the
-        # control flow obvious.
-        for fut in futures:
-            fut.result() if fut.exception() is None else None
+    try:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futures: List[Future] = []
+            for file in files:
+                t0 = time.monotonic()
+                fut = pool.submit(
+                    _run_one_file,
+                    file,
+                    pytest_passthrough,
+                    repo_root,
+                    args.file_timeout,
+                    basetemp_root,
+                )
+                fut.add_done_callback(lambda f, file=file, t0=t0: _on_done(file, t0, f))
+                futures.append(fut)
+            # Block until everything's done. ThreadPoolExecutor.__exit__ waits
+            # for all submitted work, but doing it explicitly here makes the
+            # control flow obvious.
+            for fut in futures:
+                fut.result() if fut.exception() is None else None
+    finally:
+        shutil.rmtree(basetemp_root, ignore_errors=True)
 
     elapsed = time.monotonic() - started
     print()
