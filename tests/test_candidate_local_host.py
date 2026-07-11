@@ -683,6 +683,40 @@ def test_local_smoke_fails_closed_on_import_time_exit_forgery(
     assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
 
 
+def test_local_smoke_fails_closed_on_symlinked_candidate_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    _write_static_smoke_workspace(workspace)
+    trusted = tmp_path / "trusted"
+    trusted_scripts = trusted / "scripts"
+    trusted_scripts.mkdir(parents=True)
+    (trusted_scripts / "eng_eval.py").write_text(
+        textwrap.dedent(
+            """
+            def build_parser():
+                import argparse
+                parser = argparse.ArgumentParser()
+                parser.add_argument("--expected-spec-sha256", required=True)
+                return parser
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    shutil.rmtree(workspace / "scripts")
+    (workspace / "scripts").symlink_to(trusted_scripts)
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    assert smoke.main() == 91
+
+    captured = capsys.readouterr()
+    assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
+    assert "unsafe path component" in captured.err
+    assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
+
+
 def test_local_operator_pytest_fails_closed_as_untrusted_same_process_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

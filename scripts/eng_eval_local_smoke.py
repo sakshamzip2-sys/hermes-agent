@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import json
+import stat
 import sys
 from pathlib import Path
 
@@ -18,9 +19,25 @@ WORKSPACE = Path("/workspace")
 
 
 def _read_source(relative: str) -> str:
-    path = WORKSPACE / relative
-    if not path.is_file():
-        raise RuntimeError(f"{relative} is missing")
+    rel = Path(relative)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise RuntimeError(f"{relative} is not a safe relative candidate path")
+    current = WORKSPACE
+    for part in rel.parts[:-1]:
+        current = current / part
+        try:
+            metadata = current.lstat()
+        except OSError as exc:
+            raise RuntimeError(f"{relative} has a missing path component") from exc
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise RuntimeError(f"{relative} has an unsafe path component: {part}")
+    path = current / rel.name
+    try:
+        metadata = path.lstat()
+    except OSError as exc:
+        raise RuntimeError(f"{relative} is missing") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise RuntimeError(f"{relative} is not a regular candidate file")
     return path.read_text(encoding="utf-8")
 
 
