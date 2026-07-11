@@ -96,30 +96,21 @@ ulimit -n 1024
 ulimit -u 512 2>/dev/null || true
 ulimit -v 4194304 2>/dev/null || true
 
-# Supplemental candidate-test gate: run only the acceptance tests the candidate
-# added or changed between base and head, under the OPERATOR pytest config so
-# the candidate cannot alter interpretation. It runs AFTER the authoritative
-# operator suite and can never replace or suppress it.
+# Supplemental candidate-test gate. Candidate-owned pytest code can forge or
+# suppress its own in-process evidence, so the remote host mirrors the local
+# sandbox: keep the changed tests visible, but fail closed unless an external
+# trusted evaluator or operator-authored tests prove them.
 run_candidate_tests() {
   changed=$(git -C "$checkout" diff --name-only "$base_sha" "$commit_sha" -- 'tests/' \
     | grep -E '(^|/)(test_[^/]*|[^/]*_test)\.py$' || true)
   [ -z "$changed" ] && return 0
-  # Anchor every discovered target to the checkout with an absolute path, exactly
-  # as the local host prefixes its targets with /workspace. pytest then locates the
-  # candidate's tests via an absolute path regardless of the ambient CWD, keeping
-  # the remote gate in behavioral parity with the local one (Objective 7). The
-  # repo-relative names emitted by `git diff --name-only` must NOT be handed to
-  # pytest bare -- they resolve against the process CWD, not the checkout. `set --`
-  # rewrites only this function's own positional parameters, never the script's
-  # ($1=root .. $4=suite), which are restored on return.
-  set --
+  echo "## candidate-tests"
   # shellcheck disable=SC2086
   for rel in $changed; do
-    set -- "$@" "$checkout/$rel"
+    printf '%s\n' "$checkout/$rel"
   done
-  /opt/opencomputer-eval/.venv/bin/python -I -m pytest -c "$operator/pyproject.toml" \
-    --rootdir="$operator" --import-mode=importlib -o "pythonpath=$checkout" \
-    "$@" -q --tb=short
+  echo "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED remote_sandbox cannot prove candidate-owned pytest evidence; run a trusted external evaluator or operator-authored tests"
+  return 91
 }
 
 case "$suite" in

@@ -602,31 +602,26 @@ def test_remote_setup_and_suite_are_separate_and_bound_to_base_and_head():
     assert "/opt/opencomputer-eval/.venv/bin/python -I -m pytest" in _REMOTE_SUITE_SCRIPT
 
 
-def test_remote_candidate_gate_anchors_targets_to_the_checkout():
-    # Regression (fail-closed CWD bug): the supplemental candidate-test gate
-    # discovers repo-relative paths via `git diff --name-only` (tests/test_x.py).
-    # Handed to pytest bare they resolve against the process CWD, so every remote
-    # candidate-test run falsely fails -- breaking parity with the local gate,
-    # which anchors its targets to an absolute /workspace prefix. The remote gate
-    # must likewise anchor each target to the checkout.
+def test_remote_candidate_gate_fails_closed_without_trusted_evidence():
+    # Candidate-owned pytest can os._exit(0), forge its own report files, or
+    # otherwise suppress pytest's normal summary. The remote sandbox therefore
+    # mirrors the local host: changed candidate tests stay visible in evidence,
+    # but they are not executed as a trusted pass signal.
     script = _REMOTE_SUITE_SCRIPT
     marker = "run_candidate_tests() {"
     start = script.index(marker)
     body = script[start : script.index("\n}\n", start) + len("\n}\n")]
 
-    # The gate prefixes every discovered target with the checkout (absolute),
-    # mirroring the local host's /workspace prefix. This assertion FAILS if the
-    # prefix is removed and the bare repo-relative form is restored.
-    assert 'set -- "$@" "$checkout/$rel"' in body
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in body
     assert "for rel in $changed;" in body
-    # pytest is invoked on the anchored positional targets, never the raw $changed.
-    assert '"$@" -q --tb=short' in body
-    # The pre-fix bug -- handing the CWD-relative $changed straight to pytest -- is
-    # gone from the entire suite script.
-    assert "$changed -q" not in script
+    assert 'printf \'%s\\n\' "$checkout/$rel"' in body
+    assert "return 91" in body
+    assert '"$@" -q --tb=short' not in body
+    assert "$changed -q" not in body
 
-    # Specificity: only the candidate gate is checkout-prefixed. The authoritative
-    # operator suite keeps its own absolute "$operator/tests" targets untouched.
+    # Specificity: only the candidate gate handles candidate-owned tests. The
+    # authoritative operator suite keeps its own absolute "$operator/tests"
+    # targets untouched.
     operator_region = script.replace(body, "")
     assert '"$checkout/$rel"' not in operator_region
     assert '"$operator/tests"' in operator_region
