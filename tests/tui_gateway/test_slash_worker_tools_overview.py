@@ -100,3 +100,30 @@ def test_tools_overview_returns_discovered_mcp_before_preload_finishes(monkeypat
     assert "mcp__profileprobe__hermes_61922_profile_probe" in output
     assert "[mcp-profileprobe]" in output
     assert "showing discovered tools so far" in output
+
+
+def test_tools_overview_reports_warming_when_fallback_registry_is_empty(monkeypatch):
+    from tui_gateway import slash_worker
+
+    class SlowPreloadThread:
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            return None
+
+    monkeypatch.setattr(slash_worker, "_tool_registry_preload_thread", SlowPreloadThread())
+    monkeypatch.setattr(slash_worker, "_preloaded_tool_definitions", None)
+    monkeypatch.setattr(slash_worker, "_TOOLS_PRELOAD_WAIT_S", 0.01)
+    monkeypatch.setattr(slash_worker, "_configured_mcp_toolsets", lambda: set())
+    monkeypatch.setattr(slash_worker, "_wait_for_mcp_inventory", lambda timeout=7.0: False)
+    monkeypatch.setattr(
+        slash_worker,
+        "_registry_tool_definitions_for_toolsets",
+        lambda toolsets=None: [],
+    )
+
+    output = slash_worker._render_tools_overview()
+
+    assert "Tool registry is still warming" in output
+    assert "No tools available" not in output

@@ -431,15 +431,20 @@ class LocalBundleHost:
             outputs.append(f"## operator-check\n$ {' '.join(raw_command)}\n{output}")
         candidate_command = self._candidate_test_command(lease.id)
         if candidate_command is not None:
-            return_code, output = self._run_sandboxed(
-                checkout,
-                root,
-                candidate_command,
-                request,
-                evidence_label="candidate-tests",
+            # Candidate-owned pytest code runs in the same interpreter that
+            # writes pytest evidence. A malicious test can therefore forge any
+            # in-process JUnit/report file and os._exit(0) before pytest emits
+            # its real summary. The local sandbox keeps candidate tests visible
+            # in evidence, but it must not treat them as a tamper-proof pass
+            # signal.
+            exit_codes.append(91)
+            outputs.append(
+                "## candidate-tests\n"
+                "$ " + " ".join(candidate_command) + "\n"
+                "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED "
+                "local_sandbox cannot prove candidate-owned pytest evidence; "
+                "run a trusted remote evaluator or operator-authored tests"
             )
-            exit_codes.append(return_code)
-            outputs.append(f"## candidate-tests\n$ {' '.join(candidate_command)}\n{output}")
         observed = self._observed[lease.id]
         return HostExecution(
             candidate_digest=observed.digest,

@@ -615,10 +615,10 @@ def test_failing_candidate_added_test_fails_eval_even_when_operator_passes(
     )
 
     def fake_run(command, *, cwd, timeout):
-        # The operator suite (pinned tests + ruff) passes; only the candidate's
-        # added acceptance test fails.
+        # The operator suite (pinned tests + ruff) passes. The candidate-owned
+        # test must not run as trusted local-sandbox evidence.
         if "test_candidate_accept.py" in " ".join(command):
-            return (1, "candidate acceptance test failed")
+            raise AssertionError("candidate-owned pytest must not run locally")
         _write_junit_for_command(command, cwd=cwd)
         return (0, "operator suite passed")
 
@@ -631,9 +631,10 @@ def test_failing_candidate_added_test_fails_eval_even_when_operator_passes(
     assert report.reason_code == "suite_failed"
     evidence = Path(report.evidence.path).read_text(encoding="utf-8")
     assert "candidate-tests" in evidence
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in evidence
 
 
-def test_passing_candidate_added_test_runs_as_a_gate_and_allows_pass(
+def test_passing_candidate_added_test_fails_closed_without_trusted_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     operator = _operator_repo(tmp_path / "operator")
@@ -649,6 +650,8 @@ def test_passing_candidate_added_test_runs_as_a_gate_and_allows_pass(
 
     def fake_run(command, *, cwd, timeout):
         ran.append(" ".join(command))
+        if "test_candidate_accept.py" in " ".join(command):
+            raise AssertionError("candidate-owned pytest must not run locally")
         _write_junit_for_command(command, cwd=cwd)
         return (0, "ok")
 
@@ -657,9 +660,10 @@ def test_passing_candidate_added_test_runs_as_a_gate_and_allows_pass(
 
     report = evaluate_candidate(request, host=host, store=store)
 
-    assert report.status is EvaluationStatus.PASSED
-    assert report.ready_for_human_approval is True
-    # The candidate's added acceptance test really executed as a mandatory gate,
-    # under the operator pytest config.
-    assert any("test_candidate_accept.py" in cmd for cmd in ran)
+    assert report.status is EvaluationStatus.FAILED
+    assert report.reason_code == "suite_failed"
+    assert report.ready_for_human_approval is False
+    assert not any("test_candidate_accept.py" in cmd for cmd in ran)
     assert any("/operator/pyproject.toml" in cmd for cmd in ran)
+    evidence = Path(report.evidence.path).read_text(encoding="utf-8")
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in evidence

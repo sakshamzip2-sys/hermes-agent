@@ -264,6 +264,11 @@ def _render_tools_overview() -> str:
         from tools.registry import registry
 
         get_toolset_for_tool = registry.get_toolset_for_tool
+    if not tools and not preload_complete:
+        return (
+            "(^_^)/ Tool registry is still warming; "
+            "no discovered tools are ready yet."
+        )
     if not tools:
         return "(;_;) No tools available"
 
