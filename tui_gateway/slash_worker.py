@@ -32,6 +32,8 @@ _cli_mod = None
 _HermesCLI = None
 _Console = None
 _tool_registry_preload_thread = None
+_preloaded_tool_definitions = None
+_preloaded_mcp_complete = True
 
 # Env-overridable so the integration test can drive sub-second timing.
 def _env_float(name: str, default: float) -> float:
@@ -84,7 +86,7 @@ def _prepare_slash_worker_runtime() -> None:
         logger=logger,
         thread_name="slash-worker-mcp-discovery",
     )
-    _start_tool_registry_preload(logger, delay_s=1.0)
+    _start_tool_registry_preload(logger)
 
 
 def _start_tool_registry_preload(logger, *, delay_s: float = 0.0) -> None:
@@ -94,10 +96,15 @@ def _start_tool_registry_preload(logger, *, delay_s: float = 0.0) -> None:
         return
 
     def _load() -> None:
+        global _preloaded_tool_definitions, _preloaded_mcp_complete
         try:
             if delay_s > 0:
                 time.sleep(delay_s)
-            importlib.import_module("model_tools")
+            _preloaded_mcp_complete = _wait_for_mcp_inventory(timeout=7.0)
+            model_tools = importlib.import_module("model_tools")
+            _preloaded_tool_definitions = model_tools.get_tool_definitions(
+                quiet_mode=True
+            )
         except Exception:
             logger.debug("Slash worker tool registry preload failed", exc_info=True)
 
@@ -114,6 +121,55 @@ def _wait_for_tool_registry_preload() -> None:
     thread = _tool_registry_preload_thread
     if thread is not None and thread.is_alive():
         thread.join()
+
+
+def _configured_mcp_toolsets() -> set[str]:
+    try:
+        from hermes_cli.config import read_raw_config
+
+        servers = (read_raw_config() or {}).get("mcp_servers") or {}
+    except Exception:
+        return set()
+    if not isinstance(servers, dict):
+        return set()
+    return {
+        f"mcp-{name}"
+        for name, config in servers.items()
+        if not isinstance(config, dict) or config.get("enabled", True)
+    }
+
+
+def _mcp_toolsets_ready(expected_toolsets: set[str]) -> bool:
+    if not expected_toolsets:
+        return True
+    try:
+        from tools.registry import registry
+
+        registered_toolsets = set(registry.get_registered_toolset_names())
+    except Exception:
+        return False
+    return expected_toolsets.issubset(registered_toolsets)
+
+
+def _wait_for_mcp_inventory(timeout: float = 7.0) -> bool:
+    try:
+        from hermes_cli.mcp_startup import join_mcp_discovery
+    except Exception:
+        return True
+
+    expected_toolsets = _configured_mcp_toolsets()
+    if not expected_toolsets:
+        return join_mcp_discovery(timeout=0)
+
+    deadline = time.monotonic() + timeout
+    while True:
+        if _mcp_toolsets_ready(expected_toolsets):
+            return join_mcp_discovery(timeout=0)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return join_mcp_discovery(timeout=0)
+        if join_mcp_discovery(timeout=min(0.1, remaining)):
+            return True
 
 
 def _start_parent_death_watchdog(original_ppid, parent_create_time) -> None:
@@ -154,36 +210,16 @@ def _is_bare_tools_command(command: str) -> bool:
 
 def _render_tools_overview() -> str:
     """Render bare /tools without constructing a full HermesCLI instance."""
-    from tools.registry import registry
+    _wait_for_tool_registry_preload()
+    from model_tools import get_tool_definitions, get_toolset_for_tool
 
-    mcp_complete = True
-    try:
-        from hermes_cli.mcp_startup import join_mcp_discovery
-
-        # Bare /tools is an explicit inventory request. Give fast profile-local
-        # MCP servers a little extra time to register before rendering, without
-        # reintroducing an unbounded startup hang for dead servers.
-        deadline = time.monotonic() + 7.0
-        while True:
-            if any(
-                entry.toolset.startswith("mcp-")
-                for entry in registry._snapshot_entries()
-            ):
-                mcp_complete = join_mcp_discovery(timeout=0)
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                mcp_complete = join_mcp_discovery(timeout=0)
-                break
-            if join_mcp_discovery(timeout=min(0.1, remaining)):
-                mcp_complete = True
-                break
-            mcp_complete = False
-    except Exception:
-        pass
-
-    entries = sorted(registry._snapshot_entries(), key=lambda entry: entry.name)
-    if not entries:
+    tools = _preloaded_tool_definitions
+    if tools is None:
+        mcp_complete = _wait_for_mcp_inventory(timeout=7.0)
+        tools = get_tool_definitions(quiet_mode=True)
+    else:
+        mcp_complete = _preloaded_mcp_complete
+    if not tools:
         return "(;_;) No tools available"
 
     lines: list[str] = []
@@ -197,10 +233,10 @@ def _render_tools_overview() -> str:
     lines.append("")
 
     by_toolset: dict[str, list[tuple[str, str]]] = {}
-    for entry in entries:
-        name = entry.name
-        toolset = entry.toolset or "unknown"
-        desc = (entry.description or entry.schema.get("description", "")).split("\n")[0]
+    for tool in sorted(tools, key=lambda t: t["function"]["name"]):
+        name = tool["function"]["name"]
+        toolset = get_toolset_for_tool(name) or "unknown"
+        desc = tool["function"].get("description", "").split("\n")[0]
         if ". " in desc:
             desc = desc[: desc.index(". ") + 1]
         by_toolset.setdefault(toolset, []).append((name, desc))
@@ -214,10 +250,7 @@ def _render_tools_overview() -> str:
     if not mcp_complete:
         lines.append("  MCP discovery is still warming; late tools may appear shortly.")
         lines.append("")
-    if _tool_registry_preload_thread is not None and _tool_registry_preload_thread.is_alive():
-        lines.append("  Built-in/plugin tool registry is still warming; showing discovered tools so far.")
-        lines.append("")
-    lines.append(f"  Total: {len(entries)} tools  ヽ(^o^)ノ")
+    lines.append(f"  Total: {len(tools)} tools  ヽ(^o^)ノ")
     return "\n".join(lines)
 
 
