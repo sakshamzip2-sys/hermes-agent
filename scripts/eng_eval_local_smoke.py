@@ -54,12 +54,67 @@ def _dotted_name(node: ast.AST) -> str | None:
     return None
 
 
+def _bound_relative_imports(tree: ast.Module, *, module: str, level: int) -> set[str]:
+    bindings: set[str] = set()
+    for node in tree.body:
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if node.module != module or node.level != level:
+            continue
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            bindings.add(alias.asname or alias.name)
+    return bindings
+
+
+def _string_literal(node: ast.AST) -> str | None:
+    try:
+        value = ast.literal_eval(node)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _registered_argparse_flags(tree: ast.Module) -> set[str]:
+    flags: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _dotted_name(node.func)
+        if name is None or not name.endswith(".add_argument"):
+            continue
+        for arg in node.args:
+            value = _string_literal(arg)
+            if value is not None and value.startswith("--"):
+                flags.add(value)
+    return flags
+
+
+def _iter_import_time_nodes(tree: ast.Module):
+    stack = list(reversed(tree.body))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.Lambda,
+            ),
+        ):
+            continue
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
 def _assert_no_import_time_forgery(relative: str) -> None:
     tree = _parse(relative)
     forbidden_calls = {"print", "os._exit", "posix._exit", "sys.exit"}
-    for node in tree.body:
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-            name = _dotted_name(node.value.func)
+    for node in _iter_import_time_nodes(tree):
+        if isinstance(node, ast.Call):
+            name = _dotted_name(node.func)
             if name in forbidden_calls:
                 raise RuntimeError(f"{relative} has import-time {name} call")
         if isinstance(node, ast.Raise):
@@ -112,10 +167,11 @@ def _probe_evaluation_core_contract() -> dict[str, object]:
         "plugins/oc_orchestrator/evaluation/core.py",
     ):
         _assert_no_import_time_forgery(relative)
-    init_source = _read_source("plugins/oc_orchestrator/evaluation/__init__.py")
+    init_tree = _parse("plugins/oc_orchestrator/evaluation/__init__.py")
     core_tree = _parse("plugins/oc_orchestrator/evaluation/core.py")
     required = ("CandidateIdentity", "EvaluationPolicy", "ReviewContext", "candidate_code_digest")
-    missing_exports = [name for name in required if name not in init_source]
+    exported = _bound_relative_imports(init_tree, module="core", level=1)
+    missing_exports = [name for name in required if name not in exported]
     if missing_exports:
         raise RuntimeError(f"evaluation exports missing: {missing_exports}")
     for class_name in ("CandidateIdentity", "EvaluationPolicy", "ReviewContext"):
@@ -130,11 +186,11 @@ def _probe_evaluation_core_contract() -> dict[str, object]:
 def _probe_eng_eval_cli_contract() -> dict[str, object]:
     relative = "scripts/eng_eval.py"
     _assert_no_import_time_forgery(relative)
-    source = _read_source(relative)
-    if '"--expected-spec-sha256"' not in source and "'--expected-spec-sha256'" not in source:
+    flags = _registered_argparse_flags(_parse(relative))
+    if "--expected-spec-sha256" not in flags:
         raise RuntimeError("eng_eval CLI is missing --expected-spec-sha256")
     forbidden = ("--request", "--bundle", "--artifact", "--evidence-root")
-    leaked = [flag for flag in forbidden if flag in source]
+    leaked = [flag for flag in forbidden if flag in flags]
     if leaked:
         raise RuntimeError(f"eng_eval CLI exposes internal input flags: {leaked}")
     return {"probe": "eng_eval_cli_static_contract", "ok": True}

@@ -683,6 +683,59 @@ def test_local_smoke_fails_closed_on_import_time_exit_forgery(
     assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
 
 
+def test_local_smoke_fails_closed_when_exports_only_appear_in_docstring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    _write_static_smoke_workspace(
+        workspace,
+        init_source=textwrap.dedent(
+            '''
+            """CandidateIdentity EvaluationPolicy ReviewContext candidate_code_digest."""
+            '''
+        ).strip()
+        + "\n",
+    )
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    assert smoke.main() == 91
+
+    captured = capsys.readouterr()
+    assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
+    assert "evaluation exports missing" in captured.err
+    assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
+
+
+def test_local_smoke_fails_closed_when_cli_flag_only_appears_in_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    _write_static_smoke_workspace(workspace)
+    (workspace / "scripts" / "eng_eval.py").write_text(
+        textwrap.dedent(
+            """
+            # --expected-spec-sha256 is mentioned here, but not registered.
+
+            def build_parser():
+                import argparse
+                return argparse.ArgumentParser()
+            """
+        ).strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    assert smoke.main() == 91
+
+    captured = capsys.readouterr()
+    assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
+    assert "missing --expected-spec-sha256" in captured.err
+    assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
+
+
 def test_local_smoke_fails_closed_on_symlinked_candidate_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
@@ -715,6 +768,59 @@ def test_local_smoke_fails_closed_on_symlinked_candidate_path(
     assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
     assert "unsafe path component" in captured.err
     assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
+
+
+@pytest.mark.parametrize("relative", ("/absolute/candidate.py", "../candidate.py"))
+def test_local_smoke_read_source_rejects_absolute_and_parent_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str
+):
+    smoke = _load_local_smoke_module()
+    monkeypatch.setattr(smoke, "WORKSPACE", tmp_path / "workspace")
+
+    with pytest.raises(RuntimeError, match="safe relative candidate path"):
+        smoke._read_source(relative)
+
+
+def test_local_smoke_read_source_rejects_non_directory_path_component(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "plugins").write_text("not a directory\n", encoding="utf-8")
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    with pytest.raises(RuntimeError, match="unsafe path component"):
+        smoke._read_source("plugins/oc_orchestrator/evaluation/__init__.py")
+
+
+def test_local_smoke_read_source_rejects_symlinked_final_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    scripts = workspace / "scripts"
+    scripts.mkdir(parents=True)
+    trusted = tmp_path / "trusted_eng_eval.py"
+    trusted.write_text("# trusted file outside the candidate\n", encoding="utf-8")
+    (scripts / "eng_eval.py").symlink_to(trusted)
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    with pytest.raises(RuntimeError, match="not a regular candidate file"):
+        smoke._read_source("scripts/eng_eval.py")
+
+
+def test_local_smoke_read_source_rejects_non_regular_final_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    final_dir = workspace / "scripts" / "eng_eval.py"
+    final_dir.mkdir(parents=True)
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    with pytest.raises(RuntimeError, match="not a regular candidate file"):
+        smoke._read_source("scripts/eng_eval.py")
 
 
 def test_local_operator_pytest_fails_closed_as_untrusted_same_process_evidence(
