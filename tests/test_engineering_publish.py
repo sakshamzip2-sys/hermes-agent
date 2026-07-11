@@ -482,3 +482,179 @@ def test_reverts_then_recovers_on_a_clean_rerun(tmp_path, monkeypatch):
     _assert_published(dest)
     _assert_operator_preserved(dest)
     assert _rollback_temps(dest) == []
+
+
+# --------------------------------------------------------------------------- #
+# interrupt rollback (SIGINT / SystemExit mid-publication)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_interrupt_mid_publish_rolls_back_and_reraises(tmp_path, monkeypatch, interrupt):
+    """A signal landing mid-publication rolls every step back, then propagates.
+
+    ``run()`` must not swallow a ``KeyboardInterrupt``/``SystemExit`` (both are
+    ``BaseException`` but not ``Exception``): it undoes the completed moves to
+    restore the exact pre-refresh tree, leaves no rollback slot stranded, and
+    re-raises so the interruption is never silently converted to a success.
+    """
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    operator = _snapshot(dest)
+    staging = _build_staging(dest)
+
+    real_move = Publisher._atomic_move
+    calls = {"n": 0}
+
+    def interrupting(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 3:  # signal after two leaves have been published
+            raise interrupt()
+        return real_move(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", interrupting)
+
+    with pytest.raises(interrupt):
+        Publisher(dest, staging, with_config=True).run()
+
+    assert calls["n"] == 3, "interrupt did not fire on the expected step"
+    assert _snapshot(dest, exclude=(staging.name,)) == operator, "interrupt left partial state"
+    assert _rollback_temps(dest) == [], "interrupt stranded a rollback slot"
+
+
+def test_interrupt_then_clean_rerun_recovers_fully(tmp_path, monkeypatch):
+    """After an interrupted run rolls back, a fresh rerun publishes cleanly."""
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    operator = _snapshot(dest)
+
+    real_move = Publisher._atomic_move
+    calls = {"n": 0}
+
+    def interrupting(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 4:
+            raise KeyboardInterrupt()
+        return real_move(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", interrupting)
+    with pytest.raises(KeyboardInterrupt):
+        Publisher(dest, _build_staging(dest, name=".stg-int"), with_config=True).run()
+    assert _snapshot(dest, exclude=(".stg-int",)) == operator, "interrupt left partial state"
+
+    monkeypatch.undo()  # restore the real move for the recovery run
+    recovered = Publisher(dest, _build_staging(dest, name=".stg-ok"), with_config=True).run()
+    assert recovered == 0
+    _assert_published(dest)
+    _assert_operator_preserved(dest)
+    assert _rollback_temps(dest) == []
+
+
+# --------------------------------------------------------------------------- #
+# stale rollback-slot recovery (a prior run stranded a pid-scoped slot)
+# --------------------------------------------------------------------------- #
+
+
+def _drive_to_sweep(publisher: Publisher) -> None:
+    """Run the pinning phases and the stale-slot sweep in isolation."""
+    publisher.open_roots()
+    publisher.ensure_dirs()
+    publisher._sweep_stale_rollback_slots()
+
+
+def test_stale_rollback_slot_restored_when_leaf_missing(tmp_path):
+    """A leaf is never lost: a stranded slot is atomically restored to it.
+
+    Reproduces the state a run interrupted *after* the backup rename but
+    *before* the staged move would leave -- the operator original sitting in a
+    foreign-pid ``.<name>.rollback.<pid>`` slot with the target leaf absent --
+    and proves the next run's sweep puts the operator file back at the leaf.
+    """
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    staging = _build_staging(dest)
+
+    leaf = dest / "runtime" / "eng_eval"
+    operator_bytes = leaf.read_bytes()
+    slot = dest / "runtime" / ".eng_eval.rollback.99999"
+    os.rename(leaf, slot)
+    assert not leaf.exists()
+
+    publisher = Publisher(dest, staging, with_config=True)
+    try:
+        _drive_to_sweep(publisher)
+    finally:
+        publisher.close()
+
+    assert leaf.is_file() and not leaf.is_symlink()
+    assert leaf.read_bytes() == operator_bytes, "operator original not restored from slot"
+    assert _rollback_temps(dest) == [], "stale slot survived the sweep"
+
+
+def test_stale_rollback_slot_dropped_when_leaf_present(tmp_path):
+    """A redundant slot (leaf already present) is removed, leaf left untouched.
+
+    Reproduces the state a run interrupted *after* the staged move but *before*
+    its commit unlink would leave -- new content at the leaf and a superseded
+    operator original in the slot -- and proves the sweep drops the slot without
+    disturbing the published leaf.
+    """
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    staging = _build_staging(dest)
+
+    leaf = dest / "runtime" / "eng_eval"
+    _write(leaf, b"already-published\n", 0o755)
+    slot = dest / "runtime" / ".eng_eval.rollback.88888"
+    _write(slot, b"superseded operator\n", 0o755)
+
+    publisher = Publisher(dest, staging, with_config=True)
+    try:
+        _drive_to_sweep(publisher)
+    finally:
+        publisher.close()
+
+    assert leaf.read_bytes() == b"already-published\n", "present leaf must be untouched"
+    assert _rollback_temps(dest) == [], "redundant slot survived the sweep"
+
+
+def test_stale_rollback_slot_recovered_on_next_full_run(tmp_path):
+    """End-to-end: a stranded slot from a prior run is recovered, then republished."""
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+
+    # An interrupted prior run left the operator original in a foreign-pid slot
+    # with the leaf missing.
+    leaf = dest / "runtime" / "operator-root"
+    slot = dest / "runtime" / ".operator-root.rollback.4242"
+    os.rename(leaf, slot)
+    assert not leaf.exists()
+
+    rc = Publisher(dest, _build_staging(dest), with_config=True).run()
+
+    assert rc == 0
+    _assert_published(dest)
+    _assert_operator_preserved(dest)
+    assert _rollback_temps(dest) == [], "a completed run must strand no rollback slot"
+
+
+def test_non_regular_rollback_slot_rejected_without_publishing(tmp_path):
+    """A non-regular node smuggled under a rollback-slot name fails closed.
+
+    The sweep runs before any publication mutation, so a planted FIFO under a
+    ``.<name>.rollback.<pid>`` name aborts the run with no partial state.
+    """
+    dest = tmp_path / "engineering"
+    _seed_operator(dest)
+    staging = _build_staging(dest)
+
+    fifo_slot = dest / "runtime" / ".eng_eval.rollback.7777"
+    os.mkfifo(fifo_slot)
+    before = _snapshot(dest, exclude=(staging.name,))
+
+    result = Publisher(dest, staging, with_config=True).run()
+
+    assert result == 1
+    # The sweep aborted before mutating anything; the planted node is untouched.
+    assert _snapshot(dest, exclude=(staging.name,)) == before, "publication ran despite unsafe slot"
+    assert stat.S_ISFIFO(fifo_slot.lstat().st_mode), "planted FIFO must be left as-is"

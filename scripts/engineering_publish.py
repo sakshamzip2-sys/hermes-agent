@@ -220,6 +220,8 @@ class Publisher:
                     pass  # raced with a concurrent create; re-open + validate.
                 else:
                     self._created_dirs.append((parent_fd, name))
+                    # Durably record the new entry in its parent directory.
+                    self._fsync_dir(parent_fd)
                 try:
                     fd = self._open_child_dir(name, parent_fd, relpath)
                 except FileNotFoundError:
@@ -249,9 +251,41 @@ class Publisher:
         """
         os.rename(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
 
+    def _sweep_stale_rollback_slots(self) -> None:
+        """Recover from a previous interrupted run before publishing.
+
+        A signal that lands between the backup rename and the publish rename can
+        strand the operator's original file in a pid-scoped
+        ``.<name>.rollback.<oldpid>`` slot. On the next run: if the target leaf
+        is missing, the slot is atomically restored to it (a leaf is never
+        lost); otherwise the slot is redundant -- this run republishes the leaf
+        from the template anyway -- and is removed. Both operations go through
+        the pinned parent ``dir_fd``.
+        """
+        for _src_rel, dest_rel in self.pubs:
+            parent_rel, _, name = dest_rel.rpartition("/")
+            parent_fd = self._dest_fds[parent_rel]
+            prefix = f".{name}.rollback."
+            for entry in sorted(os.listdir(parent_fd)):
+                if not entry.startswith(prefix):
+                    continue
+                try:
+                    metadata = os.lstat(entry, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(metadata.st_mode):
+                    # A planted non-regular node under a rollback name is unsafe.
+                    raise UnsafeTarget(dest_rel, _UNSAFE_FILE)
+                if self._require_regular_or_absent(name, parent_fd, dest_rel):
+                    os.unlink(entry, dir_fd=parent_fd)
+                else:
+                    os.rename(entry, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                self._fsync_dir(parent_fd)
+
     def publish(self) -> None:
         """Publish every staged file transactionally, then commit."""
         pid = os.getpid()
+        self._sweep_stale_rollback_slots()
         for src_rel, dest_rel in self.pubs:
             src_parent_rel, _, src_name = src_rel.rpartition("/")
             src_fd = self._staging_dir_fd(src_parent_rel)
@@ -362,6 +396,14 @@ class Publisher:
                 "rolled back to the pre-refresh state\n"
             )
             return 1
+        except BaseException:
+            # SIGINT (KeyboardInterrupt) / SystemExit must not strand a
+            # half-published tree or an orphaned rollback slot: undo every
+            # completed step, then let the interruption propagate. If a second
+            # signal aborts the rollback itself, the stale-slot sweep on the
+            # next run restores any leaf still sitting in a rollback slot.
+            self.rollback()
+            raise
         finally:
             self.close()
         return 0
