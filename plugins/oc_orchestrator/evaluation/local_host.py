@@ -258,6 +258,14 @@ def _safe_evidence_label(value: str) -> str:
     return safe or "gate"
 
 
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+    except ValueError:
+        return False
+    return True
+
+
 def _is_pytest_command(command: tuple[str, ...]) -> bool:
     if not command:
         return False
@@ -634,6 +642,7 @@ class LocalBundleHost:
             and executable.parent.parent.resolve() == self._active_venv
         ):
             command = (f"/workspace/.venv/bin/{executable.name}", *command[1:])
+        runtime_binds = self._python_runtime_binds()
         sandbox = [
             self._sandbox_binary,
             "--unshare-all",
@@ -675,6 +684,7 @@ class LocalBundleHost:
             str(self.operator_root),
             "/operator",
         ]
+        sandbox.extend(runtime_binds)
         for path in ("/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/localtime"):
             if Path(path).is_file():
                 sandbox.extend(("--ro-bind", path, path))
@@ -712,3 +722,51 @@ class LocalBundleHost:
             )
         )
         return tuple(sandbox)
+
+    def _python_runtime_binds(self) -> list[str]:
+        """Expose the trusted interpreter backing the active venv.
+
+        uv-managed virtualenvs can use absolute symlinks such as
+        ``.venv/bin/python -> /root/.local/share/uv/python/.../bin/python``.
+        Inside bubblewrap, ``/workspace/.venv`` is mounted but that absolute
+        target is not, so exec fails unless the immutable runtime prefix is
+        mounted read-only too.
+        """
+        prefixes: list[Path] = []
+        venv_python = self._active_venv / "bin" / "python"
+        try:
+            link_target = venv_python.readlink()
+        except OSError:
+            link_target = None
+        if link_target is not None and link_target.is_absolute():
+            prefixes.append(link_target.parent.parent)
+        for raw in (sys.base_prefix, os.path.realpath(sys.executable)):
+            path = Path(raw).resolve()
+            if path.name.startswith("python") and path.parent.name == "bin":
+                path = path.parent.parent
+            prefixes.append(path)
+
+        seen_dirs: set[str] = set()
+        seen_binds: set[str] = set()
+        args: list[str] = []
+        for prefix in prefixes:
+            try:
+                resolved = prefix.resolve(strict=True)
+            except OSError:
+                continue
+            if _is_relative_to(resolved, Path("/usr")) or resolved == self._active_venv:
+                continue
+            bind_key = os.fspath(prefix)
+            if bind_key in seen_binds:
+                continue
+            seen_binds.add(bind_key)
+            for parent in reversed(prefix.parents):
+                if parent == Path("/"):
+                    continue
+                parent_key = os.fspath(parent)
+                if parent_key in seen_dirs:
+                    continue
+                seen_dirs.add(parent_key)
+                args.extend(("--dir", parent_key))
+            args.extend(("--ro-bind", bind_key, bind_key))
+        return args

@@ -355,6 +355,45 @@ def test_local_sandbox_binds_operator_harness_read_only(tmp_path: Path):
     assert host.release(lease).confirmed_absent is True
 
 
+def test_local_sandbox_binds_uv_managed_python_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    request, bundle, artifact = _fixture(tmp_path)
+    operator = _operator_repo(tmp_path / "operator")
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    uv_prefix = tmp_path / "uv" / "python" / "cpython-3.11-linux-x86_64-gnu"
+    uv_bin = uv_prefix / "bin"
+    uv_bin.mkdir(parents=True)
+    uv_python = uv_bin / "python3.11"
+    uv_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    uv_python.chmod(0o755)
+    fake_venv = tmp_path / "venv"
+    fake_bin = fake_venv / "bin"
+    fake_bin.mkdir(parents=True)
+    (fake_bin / "activate").write_text("# test venv\n", encoding="utf-8")
+    (fake_bin / "python").symlink_to(uv_python)
+    host._active_venv = fake_venv
+    monkeypatch.setattr(local_host.sys, "prefix", str(fake_venv))
+    monkeypatch.setattr(local_host.sys, "base_prefix", str(uv_prefix))
+    lease = host.acquire(request)
+
+    sandbox = host._sandbox_command(
+        host._roots[lease.id] / "candidate",
+        (str(fake_bin / "python"), "-c", "print('ok')"),
+    )
+
+    assert "/workspace/.venv/bin/python" in sandbox
+    assert str(uv_prefix) in sandbox
+    assert sandbox.count("--ro-bind") >= 4
+    assert host.release(lease).confirmed_absent is True
+
+
 def test_local_cleanup_can_recover_after_process_memory_is_lost(tmp_path: Path):
     request, bundle, artifact = _fixture(tmp_path)
     workspace_root = tmp_path / "workspaces"
