@@ -60,10 +60,33 @@ def _dockerignore_matches(pattern: str, *, dir_only: bool, rel_path: str) -> boo
             return True
         return False
     return (
-        fnmatch.fnmatchcase(rel_path, pattern)
-        or fnmatch.fnmatchcase(rel_path, f"{pattern}/**")
+        _dockerignore_segment_match(pattern, rel_path)
+        or _dockerignore_segment_match(f"{pattern}/**", rel_path)
         or rel_path.startswith(f"{pattern}/")
     )
+
+
+def _dockerignore_segment_match(pattern: str, rel_path: str) -> bool:
+    pattern_parts = pattern.split("/")
+    path_parts = rel_path.split("/")
+
+    def match_at(pattern_index: int, path_index: int) -> bool:
+        while pattern_index < len(pattern_parts):
+            pattern_part = pattern_parts[pattern_index]
+            if pattern_part == "**":
+                return any(
+                    match_at(pattern_index + 1, next_path_index)
+                    for next_path_index in range(path_index, len(path_parts) + 1)
+                )
+            if path_index >= len(path_parts):
+                return False
+            if not fnmatch.fnmatchcase(path_parts[path_index], pattern_part):
+                return False
+            pattern_index += 1
+            path_index += 1
+        return path_index == len(path_parts)
+
+    return match_at(0, 0)
 
 
 def _docker_context_included(
@@ -85,6 +108,8 @@ def _negation_can_reinclude_child(
     for pattern, negated, _dir_only in patterns:
         if not negated:
             continue
+        if "**" in pattern or any(char in pattern for char in "*?["):
+            return True
         if pattern.startswith(prefix) or rel_dir.startswith(f"{pattern}/"):
             return True
     return False

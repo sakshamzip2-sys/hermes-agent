@@ -550,7 +550,7 @@ def test_operator_gate_uses_pinned_config_and_tests_not_candidate_controlled(tmp
     assert host.release(lease).confirmed_absent is True
 
 
-def test_local_operator_pytest_fails_closed_and_identifies_operator_harness_bytes(
+def test_local_operator_pytest_runs_with_trusted_junit_and_identifies_operator_harness_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     operator = _operator_repo(tmp_path / "operator")
@@ -576,13 +576,12 @@ def test_local_operator_pytest_fails_closed_and_identifies_operator_harness_byte
     assert f"OC_OPERATOR_HARNESS_SHA256 {host._operator_sha256}" in execution.output
     assert len(host._operator_sha256) == 64
     assert "## operator-check" in execution.output
-    assert execution.command_exit_codes == (91, 0)
-    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in execution.output
-    assert "local_sandbox cannot prove same-process pytest evidence" in execution.output
-    assert "OC_EVAL_PYTEST_JUNIT" not in execution.output
+    assert execution.command_exit_codes == (0, 0)
+    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" not in execution.output
+    assert "OC_EVAL_PYTEST_JUNIT operator-0.xml verified" in execution.output
 
 
-def test_operator_pytest_without_trusted_evidence_fails_eval(
+def test_operator_pytest_without_junit_evidence_fails_eval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     operator = _operator_repo(tmp_path / "operator")
@@ -607,10 +606,39 @@ def test_operator_pytest_without_trusted_evidence_fails_eval(
 
     assert report.status is EvaluationStatus.FAILED
     assert report.reason_code == "suite_failed"
-    assert all("-m pytest" not in command for command in ran)
+    assert any("-m pytest" in command for command in ran)
     evidence = Path(report.evidence.path).read_text(encoding="utf-8")
-    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in evidence
-    assert "OC_EVAL_PYTEST_EVIDENCE_INVALID" not in evidence
+    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" not in evidence
+    assert "OC_EVAL_PYTEST_EVIDENCE_INVALID missing_junitxml" in evidence
+
+
+def test_clean_local_operator_suite_can_approve_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    operator = _operator_repo(tmp_path / "operator")
+    request, bundle, artifact = _fixture(tmp_path)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+
+    def fake_run(command, *, cwd, timeout):
+        _write_junit_for_command(command, cwd=cwd)
+        return (0, "operator suite passed")
+
+    monkeypatch.setattr(local_host, "_run", fake_run)
+    store = FileEvaluationStore(tmp_path / "store", review_attestation_key=ATTESTATION_KEY)
+
+    report = evaluate_candidate(request, host=host, store=store)
+
+    assert report.status is EvaluationStatus.PASSED
+    assert report.reason_code == "passed"
+    assert report.ready_for_human_approval is True
+    evidence = Path(report.evidence.path).read_text(encoding="utf-8")
+    assert "OC_EVAL_PYTEST_JUNIT operator-0.xml verified" in evidence
 
 
 def test_failing_candidate_added_test_fails_eval_even_when_operator_passes(

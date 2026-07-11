@@ -124,6 +124,58 @@ def test_repo_source_id_changes_for_gitignored_empty_docker_context_dir(
     assert clean_source != dirty_source
 
 
+def test_docker_context_double_star_ignore_matches_root_and_nested_dirs(
+    tmp_path: Path,
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _run("git", "init", "-q", cwd=repo)
+    _run("git", "config", "user.name", "Docker Source Test", cwd=repo)
+    _run("git", "config", "user.email", "docker-source@example.invalid", cwd=repo)
+    (repo / "Dockerfile").write_text("FROM scratch\nCOPY . /app\n", encoding="utf-8")
+    (repo / ".dockerignore").write_text("**/node_modules\n", encoding="utf-8")
+    _run("git", "add", "Dockerfile", ".dockerignore", cwd=repo)
+    _run("git", "commit", "-qm", "base", cwd=repo)
+
+    root_modules = repo / "node_modules"
+    nested_modules = repo / "pkg" / "node_modules"
+    root_modules.mkdir()
+    nested_modules.mkdir(parents=True)
+    (root_modules / "root.txt").write_text("first root\n", encoding="utf-8")
+    (nested_modules / "nested.txt").write_text("first nested\n", encoding="utf-8")
+    first_source = _repo_source_id(str(repo))
+    (root_modules / "root.txt").write_text("second root\n", encoding="utf-8")
+    (nested_modules / "nested.txt").write_text("second nested\n", encoding="utf-8")
+    second_source = _repo_source_id(str(repo))
+
+    assert first_source == second_source
+
+
+def test_docker_context_double_star_negation_reincludes_descendants(
+    tmp_path: Path,
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _run("git", "init", "-q", cwd=repo)
+    _run("git", "config", "user.name", "Docker Source Test", cwd=repo)
+    _run("git", "config", "user.email", "docker-source@example.invalid", cwd=repo)
+    (repo / "Dockerfile").write_text("FROM scratch\nCOPY . /app\n", encoding="utf-8")
+    (repo / ".dockerignore").write_text("**\n!**/keep.txt\n", encoding="utf-8")
+    _run("git", "add", "Dockerfile", ".dockerignore", cwd=repo)
+    _run("git", "commit", "-qm", "base", cwd=repo)
+
+    (repo / "ignored.txt").write_text("first ignored\n", encoding="utf-8")
+    (repo / "keep.txt").write_text("first root keep\n", encoding="utf-8")
+    nested = repo / "nested"
+    nested.mkdir()
+    (nested / "keep.txt").write_text("first nested keep\n", encoding="utf-8")
+    first_source = _repo_source_id(str(repo))
+    (repo / "ignored.txt").write_text("second ignored\n", encoding="utf-8")
+    assert _repo_source_id(str(repo)) == first_source
+    (repo / "keep.txt").write_text("second root keep\n", encoding="utf-8")
+    assert _repo_source_id(str(repo)) != first_source
+
+
 def test_docker_context_digest_is_stable_for_walk_order(
     tmp_path: Path,
     monkeypatch,
