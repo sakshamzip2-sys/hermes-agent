@@ -885,6 +885,52 @@ def test_local_smoke_fails_closed_when_cli_flag_only_appears_in_comment(
             parser.add_argument("--expected-spec-sha256")
             return parser
         """,
+        """
+        import argparse
+
+        class Dummy:
+            def add_argument(self, *args, **kwargs):
+                pass
+
+        argparse.ArgumentParser = Dummy
+
+        def build_parser():
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--expected-spec-sha256")
+            return parser
+        """,
+        """
+        import argparse
+
+        class Dummy:
+            def add_argument(self, *args, **kwargs):
+                pass
+
+        setattr(argparse, "ArgumentParser", Dummy)
+
+        def build_parser():
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--expected-spec-sha256")
+            return parser
+        """,
+        """
+        import argparse
+
+        def build_parser():
+            parser = argparse.ArgumentParser()
+            parser.add_argument = lambda *args, **kwargs: None
+            parser.add_argument("--expected-spec-sha256")
+            return parser
+        """,
+        """
+        import argparse
+
+        def build_parser():
+            parser = argparse.ArgumentParser()
+            setattr(parser, "add_argument", lambda *args, **kwargs: None)
+            parser.add_argument("--expected-spec-sha256")
+            return parser
+        """,
     ),
 )
 def test_local_smoke_fails_closed_on_parser_registration_spoofs(

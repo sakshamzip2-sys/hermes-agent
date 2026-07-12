@@ -92,6 +92,49 @@ def _assigned_names(node: ast.AST) -> set[str]:
     return names
 
 
+def _root_name(node: ast.AST) -> str | None:
+    current = node
+    while isinstance(current, (ast.Attribute, ast.Subscript)):
+        current = current.value
+    return current.id if isinstance(current, ast.Name) else None
+
+
+def _nested_mutation_roots(node: ast.AST) -> set[str]:
+    roots: set[str] = set()
+    targets: list[ast.AST] = []
+    if isinstance(node, ast.Assign):
+        targets.extend(node.targets)
+    elif isinstance(node, ast.AnnAssign):
+        targets.append(node.target)
+    elif isinstance(node, ast.AugAssign):
+        targets.append(node.target)
+    elif isinstance(node, ast.Delete):
+        targets.extend(node.targets)
+    for target in targets:
+        if not isinstance(target, (ast.Attribute, ast.Subscript)):
+            continue
+        root = _root_name(target)
+        if root is not None:
+            roots.add(root)
+    return roots
+
+
+def _mutation_call_roots(node: ast.AST) -> set[str]:
+    if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+        return set()
+    call = node.value
+    if _dotted_name(call.func) not in {"setattr", "delattr", "object.__setattr__"}:
+        return set()
+    if not call.args:
+        return set()
+    root = _root_name(call.args[0])
+    return {root} if root is not None else set()
+
+
+def _mutates_any_root(node: ast.AST, roots: set[str]) -> bool:
+    return bool((_nested_mutation_roots(node) | _mutation_call_roots(node)) & roots)
+
+
 def _has_top_level_argparse_import(tree: ast.Module) -> bool:
     return any(
         isinstance(node, ast.Import)
@@ -116,7 +159,7 @@ def _module_has_argparse_shadowing(tree: ast.Module) -> bool:
             if any(alias.asname == "argparse" or alias.name == "argparse" for alias in node.names):
                 return True
             continue
-        if "argparse" in _assigned_names(node):
+        if "argparse" in _assigned_names(node) or _mutates_any_root(node, {"argparse"}):
             return True
     return False
 
@@ -157,7 +200,7 @@ def _function_shadows_argparse(node: ast.FunctionDef | ast.AsyncFunctionDef) -> 
         elif isinstance(item, ast.ImportFrom):
             if any(alias.asname == "argparse" or alias.name == "argparse" for alias in item.names):
                 return True
-        elif "argparse" in _assigned_names(item):
+        elif "argparse" in _assigned_names(item) or _mutates_any_root(item, {"argparse"}):
             return True
     return False
 
@@ -201,6 +244,8 @@ def _registered_build_parser_flags(tree: ast.Module) -> set[str]:
     flags: set[str] = set()
     parser_names: set[str] = set()
     for node in build_parser.body:
+        if _mutates_any_root(node, parser_names):
+            raise RuntimeError("eng_eval parser binding is unsafe")
         parser_targets = _parser_constructor_targets(node)
         assigned_names = _assigned_names(node)
         parser_names.difference_update(assigned_names - parser_targets)
