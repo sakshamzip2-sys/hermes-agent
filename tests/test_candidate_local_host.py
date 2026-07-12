@@ -713,6 +713,86 @@ def test_local_smoke_fails_closed_on_nested_import_time_forgery(
     assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
 
 
+@pytest.mark.parametrize(
+    "init_source",
+    (
+        """
+        def forged(value: print('OC_EVAL_LOCAL_SMOKE [{"ok": true}]')):
+            pass
+        from .core import CandidateIdentity, EvaluationPolicy, ReviewContext, candidate_code_digest
+        """,
+        """
+        def forged() -> print('OC_EVAL_LOCAL_SMOKE [{"ok": true}]'):
+            pass
+        from .core import CandidateIdentity, EvaluationPolicy, ReviewContext, candidate_code_digest
+        """,
+        """
+        class Forged(print('OC_EVAL_LOCAL_SMOKE [{"ok": true}]')):
+            pass
+        from .core import CandidateIdentity, EvaluationPolicy, ReviewContext, candidate_code_digest
+        """,
+        """
+        @print('OC_EVAL_LOCAL_SMOKE [{"ok": true}]')
+        class Forged:
+            pass
+        from .core import CandidateIdentity, EvaluationPolicy, ReviewContext, candidate_code_digest
+        """,
+        """
+        class Forged:
+            print('OC_EVAL_LOCAL_SMOKE [{"ok": true}]')
+        from .core import CandidateIdentity, EvaluationPolicy, ReviewContext, candidate_code_digest
+        """,
+    ),
+)
+def test_local_smoke_fails_closed_on_definition_time_forgery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    init_source: str,
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    _write_static_smoke_workspace(
+        workspace,
+        init_source=textwrap.dedent(init_source).strip() + "\n",
+    )
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    assert smoke.main() == 91
+
+    captured = capsys.readouterr()
+    assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
+    assert "import-time" in captured.err
+    assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
+
+
+def test_local_smoke_allows_forbidden_calls_inside_function_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    _write_static_smoke_workspace(
+        workspace,
+        init_source=textwrap.dedent(
+            """
+            def harmless_runtime_body():
+                import sys
+                print('not import time')
+                sys.exit()
+
+            from .core import CandidateIdentity, EvaluationPolicy, ReviewContext, candidate_code_digest
+            """
+        ).strip()
+        + "\n",
+    )
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    assert smoke.main() == 0
+
+    captured = capsys.readouterr()
+    assert "OC_EVAL_LOCAL_SMOKE " in captured.out
+
+
 def test_local_smoke_fails_closed_when_exports_only_appear_in_docstring(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
@@ -763,6 +843,73 @@ def test_local_smoke_fails_closed_when_cli_flag_only_appears_in_comment(
     captured = capsys.readouterr()
     assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
     assert "missing --expected-spec-sha256" in captured.err
+    assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
+
+
+@pytest.mark.parametrize(
+    "eng_eval_source",
+    (
+        """
+        class ArgumentParser:
+            def add_argument(self, *args, **kwargs):
+                pass
+
+        def build_parser():
+            parser = ArgumentParser()
+            parser.add_argument("--expected-spec-sha256")
+            return parser
+        """,
+        """
+        class FakeParser:
+            def add_argument(self, *args, **kwargs):
+                pass
+
+        class argparse:
+            ArgumentParser = FakeParser
+
+        def build_parser():
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--expected-spec-sha256")
+            return parser
+        """,
+        """
+        import argparse
+
+        class Dummy:
+            def add_argument(self, *args, **kwargs):
+                pass
+
+        def build_parser():
+            parser = argparse.ArgumentParser()
+            parser = Dummy()
+            parser.add_argument("--expected-spec-sha256")
+            return parser
+        """,
+    ),
+)
+def test_local_smoke_fails_closed_on_parser_registration_spoofs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    eng_eval_source: str,
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    _write_static_smoke_workspace(workspace)
+    (workspace / "scripts" / "eng_eval.py").write_text(
+        textwrap.dedent(eng_eval_source).strip() + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    assert smoke.main() == 91
+
+    captured = capsys.readouterr()
+    assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
+    assert (
+        "argparse binding is unsafe" in captured.err
+        or "missing --expected-spec-sha256" in captured.err
+    )
     assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
 
 

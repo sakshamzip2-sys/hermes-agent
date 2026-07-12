@@ -79,10 +79,90 @@ def _string_literal(node: ast.AST) -> str | None:
 def _is_argparse_parser_constructor(node: ast.AST) -> bool:
     if not isinstance(node, ast.Call):
         return False
-    return _dotted_name(node.func) in {"ArgumentParser", "argparse.ArgumentParser"}
+    return _dotted_name(node.func) == "argparse.ArgumentParser"
 
 
-def _parser_assignment_targets(node: ast.AST) -> set[str]:
+def _assigned_names(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        names.add(node.name)
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
+            names.add(child.id)
+    return names
+
+
+def _has_top_level_argparse_import(tree: ast.Module) -> bool:
+    return any(
+        isinstance(node, ast.Import)
+        and any(
+            alias.name == "argparse" and alias.asname in {None, "argparse"}
+            for alias in node.names
+        )
+        for node in tree.body
+    )
+
+
+def _module_has_argparse_shadowing(tree: ast.Module) -> bool:
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "argparse" and alias.asname in {None, "argparse"}:
+                    continue
+                if alias.asname == "argparse":
+                    return True
+            continue
+        if isinstance(node, ast.ImportFrom):
+            if any(alias.asname == "argparse" or alias.name == "argparse" for alias in node.names):
+                return True
+            continue
+        if "argparse" in _assigned_names(node):
+            return True
+    return False
+
+
+def _has_local_argparse_import(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    return any(
+        isinstance(item, ast.Import)
+        and any(
+            alias.name == "argparse" and alias.asname in {None, "argparse"}
+            for alias in item.names
+        )
+        for item in node.body
+    )
+
+
+def _function_shadows_argparse(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    argument_names = {
+        arg.arg
+        for arg in (
+            *node.args.posonlyargs,
+            *node.args.args,
+            *node.args.kwonlyargs,
+        )
+    }
+    if node.args.vararg is not None:
+        argument_names.add(node.args.vararg.arg)
+    if node.args.kwarg is not None:
+        argument_names.add(node.args.kwarg.arg)
+    if "argparse" in argument_names:
+        return True
+    for item in node.body:
+        if isinstance(item, ast.Import):
+            for alias in item.names:
+                if alias.name == "argparse" and alias.asname in {None, "argparse"}:
+                    continue
+                if alias.asname == "argparse":
+                    return True
+        elif isinstance(item, ast.ImportFrom):
+            if any(alias.asname == "argparse" or alias.name == "argparse" for alias in item.names):
+                return True
+        elif "argparse" in _assigned_names(item):
+            return True
+    return False
+
+
+def _parser_constructor_targets(node: ast.AST) -> set[str]:
     if not isinstance(node, (ast.Assign, ast.AnnAssign)):
         return set()
     value = node.value
@@ -108,11 +188,23 @@ def _registered_build_parser_flags(tree: ast.Module) -> set[str]:
     )
     if build_parser is None:
         raise RuntimeError("eng_eval build_parser function is missing")
+    has_argparse_import = _has_top_level_argparse_import(tree) or _has_local_argparse_import(
+        build_parser
+    )
+    if (
+        not has_argparse_import
+        or _module_has_argparse_shadowing(tree)
+        or _function_shadows_argparse(build_parser)
+    ):
+        raise RuntimeError("eng_eval argparse binding is unsafe")
 
     flags: set[str] = set()
     parser_names: set[str] = set()
     for node in build_parser.body:
-        parser_names.update(_parser_assignment_targets(node))
+        parser_targets = _parser_constructor_targets(node)
+        assigned_names = _assigned_names(node)
+        parser_names.difference_update(assigned_names - parser_targets)
+        parser_names.update(parser_targets)
         if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
             continue
         call = node.value
