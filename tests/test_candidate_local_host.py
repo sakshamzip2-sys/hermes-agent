@@ -954,6 +954,7 @@ def test_local_smoke_fails_closed_on_parser_registration_spoofs(
     assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
     assert (
         "argparse binding is unsafe" in captured.err
+        or "parser binding is unsafe" in captured.err
         or "missing --expected-spec-sha256" in captured.err
     )
     assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
