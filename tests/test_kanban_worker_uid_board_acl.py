@@ -539,7 +539,7 @@ print(json.dumps(result, sort_keys=True))
                 f"--reuid={worker.pw_uid}",
                 f"--regid={worker.pw_gid}",
                 "--clear-groups",
-                sys.executable,
+                "/usr/bin/python3",
                 "-c",
                 worker_script,
                 str(profile),
