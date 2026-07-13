@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import io
 import itertools
 import json
@@ -96,12 +97,35 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
     script = tmp_path / "eng_deploy.sh"
     script.write_text(
         DEPLOY.read_text(encoding="utf-8").replace(
+            "/opt/opencomputer/deploy-control",
+            str(tmp_path),
+        ).replace(
             "/root/.hermes/deploy-approval/public-key.pem",
             str(trusted_key),
         ),
         encoding="utf-8",
     )
     script.chmod(0o755)
+    release_helper = tmp_path / "eng_deploy_release.py"
+    release_helper.write_text("# test release helper\n", encoding="utf-8")
+    release_helper.chmod(0o444)
+    manifest_helper = tmp_path / "eng_release_manifest.py"
+    manifest_helper.write_text("# test manifest helper\n", encoding="utf-8")
+    manifest_helper.chmod(0o444)
+    manifest = {
+        "schema_version": 1,
+        "git_commit": "c" * 40,
+        "files": {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (script, release_helper, manifest_helper)
+        },
+    }
+    manifest_path = tmp_path / "control-manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="ascii",
+    )
+    manifest_path.chmod(0o444)
     return script
 
 
@@ -297,7 +321,9 @@ def test_ops_terminal_is_approval_gated_except_reviewed_entrypoints():
     cfg = yaml.safe_load(OPS_CONFIG.read_text(encoding="utf-8"))
     policy = pr.build_policy(cfg["permissions"])
     assert pr.decide(
-        policy, "terminal", {"command": "<REPO>/scripts/eng_deploy.sh"}
+        policy,
+        "terminal",
+        {"command": "/opt/opencomputer/deploy-control/eng_deploy.sh"},
     ).action == "allow"
     assert pr.decide(
         policy, "terminal", {"command": "<REPO>/scripts/agent_install.sh"}
@@ -324,7 +350,9 @@ def test_ops_skills_do_not_require_an_open_shell():
     monitor = (OPS / "skills" / "eng-monitor" / "SKILL.md").read_text(encoding="utf-8")
     deploy_flat = " ".join(deploy.split())
 
-    assert deploy.count('terminal(command="<REPO>/scripts/eng_deploy.sh", timeout=600)') == 1
+    assert deploy.count(
+        'terminal(command="/opt/opencomputer/deploy-control/eng_deploy.sh", timeout=600)'
+    ) == 1
     assert "No model arguments" in deploy
     assert "RELEASE-MATERIALS RECEIPT" in deploy
     assert "kanban read/comment/block tools only" in deploy
@@ -1140,7 +1168,7 @@ def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
     floating = json.loads(oc(["--board", "g", "create", "FLOATING APPROVAL", "--json"]).stdout)["id"]
     oc(["--board", "g", "complete", floating, "--summary", "approved unrelated thing"])
     r = subprocess.run([
-        "bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+        "bash", str(deploy_script), "--branch", "b", "--commit", "c",
         "--deploy-task", deploy, "--approval-task", floating,
     ], cwd=str(REPO), env={**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": "g"},
         capture_output=True, text=True)
@@ -1184,13 +1212,14 @@ def test_eng_deploy_rejects_caller_supplied_public_key_trust_anchor(tmp_path):
                             "--assignee", "engineering-ops", "--skill", "eng-deploy",
                             "--parent", approval, "--json"]).stdout)["id"]
     oc(["--board", "trust-anchor", "complete", approval, "--summary", "approved by human"])
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, tmp_path / "fixed-trust")
 
     env = {
         **os.environ,
         "HERMES_HOME": str(home),
         **_signed_manual_deploy_approval_env("b", "c", deploy, approval),
     }
-    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c",
                         "--deploy-task", deploy, "--approval-task", approval],
                        cwd=str(REPO), env=env, capture_output=True, text=True)
 
@@ -1222,13 +1251,14 @@ def test_eng_deploy_rejects_caller_supplied_public_key_file_trust_anchor(tmp_pat
                             "--assignee", "engineering-ops", "--skill", "eng-deploy",
                             "--parent", approval, "--json"]).stdout)["id"]
     oc(["--board", "caller-key-file", "complete", approval, "--summary", "approved by human"])
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, tmp_path / "fixed-trust")
 
     env = {
         **os.environ,
         "HERMES_HOME": str(home),
         **_signed_manual_deploy_approval_env("b", "c", deploy, approval, public_key_file=tmp_path / "caller.pub"),
     }
-    r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
+    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c",
                         "--deploy-task", deploy, "--approval-task", approval],
                        cwd=str(REPO), env=env, capture_output=True, text=True)
 
@@ -1316,6 +1346,7 @@ def test_eng_deploy_refuses_sqlite_forged_and_env_stripped_approval(tmp_path):
     home.mkdir()
     subprocess.run(["sh", str(REPO / "scripts" / "install_profiles.sh"), str(home / "profiles")],
                    cwd=str(REPO), capture_output=True, text=True, check=True)
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, tmp_path / "fixed-trust")
 
     def oc(args, extra_env=None):
         env = {**os.environ, "HERMES_HOME": str(home)}
@@ -1328,7 +1359,7 @@ def test_eng_deploy_refuses_sqlite_forged_and_env_stripped_approval(tmp_path):
         env = {**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": "g"}
         if include_worker_env:
             env["HERMES_KANBAN_TASK"] = task_id
-        args = ["bash", str(DEPLOY), "--branch", "b", "--commit", "c"]
+        args = ["bash", str(deploy_script), "--branch", "b", "--commit", "c"]
         if extra_args:
             args.extend(extra_args)
         return subprocess.run(args, cwd=str(REPO), env=env, capture_output=True, text=True)

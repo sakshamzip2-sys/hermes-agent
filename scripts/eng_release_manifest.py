@@ -9,6 +9,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -19,6 +20,7 @@ MANIFEST_NAME = "manifest.json"
 SIGNATURE_NAME = "manifest.sig"
 TREE_ALGORITHM = "sha256-path-type-mode-content-v1"
 EXCLUDED_TREE_PATHS = frozenset({MANIFEST_NAME, SIGNATURE_NAME})
+OPENSSL = Path("/usr/bin/openssl")
 
 
 class ManifestError(RuntimeError):
@@ -130,6 +132,34 @@ def _load_public_key(path: Path):
     return key
 
 
+def verify_manifest_signature(
+    manifest_path: Path, signature_path: Path, public_key_path: Path
+) -> None:
+    if not OPENSSL.is_file():
+        raise ManifestError(f"required OpenSSL verifier is unavailable: {OPENSSL}")
+    result = subprocess.run(
+        [
+            os.fspath(OPENSSL),
+            "pkeyutl",
+            "-verify",
+            "-pubin",
+            "-inkey",
+            os.fspath(public_key_path),
+            "-rawin",
+            "-in",
+            os.fspath(manifest_path),
+            "-sigfile",
+            os.fspath(signature_path),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise ManifestError("release manifest signature is invalid")
+
+
 def sign_manifest(
     manifest_path: Path,
     signature_path: Path,
@@ -149,8 +179,7 @@ def sign_manifest(
         os.close(fd)
 
 
-def _read_canonical_manifest(path: Path) -> dict[str, Any]:
-    raw = path.read_bytes()
+def _read_canonical_bytes(raw: bytes) -> dict[str, Any]:
     try:
         payload = json.loads(raw.decode("ascii"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -158,6 +187,10 @@ def _read_canonical_manifest(path: Path) -> dict[str, Any]:
     if not isinstance(payload, dict) or canonical_bytes(payload) != raw:
         raise ManifestError("manifest is not canonical JSON")
     return payload
+
+
+def _read_canonical_manifest(path: Path) -> dict[str, Any]:
+    return _read_canonical_bytes(path.read_bytes())
 
 
 def _validate_payload(payload: dict[str, Any]) -> None:
@@ -263,15 +296,11 @@ def verify_release(
     verifier: Path,
     unit: Path,
 ) -> dict[str, Any]:
-    from cryptography.exceptions import InvalidSignature
-
     payload = _read_canonical_manifest(manifest_path)
     _validate_payload(payload)
     try:
-        _load_public_key(public_key_path).verify(
-            signature_path.read_bytes(), manifest_path.read_bytes()
-        )
-    except (InvalidSignature, OSError, ValueError) as exc:
+        verify_manifest_signature(manifest_path, signature_path, public_key_path)
+    except (OSError, ValueError, ManifestError) as exc:
         raise ManifestError("release manifest signature is invalid") from exc
     actual_tree = tree_sha256(release)
     if actual_tree != payload["tree_sha256"]:

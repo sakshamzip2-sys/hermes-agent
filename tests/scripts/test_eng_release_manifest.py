@@ -277,6 +277,7 @@ def test_v3_approval_signer_verifies_release_signature_and_binding(tmp_path: Pat
     assert result["payload"]["commit"] == commit
     assert result["payload"]["manifest_basename"] == manifest_path.name
 
+    signature_path.chmod(0o600)
     signature_path.write_bytes(b"invalid-signature")
     rejected = subprocess.run(command, capture_output=True, text=True)
     assert rejected.returncode == 64

@@ -110,14 +110,13 @@ approvals:
 # runs exactly one allowlisted script. deny > allow, so the human-gate denies hold here
 # too: no worker in this membrane can complete/unblock a kanban card (the approval card
 # is completed by a human outside any membrane), and destructive git is denied. Replace
-# <REPO>/scripts/eng_deploy.sh with your real deploy entrypoint at adoption; keep it a
-# SINGLE, reviewed script, not an open shell.
+# The trusted operator installs the reviewed control bundle under /opt. The worker never
+# executes deploy code from a mutable development checkout.
 permissions:
   mode: normal
   allow:
-    # The one allowlisted deploy entrypoint. Adopters point this at their real deploy
-    # script; the installer substitutes <REPO>. Keep it a single reviewed command.
-    - Bash(<REPO>/scripts/eng_deploy.sh)
+    # The one root-owned, read-only deploy entrypoint. Keep it argument-free.
+    - Bash(/opt/opencomputer/deploy-control/eng_deploy.sh)
     # Preserve the factory entrypoint identity without allowing model-authored arguments.
     # The current installer requires arguments, so real installs still hit Bash(*) below
     # and require operator approval. Never widen this to agent_install.sh*.

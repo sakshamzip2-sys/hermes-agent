@@ -78,9 +78,9 @@ def test_atomic_link_switch_and_release_retention(tmp_path: Path) -> None:
     release._atomic_symlink(releases[1], current)
     assert current.resolve() == releases[1]
 
-    release._prune_releases(root, releases[1], keep=3)
+    release._prune_releases(root, releases[1], protected=(releases[0],), keep=3)
     remaining = {item.name for item in root.iterdir()}
-    assert remaining == {"release-1", "release-3", "release-4"}
+    assert remaining == {"release-0", "release-1", "release-4"}
 
 
 def test_current_release_must_be_owned_and_inside_release_root(tmp_path: Path) -> None:
@@ -224,7 +224,7 @@ def _activation_fixture(tmp_path: Path) -> tuple[argparse.Namespace, Path, dict[
 def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, monkeypatch) -> None:
     args, final_release, _ = _activation_fixture(tmp_path)
     commands: list[list[str]] = []
-    monkeypatch.setattr(release, "_validate_common", lambda _args: (Path(sys.executable), Path(sys.prefix)))
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
     monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
     monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
@@ -252,7 +252,7 @@ def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, mo
 def test_failed_first_activation_restores_original_controls(tmp_path: Path, monkeypatch) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
     probe_results = iter((False, True))
-    monkeypatch.setattr(release, "_validate_common", lambda _args: (Path(sys.executable), Path(sys.prefix)))
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
     monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
     monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: next(probe_results))
     monkeypatch.setattr(
@@ -270,6 +270,49 @@ def test_failed_first_activation_restores_original_controls(tmp_path: Path, monk
     for path, original in old_controls.items():
         assert path.read_bytes() == original
     assert not list(args.ledger_root.glob("*.json")) if args.ledger_root.exists() else True
+
+
+def test_post_health_ledger_failure_rolls_back_to_previous_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    args, final_release, old_controls = _activation_fixture(tmp_path)
+    previous = args.release_root / "previous-release"
+    previous.mkdir()
+    release._atomic_symlink(previous, args.current_link)
+    older = args.release_root / "older-release"
+    older.mkdir()
+    release._atomic_symlink(older, args.previous_link)
+    previous_commit = "b" * 40
+    probes: list[str | None] = []
+
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_release_commit", lambda _path: previous_commit)
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(
+        release,
+        "_probe",
+        lambda _url, commit, **_kwargs: probes.append(commit) or True,
+    )
+    monkeypatch.setattr(
+        release,
+        "_run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0),
+    )
+    monkeypatch.setattr(
+        release,
+        "_write_ledger",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("disk full")),
+    )
+
+    with pytest.raises(OSError, match="disk full"):
+        release._activate(args)
+
+    assert args.current_link.resolve() == previous
+    assert args.previous_link.resolve() == older
+    assert probes == [args.commit, previous_commit]
+    assert not (final_release / release.release_manifest.SIGNATURE_NAME).exists()
+    for path, original in old_controls.items():
+        assert path.read_bytes() == original
 
 
 @pytest.mark.integration
@@ -292,7 +335,7 @@ def test_prepare_builds_lock_bound_runtime_at_its_final_path(tmp_path: Path) -> 
     wheel_dir.mkdir()
     subprocess.run(
         [
-            str(ROOT / ".venv" / "bin" / "uv"),
+            str(release.DEFAULT_UV_BIN),
             "build",
             "--wheel",
             "--no-build-isolation",
@@ -348,7 +391,7 @@ def test_prepare_builds_lock_bound_runtime_at_its_final_path(tmp_path: Path) -> 
     python = final_release / "bin" / "python"
     hermes = final_release / "bin" / "hermes"
     assert python.is_file()
-    assert hermes.read_text(encoding="utf-8").splitlines()[0] == f"#!{python}"
+    assert release._entrypoint_is_bound(hermes, python)
     observed_prefix = subprocess.run(
         [str(python), "-c", "import sys; print(sys.prefix)"],
         check=True,

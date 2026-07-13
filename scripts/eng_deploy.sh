@@ -51,34 +51,62 @@ NO_MODEL_ARGUMENTS=0
 MAYA_HOST="${ENG_DEPLOY_MAYA_HOST:-local}"
 MAYA_SERVICE="${ENG_DEPLOY_MAYA_SERVICE:-hermes-gateway.service}"
 MAYA_HEALTH_URL="${ENG_DEPLOY_MAYA_HEALTH_URL:-http://127.0.0.1:8642/health}"
-MAYA_PYTHON="${ENG_DEPLOY_MAYA_PYTHON:-/root/eng-work/.venv/bin/python}"
-
+CONTROL_ROOT="/opt/opencomputer/deploy-control"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-RELEASE_HELPER="$SCRIPT_DIR/eng_deploy_release.py"
+RELEASE_HELPER="$CONTROL_ROOT/eng_deploy_release.py"
+PYTHON_BIN="/usr/bin/python3"
+if [ "$SCRIPT_DIR" != "$CONTROL_ROOT" ]; then
+  echo "eng_deploy.sh: REFUSE - deploy entrypoint is not the fixed control-plane copy." >&2
+  exit 77
+fi
+if [ ! -x "$PYTHON_BIN" ] || [ ! -f "$RELEASE_HELPER" ]; then
+  echo "eng_deploy.sh: REFUSE - fixed deploy control plane is incomplete." >&2
+  exit 77
+fi
+if ! CONTROL_COMMIT="$("$PYTHON_BIN" - "$CONTROL_ROOT" <<'PY'
+import hashlib
+import json
+import os
+import stat
+import sys
+from pathlib import Path
 
-resolve_repo_python() {
-  local path_py candidate cwd_root
-  cwd_root="$(git -C "${PWD:-.}" rev-parse --show-toplevel 2>/dev/null || true)"
-  for candidate in "$cwd_root/.venv/bin/python3" "$cwd_root/.venv/bin/python" \
-                   "$cwd_root/venv/bin/python3" "$cwd_root/venv/bin/python" \
-                   "$REPO_ROOT/.venv/bin/python3" "$REPO_ROOT/.venv/bin/python" \
-                   "$REPO_ROOT/venv/bin/python3" "$REPO_ROOT/venv/bin/python"; do
-    [ -n "$candidate" ] && [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
-  done
-  path_py="$(command -v python3 2>/dev/null || true)"
-  case "$path_py" in
-    /usr/bin/python3|/Library/Developer/CommandLineTools/usr/bin/python3|"") ;;
-    *) printf '%s\n' "$path_py"; return 0 ;;
-  esac
-  if [ -n "${VIRTUAL_ENV:-}" ]; then
-    for candidate in "$VIRTUAL_ENV/bin/python3" "$VIRTUAL_ENV/bin/python"; do
-      [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
-    done
-  fi
-  [ -n "$path_py" ] && printf '%s\n' "$path_py" || printf '%s\n' python3
-}
-PYTHON_BIN="$(resolve_repo_python)"
+root = Path(sys.argv[1]).resolve(strict=True)
+manifest_path = root / "control-manifest.json"
+manifest_metadata = manifest_path.lstat()
+if (
+    not stat.S_ISREG(manifest_metadata.st_mode)
+    or manifest_metadata.st_uid != os.geteuid()
+    or manifest_metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+):
+    raise SystemExit(1)
+manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+commit = manifest.get("git_commit")
+if (
+    manifest.get("schema_version") != 1
+    or not isinstance(manifest.get("files"), dict)
+    or not isinstance(commit, str)
+    or len(commit) != 40
+    or any(character not in "0123456789abcdef" for character in commit)
+):
+    raise SystemExit(1)
+for name in ("eng_deploy.sh", "eng_deploy_release.py", "eng_release_manifest.py"):
+    expected = manifest["files"].get(name)
+    path = root / name
+    metadata = path.lstat()
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != os.geteuid()
+        or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        or hashlib.sha256(path.read_bytes()).hexdigest() != expected
+    ):
+        raise SystemExit(1)
+print(commit)
+PY
+)"; then
+  echo "eng_deploy.sh: REFUSE - fixed deploy control manifest verification failed." >&2
+  exit 77
+fi
 
 path_metadata() {
   "$PYTHON_BIN" - "$1" <<'PY'
@@ -425,18 +453,41 @@ fi
 # deploy task. --approval-task narrows which parent is accepted; without it, exactly one
 # done+unassigned direct parent must exist.
 approved="$("$PYTHON_BIN" - "${APPROVAL_TASK}" "${DEPLOY_TASK}" <<'PY' 2>/dev/null || echo ERROR
-import os, sys
-try:
-    from hermes_cli import kanban_db as kb
-except Exception:
-    print("ERROR"); sys.exit(0)
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
 explicit = (sys.argv[1] if len(sys.argv) > 1 else "") or ""
 deploy_task = (sys.argv[2] if len(sys.argv) > 2 else "") or ""
-board = os.environ.get("HERMES_KANBAN_BOARD") or None
 if not deploy_task:
     print("NO_DEPLOY_TASK"); sys.exit(0)
+
+override = os.environ.get("HERMES_KANBAN_DB", "").strip()
+if override:
+    db_path = Path(override)
+else:
+    root = Path(
+        os.environ.get("HERMES_KANBAN_HOME", "").strip()
+        or os.environ.get("HERMES_HOME", "").strip()
+        or Path.home() / ".hermes"
+    )
+    board = os.environ.get("HERMES_KANBAN_BOARD", "").strip()
+    if not board:
+        current = root / "kanban" / "current"
+        try:
+            board = current.read_text(encoding="utf-8").strip()
+        except OSError:
+            board = "default"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", board) or ".." in board:
+        print("ERROR"); sys.exit(0)
+    db_path = root / "kanban.db" if board == "default" else root / "kanban" / "boards" / board / "kanban.db"
+if not db_path.is_absolute() or db_path.is_symlink() or not db_path.is_file():
+    print("ERROR"); sys.exit(0)
 try:
-    conn = kb.connect(board=board)
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
 except Exception:
     print("ERROR"); sys.exit(0)
 
@@ -450,29 +501,39 @@ def has_completion_event(task_id):
         return False
     return row is not None
 
-def is_human_done(card):
-    if card is None:
+def is_human_done(row):
+    if row is None:
         return False
-    assignee = (getattr(card, "assignee", "") or "").strip()
-    status = getattr(card, "status", "") or ""
-    task_id = getattr(card, "id", "") or ""
+    assignee = (row["assignee"] or "").strip()
+    status = row["status"] or ""
+    task_id = row["id"] or ""
     return status == "done" and not assignee and has_completion_event(task_id)
 
 try:
-    deploy = kb.get_task(conn, deploy_task)
+    deploy = conn.execute(
+        "SELECT id, status, assignee FROM tasks WHERE id = ?", (deploy_task,)
+    ).fetchone()
 except Exception:
     deploy = None
 if deploy is None:
     print("NO_DEPLOY_TASK"); sys.exit(0)
 try:
-    parents = list(kb.parent_ids(conn, deploy_task))
+    parents = [
+        row[0]
+        for row in conn.execute(
+            "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id",
+            (deploy_task,),
+        )
+    ]
 except Exception:
     print("ERROR"); sys.exit(0)
 if explicit:
     if explicit not in parents:
         print("APPROVAL_NOT_PARENT"); sys.exit(0)
     try:
-        card = kb.get_task(conn, explicit)
+        card = conn.execute(
+            "SELECT id, status, assignee FROM tasks WHERE id = ?", (explicit,)
+        ).fetchone()
     except Exception:
         card = None
     print(f"APPROVED:{explicit}" if is_human_done(card) else "NOT_APPROVED")
@@ -480,7 +541,9 @@ else:
     approved = []
     for pid in parents:
         try:
-            card = kb.get_task(conn, pid)
+            card = conn.execute(
+                "SELECT id, status, assignee FROM tasks WHERE id = ?", (pid,)
+            ).fetchone()
         except Exception:
             card = None
         if is_human_done(card):
@@ -508,16 +571,10 @@ import base64
 import json
 import os
 import stat
+import subprocess
 import sys
+import tempfile
 import time
-
-try:
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-except Exception:
-    print("NO_APPROVAL_CRYPTO")
-    sys.exit(0)
 
 (
     key_file,
@@ -573,14 +630,36 @@ def load_public_key(file_name):
         return None, "NO_APPROVAL_PUBLIC_KEY"
     try:
         if "BEGIN PUBLIC KEY" in text:
-            key = serialization.load_pem_public_key(text.encode("utf-8"))
-            if not isinstance(key, Ed25519PublicKey):
-                return None, "BAD_APPROVAL_PUBLIC_KEY"
-            return key, None
+            return text.encode("ascii") + (b"" if text.endswith("\n") else b"\n"), None
         raw = base64.b64decode(text, validate=True)
-        return Ed25519PublicKey.from_public_bytes(raw), None
+        if len(raw) != 32:
+            return None, "BAD_APPROVAL_PUBLIC_KEY"
+        der = bytes.fromhex("302a300506032b6570032100") + raw
+        body = base64.b64encode(der).decode("ascii")
+        lines = "\n".join(body[index:index + 64] for index in range(0, len(body), 64))
+        return f"-----BEGIN PUBLIC KEY-----\n{lines}\n-----END PUBLIC KEY-----\n".encode("ascii"), None
     except Exception:
         return None, "BAD_APPROVAL_PUBLIC_KEY"
+
+
+def verify_ed25519(public_key_pem, message, signature):
+    openssl = "/usr/bin/openssl"
+    if not os.path.isfile(openssl):
+        return False
+    with tempfile.TemporaryDirectory(prefix="eng-deploy-verify-") as directory:
+        paths = [os.path.join(directory, name) for name in ("key.pem", "message", "signature")]
+        for path, data in zip(paths, (public_key_pem, message, signature)):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+        result = subprocess.run(
+            [openssl, "pkeyutl", "-verify", "-pubin", "-inkey", paths[0], "-rawin", "-in", paths[1], "-sigfile", paths[2]],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return result.returncode == 0
 
 if not token:
     print("NO_SIGNED_APPROVAL")
@@ -597,9 +676,10 @@ if err:
 try:
     payload_raw = b64url_decode(payload_b64)
     signature = b64url_decode(sig_b64)
-    public_key.verify(signature, payload_b64.encode("ascii"))
+    if not verify_ed25519(public_key, payload_b64.encode("ascii"), signature):
+        raise ValueError("invalid signature")
     payload = json.loads(payload_raw.decode("utf-8"))
-except (InvalidSignature, Exception):
+except Exception:
     print("BAD_APPROVAL_TOKEN")
     sys.exit(0)
 expected = {
@@ -666,6 +746,10 @@ fi
 
 case "$TARGET" in
   maya-hermes-wheel)
+    if [ "$CONTROL_COMMIT" != "$COMMIT" ]; then
+      echo "eng_deploy.sh: REFUSE - fixed deploy controls do not match the approved commit." >&2
+      exit 77
+    fi
     if [ "$MAYA_HOST" != "local" ]; then
       echo "eng_deploy.sh: remote/self-SSH deploy is disabled; run the ops membrane on Maya." >&2
       exit 64
@@ -676,13 +760,6 @@ case "$TARGET" in
     case "$MAYA_HEALTH_URL" in
       (http://127.0.0.1:* | http://localhost:* | http://[::1]*) ;;
       (*) echo "eng_deploy.sh: ENG_DEPLOY_MAYA_HEALTH_URL must be loopback HTTP, got: $MAYA_HEALTH_URL" >&2; exit 64 ;;
-    esac
-    case "$MAYA_PYTHON" in
-      (/*) ;;
-      (*) echo "eng_deploy.sh: ENG_DEPLOY_MAYA_PYTHON must be an absolute path." >&2; exit 64 ;;
-    esac
-    case "$MAYA_PYTHON" in
-      (*[!A-Za-z0-9_./-]* | */../* | */.. | *//* | "") echo "eng_deploy.sh: invalid ENG_DEPLOY_MAYA_PYTHON: $MAYA_PYTHON" >&2; exit 64 ;;
     esac
     [ -f "$RELEASE_HELPER" ] || { echo "eng_deploy.sh: release helper is missing." >&2; exit 70; }
     echo "eng_deploy.sh: starting atomic local release service=$MAYA_SERVICE target=$TARGET"
@@ -711,8 +788,6 @@ case "$TARGET" in
       --artifact "$WHEEL" \
       --artifact-sha256 "$ARTIFACT_SHA256" \
       --commit "$COMMIT" \
-      --repo "$REPO_ROOT" \
-      --source-python "$MAYA_PYTHON" \
       --signature "$MANIFEST_SIGNATURE" \
       --manifest-sha256 "$MANIFEST_SHA256" \
       --signature-sha256 "$SIGNATURE_SHA256" \

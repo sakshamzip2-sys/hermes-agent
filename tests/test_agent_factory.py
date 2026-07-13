@@ -18,6 +18,7 @@ plumbing is exercised on the real kanban engine with manual (claim-free) card co
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import pwd
@@ -98,6 +99,9 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
     trusted_key.parent.chmod(0o700)
     script = tmp_path / "eng_deploy.sh"
     script_text = DEPLOY.read_text(encoding="utf-8").replace(
+        "/opt/opencomputer/deploy-control",
+        str(tmp_path),
+    ).replace(
         "/root/.hermes/deploy-approval/public-key.pem",
         str(trusted_key),
     )
@@ -123,6 +127,24 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
         "import sys\nprint('release-helper ' + ' '.join(sys.argv[1:]))\n",
         encoding="utf-8",
     )
+    release_helper.chmod(0o444)
+    manifest_helper = tmp_path / "eng_release_manifest.py"
+    manifest_helper.write_text("# test manifest helper\n", encoding="utf-8")
+    manifest_helper.chmod(0o444)
+    control_manifest = {
+        "schema_version": 1,
+        "git_commit": FULL_COMMIT,
+        "files": {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (script, release_helper, manifest_helper)
+        },
+    }
+    manifest_path = tmp_path / "control-manifest.json"
+    manifest_path.write_text(
+        json.dumps(control_manifest, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="ascii",
+    )
+    manifest_path.chmod(0o444)
     return script
 
 

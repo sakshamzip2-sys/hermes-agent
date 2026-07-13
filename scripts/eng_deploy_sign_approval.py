@@ -18,12 +18,16 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 import time
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
 
 _MANIFEST_PATH = Path(__file__).with_name("eng_release_manifest.py")
@@ -53,6 +57,18 @@ def _load_private_key(path: Path, passphrase_env: str | None) -> Ed25519PrivateK
     return key
 
 
+def _read_once(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError(f"release material is not a regular file: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    finally:
+        os.close(fd)
+
+
 def _artifact_binding(path: Path) -> tuple[str, str]:
     if not path.is_absolute():
         raise ValueError("artifact path must be absolute")
@@ -70,9 +86,8 @@ def _artifact_binding(path: Path) -> tuple[str, str]:
         or ".." in basename
     ):
         raise ValueError("artifact basename must be a safe .whl filename")
-    if not path.is_file():
-        raise ValueError("artifact must be a regular file")
-    return basename, hashlib.sha256(path.read_bytes()).hexdigest()
+    data = _read_once(path)
+    return basename, hashlib.sha256(data).hexdigest()
 
 
 def _release_binding(
@@ -98,7 +113,12 @@ def _release_binding(
         r"[A-Za-z0-9][A-Za-z0-9_.-]*\.manifest\.sig", signature_path.name
     ):
         raise ValueError("manifest signature basename is unsafe")
-    payload = release_manifest._read_canonical_manifest(manifest_path)
+    manifest_bytes, signature_bytes, public_key_bytes = (
+        _read_once(manifest_path),
+        _read_once(signature_path),
+        _read_once(public_key_path),
+    )
+    payload = release_manifest._read_canonical_bytes(manifest_bytes)
     release_manifest._validate_payload(payload)
     if payload.get("git_commit") != commit:
         raise ValueError("release manifest commit does not match approval commit")
@@ -107,17 +127,18 @@ def _release_binding(
     if payload.get("wheel_sha256") != artifact_sha256:
         raise ValueError("release manifest wheel digest does not match approval artifact")
     try:
-        release_manifest._load_public_key(public_key_path).verify(
-            signature_path.read_bytes(), manifest_path.read_bytes()
-        )
+        public_key = serialization.load_pem_public_key(public_key_bytes)
+        if not isinstance(public_key, Ed25519PublicKey):
+            raise ValueError("release manifest public key is not Ed25519")
+        public_key.verify(signature_bytes, manifest_bytes)
     except Exception as exc:
         raise ValueError("release manifest signature is invalid") from exc
     return (
         manifest_path.name,
-        hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        hashlib.sha256(manifest_bytes).hexdigest(),
         signature_path.name,
-        hashlib.sha256(signature_path.read_bytes()).hexdigest(),
-        hashlib.sha256(public_key_path.read_bytes()).hexdigest(),
+        hashlib.sha256(signature_bytes).hexdigest(),
+        hashlib.sha256(public_key_bytes).hexdigest(),
     )
 
 

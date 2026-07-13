@@ -185,7 +185,10 @@ step.
 1. Re-read the done, unassigned approval and eval receipt. Pin one full commit, branch,
    target, approval id, and deploy id. Refuse branch-tip aliases.
 2. On Maya, stage the exact candidate wheel as a canonical root-owned, non-symlink file
-   under `/root/deploy-artifacts`, mode `0444`. Run
+   under `/root/deploy-artifacts`, mode `0444`. Run `scripts/eng_deploy_control_install.py
+   --repo <repo> --commit <full-sha>` to atomically install the exact commit's deploy
+   entrypoint, activator, and verifier at `/opt/opencomputer/deploy-control`. The model
+   cannot invoke this operator-only installer. Then run
    `scripts/eng_deploy_release.py prepare` with its exact digest, repository, source Python,
    runtime config paths, database-backup reference, and an explicit rollback-safety reason.
    Preparation uses a clean detached worktree, reproduces and compares the wheel, creates a
@@ -324,7 +327,8 @@ handoff gap, never silently ignored.
    release-key fingerprint. The independently signed manifest binds the complete immutable
    release tree, runtime configs, and commit-pinned launcher/verifier/unit controls. A
    non-secret `RELEASE-MATERIALS RECEIPT` precedes explicit unblock. The deploy worker runs
-   `scripts/eng_deploy.sh` with no arguments; the script rehashes every staged material before
+   `/opt/opencomputer/deploy-control/eng_deploy.sh` with no arguments; the root-owned,
+   read-only script rehashes every staged material before
    activation, and the root launcher verifies the signed release again on every service start.
 
 ## Rules

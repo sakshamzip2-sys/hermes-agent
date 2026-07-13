@@ -47,6 +47,7 @@ DEFAULT_UNIT_INSTALL = Path(
 DEFAULT_PUBLIC_KEY = Path("/root/.hermes/release-manifest/public-key.pem")
 DEFAULT_LEDGER_ROOT = Path("/var/lib/opencomputer/deploy-ledger")
 DEFAULT_LOCK = Path("/run/lock/opencomputer-hermes-deploy.lock")
+DEFAULT_UV_BIN = Path("/root/.local/uv-runner/bin/uv")
 RELEASE_LAUNCHER = Path("control/launch-hermes-release.sh")
 RELEASE_VERIFIER = Path("control/eng_release_manifest.py")
 RELEASE_UNIT = Path("control/hermes-gateway-release.conf")
@@ -185,7 +186,9 @@ def _commit_worktree(repo: Path, commit: str, parent: Path) -> Iterator[Path]:
         )
 
 
-def _build_from_worktree(worktree: Path, source_venv: Path, output: Path) -> Path:
+def _build_from_worktree(
+    worktree: Path, source_venv: Path, uv_bin: Path, output: Path
+) -> Path:
     output.mkdir(mode=0o700)
     epoch = _run(
         ["git", "-C", os.fspath(worktree), "show", "-s", "--format=%ct", "HEAD"],
@@ -201,7 +204,7 @@ def _build_from_worktree(worktree: Path, source_venv: Path, output: Path) -> Pat
     }
     _run(
         [
-            os.fspath(source_venv / "bin" / "uv"),
+            os.fspath(uv_bin),
             "build",
             "--wheel",
             "--no-build-isolation",
@@ -220,9 +223,11 @@ def _build_from_worktree(worktree: Path, source_venv: Path, output: Path) -> Pat
     return wheels[0]
 
 
-def _build_from_commit(repo: Path, commit: str, source_venv: Path, output: Path) -> Path:
+def _build_from_commit(
+    repo: Path, commit: str, source_venv: Path, uv_bin: Path, output: Path
+) -> Path:
     with _commit_worktree(repo, commit, output.parent) as worktree:
-        return _build_from_worktree(worktree, source_venv, output)
+        return _build_from_worktree(worktree, source_venv, uv_bin, output)
 
 
 def _write_identity(python: Path, commit: str) -> None:
@@ -283,13 +288,15 @@ def _optional_current_release(link: Path, release_root: Path) -> Path | None:
         return None
 
 
-def _prune_releases(root: Path, active: Path, keep: int = 3) -> None:
+def _prune_releases(
+    root: Path, active: Path, *, protected: tuple[Path, ...] = (), keep: int = 3
+) -> None:
     releases = sorted(
         (item for item in root.iterdir() if item.is_dir() and not item.name.startswith(".")),
         key=lambda item: item.stat().st_mtime_ns,
         reverse=True,
     )
-    retained = {active}
+    retained = {active, *protected}
     for release in releases:
         if len(retained) < keep:
             retained.add(release)
@@ -299,23 +306,32 @@ def _prune_releases(root: Path, active: Path, keep: int = 3) -> None:
         shutil.rmtree(release)
 
 
-def _validate_common(args: argparse.Namespace) -> tuple[Path, Path]:
+def _validate_artifact(args: argparse.Namespace) -> None:
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         raise SystemExit("release: commit must be a full lowercase Git SHA")
     if not re.fullmatch(r"[0-9a-f]{64}", args.artifact_sha256):
         raise SystemExit("release: artifact digest must be lowercase SHA-256")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.whl", args.artifact.name):
         raise SystemExit("release: unsafe wheel basename")
-    source_python = Path(os.path.abspath(args.source_python))
-    source_venv = source_python.parent.parent
-    if source_python != source_venv / "bin" / "python" or not (source_venv / "pyvenv.cfg").is_file():
-        raise SystemExit("release: source Python must be the canonical venv bin/python path")
     if _sha256(args.artifact) != args.artifact_sha256:
         raise SystemExit("release: approved artifact digest mismatch")
     _assert_secure_owned_path(args.artifact, directory=False)
     _assert_secure_owned_path(args.artifact.parent, directory=True)
+
+
+def _validate_prepare(args: argparse.Namespace) -> tuple[Path, Path]:
+    _validate_artifact(args)
+    source_python = Path(os.path.abspath(args.source_python))
+    source_venv = source_python.parent.parent
+    if source_python != source_venv / "bin" / "python" or not (
+        source_venv / "pyvenv.cfg"
+    ).is_file():
+        raise SystemExit("release: source Python must be the canonical venv bin/python path")
     _assert_secure_owned_path(args.repo, directory=True)
     _assert_secure_owned_path(source_venv, directory=True)
+    _assert_secure_owned_path(args.uv_bin, directory=False)
+    if not args.uv_bin.is_absolute() or not os.access(args.uv_bin, os.X_OK):
+        raise SystemExit("release: uv runner must be an absolute executable path")
     return source_python, source_venv
 
 
@@ -350,8 +366,17 @@ def _python_version(python: Path) -> str:
     ).stdout.strip()
 
 
+def _entrypoint_is_bound(entrypoint: Path, python: Path) -> bool:
+    header = entrypoint.open("rb").read(1024)
+    first_line = header.splitlines()[0] if header else b""
+    expected = os.fsencode(f"#!{python}")
+    if first_line == expected:
+        return True
+    return first_line == b"#!/bin/sh" and os.fsencode(python) in header
+
+
 def _prepare(args: argparse.Namespace) -> int:
-    _, source_venv = _validate_common(args)
+    _, source_venv = _validate_prepare(args)
     runtime_configs = [path.resolve(strict=True) for path in args.runtime_config]
     for config in runtime_configs:
         _assert_secure_owned_path(config, directory=config.is_dir())
@@ -367,7 +392,9 @@ def _prepare(args: argparse.Namespace) -> int:
             pinned = temporary_root / args.artifact.name
             _copy_approved_artifact(args.artifact, pinned, args.artifact_sha256)
             with _commit_worktree(args.repo, args.commit, temporary_root) as worktree:
-                rebuilt = _build_from_worktree(worktree, source_venv, temporary_root / "rebuilt")
+                rebuilt = _build_from_worktree(
+                    worktree, source_venv, args.uv_bin, temporary_root / "rebuilt"
+                )
                 if _sha256(rebuilt) != args.artifact_sha256:
                     raise SystemExit(
                         "release: approved wheel is not reproducible from the signed commit"
@@ -383,7 +410,7 @@ def _prepare(args: argparse.Namespace) -> int:
                 try:
                     _run(
                         [
-                            os.fspath(source_venv / "bin" / "uv"),
+                            os.fspath(args.uv_bin),
                             "sync",
                             "--project",
                             os.fspath(worktree),
@@ -399,7 +426,7 @@ def _prepare(args: argparse.Namespace) -> int:
                     release_python = final_release / "bin" / "python"
                     _run(
                         [
-                            os.fspath(source_venv / "bin" / "uv"),
+                            os.fspath(args.uv_bin),
                             "pip",
                             "install",
                             "--python",
@@ -420,8 +447,7 @@ def _prepare(args: argparse.Namespace) -> int:
                         env=env,
                     )
                     hermes = final_release / "bin" / "hermes"
-                    first_line = hermes.open("rb").readline().decode("utf-8", errors="strict").rstrip()
-                    if first_line != f"#!{release_python}":
+                    if not _entrypoint_is_bound(hermes, release_python):
                         raise RuntimeError("release console entrypoint is not bound to its final path")
                     artifact_dir = final_release / "artifact"
                     artifact_dir.mkdir(mode=0o755)
@@ -496,6 +522,11 @@ class _PathSnapshot(NamedTuple):
     mode: int = 0
 
 
+class _LinkSnapshot(NamedTuple):
+    existed: bool
+    target: str = ""
+
+
 def _snapshot_file(path: Path) -> _PathSnapshot:
     try:
         metadata = path.lstat()
@@ -517,6 +548,31 @@ def _restore_file(path: Path, snapshot: _PathSnapshot) -> None:
     os.replace(temporary, path)
 
 
+def _snapshot_link(path: Path) -> _LinkSnapshot:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return _LinkSnapshot(False)
+    if not stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != _effective_uid():
+        raise RuntimeError(f"release link has unsafe type or owner: {path}")
+    return _LinkSnapshot(True, os.readlink(path))
+
+
+def _restore_link(path: Path, snapshot: _LinkSnapshot) -> None:
+    if not snapshot.existed:
+        path.unlink(missing_ok=True)
+        return
+    _atomic_symlink(Path(snapshot.target), path)
+
+
+def _release_commit(path: Path) -> str:
+    payload = release_manifest._read_canonical_manifest(
+        path / release_manifest.MANIFEST_NAME
+    )
+    release_manifest._validate_payload(payload)
+    return str(payload["git_commit"])
+
+
 def _write_ledger(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
@@ -528,10 +584,15 @@ def _write_ledger(path: Path, payload: dict[str, object]) -> None:
             os.fsync(handle.fileno())
     finally:
         os.close(fd)
+    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def _activate(args: argparse.Namespace) -> int:
-    _validate_common(args)
+    _validate_artifact(args)
     for name, digest in (
         ("manifest", args.manifest_sha256),
         ("signature", args.signature_sha256),
@@ -576,82 +637,103 @@ def _activate(args: argparse.Namespace) -> int:
 
     with _deployment_lock(args.lock_path):
         previous = _optional_current_release(args.current_link, args.release_root)
+        previous_commit = _release_commit(previous) if previous is not None else None
+        previous_link_snapshot = _snapshot_link(args.previous_link)
         signature_install = final_release / release_manifest.SIGNATURE_NAME
         if signature_install.exists():
             raise SystemExit("release: prepared release already contains a signature")
-        _copy_approved_artifact(
-            args.signature, signature_install, _sha256(args.signature)
-        )
+        ledger_path = args.ledger_root / f"{final_release.name}.json"
+        if ledger_path.exists():
+            raise SystemExit("release: deployment ledger already exists for this release")
         controls = {
             args.launcher_install: _snapshot_file(args.launcher_install),
             args.verifier_install: _snapshot_file(args.verifier_install),
             args.unit_install: _snapshot_file(args.unit_install),
         }
-        try:
-            release_manifest.verify_release(
-                release=final_release,
-                manifest_path=manifest_path,
-                signature_path=signature_install,
-                public_key_path=args.public_key,
-                launcher=launcher_template,
-                verifier=verifier_template,
-                unit=unit_template,
+        with tempfile.TemporaryDirectory(prefix=".verify-", dir=args.release_root) as verify_dir:
+            verify_root = Path(verify_dir)
+            pinned_manifest = verify_root / release_manifest.MANIFEST_NAME
+            pinned_signature = verify_root / release_manifest.SIGNATURE_NAME
+            pinned_public_key = verify_root / "release-public-key.pem"
+            _copy_approved_artifact(manifest_path, pinned_manifest, args.manifest_sha256)
+            _copy_approved_artifact(args.signature, pinned_signature, args.signature_sha256)
+            _copy_approved_artifact(
+                args.public_key, pinned_public_key, args.release_public_key_sha256
             )
-            _atomic_install(launcher_template, args.launcher_install, 0o555)
-            _atomic_install(verifier_template, args.verifier_install, 0o555)
-            _atomic_install(unit_template, args.unit_install, 0o444)
-            release_manifest.verify_release(
-                release=final_release,
-                manifest_path=manifest_path,
-                signature_path=signature_install,
-                public_key_path=args.public_key,
-                launcher=args.launcher_install,
-                verifier=args.verifier_install,
-                unit=args.unit_install,
+            _copy_approved_artifact(
+                pinned_signature, signature_install, args.signature_sha256
             )
-            _seal_release_directories(final_release)
-            _run([args.systemctl, "daemon-reload"])
-            _atomic_symlink(final_release, args.current_link)
-            _run([args.systemctl, "restart", args.service])
-            if not _probe(args.health_url, args.commit, attempts=args.health_attempts):
-                raise RuntimeError("new release failed commit-bound health verification")
-        except BaseException:
-            if previous is None:
-                args.current_link.unlink(missing_ok=True)
-            else:
-                _atomic_symlink(previous, args.current_link)
-            for path, snapshot in controls.items():
-                _restore_file(path, snapshot)
-            _run([args.systemctl, "daemon-reload"])
-            _run([args.systemctl, "restart", args.service])
-            if not _probe(args.health_url, None, attempts=args.health_attempts):
-                raise RuntimeError("deploy failed and previous service health did not recover")
-            os.chmod(final_release, 0o755)
-            signature_install.unlink(missing_ok=True)
-            raise
-
-        if previous is not None:
-            _atomic_symlink(previous, args.previous_link)
-        ledger_payload: dict[str, object] = {
-            "schema_version": 1,
-            "deployed_at": datetime.now(UTC)
-            .replace(microsecond=0)
-            .isoformat()
-            .replace("+00:00", "Z"),
-            "git_commit": args.commit,
-            "artifact_basename": args.artifact.name,
-            "artifact_sha256": args.artifact_sha256,
-            "manifest_sha256": _sha256(manifest_path),
-            "signature_sha256": _sha256(signature_install),
-            "tree_sha256": payload["tree_sha256"],
-            "release": os.fspath(final_release),
-            "previous": os.fspath(previous) if previous else None,
-            "service": args.service,
-            "health_url": args.health_url,
-        }
-        _write_ledger(args.ledger_root / f"{final_release.name}.json", ledger_payload)
+            try:
+                release_manifest.verify_release(
+                    release=final_release,
+                    manifest_path=pinned_manifest,
+                    signature_path=signature_install,
+                    public_key_path=pinned_public_key,
+                    launcher=launcher_template,
+                    verifier=verifier_template,
+                    unit=unit_template,
+                )
+                _atomic_install(launcher_template, args.launcher_install, 0o555)
+                _atomic_install(verifier_template, args.verifier_install, 0o555)
+                _atomic_install(unit_template, args.unit_install, 0o444)
+                release_manifest.verify_release(
+                    release=final_release,
+                    manifest_path=pinned_manifest,
+                    signature_path=signature_install,
+                    public_key_path=pinned_public_key,
+                    launcher=args.launcher_install,
+                    verifier=args.verifier_install,
+                    unit=args.unit_install,
+                )
+                _seal_release_directories(final_release)
+                _run([args.systemctl, "daemon-reload"])
+                _atomic_symlink(final_release, args.current_link)
+                _run([args.systemctl, "restart", args.service])
+                if not _probe(args.health_url, args.commit, attempts=args.health_attempts):
+                    raise RuntimeError("new release failed commit-bound health verification")
+                if previous is not None:
+                    _atomic_symlink(previous, args.previous_link)
+                ledger_payload: dict[str, object] = {
+                    "schema_version": 1,
+                    "deployed_at": datetime.now(UTC)
+                    .replace(microsecond=0)
+                    .isoformat()
+                    .replace("+00:00", "Z"),
+                    "git_commit": args.commit,
+                    "artifact_basename": args.artifact.name,
+                    "artifact_sha256": args.artifact_sha256,
+                    "manifest_sha256": args.manifest_sha256,
+                    "signature_sha256": args.signature_sha256,
+                    "tree_sha256": payload["tree_sha256"],
+                    "release": os.fspath(final_release),
+                    "previous": os.fspath(previous) if previous else None,
+                    "service": args.service,
+                    "health_url": args.health_url,
+                }
+                _write_ledger(ledger_path, ledger_payload)
+            except BaseException:
+                if previous is None:
+                    args.current_link.unlink(missing_ok=True)
+                else:
+                    _atomic_symlink(previous, args.current_link)
+                _restore_link(args.previous_link, previous_link_snapshot)
+                ledger_path.unlink(missing_ok=True)
+                for path, snapshot in controls.items():
+                    _restore_file(path, snapshot)
+                _run([args.systemctl, "daemon-reload"])
+                _run([args.systemctl, "restart", args.service])
+                if not _probe(
+                    args.health_url, previous_commit, attempts=args.health_attempts
+                ):
+                    raise RuntimeError(
+                        "deploy failed and previous service identity did not recover"
+                    )
+                os.chmod(final_release, 0o755)
+                signature_install.unlink(missing_ok=True)
+                raise
         try:
-            _prune_releases(args.release_root, final_release)
+            protected = (previous,) if previous is not None else ()
+            _prune_releases(args.release_root, final_release, protected=protected)
         except Exception as exc:
             print(f"release: WARNING: release retention cleanup failed: {exc}", file=sys.stderr)
 
@@ -663,12 +745,10 @@ def _activate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _add_common(parser: argparse.ArgumentParser) -> None:
+def _add_artifact(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--artifact", required=True, type=Path)
     parser.add_argument("--artifact-sha256", required=True)
     parser.add_argument("--commit", required=True)
-    parser.add_argument("--repo", required=True, type=Path)
-    parser.add_argument("--source-python", required=True, type=Path)
     parser.add_argument("--release-root", default=DEFAULT_RELEASE_ROOT, type=Path)
     parser.add_argument("--lock-path", default=DEFAULT_LOCK, type=Path)
 
@@ -677,7 +757,10 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     prepare = subparsers.add_parser("prepare", help="build an unsigned immutable release")
-    _add_common(prepare)
+    _add_artifact(prepare)
+    prepare.add_argument("--repo", required=True, type=Path)
+    prepare.add_argument("--source-python", required=True, type=Path)
+    prepare.add_argument("--uv-bin", default=DEFAULT_UV_BIN, type=Path)
     prepare.add_argument("--runtime-config", required=True, action="append", type=Path)
     prepare.add_argument("--db-backup-ref", required=True)
     prepare.add_argument("--rollback-safe", action=argparse.BooleanOptionalAction, default=True)
@@ -685,7 +768,7 @@ def _parser() -> argparse.ArgumentParser:
     prepare.add_argument("--created-at")
 
     activate = subparsers.add_parser("activate", help="verify, switch, and health-check a release")
-    _add_common(activate)
+    _add_artifact(activate)
     activate.add_argument("--signature", required=True, type=Path)
     activate.add_argument("--manifest-sha256", required=True)
     activate.add_argument("--signature-sha256", required=True)

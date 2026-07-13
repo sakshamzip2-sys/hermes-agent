@@ -60,6 +60,9 @@ The release path has four distinct operator-controlled phases:
    lock-bound environment directly at its final path, copies the commit-pinned launcher,
    verifier, and systemd drop-in, seals the release tree, and writes an unsigned canonical
    `manifest.json`. Preparation does not switch or restart the service.
+   Before preparation, `scripts/eng_deploy_control_install.py` atomically installs the exact
+   commit's versioned, root-owned, read-only deploy control bundle under `/opt/opencomputer`.
+   The worker allowlist points only at this fixed path, never a development worktree.
 2. **Sign and stage.** A separate offline Ed25519 release key signs the exact canonical manifest.
    The wheel, manifest, detached signature, and fixed release public key are staged through the
    operator-controlled release channel with strict ownership, mode, and path checks.
@@ -68,7 +71,8 @@ The release path has four distinct operator-controlled phases:
    ids, branch, commit, target, wheel digest, manifest digest, signature digest, and release-key
    fingerprint. The deploy card receives only a non-secret receipt and remains blocked until the
    operator verifies the staged materials and explicitly unblocks it.
-4. **Activate.** The zero-argument worker calls `scripts/eng_deploy.sh`, which rechecks the human
+4. **Activate.** The zero-argument worker calls
+   `/opt/opencomputer/deploy-control/eng_deploy.sh`, which rechecks the human
    gate, token, receipt, and all staged hashes before consuming the token and invoking
    `eng_deploy_release.py activate`. Activation verifies the signed tree, atomically installs the
    root launcher/verifier/unit control, switches the current symlink, restarts the gateway, and
@@ -97,7 +101,8 @@ health evidence, and monitor evidence from the actual Maya run.
   a verified release-materials receipt; explicit operator unblock; a v3 Ed25519 approval token
   checked against `/root/.hermes/deploy-approval/public-key.pem`; and a signed release manifest
   checked against `/root/.hermes/release-manifest/public-key.pem`. The only worker entrypoint is
-  `scripts/eng_deploy.sh`.
+  `/opt/opencomputer/deploy-control/eng_deploy.sh`, installed from the reviewed commit by
+  a trusted operator and never executed from a mutable worktree.
 - **INV-4 - Fail closed.** Missing, stale, mutable, mismatched, or unverifiable privileged evidence
   refuses deployment. A database write, card alone, or caller-supplied key cannot authorize it.
 - **INV-5 - Deploy from an immutable tree.** Release content and runtime controls come from the
