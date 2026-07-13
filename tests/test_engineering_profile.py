@@ -689,6 +689,11 @@ def test_eval_contract_executes_real_networkless_candidate_test_regressions():
     if sys.platform != "linux":
         pytest.skip("Bubblewrap evaluator contract is Linux-only")
     runtime_tests = (REPO / "tests" / "test_candidate_local_host.py").read_text(encoding="utf-8")
+    test_workflow = (REPO / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    pyproject = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    dev_dependencies = pyproject.split("dev = [", 1)[1].split("]", 1)[0]
+    assert "sudo apt-get install --yes bubblewrap" in test_workflow
+    assert '"numpy==2.4.3"' in dev_dependencies
     test_names = (
         "test_known_failing_candidate_test_executes_in_real_networkless_bwrap",
         "test_candidate_collection_error_blocks_approval_in_real_networkless_bwrap",
