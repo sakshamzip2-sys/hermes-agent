@@ -32,6 +32,9 @@ Real loaders, real discovery code, real subprocess runs, real file IO, no mocks.
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
+import itertools
 import json
 import os
 import sqlite3
@@ -41,6 +44,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
@@ -59,6 +63,7 @@ OPS_STAGE_SKILLS = ["eng-deploy", "eng-monitor", "eng-incident"]
 VERIFY = REPO / "scripts" / "eng_verify.sh"
 PREFLIGHT = REPO / "scripts" / "eng_preflight.sh"
 DEPLOY = REPO / "scripts" / "eng_deploy.sh"
+CI_WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
 
 SHARED_APPENDIX_MARKER = "## Using your skills"
 
@@ -100,7 +105,7 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
     return script
 
 
-def _signed_deploy_approval_env(
+def _signed_manual_deploy_approval_env(
     branch: str,
     commit: str,
     deploy_task: str,
@@ -110,6 +115,7 @@ def _signed_deploy_approval_env(
     trust_root: Path | None = None,
     exp: int | None = None,
 ) -> dict[str, str]:
+    """Mint the v1 token used only by argument-bearing direct human/test invocations."""
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -293,9 +299,184 @@ def test_ops_terminal_is_approval_gated_except_reviewed_entrypoints():
     assert pr.decide(
         policy, "terminal", {"command": "<REPO>/scripts/eng_deploy.sh"}
     ).action == "allow"
+    assert pr.decide(
+        policy, "terminal", {"command": "<REPO>/scripts/agent_install.sh"}
+    ).action == "allow"
     assert pr.decide(policy, "terminal", {"command": "cat /root/.hermes/.env"}).action == "ask"
     assert pr.decide(policy, "terminal", {"command": "curl https://example.invalid"}).action == "ask"
     assert pr.decide(policy, "terminal", {"command": "python3 -c 'import os'"}).action == "ask"
+    assert pr.decide(
+        policy, "terminal", {"command": "<REPO>/scripts/agent_monitor.sh --slug demo"}
+    ).action == "ask"
+    for command in (
+        "<REPO>/scripts/agent_install.sh --slug demo",
+        "<REPO>/scripts/agent_install.sh --slug demo; id",
+        "<REPO>/scripts/agent_install.sh --slug demo && cat /root/.hermes/.env",
+    ):
+        assert pr.decide(policy, "terminal", {"command": command}).action == "ask"
+    allow = cfg["permissions"]["allow"]
+    install_rules = [rule for rule in allow if "agent_install.sh" in rule]
+    assert install_rules == ["Bash(<REPO>/scripts/agent_install.sh)"]
+
+
+def test_ops_skills_do_not_require_an_open_shell():
+    deploy = (OPS / "skills" / "eng-deploy" / "SKILL.md").read_text(encoding="utf-8")
+    monitor = (OPS / "skills" / "eng-monitor" / "SKILL.md").read_text(encoding="utf-8")
+    deploy_flat = " ".join(deploy.split())
+
+    assert deploy.count('terminal(command="<REPO>/scripts/eng_deploy.sh", timeout=600)') == 1
+    assert "No model arguments" in deploy
+    assert "RELEASE-MATERIALS RECEIPT" in deploy
+    assert "kanban read/comment/block tools only" in deploy
+    assert "root-owned task token file" in deploy
+    assert "Environment-injected tokens are a direct human/test facility" in deploy
+    assert "rebuilds the wheel from the signed commit offline" in deploy_flat
+    assert "atomically switches" in deploy_flat
+    assert "failed activation auto-restores" in deploy_flat
+    assert "post-success rollback requires" in deploy_flat
+    assert "terminal(" not in monitor
+    assert "EXTERNAL MONITOR RECEIPT" in monitor
+    assert "COORDINATOR MONITOR ATTESTATION" in monitor
+    assert "no digest field inside the JSON" in monitor
+    assert "UTF-8 bytes after `json=`" in monitor
+    assert "strictly increasing probe UTCs" in monitor
+    assert "One immediate successful probe can never close" in monitor
+    assert "MISSING_REVIEWED_MONITOR_RECEIPT" in monitor
+    assert "No arbitrary unattended shell commands" in monitor
+
+
+def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
+    workflow = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
+    jobs = workflow["jobs"]
+    gate = workflow["jobs"]["all-checks-pass"]
+    required_jobs = {
+        "detect", "tests", "lint", "typecheck", "docs-site", "history-check",
+        "contributor-check", "uv-lockfile", "docker-lint", "docker",
+        "supply-chain", "osv-scanner",
+    }
+    assert set(gate["needs"]) == required_jobs
+
+    step = gate["steps"][0]
+    run = step["run"]
+    env = step["env"]
+    assert env["DETECT_RESULT"] == "${{ needs.detect.result }}"
+    assert env["DOCKER_RESULT"] == "${{ needs.docker.result }}"
+    assert "needs.*.result" not in CI_WORKFLOW.read_text(encoding="utf-8")
+    assert 'if results["detect"] != "success"' in run
+    assert 'if value not in {"true", "false"}' in run
+    assert "detect emitted malformed lane outputs" in run
+    assert 'required_result = "success" if should_run else "skipped"' in run
+    assert '"docker": python_changed or frontend_changed or docker_changed' in run
+    assert "All checks passed (or were skipped)" not in run
+
+    expected_if = {
+        "tests": "needs.detect.outputs.python == 'true'",
+        "lint": "needs.detect.outputs.python == 'true'",
+        "typecheck": "needs.detect.outputs.frontend == 'true'",
+        "docs-site": "needs.detect.outputs.site == 'true'",
+        "history-check": "needs.detect.outputs.event_name == 'pull_request'",
+        "contributor-check": "needs.detect.outputs.python == 'true'",
+        "docker-lint": "needs.detect.outputs.docker_meta == 'true'",
+        "docker": (
+            "needs.detect.outputs.python == 'true' || "
+            "needs.detect.outputs.frontend == 'true' || "
+            "needs.detect.outputs.docker_meta == 'true'"
+        ),
+        "supply-chain": (
+            "needs.detect.outputs.event_name == 'pull_request' && "
+            "(needs.detect.outputs.scan == 'true' || needs.detect.outputs.deps == 'true' || "
+            "needs.detect.outputs.mcp_catalog == 'true')"
+        ),
+    }
+    for job, condition in expected_if.items():
+        assert jobs[job]["needs"] == "detect"
+        assert jobs[job]["if"] == condition
+    assert "if" not in jobs["uv-lockfile"]
+    assert "if" not in jobs["osv-scanner"]
+
+    aggregate_code = run.split("python3 <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    compiled_gate = compile(aggregate_code, "ci-all-checks-pass", "exec")
+    result_env = {
+        "detect": "DETECT_RESULT",
+        "tests": "TESTS_RESULT",
+        "lint": "LINT_RESULT",
+        "typecheck": "TYPECHECK_RESULT",
+        "docs-site": "DOCS_SITE_RESULT",
+        "history-check": "HISTORY_CHECK_RESULT",
+        "contributor-check": "CONTRIBUTOR_CHECK_RESULT",
+        "uv-lockfile": "UV_LOCKFILE_RESULT",
+        "docker-lint": "DOCKER_LINT_RESULT",
+        "docker": "DOCKER_RESULT",
+        "supply-chain": "SUPPLY_CHAIN_RESULT",
+        "osv-scanner": "OSV_SCANNER_RESULT",
+    }
+    flag_names = ("PYTHON", "FRONTEND", "SITE", "SCAN", "DEPS", "DOCKER_META", "MCP_CATALOG")
+
+    def gate_rc(case_env: dict[str, str]) -> int:
+        previous = os.environ.copy()
+        try:
+            os.environ.clear()
+            os.environ.update(case_env)
+            with contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    exec(compiled_gate, {})
+                except SystemExit as exc:
+                    return int(exc.code or 0)
+            return 0
+        finally:
+            os.environ.clear()
+            os.environ.update(previous)
+
+    def expected_lanes(flags: dict[str, bool], event_name: str) -> dict[str, bool]:
+        is_pr = event_name == "pull_request"
+        return {
+            "tests": flags["PYTHON"],
+            "lint": flags["PYTHON"],
+            "typecheck": flags["FRONTEND"],
+            "docs-site": flags["SITE"],
+            "history-check": is_pr,
+            "contributor-check": flags["PYTHON"],
+            "uv-lockfile": True,
+            "docker-lint": flags["DOCKER_META"],
+            "docker": flags["PYTHON"] or flags["FRONTEND"] or flags["DOCKER_META"],
+            "supply-chain": is_pr and (
+                flags["SCAN"] or flags["DEPS"] or flags["MCP_CATALOG"]
+            ),
+            "osv-scanner": True,
+        }
+
+    def aggregate_env(flags: dict[str, bool], event_name: str) -> dict[str, str]:
+        selected = expected_lanes(flags, event_name)
+        case = {
+            "DETECT_RESULT": "success",
+            "DETECT_EVENT_NAME": event_name,
+            **{f"DETECT_{name}": str(value).lower() for name, value in flags.items()},
+        }
+        case.update({result_env[job]: "success" if runs else "skipped" for job, runs in selected.items()})
+        return case
+
+    # Exhaustively prove the aggregate truth table matches the lane selectors.
+    for values in itertools.product((False, True), repeat=len(flag_names)):
+        flags = dict(zip(flag_names, values, strict=True))
+        for event_name in ("push", "pull_request"):
+            assert gate_rc(aggregate_env(flags, event_name)) == 0
+
+    all_true = {name: True for name in flag_names}
+    selected_case = aggregate_env(all_true, "pull_request")
+    for job in required_jobs - {"detect"}:
+        broken = dict(selected_case)
+        broken[result_env[job]] = "skipped"
+        assert gate_rc(broken) == 1, f"selected {job} must not accept skipped"
+    all_false = {name: False for name in flag_names}
+    unselected_case = aggregate_env(all_false, "push")
+    for job in expected_if:
+        broken = dict(unselected_case)
+        broken[result_env[job]] = "success"
+        assert gate_rc(broken) == 1, f"unselected {job} must require skipped"
+    malformed = dict(selected_case, DETECT_DOCKER_META="")
+    assert gate_rc(malformed) == 1
+    detect_failed = dict(selected_case, DETECT_RESULT="failure")
+    assert gate_rc(detect_failed) == 1
 
 
 def test_no_committed_secrets_or_env_in_templates():
@@ -390,6 +571,7 @@ def test_team_brains_close_reviewed_false_pass_paths():
     review = (ENG / "skills" / "eng-review" / "SKILL.md").read_text(encoding="utf-8")
     plan = (ENG / "skills" / "eng-plan" / "SKILL.md").read_text(encoding="utf-8")
     build = (ENG / "skills" / "eng-build" / "SKILL.md").read_text(encoding="utf-8")
+    eval_skill = (ENG / "skills" / "eng-eval" / "SKILL.md").read_text(encoding="utf-8")
     deploy = (OPS / "skills" / "eng-deploy" / "SKILL.md").read_text(encoding="utf-8")
     assert "env -i" not in review, "a scrubbed environment must not be mislabeled as isolation"
     assert 'git -C <worktree> worktree add "$TMP/base-probe"' not in review
@@ -398,7 +580,9 @@ def test_team_brains_close_reviewed_false_pass_paths():
     assert "anything except `?? SPEC.md`" in review
     assert "Never accept a base supplied only by the builder" in review
     assert "at least 2 materially distinct approaches" in plan
-    assert "local EVAL sandbox" in plan and "NO candidate tests" in plan
+    assert "networkless" in eval_skill.lower() and "bubblewrap" in eval_skill.lower()
+    assert "PASS-UNTRUSTED" in eval_skill
+    assert "NO candidate tests" not in eval_skill
     assert "1-3 verified slice commits" in plan
     assert "planner-pinned true branch point" in build
     assert "older merged deliveries carry them too" in build
@@ -421,28 +605,32 @@ def test_non_deploy_pipeline_skills_do_not_claim_windows_support():
         assert platforms == ["linux"], f"{path.parent.name} uses the Linux-only engineering runtime"
 
 
-def test_build_resume_baseline_runs_at_pinned_base_and_rejects_dirty_evidence():
+def test_build_delegates_candidate_execution_and_rejects_dirty_baseline():
     build = (ENG / "skills" / "eng-build" / "SKILL.md").read_text(encoding="utf-8")
     orient = build.split("### 1. Budget plan", 1)[0]
     normalized = " ".join(orient.split())
-    per_command = orient.split("6. After EACH command", 1)[1].split("7. IF BROKEN-GATE", 1)[0]
 
     resume_dirty = orient.index("git status --porcelain=v1")
     add = orient.index('git worktree add --detach "$BASELINE_WT" "$BASE"')
-    execute = orient.index('workdir="$BASELINE_WT"')
     recheck = orient.index('BASELINE_HEAD=$(git -C "$BASELINE_WT" rev-parse --verify')
     inspect = orient.index('git -C "$BASELINE_WT" status --porcelain=v1')
     remove = orient.index('git worktree remove --force "$BASELINE_WT"')
-    assert resume_dirty < add < execute < recheck < inspect < remove, (
-        "resume leftovers must fail before baseline evidence runs in the detached BASE"
+    assert resume_dirty < add < recheck < inspect < remove, (
+        "resume leftovers must fail before the detached BASE is inspected and removed"
     )
     assert "HEAD differs" in orient and "FULL `$BASE`" in orient
-    assert 'BASELINE_HEAD=$(git -C "$BASELINE_WT" rev-parse --verify' in per_command
-    assert 'git -C "$BASELINE_WT" status --porcelain=v1' in per_command
-    assert "BASELINE-DIRTY" in per_command and "BLOCK the card after cleanup" in per_command
     assert "DIRTY-RESUME" in orient and "uncommitted leftovers" in orient
-    assert "BASELINE-DIRTY" in orient and "BLOCK the card after cleanup" in orient
-    assert "Never run baseline commands in the candidate worktree" in normalized
+    assert "BASELINE-DIRTY" in orient and "Cleanup failure BLOCKS" in orient
+    assert "base_exit=NOT_EXECUTED_BUILD" in orient
+    assert "final_exit=DELEGATED_TO_ENG_EVAL" in orient
+    assert "networkless bubblewrap evaluator" in normalized
+    assert "`env -i`, a timeout, or a disposable worktree is NOT isolation" in normalized
+    assert "codex exec" not in build
+    assert "--safe-mode" in build
+    assert "--allowedTools 'Read(./**) Edit(./**) Write(./**)'" in build
+    assert "--allowedTools 'Read Edit Write Bash'" not in build
+    assert "--disallowedTools 'Bash WebFetch WebSearch'" in build
+    assert "There is no shell-capable fallback" in build
 
 
 def test_review_delegates_candidate_execution_instead_of_running_it_on_host():
@@ -469,7 +657,7 @@ def test_review_delegates_candidate_execution_instead_of_running_it_on_host():
     assert "Run only inspection commands" in workflow
 
 
-def test_eval_local_named_gaps_path_is_reachable_and_never_trusts_candidate_tests():
+def test_eval_local_named_gaps_path_requires_networkless_candidate_tests_without_trusting_them():
     skill = (ENG / "skills" / "eng-eval" / "SKILL.md").read_text(encoding="utf-8")
     normalized = " ".join(skill.split())
     checklist = (ENG / "skills" / "eng-eval" / "references" / "checklist.md").read_text(
@@ -482,15 +670,55 @@ def test_eval_local_named_gaps_path_is_reachable_and_never_trusts_candidate_test
     named_normalized = " ".join(named.split())
     assert "local_sandbox" in named and "operator-owned" in named
     assert "every BEHAVIORAL criterion" in named and "NOT TESTED" in named
-    assert "Complete the eval card" in named and "unassigned human approval" in named
+    assert "Complete the eval card" in named_normalized
+    assert "unassigned human approval" in named_normalized
     assert "does not assert candidate behavior passed" in named_normalized
     assert "UNVERIFIABLE" in ingest and "NOT TESTED" in ingest and "step 8" in ingest
     assert "or BLOCKED" not in ingest
     assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in named
-    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in named
-    assert "Candidate-owned tests are NEVER trusted evidence in any evaluator mode" in normalized
+    assert "every changed candidate-owned test ran networklessly and returned zero" in named_normalized
+    assert "nonzero/collection-error/timeout result from mandatory networkless candidate tests" in decision
+    assert "PASS-UNTRUSTED" in normalized
+    assert "candidate-owned tests never count as trusted proof" in normalized.lower()
+    assert "NO candidate tests" not in skill
     assert "0 trusted candidate-owned tests" in checklist
     assert "PASS-WITH-NAMED-GAPS" in checklist
+
+
+def test_eval_contract_executes_real_networkless_candidate_test_regressions():
+    if sys.platform != "linux":
+        pytest.skip("Bubblewrap evaluator contract is Linux-only")
+    runtime_tests = (REPO / "tests" / "test_candidate_local_host.py").read_text(encoding="utf-8")
+    test_names = (
+        "test_known_failing_candidate_test_executes_in_real_networkless_bwrap",
+        "test_candidate_collection_error_blocks_approval_in_real_networkless_bwrap",
+        "test_passing_candidate_test_runs_in_sandbox_but_remains_untrusted",
+    )
+    for test_name in test_names:
+        assert f"def {test_name}" in runtime_tests
+    assert 'assert "--unshare-all" in candidate_commands[0]' in runtime_tests
+    assert 'assert "PASS-UNTRUSTED" in evidence' in runtime_tests
+    assert runtime_tests.count('assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED FAIL" in evidence') >= 2
+
+    runtime = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            *(f"tests/test_candidate_local_host.py::{name}" for name in test_names),
+        ],
+        cwd=str(REPO),
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    runtime_output = runtime.stdout + runtime.stderr
+    assert runtime.returncode == 0, runtime_output
+    assert "3 passed" in runtime_output and "skipped" not in runtime_output.lower(), runtime_output
 
 
 def test_monitor_requires_coordinator_attestation_before_incident_opened():
@@ -498,11 +726,12 @@ def test_monitor_requires_coordinator_attestation_before_incident_opened():
     incident = (OPS / "skills" / "eng-incident" / "SKILL.md").read_text(encoding="utf-8")
     escalation = monitor.split("### A6.", 1)[1].split("### A8.", 1)[0]
     factory = monitor.split("- **Factory monitor", 1)[1].split("- **Deploy monitor", 1)[0]
+    factory_flat = " ".join(factory.split())
     normalized_incident = " ".join(incident.split())
 
     assert "INCIDENT-REQUESTED" in escalation
     attestation = escalation.index("INCIDENT-CARD-ATTESTATION")
-    lookup = escalation.index("oc kanban --board <board> show <card_id> --json")
+    lookup = escalation.index("kanban_get")
     permission = escalation.index("Only after BOTH checks pass")
     assert attestation < lookup < permission
     for binding in ("coordinator-authored", "eng-incident", "component", "parented to this monitor"):
@@ -511,7 +740,8 @@ def test_monitor_requires_coordinator_attestation_before_incident_opened():
     assert "--open-incident" not in monitor
     assert "open an incident chain" not in monitor
     assert "grounds to open an incident" not in monitor
-    assert factory.index("FACTORY-INCIDENT-REQUESTED") < factory.index("coordinator creates/attests")
+    assert "FACTORY-INCIDENT-REQUESTED" in factory
+    assert "script output never proves an incident" in factory_flat
     assert "INCIDENT-OPENED" not in factory and "--open-incident" not in factory
     assert "coordinator-created incident card" in incident
     assert "INCIDENT-CARD-ATTESTATION" in incident
@@ -554,8 +784,9 @@ def test_pipeline_skill_encodes_the_fixed_eight_stage_graph():
                   "deploy-execute", "monitor"):
         assert stage in text, f"eng-pipeline must name the {stage} card"
     # The graph writer uses the real, verified CLI shape.
-    assert "oc kanban create" in text, "must write the board with oc kanban create"
-    assert "--assignee engineering-ops" in text, "deploy/monitor must be assigned to engineering-ops"
+    assert 'oc kanban --board "$BOARD" create' in text, "every graph mutation must pin the board"
+    assert 'assign "$DEPLOY" engineering-ops' in text
+    assert 'assign "$MONITOR" engineering-ops' in text
 
 
 def test_pipeline_skill_encodes_the_human_gate_and_preflight():
@@ -567,6 +798,64 @@ def test_pipeline_skill_encodes_the_human_gate_and_preflight():
     # The deploy-approval create call carries NO --assignee (the gate). Verify the
     # approval creation line does not assign it.
     assert "deploy-approval" in low
+
+
+def test_pipeline_requires_release_materials_before_explicit_deploy_unblock():
+    text = (ENG / "skills" / "eng-pipeline" / "SKILL.md").read_text(encoding="utf-8")
+    graph = text.split("## Write the board graph", 1)[1].split("```", 2)[1]
+    create = graph.index('DEPLOY=$(oc kanban --board "$BOARD" create "deploy: run the allowlisted deploy script"')
+    block = graph.index('oc kanban --board "$BOARD" block "$DEPLOY" "release materials not staged"')
+    link = graph.index('oc kanban --board "$BOARD" link "$APPROVAL" "$DEPLOY"')
+    assign = graph.index('oc kanban --board "$BOARD" assign "$DEPLOY" engineering-ops')
+    assert create < block < link < assign
+    assert graph.startswith("\nset -eu\n")
+    assert 'show "$DEPLOY" --json | jq -e' in graph
+    assert 'show "$MONITOR" --json | jq -e' in graph
+    assert 'block "$MONITOR" "outside monitor receipt not staged"' in graph
+    assert 'link "$DEPLOY" "$MONITOR"' in graph
+    assert "$(oc kanban create" not in graph
+    assert "create unassigned first, so it cannot spawn" in text
+    assert "sticky-BLOCKED" in text
+    assert "RELEASE-MATERIALS RECEIPT" in text
+    assert "owner=0:0 mode=0444" in text
+    assert "token_sha256=<64hex>" in text
+    assert "now < exp <= now+600" in text
+    assert "This explicit unblock is the release event" in text
+    assert "Approval completion by itself must never make deploy ready" in text
+    assert "private-material.json" in text and "Never paste or echo that file" in text
+    assert "Monitor-receipt delivery" in text
+    assert "COORDINATOR MONITOR ATTESTATION" in text
+    assert "deploy completion cannot dispatch it" in text
+
+
+def test_pipeline_verifier_exercises_task_file_and_redeploy_sticky_gates():
+    verifier = (REPO / "verify-engineering-pipeline.py").read_text(encoding="utf-8")
+    assert 'post_env.pop("ENG_DEPLOY_APPROVAL_TOKEN", None)' in verifier
+    assert 'VERIFY_TOKEN_FILE_LOADED:$APPROVAL_TOKEN_FILE' in verifier
+    assert 'token_dir_stat.st_uid == 0' in verifier
+    assert 'token_file_stat.st_uid == 0' in verifier
+    assert 'artifact_stat.st_uid == 0' in verifier
+    assert 'R6e-deploy-does-not-race-monitor' in verifier
+    assert 'R6f-authenticated-monitor-release' in verifier
+    assert '_valid_healthy_monitor_comments' in verifier
+    assert 'monitor_snapshot = show_full(home, board, monitor)' in verifier
+    assert 'persisted_monitor_receipt["body"]' in verifier
+    assert 'persisted_monitor_attestation["body"]' in verifier
+    assert '"artifact": f"/root/deploy-artifacts/{artifact.name}"' in verifier
+    assert '"owner": "0:0"' in verifier
+    assert 'release_snapshot = show_full(home, board, deploy)' in verifier
+    assert 'persisted_release["body"] == release_receipt_line' in verifier
+    assert 'oc("block", inc_deploy, "release materials not staged"' in verifier
+    assert 'oc("block", inc_monitor, "outside monitor receipt not staged"' in verifier
+    assert 'oc("link", inc_deploy, inc_monitor' in verifier
+    assert 'inc_monitor_snapshot["task"]["status"] == "blocked"' in verifier
+    assert '"ENG_DEPLOY_APPROVAL_TOKEN": token' not in verifier
+    artifact_delivery = verifier.index("os.replace(artifact_tmp, artifact)")
+    token_delivery = verifier.index("os.replace(token_tmp, token_file)")
+    receipt_write = verifier.index('RECEIPTS / "release_materials_receipt.json"')
+    persisted_reread = verifier.index("release_snapshot = show_full(home, board, deploy)")
+    unblock = verifier.index('oc("unblock", "--reason", "release materials receipt verified"')
+    assert artifact_delivery < token_delivery < receipt_write < persisted_reread < unblock
 
 
 def test_pipeline_skill_encodes_three_bounded_loops():
@@ -839,10 +1128,12 @@ def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
     deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
 
     def deploy_run(task_id, *, extra_env=None):
-        env = {**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": "g", "HERMES_KANBAN_TASK": task_id}
+        # Argument-bearing mode is a direct human/test facility, never worker mode.
+        env = {**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": "g"}
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c"],
+        return subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c",
+                               "--deploy-task", task_id],
                               cwd=str(REPO), env=env, capture_output=True, text=True)
 
     oc(["boards", "create", "g", "--switch"])
@@ -877,12 +1168,12 @@ def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
     # After a HUMAN completes the unassigned approval, the deploy still needs a signed
     # approval token bound to THIS branch/commit/deploy/approval tuple.
     oc(["--board", "g", "complete", approval, "--summary", "approved by human"])
-    bad_env = _signed_deploy_approval_env("b", "wrong-commit", deploy, approval, trust_root=trust_root)
+    bad_env = _signed_manual_deploy_approval_env("b", "wrong-commit", deploy, approval, trust_root=trust_root)
     r = deploy_run(deploy, extra_env=bad_env)
     assert r.returncode == 77 and "APPROVAL_TOKEN_MISMATCH" in (r.stdout + r.stderr), (
         f"commit-mismatched signed approval must be refused: rc={r.returncode} {r.stdout} {r.stderr}")
 
-    good_env = _signed_deploy_approval_env("b", "c", deploy, approval, trust_root=trust_root)
+    good_env = _signed_manual_deploy_approval_env("b", "c", deploy, approval, trust_root=trust_root)
     r = deploy_run(deploy, extra_env=good_env)
     assert r.returncode == 0 and "signed approval" in (r.stdout + r.stderr).lower(), (
         f"deploy must proceed after human approval + signed token: rc={r.returncode} {r.stdout} {r.stderr}")
@@ -914,7 +1205,7 @@ def test_eng_deploy_rejects_caller_supplied_public_key_trust_anchor(tmp_path):
     env = {
         **os.environ,
         "HERMES_HOME": str(home),
-        **_signed_deploy_approval_env("b", "c", deploy, approval),
+        **_signed_manual_deploy_approval_env("b", "c", deploy, approval),
     }
     r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
                         "--deploy-task", deploy, "--approval-task", approval],
@@ -952,7 +1243,7 @@ def test_eng_deploy_rejects_caller_supplied_public_key_file_trust_anchor(tmp_pat
     env = {
         **os.environ,
         "HERMES_HOME": str(home),
-        **_signed_deploy_approval_env("b", "c", deploy, approval, public_key_file=tmp_path / "caller.pub"),
+        **_signed_manual_deploy_approval_env("b", "c", deploy, approval, public_key_file=tmp_path / "caller.pub"),
     }
     r = subprocess.run(["bash", str(DEPLOY), "--branch", "b", "--commit", "c",
                         "--deploy-task", deploy, "--approval-task", approval],
@@ -1020,11 +1311,11 @@ def test_eng_deploy_signer_utility_mints_token_accepted_by_deploy_gate(tmp_path)
         **os.environ,
         "HERMES_HOME": str(home),
         "HERMES_KANBAN_BOARD": "signer",
-        "HERMES_KANBAN_TASK": deploy,
         "ENG_DEPLOY_APPROVAL_TOKEN": material["token"],
     }
     deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
-    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c"],
+    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c",
+                        "--deploy-task", deploy, "--approval-task", approval],
                        cwd=str(REPO), env=env, capture_output=True, text=True)
     assert r.returncode == 0 and "signed approval" in (r.stdout + r.stderr).lower(), (
         f"signed token from utility must authorize approved dry-run: rc={r.returncode} {r.stdout} {r.stderr}"
@@ -1286,7 +1577,7 @@ def test_deploy_script_dry_runs_safely_and_refuses_execute_without_target(tmp_pa
     env = {
         **os.environ,
         "HERMES_HOME": str(home),
-        **_signed_deploy_approval_env("feat/x", "abc123", deploy, appr, trust_root=trust_root),
+        **_signed_manual_deploy_approval_env("feat/x", "abc123", deploy, appr, trust_root=trust_root),
     }
 
     # Dry-run WITH direct-parent approval: exits 0, performs no real deploy.

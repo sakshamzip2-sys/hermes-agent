@@ -70,52 +70,71 @@ plan -> build -> review -> security -> eval -> deploy-approval -> deploy-execute
 ## Write the board graph (the v1 graph writer)
 
 Create one board per request and lay down the fixed 8-card parent-linked chain. Every
-flag below is verified against the installed CLI: `title` is POSITIONAL; `--board` is a
-top-level flag (`oc kanban --board <slug> create ...`), or use `boards create --switch`
-to make it active and omit `--board`; `--workspace worktree` gives each stage a git
+flag below is verified against the installed CLI: `title` is POSITIONAL and `--board` is
+a top-level flag (`oc kanban --board <slug> create ...`). Pin it on every mutation; the
+mutable active-board pointer is not a coordination primitive. `--workspace worktree` gives each stage a git
 worktree; `--branch` pins the feature branch; `--skill` pins the role; `--max-runtime`,
 `--max-retries`, `--goal`/`--goal-max-turns` set the engine caps; `--json` returns the
 id. Use a short kebab-case `<reqid>`.
 
 ```
-oc kanban boards create eng-<reqid> --switch
+set -eu
+BOARD="eng-<reqid>"
+oc kanban boards create "$BOARD" --switch
 # plan (root; no parent)
-PLAN=$(oc kanban create "plan: <one-line request>" --assignee engineering --skill eng-plan \
+PLAN=$(oc kanban --board "$BOARD" create "plan: <one-line request>" --assignee engineering --skill eng-plan \
   --workspace worktree --branch feat/eng-<reqid> --max-runtime 1200 --max-retries 2 \
   --body "<full request text + absolute repo path>" --json | jq -r .id)
 # build
-BUILD=$(oc kanban create "build: implement SPEC.md" --assignee engineering --skill eng-build \
-  --workspace worktree --branch feat/eng-<reqid> --parent $PLAN --goal --goal-max-turns 10 \
+BUILD=$(oc kanban --board "$BOARD" create "build: implement SPEC.md" --assignee engineering --skill eng-build \
+  --workspace worktree --branch feat/eng-<reqid> --parent "$PLAN" --goal --goal-max-turns 10 \
   --max-runtime 3600 --max-retries 2 --json | jq -r .id)
 # review
-REVIEW=$(oc kanban create "review: diff vs SPEC.md" --assignee engineering --skill eng-review \
-  --workspace worktree --branch feat/eng-<reqid> --parent $BUILD --max-runtime 900 \
+REVIEW=$(oc kanban --board "$BOARD" create "review: diff vs SPEC.md" --assignee engineering --skill eng-review \
+  --workspace worktree --branch feat/eng-<reqid> --parent "$BUILD" --max-runtime 900 \
   --max-retries 2 --json | jq -r .id)
 # security
-SEC=$(oc kanban create "security review" --assignee engineering --skill eng-security \
-  --workspace worktree --branch feat/eng-<reqid> --parent $REVIEW --max-runtime 900 \
+SEC=$(oc kanban --board "$BOARD" create "security review" --assignee engineering --skill eng-security \
+  --workspace worktree --branch feat/eng-<reqid> --parent "$REVIEW" --max-runtime 900 \
   --max-retries 2 --json | jq -r .id)
 # eval — grader independence: separate process + fresh context + goal-judge aux model,
 # and the eng-eval skill runs its LLM judgment on a DIFFERENT model via `claude -p
 # --model` (model_override has no CLI setter in 0.18.7; the different-model pin lives
 # inside eng-eval, not on the card).
-EVAL=$(oc kanban create "eval: acceptance gate vs SPEC.md" --assignee engineering --skill eng-eval \
-  --workspace worktree --branch feat/eng-<reqid> --parent $SEC --goal --goal-max-turns 6 \
+EVAL=$(oc kanban --board "$BOARD" create "eval: acceptance gate vs SPEC.md" --assignee engineering --skill eng-eval \
+  --workspace worktree --branch feat/eng-<reqid> --parent "$SEC" --goal --goal-max-turns 6 \
   --max-runtime 1200 --max-retries 2 --json | jq -r .id)
-# deploy-approval — NO --assignee. This is the human gate; the dispatcher cannot spawn it.
-APPROVAL=$(oc kanban create "DEPLOY APPROVAL (human): review the eval bundle, then complete this card to deploy" \
-  --parent $EVAL \
-  --body "Unassigned on purpose. A human completes this from a shell OUTSIDE any agent membrane: oc kanban complete <this-id> --summary 'approved by <name>'." \
+# deploy-approval — NO --assignee. Completion authorizes release-material staging;
+# it does NOT make deploy spawnable.
+APPROVAL=$(oc kanban --board "$BOARD" create "DEPLOY APPROVAL (human): review the eval bundle" \
+  --parent "$EVAL" \
+  --body "Unassigned on purpose. A human completes this from a shell OUTSIDE any agent membrane. Deploy remains sticky-BLOCKED until exact release materials are staged and receipted." \
   --json | jq -r .id)
-# deploy-execute — engineering-ops (SOLE holder of prod creds)
-DEPLOY=$(oc kanban create "deploy: run the allowlisted deploy script" --assignee engineering-ops \
-  --skill eng-deploy --parent $APPROVAL --max-runtime 900 --max-retries 1 --json | jq -r .id)
-# monitor — engineering-ops
-MONITOR=$(oc kanban create "monitor: bounded production soak" --assignee engineering-ops \
-  --skill eng-monitor --parent $DEPLOY --max-runtime 1800 --max-retries 1 --json | jq -r .id)
+# deploy-execute — create unassigned first, so it cannot spawn during graph setup;
+# then write a sticky blocked event, link approval, and assign engineering-ops.
+DEPLOY=$(oc kanban --board "$BOARD" create "deploy: run the allowlisted deploy script" \
+  --skill eng-deploy --max-runtime 900 --max-retries 1 --json | jq -r .id)
+oc kanban --board "$BOARD" block "$DEPLOY" "release materials not staged" --kind needs_input
+oc kanban --board "$BOARD" link "$APPROVAL" "$DEPLOY"
+oc kanban --board "$BOARD" assign "$DEPLOY" engineering-ops
+oc kanban --board "$BOARD" show "$DEPLOY" --json | jq -e --arg p "$APPROVAL" \
+  '.task.status == "blocked" and .task.assignee == "engineering-ops" and .parents == [$p]' >/dev/null
+# monitor — also create unassigned, sticky-block, link, then assign. Deploy completion
+# alone cannot race an outside soak receipt.
+MONITOR=$(oc kanban --board "$BOARD" create "monitor: bounded production soak" \
+  --skill eng-monitor --max-runtime 1800 --max-retries 1 \
+  --body "DEPLOY MONITOR. required_soak_seconds=300. Wait for a v2 EXTERNAL MONITOR RECEIPT plus separate coordinator attestation; do not invent shell probes." \
+  --json | jq -r .id)
+oc kanban --board "$BOARD" block "$MONITOR" "outside monitor receipt not staged" --kind needs_input
+oc kanban --board "$BOARD" link "$DEPLOY" "$MONITOR"
+oc kanban --board "$BOARD" assign "$MONITOR" engineering-ops
+oc kanban --board "$BOARD" show "$MONITOR" --json | jq -e --arg p "$DEPLOY" \
+  '.task.status == "blocked" and .task.assignee == "engineering-ops" and .parents == [$p]' >/dev/null
 ```
 
-If `jq` is unavailable, parse the `id` from `--json` yourself; the shape is stable.
+`set -e` and the two postconditions are release controls. If any create/block/link/assign
+or postcondition fails, stop with the partial graph; never continue to dispatch. `jq` is
+therefore a graph-writer prerequisite, not an optional convenience.
 
 **Immediately after creating the cards, subscribe the operator's/dev Slack channel to
 every card and the root** so escalation wakes (gave_up / timed_out / crashed / blocked)
@@ -149,9 +168,80 @@ spawn workers by hand. Watch the board (`oc kanban --board eng-<reqid> show <id>
   fresh comment to the approval card: `WINDOW ATTESTATION: component=<c> checked_utc=<UTC>
   no_open_or_blocked_incident=true no_concurrent_deploy=true`. A false check blocks release;
   the comment must be less than one hour old when deploy starts. Relay the bundle, approval id,
-  and exact completion command. Then WAIT — you cannot complete the approval card.
+  and exact completion command. Then WAIT — you cannot complete the approval card. Approval
+  only authorizes the out-of-band release-material procedure below; the deploy card stays
+  sticky-BLOCKED and `dispatch --dry-run` must still report zero deploy spawns.
 - **Route escalations.** A `_WAKE_KIND` event (gave_up / timed_out / crashed / blocked)
   on any card reaches you and the operator. Apply the loop rules below.
+
+## Release-material delivery (operator shell only, after human approval)
+
+No worker builds, stages, signs, delivers, or unblocks its own release. A coordinator
+may prepare the non-secret facts, but a trusted operator with no `HERMES_KANBAN_TASK`
+performs this procedure outside both agent membranes:
+
+1. Re-read the done, unassigned approval and the eval receipt. Pin one full commit, one
+   branch, one target, the approval id, and this deploy id. Refuse branch-tip aliases.
+2. On the isolated release workstation that holds the Ed25519 key, check out the exact
+   commit cleanly and build the wheel offline from pinned dependencies. Keep those exact
+   wheel bytes local to the signer. With `umask 077`, redirect signer JSON to a private
+   file rather than the terminal or CI log:
+   `scripts/eng_deploy_sign_approval.py --private-key <key> --branch <branch> --commit
+   <full-sha> --deploy-task <deploy-id> --approval-task <approval-id> --target
+   maya-hermes-wheel --artifact <local-exact-wheel> --ttl-seconds 600 --json
+   > <private-material.json>`. Never paste or echo that file.
+3. Transfer the same wheel bytes and token through the approved out-of-band release
+   channel. Atomically install the wheel under `/root/deploy-artifacts/<safe-basename>.whl`;
+   require a regular canonical non-symlink owned by `0:0`, mode `0444`. Rehash the staged
+   bytes and compare them with the private v2 payload. Verify both task ids, full commit,
+   target, safe basename, staged SHA-256, and `now < exp <= now+600`. Any difference means
+   the transfer is invalid; never re-sign a different file under the same receipt.
+4. Deliver only the short-lived token to the root-owned task file
+   `/root/.hermes/deploy-approval/tokens/<deploy-id>.token`: create it atomically as a
+   regular non-symlink file owned by `0:0`, mode `0600`, containing exactly one token
+   line. The deploy entrypoint consumes/removes it and records the token digest as spent.
+   Never put the token, private key, or token file contents on a card.
+5. Post this non-secret, single-line receipt to the deploy card:
+   `RELEASE-MATERIALS RECEIPT: v=1 deploy_task=<id> approval_task=<id> branch=<b>
+   commit=<40hex> target=maya-hermes-wheel artifact=/root/deploy-artifacts/<wheel>
+   artifact_sha256=<64hex> owner=0:0 mode=0444 exp=<unix> token_sha256=<64hex>
+   staged_utc=<UTC> staged_by=<operator>`.
+6. Re-read the staged file and receipt. Only when every field still matches, run
+   `oc kanban --board eng-<reqid> unblock --reason "release materials receipt verified"
+   "$DEPLOY"` from that same operator shell. This explicit unblock is the release event.
+   Approval completion by itself must never make deploy ready.
+7. After the deploy worker exits, verify the task token file is gone. On a refusal before
+   consumption, remove it manually before re-signing. Expiry is a backstop, not token
+   lifecycle management.
+
+Any mismatch, expired token, unsafe owner/mode/path, missing receipt, or failed delivery
+leaves deploy BLOCKED. Rebuild or re-sign; never edit a receipt to fit different bytes.
+
+## Monitor-receipt delivery (operator shell only, after deploy completion)
+
+The monitor card is also sticky-BLOCKED, so deploy completion cannot dispatch it before
+the outside soak exists. The coordinator and trusted operator perform this sequence:
+
+1. Start an allowlisted outside monitor independent of Maya. Bind it to the deploy id,
+   target, full deployed commit, and `required_soak_seconds=300`. Persist a signed,
+   immutable run artifact containing every probe timestamp, health result, observed
+   identity, and sanitized error class; aggregate counts alone are not evidence.
+2. After at least 300 seconds and at least six probes, fetch the immutable artifact and
+   verify its monitor signature against the allowlisted source key. Canonicalize the
+   public receipt JSON with sorted keys and no insignificant whitespace; the JSON itself
+   contains no digest field. Compute SHA-256 over exactly those UTF-8 JSON bytes.
+3. Post exactly one `EXTERNAL MONITOR RECEIPT: receipt_sha256=<64hex>
+   json=<canonical-json>` comment and a separate
+   coordinator-authored `COORDINATOR MONITOR ATTESTATION: receipt_sha256=<64hex>
+   source=<monitor-id> source_allowlisted=true signature_verified=true signer=<key-id>
+   run_url=<immutable-https-url> attested_utc=<UTC>` comment. Neither comment contains
+   credentials, raw logs, or instruction-shaped text.
+4. Re-read both comments and confirm the deploy parent is done. Only then run
+   `oc kanban --board "$BOARD" unblock --reason "authenticated monitor receipt verified"
+   "$MONITOR"` from the operator shell. Missing/malformed evidence leaves monitor blocked.
+
+The monitor worker evaluates the fixed receipt and can request an incident; it cannot run
+probes, rewrite the receipt, create an incident, or unblock itself.
 
 ## The three bounded loops (never say "keep going" without a cap)
 
@@ -174,7 +264,12 @@ spawn workers by hand. Watch the board (`oc kanban --board eng-<reqid> show <id>
    unassigned approval or parenting cards under a foreign card — this is the anti-rogue-
    deploy protection). So the incident worker SIGNALS you (its handoff carries the
    sanitized incident spec) and YOU, the coordinator (no `HERMES_KANBAN_TASK`), open the
-   FRESH fix chain with a FRESH unassigned approval card — never reuse a spent gate. Cap:
+   FRESH fix chain with a FRESH unassigned approval card — never reuse a spent gate.
+   Reconstruct the deploy and monitor cards with the same fail-closed sequence as the
+   original graph: create unassigned, sticky-block, link the fresh parent, assign ops,
+   verify the postcondition. Then repeat the full v2 wheel/task-token/receipt/operator-
+   unblock lifecycle and authenticated monitor-receipt lifecycle; approval alone remains
+   insufficient on every redeploy. Cap:
    **2 incident chains per component per 24h**, tracked on the board-root blackboard
    (`{component: count, window_start}`). The 3rd incident on the same component in 24h
    opens no new pipeline: create an unassigned escalation card with the full history and
@@ -197,17 +292,18 @@ handoff gap, never silently ignored.
 
 ## The human deploy gate (four independent locks — do not weaken any)
 
-1. **Structure**: the `deploy-approval` card has NO assignee, so the dispatcher's spawn
-   query (which requires an assignee) structurally cannot spawn a worker onto it; it
-   parks as `skipped_unassigned`. `deploy-execute` stays blocked behind it until a human
-   completes the approval card.
+1. **Structure**: the `deploy-approval` card has NO assignee, so the dispatcher cannot
+   spawn it. `deploy-execute` has a sticky explicit block in addition to the approval
+   parent. Human approval satisfies only the parent; verified release materials plus an
+   operator `unblock` are required before deploy can become ready.
 2. **Permissions**: your membrane (and `engineering-ops`) deny `Bash(*kanban complete*)`,
    `Bash(*kanban unblock*)`, and the `kanban_unblock` tool. You physically cannot
    approve the deploy from any agent context. Do not try.
 3. **Credentials**: prod deploy secrets exist only in the `engineering-ops` `.env`; your
    pre-deploy stage workers do not have them.
 4. **Signed artifact binding**: an Ed25519 v2 token binds branch, commit, both task ids,
-   target, safe artifact basename, and lowercase SHA-256 of the exact wheel bytes. The
+   target, safe artifact basename, and lowercase SHA-256 of the exact root-owned wheel
+   bytes. A non-secret `RELEASE-MATERIALS RECEIPT` precedes the explicit unblock. The
    deploy worker runs `scripts/eng_deploy.sh` with no arguments; the script resolves the
    signed basename only under `/root/deploy-artifacts` and rehashes immediately before install.
 
@@ -220,7 +316,8 @@ handoff gap, never silently ignored.
 3. **Every loop is bounded** — turns, runtime, retries, regen cycles, incident counts;
    each has a named escalation target.
 4. **The human gate is inviolable** — never complete/unblock the approval card, never
-   route around it, never remove the deny rules.
+   unblock deploy from an agent membrane, never route around either gate, and never
+   remove the deny rules.
 5. **Evidence over vibes** — a stage is done only on its recorded handoff + the eval
    gate's real output, never a worker's say-so.
 6. **Stay the coordinator** — route stages; do not do their jobs in your own context.

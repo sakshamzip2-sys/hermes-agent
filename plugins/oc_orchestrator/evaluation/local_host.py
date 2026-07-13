@@ -8,6 +8,7 @@ import os
 import re
 import resource
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -62,6 +63,21 @@ _SUITES: dict[str, tuple[tuple[str, ...], ...]] = {
     ),
 }
 _MAX_CAPTURE_BYTES = 2 * 1024 * 1024
+
+_CANDIDATE_PYTEST = (
+    "@python",
+    "-I",
+    "-m",
+    "pytest",
+    "-c",
+    "/operator/pyproject.toml",
+    "--rootdir=/workspace",
+    "--import-mode=importlib",
+    "-o",
+    "pythonpath=/workspace",
+    "-p",
+    "no:cacheprovider",
+)
 
 _TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test)\.py$")
 
@@ -408,17 +424,21 @@ class LocalBundleHost:
             outputs.append(f"## operator-check\n$ {' '.join(raw_command)}\n{output}")
         candidate_tests = self._candidate_tests.get(lease.id) or ()
         if candidate_tests:
-            # Candidate-owned pytest code runs in the same interpreter that
-            # writes pytest evidence. A malicious test can therefore forge any
-            # in-process JUnit/report file and os._exit(0) before pytest emits
-            # its real summary. Keep the tests visible without executing them;
-            # they are a named evidence gap, never a trusted pass signal.
+            return_code, output = self._run_candidate_tests_sandboxed(
+                checkout,
+                root,
+                candidate_tests,
+                request,
+            )
+            exit_codes.append(return_code)
+            verdict = "PASS-UNTRUSTED" if return_code == 0 else "FAIL"
             outputs.append(
                 "## candidate-tests\n"
-                + "\n".join(f"/workspace/{test}" for test in candidate_tests)
-                + "\nOC_EVAL_CANDIDATE_TESTS_UNTRUSTED PASS-WITH-NAMED-GAPS "
-                "candidate-owned tests were not executed and do not count as trusted "
-                "evidence; run a trusted external evaluator or operator-authored tests"
+                + f"$ pytest {' '.join(candidate_tests)}\n{output}\n"
+                + f"OC_EVAL_CANDIDATE_TESTS_UNTRUSTED {verdict} "
+                "candidate-owned tests ran in the networkless local sandbox; a nonzero "
+                "exit fails evaluation, while a zero exit is supplemental untrusted "
+                "evidence and cannot prove acceptance without the operator-owned gates"
             )
         observed = self._observed[lease.id]
         return HostExecution(
@@ -462,6 +482,27 @@ class LocalBundleHost:
                     f"{output}\nOC_EVAL_PYTEST_EVIDENCE_INVALID {evidence_error}",
                 )
             output = f"{output}\nOC_EVAL_PYTEST_JUNIT {junit_path.name} verified"
+        return return_code, output
+
+    def _run_candidate_tests_sandboxed(
+        self,
+        checkout: Path,
+        root: Path,
+        candidate_tests: tuple[str, ...],
+        request: EvaluationRequest,
+    ) -> tuple[int, str]:
+        """Run changed candidate tests as a mandatory but untrusted sandbox gate."""
+        command = self._resolve_operator_command(
+            (*_CANDIDATE_PYTEST, *(f"/workspace/{path}" for path in candidate_tests))
+        )
+        sandbox_command = self._sandbox_command(checkout, command)
+        return_code, output = _run(
+            sandbox_command,
+            cwd=root,
+            timeout=request.policy.ttl_seconds,
+        )
+        if output.lstrip().startswith("bwrap:"):
+            raise RuntimeError(f"local candidate-test sandbox failed: {output.strip()}")
         return return_code, output
 
     def release(self, lease: HostLease) -> CleanupReceipt:
@@ -540,13 +581,22 @@ class LocalBundleHost:
         if result.returncode != 0:
             raise RuntimeError("candidate change set could not be determined")
         names = [item.decode("utf-8", errors="replace") for item in result.stdout.split(b"\0") if item]
-        return tuple(
-            name
-            for name in names
-            if name.startswith("tests/")
-            and _TEST_FILE_RE.search(name)
-            and (checkout / name).is_file()
-        )
+        selected: list[str] = []
+        for name in names:
+            if not name.startswith("tests/") or not _TEST_FILE_RE.search(name):
+                continue
+            path = checkout / name
+            try:
+                metadata = path.lstat()
+            except FileNotFoundError:
+                # Deleted tests remain review evidence but cannot be executed.
+                continue
+            if not stat.S_ISREG(metadata.st_mode):
+                raise RuntimeError(f"candidate test is not a regular file: {name}")
+            if not _is_relative_to(path.resolve(), checkout.resolve()):
+                raise RuntimeError(f"candidate test escaped the checkout: {name}")
+            selected.append(name)
+        return tuple(selected)
 
     def _resolve_operator_command(self, command: tuple[str, ...]) -> tuple[str, ...]:
         if not command:

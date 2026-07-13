@@ -449,7 +449,12 @@ def _operator_repo(path: Path) -> Path:
     return path
 
 
-def _candidate_with_added_test(tmp_path: Path, *, failing: bool) -> tuple[EvaluationRequest, Path, Path]:
+def _candidate_with_added_test(
+    tmp_path: Path,
+    *,
+    failing: bool,
+    collection_error: bool = False,
+) -> tuple[EvaluationRequest, Path, Path]:
     repo = tmp_path / "candidate-src"
     repo.mkdir()
     _run("git", "init", "-q", cwd=repo)
@@ -462,9 +467,18 @@ def _candidate_with_added_test(tmp_path: Path, *, failing: bool) -> tuple[Evalua
     _run("git", "add", ".", cwd=repo)
     _run("git", "commit", "-qm", "base", cwd=repo)
     base = _run("git", "rev-parse", "HEAD", cwd=repo)
-    body = "    assert False\n" if failing else "    assert True\n"
+    expected = 2 if failing else 1
+    candidate_test = (
+        "def test_candidate_accept(:\n"
+        if collection_error
+        else (
+            "from pkg import VALUE\n\n"
+            "def test_candidate_accept():\n"
+            f"    assert VALUE == {expected}\n"
+        )
+    )
     (tests / "test_candidate_accept.py").write_text(
-        f"def test_candidate_accept():\n{body}",
+        candidate_test,
         encoding="utf-8",
     )
     _run("git", "add", ".", cwd=repo)
@@ -1176,7 +1190,7 @@ def test_clean_local_operator_suite_can_approve_candidate(
     assert "operator suite passed" in evidence
 
 
-def test_candidate_added_test_is_a_named_gap_when_operator_checks_pass(
+def test_failing_candidate_test_blocks_human_approval_when_operator_checks_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     operator = _operator_repo(tmp_path / "operator")
@@ -1190,11 +1204,10 @@ def test_candidate_added_test_is_a_named_gap_when_operator_checks_pass(
     )
 
     def fake_run(command, *, cwd, timeout):
-        # The operator suite (pinned tests + ruff) passes. The candidate-owned
-        # test must not run as trusted local-sandbox evidence.
         if "test_candidate_accept.py" in " ".join(command):
-            raise AssertionError("candidate-owned pytest must not run locally")
-        _write_junit_for_command(command, cwd=cwd)
+            assert "--unshare-all" in command
+            assert "--clearenv" in command
+            return (1, "1 failed")
         return (0, "operator suite passed")
 
     monkeypatch.setattr(local_host, "_run", fake_run)
@@ -1204,56 +1217,20 @@ def test_candidate_added_test_is_a_named_gap_when_operator_checks_pass(
     execution = host.execute(lease, request)
     assert host.release(lease).confirmed_absent is True
 
-    assert execution.command_exit_codes == (0, 0)
-    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED PASS-WITH-NAMED-GAPS" in execution.output
+    assert execution.command_exit_codes == (0, 0, 1)
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED FAIL" in execution.output
     report = evaluate_candidate(request, host=host, store=store)
 
-    assert report.status is EvaluationStatus.PASSED
-    assert report.reason_code == "passed"
-    assert report.ready_for_human_approval is True
+    assert report.status is EvaluationStatus.FAILED
+    assert report.reason_code == "suite_failed"
+    assert report.ready_for_human_approval is False
     evidence = Path(report.evidence.path).read_text(encoding="utf-8")
     assert "candidate-tests" in evidence
     assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in evidence
-    assert "PASS-WITH-NAMED-GAPS" in evidence
+    assert "1 failed" in evidence
 
 
-def test_candidate_added_test_never_runs_or_counts_as_trusted_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    operator = _operator_repo(tmp_path / "operator")
-    request, bundle, artifact = _candidate_with_added_test(tmp_path, failing=False)
-    host = LocalBundleHost(
-        bundle,
-        artifact,
-        workspace_root=tmp_path / "workspaces",
-        operator_root=operator,
-        sandbox_binary=_fake_sandbox_binary(),
-    )
-    ran: list[str] = []
-
-    def fake_run(command, *, cwd, timeout):
-        ran.append(" ".join(command))
-        if "test_candidate_accept.py" in " ".join(command):
-            raise AssertionError("candidate-owned pytest must not run locally")
-        _write_junit_for_command(command, cwd=cwd)
-        return (0, "ok")
-
-    monkeypatch.setattr(local_host, "_run", fake_run)
-    store = FileEvaluationStore(tmp_path / "store", review_attestation_key=ATTESTATION_KEY)
-
-    report = evaluate_candidate(request, host=host, store=store)
-
-    assert report.status is EvaluationStatus.PASSED
-    assert report.reason_code == "passed"
-    assert report.ready_for_human_approval is True
-    assert not any("test_candidate_accept.py" in cmd for cmd in ran)
-    assert any("/operator/pyproject.toml" in cmd for cmd in ran)
-    evidence = Path(report.evidence.path).read_text(encoding="utf-8")
-    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in evidence
-    assert "PASS-WITH-NAMED-GAPS" in evidence
-
-
-def test_operator_failure_still_fails_with_candidate_tests_as_named_gap(
+def test_passing_candidate_test_runs_in_sandbox_but_remains_untrusted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     operator = _operator_repo(tmp_path / "operator")
@@ -1271,7 +1248,115 @@ def test_operator_failure_still_fails_with_candidate_tests_as_named_gap(
         command_text = " ".join(command)
         ran.append(command_text)
         if "test_candidate_accept.py" in command_text:
-            raise AssertionError("candidate-owned pytest must not run locally")
+            return (0, "1 passed")
+        return (0, "operator check passed")
+
+    monkeypatch.setattr(local_host, "_run", fake_run)
+    store = FileEvaluationStore(tmp_path / "store", review_attestation_key=ATTESTATION_KEY)
+
+    report = evaluate_candidate(request, host=host, store=store)
+
+    assert report.status is EvaluationStatus.PASSED
+    assert report.reason_code == "passed"
+    assert report.ready_for_human_approval is True
+    candidate_commands = [cmd for cmd in ran if "test_candidate_accept.py" in cmd]
+    assert len(candidate_commands) == 1
+    assert "--unshare-all" in candidate_commands[0]
+    assert "--clearenv" in candidate_commands[0]
+    assert any("/operator/pyproject.toml" in cmd for cmd in ran)
+    evidence = Path(report.evidence.path).read_text(encoding="utf-8")
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in evidence
+    assert "PASS-UNTRUSTED" in evidence
+    assert "cannot prove acceptance without the operator-owned gates" in evidence
+
+
+def test_known_failing_candidate_test_executes_in_real_networkless_bwrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    operator = _operator_repo(tmp_path / "operator")
+    request, bundle, artifact = _candidate_with_added_test(tmp_path, failing=True)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_real_bwrap_or_skip(),
+    )
+    real_run = local_host._run
+
+    def run_operator_stubs_but_real_candidate(command, *, cwd, timeout):
+        if "test_candidate_accept.py" in " ".join(command):
+            return real_run(command, cwd=cwd, timeout=timeout)
+        return (0, "operator check passed")
+
+    monkeypatch.setattr(local_host, "_run", run_operator_stubs_but_real_candidate)
+    store = FileEvaluationStore(tmp_path / "store", review_attestation_key=ATTESTATION_KEY)
+
+    report = evaluate_candidate(request, host=host, store=store)
+
+    assert report.status is EvaluationStatus.FAILED
+    assert report.reason_code == "suite_failed"
+    assert report.ready_for_human_approval is False
+    evidence = Path(report.evidence.path).read_text(encoding="utf-8")
+    assert "test_candidate_accept.py" in evidence
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED FAIL" in evidence
+
+
+def test_candidate_collection_error_blocks_approval_in_real_networkless_bwrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    operator = _operator_repo(tmp_path / "operator")
+    request, bundle, artifact = _candidate_with_added_test(
+        tmp_path,
+        failing=False,
+        collection_error=True,
+    )
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_real_bwrap_or_skip(),
+    )
+    real_run = local_host._run
+
+    def run_operator_stubs_but_real_candidate(command, *, cwd, timeout):
+        if "test_candidate_accept.py" in " ".join(command):
+            return real_run(command, cwd=cwd, timeout=timeout)
+        return (0, "operator check passed")
+
+    monkeypatch.setattr(local_host, "_run", run_operator_stubs_but_real_candidate)
+    store = FileEvaluationStore(tmp_path / "store", review_attestation_key=ATTESTATION_KEY)
+
+    report = evaluate_candidate(request, host=host, store=store)
+
+    assert report.status is EvaluationStatus.FAILED
+    assert report.reason_code == "suite_failed"
+    assert report.ready_for_human_approval is False
+    evidence = Path(report.evidence.path).read_text(encoding="utf-8")
+    assert "error during collection" in evidence
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED FAIL" in evidence
+
+
+def test_operator_failure_still_fails_when_candidate_tests_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    operator = _operator_repo(tmp_path / "operator")
+    request, bundle, artifact = _candidate_with_added_test(tmp_path, failing=False)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    ran: list[str] = []
+
+    def fake_run(command, *, cwd, timeout):
+        command_text = " ".join(command)
+        ran.append(command_text)
+        if "test_candidate_accept.py" in command_text:
+            return (0, "1 passed")
         return (1, "operator check failed")
 
     monkeypatch.setattr(local_host, "_run", fake_run)
@@ -1281,7 +1366,7 @@ def test_operator_failure_still_fails_with_candidate_tests_as_named_gap(
 
     assert report.status is EvaluationStatus.FAILED
     assert report.reason_code == "suite_failed"
-    assert not any("test_candidate_accept.py" in command for command in ran)
+    assert any("test_candidate_accept.py" in command for command in ran)
     evidence = Path(report.evidence.path).read_text(encoding="utf-8")
     assert "operator check failed" in evidence
-    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED PASS-WITH-NAMED-GAPS" in evidence
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED PASS-UNTRUSTED" in evidence

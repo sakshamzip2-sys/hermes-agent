@@ -26,8 +26,21 @@ def test_get_build_sha_reads_baked_file(tmp_path):
     sha_file = tmp_path / ".hermes_build_sha"
     sha_file.write_text("abcdef1234567890abcdef1234567890abcdef12\n")
 
-    with patch.object(build_info, "_BUILD_SHA_FILE", sha_file):
+    with patch.object(build_info, "_INSTALLED_BUILD_SHA_FILE", tmp_path / "missing-installed"), \
+         patch.object(build_info, "_BUILD_SHA_FILE", sha_file):
         assert build_info.get_build_sha() == "abcdef12"
+
+
+def test_get_build_sha_prefers_installed_wheel_identity(tmp_path):
+    from hermes_cli import build_info
+
+    installed = tmp_path / "installed.sha"
+    source = tmp_path / "source.sha"
+    installed.write_text("1" * 40 + "\n")
+    source.write_text("2" * 40 + "\n")
+    with patch.object(build_info, "_INSTALLED_BUILD_SHA_FILE", installed), \
+         patch.object(build_info, "_BUILD_SHA_FILE", source):
+        assert build_info.get_build_sha(short=0) == "1" * 40
 
 
 def test_get_build_sha_respects_short_argument(tmp_path):

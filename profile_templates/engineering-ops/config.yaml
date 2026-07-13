@@ -8,8 +8,8 @@
 # runs with THIS home's `.env` secret scope — a different scope from `engineering`.
 #
 # It owns two stages: deploy-execute (runs one allowlisted deploy script AFTER the
-# human completes the unassigned deploy-approval card) and monitor (a bounded
-# production soak that opens an incident chain on failure). It never plans, builds,
+# human completes the unassigned deploy-approval card) and monitor (grades a bounded,
+# authenticated outside soak receipt and requests an incident on failure). It never plans, builds,
 # reviews, or grades.
 #
 # Self-contained (.no-bundled-skills): bundles claude-code (for reasoning about logs)
@@ -76,14 +76,15 @@ dream_orchestrator:
 
 personalities:
   cautious-deploy: "Cautious-deploy mode: confirm the approval card was completed by a human before running the deploy script; run exactly the one allowlisted script; capture its full output as the handoff; never improvise a second deploy path."
-  soak: "Soak mode: watch production health for the bounded window, correlate health probes with watch-pattern hits, and only open an incident on a real, sustained failure — not a single transient blip."
+  soak: "Soak mode: grade the authenticated bounded probe sequence, distinguish transients from sustained failure, and request coordinator incident handling only on deterministic evidence."
 
 skills:
   bundles:
     - core
 
-# Only shell execution is needed by deploy/monitor skills. The no_mcp sentinel
-# prevents inherited MCP servers from widening this credential-bearing profile.
+# Terminal is retained for fixed reviewed entrypoints; monitor consumes kanban receipts
+# without shell. The no_mcp sentinel prevents inherited MCP servers from widening this
+# credential-bearing profile.
 platform_toolsets:
   cli:
     - terminal
@@ -117,16 +118,10 @@ permissions:
     # The one allowlisted deploy entrypoint. Adopters point this at their real deploy
     # script; the installer substitutes <REPO>. Keep it a single reviewed command.
     - Bash(<REPO>/scripts/eng_deploy.sh)
-    # The one allowlisted AGENT-INSTALL entrypoint (agent factory, ADR-0002). Installing a
-    # manufactured agent is privilege minting + credential injection, so it runs only via
-    # this single reviewed script, only in engineering-ops, and only behind the human gate
-    # (the script itself re-checks the done+unassigned approval + content hash, exit 77/78,
-    # and refuses a prod install without OS isolation, exit 79).
-    - Bash(<REPO>/scripts/agent_install.sh*)
-    # The AGENT-MONITOR entrypoint (factory monitor + incident loopback): re-hashes an
-    # installed membrane vs the approval manifest and opens an unassigned incident card on
-    # drift. Read-mostly (hash + create-card); never installs or completes a gate.
-    - Bash(<REPO>/scripts/agent_monitor.sh*)
+    # Preserve the factory entrypoint identity without allowing model-authored arguments.
+    # The current installer requires arguments, so real installs still hit Bash(*) below
+    # and require operator approval. Never widen this to agent_install.sh*.
+    - Bash(<REPO>/scripts/agent_install.sh)
   deny:
     # Human deploy gate — defense in depth (primary locks are the unassigned card +
     # the CLI-layer ownership guard in hermes_cli/kanban.py). Wildcards catch the
@@ -142,9 +137,12 @@ permissions:
     - Bash(*rm*-rf*)
     - Bash(*rm *-r *-f*)
     - Bash(*git clean*-fd*)
-  # This credential-bearing membrane is not an open root shell. The exact reviewed
-  # entrypoints above bypass this catch-all; every other shell command requires a
-  # fresh external approval and therefore fails closed in an unattended worker.
+  # This credential-bearing membrane is not an open root shell. The exact zero-argument
+  # deploy entrypoint is the only bypass. Parameterized agent installation remains behind
+  # fresh external approval: a prefix wildcard here would also allow shell chaining.
+  # Deploy monitoring consumes an outside-monitor receipt; factory monitoring is run by
+  # trusted operator automation and also arrives as a receipt. Every other shell command
+  # therefore fails closed in an unattended worker.
   ask:
     - Bash(*)
 

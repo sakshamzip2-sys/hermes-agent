@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 # eng_deploy.sh — the SINGLE allowlisted deploy entrypoint for the engineering pipeline.
 #
-# This is a SAFE PLACEHOLDER. Adopters replace the body with their real deploy command
-# (App Runner deploy, VM redeploy, container push, etc.). It is the ONLY command the
-# engineering-ops membrane's permissions allow for deploy (Bash(<REPO>/scripts/eng_deploy.sh*)),
-# so the deploy stage cannot improvise a second path.
+# It is the ONLY command the engineering-ops membrane allows for deploy, so the deploy
+# stage cannot improvise a second path. Maya's wired target installs a commit-reproducible
+# wheel into an immutable release directory, atomically switches the service symlink, and
+# verifies commit-bound health with automatic failed-activation recovery.
 #
-# It runs only AFTER a human completed the unassigned deploy-approval card (the kanban
-# dispatcher spawns the deploy worker only once that gate is cleared). By default it runs
-# in DRY-RUN mode and performs NO real deployment — it records what WOULD be deployed and
-# exits 0, so the pipeline's deploy stage can fire end-to-end without touching production
-# until an adopter wires a real target and passes --execute.
+# It runs only AFTER a human completed the unassigned deploy-approval card and an operator
+# staged/receipted the release materials before explicitly unblocking deploy. By default it runs
+# in DRY-RUN mode only for direct/manual invocations without --execute. A spawned worker's
+# zero-argument mode loads a task-scoped v2 token and executes only its exact bound artifact.
 #
 # Never echo a credential here. Prod secrets live in the engineering-ops profile .env and
 # must be consumed by the real deploy command, never printed.
@@ -29,19 +28,23 @@ APPROVAL_TASK=""
 DEPLOY_TASK="${HERMES_KANBAN_TASK:-}"
 APPROVAL_TOKEN="${ENG_DEPLOY_APPROVAL_TOKEN:-}"
 APPROVAL_PUBLIC_KEY_FILE="/root/.hermes/deploy-approval/public-key.pem"
+APPROVAL_TOKEN_DIR="/root/.hermes/deploy-approval/tokens"
+APPROVAL_USED_DIR="/root/.hermes/deploy-approval/used"
+APPROVAL_TOKEN_FILE=""
 ARTIFACT_ROOT="/root/deploy-artifacts"
 ARTIFACT_BASENAME=""
 ARTIFACT_SHA256=""
 TOKEN_ARTIFACT_SHA256=""
 ARTIFACT_BOUND=0
 NO_MODEL_ARGUMENTS=0
-MAYA_HOST="${ENG_DEPLOY_MAYA_HOST:-root@100.124.164.84}"
+MAYA_HOST="${ENG_DEPLOY_MAYA_HOST:-local}"
 MAYA_SERVICE="${ENG_DEPLOY_MAYA_SERVICE:-hermes-gateway.service}"
 MAYA_HEALTH_URL="${ENG_DEPLOY_MAYA_HEALTH_URL:-http://127.0.0.1:8642/health}"
 MAYA_PYTHON="${ENG_DEPLOY_MAYA_PYTHON:-/root/eng-work/.venv/bin/python}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+RELEASE_HELPER="$SCRIPT_DIR/eng_deploy_release.py"
 
 resolve_repo_python() {
   local path_py candidate cwd_root
@@ -66,6 +69,25 @@ resolve_repo_python() {
 }
 PYTHON_BIN="$(resolve_repo_python)"
 
+path_metadata() {
+  "$PYTHON_BIN" - "$1" <<'PY'
+import os
+import stat
+import sys
+
+metadata = os.lstat(sys.argv[1])
+if stat.S_ISREG(metadata.st_mode):
+    kind = "regular"
+elif stat.S_ISDIR(metadata.st_mode):
+    kind = "directory"
+elif stat.S_ISLNK(metadata.st_mode):
+    kind = "symlink"
+else:
+    kind = "other"
+print(metadata.st_uid, format(stat.S_IMODE(metadata.st_mode), "o"), kind)
+PY
+}
+
 hash_artifact() {
   "$PYTHON_BIN" - "$1" <<'PY'
 import hashlib
@@ -82,6 +104,14 @@ try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         raise OSError("artifact is not a regular file")
+    if st.st_uid != os.geteuid() or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise OSError("artifact ownership or mode is unsafe")
+    parent = os.path.dirname(path)
+    parent_st = os.lstat(parent)
+    if not stat.S_ISDIR(parent_st.st_mode) or parent_st.st_uid != os.geteuid():
+        raise OSError("artifact directory ownership or type is unsafe")
+    if parent_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise OSError("artifact directory mode is unsafe")
     digest = hashlib.sha256()
     with os.fdopen(fd, "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
@@ -117,8 +147,8 @@ validate_artifact_path() {
     (*.whl) ;;
     (*) echo "eng_deploy.sh: artifact must be a .whl file: $wheel_base" >&2; exit 64 ;;
   esac
-  if [ "$NO_MODEL_ARGUMENTS" -eq 1 ] && [ "$WHEEL" != "$ARTIFACT_ROOT/$wheel_base" ]; then
-    echo "eng_deploy.sh: unsafe artifact path outside fixed worker root." >&2
+  if [ "$EXECUTE" -eq 1 ] && [ "$WHEEL" != "$ARTIFACT_ROOT/$wheel_base" ]; then
+    echo "eng_deploy.sh: real deploy artifact must be staged directly under the fixed artifact root." >&2
     exit 64
   fi
   ARTIFACT_BASENAME="$wheel_base"
@@ -141,34 +171,6 @@ verify_artifact_unchanged() {
   fi
 }
 
-write_build_identity() {
-  "$MAYA_PYTHON" - "$COMMIT" <<'PY'
-import os
-import re
-import sys
-import sysconfig
-import tempfile
-from pathlib import Path
-
-commit = sys.argv[1]
-if not re.fullmatch(r"[0-9a-f]{40}", commit):
-    raise SystemExit("deploy commit must be a full lowercase git SHA")
-target = Path(sysconfig.get_paths()["purelib"]) / ".hermes_build_sha"
-target.parent.mkdir(parents=True, exist_ok=True)
-fd, temporary = tempfile.mkstemp(prefix=".hermes_build_sha.", dir=target.parent)
-try:
-    with os.fdopen(fd, "w", encoding="ascii") as handle:
-        handle.write(commit + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.chmod(temporary, 0o644)
-    os.replace(temporary, target)
-finally:
-    if os.path.exists(temporary):
-        os.unlink(temporary)
-PY
-}
-
 while [ $# -gt 0 ]; do
   case "$1" in
     --branch) BRANCH="${2:-}"; shift 2 ;;
@@ -187,14 +189,42 @@ done
 # from the signed token; only its validated basename is joined to the fixed artifact
 # root. The token is verified below before any deploy operation occurs.
 if [ "$ORIGINAL_ARGC" -eq 0 ] && [ -n "$DEPLOY_TASK" ]; then
-  token_fields="$("$PYTHON_BIN" - "$APPROVAL_TOKEN" <<'PY' 2>/dev/null || true
+  case "$DEPLOY_TASK" in
+    (*[!A-Za-z0-9_.-]* | "" | -* | *..*)
+      echo "eng_deploy.sh: unsafe HERMES_KANBAN_TASK value." >&2
+      exit 64
+      ;;
+  esac
+  if [ -z "$APPROVAL_TOKEN" ]; then
+    APPROVAL_TOKEN_FILE="$APPROVAL_TOKEN_DIR/$DEPLOY_TASK.token"
+    token_dir_meta="$(path_metadata "$APPROVAL_TOKEN_DIR" 2>/dev/null || true)"
+    read -r token_dir_uid token_dir_mode token_dir_kind <<< "$token_dir_meta"
+    if [ -L "$APPROVAL_TOKEN_DIR" ] || [ "$token_dir_uid" != "0" ] \
+       || [ $((8#${token_dir_mode:-777} & 077)) -ne 0 ] \
+       || [ "$token_dir_kind" != "directory" ]; then
+      echo "eng_deploy.sh: root-owned approval token directory is missing or unsafe." >&2
+      exit 77
+    fi
+    token_meta="$(path_metadata "$APPROVAL_TOKEN_FILE" 2>/dev/null || true)"
+    read -r token_uid token_mode token_kind <<< "$token_meta"
+    if [ -L "$APPROVAL_TOKEN_FILE" ] || [ "$token_uid" != "0" ] \
+       || [ $((8#${token_mode:-777} & 077)) -ne 0 ] \
+       || [ "$token_kind" != "regular" ]; then
+      echo "eng_deploy.sh: root-owned task-scoped approval token is missing or unsafe." >&2
+      exit 77
+    fi
+    IFS= read -r APPROVAL_TOKEN < "$APPROVAL_TOKEN_FILE" || true
+  fi
+  token_fields="$("$PYTHON_BIN" - 3<<<"$APPROVAL_TOKEN" <<'PY' 2>/dev/null || true
 import base64
 import json
+import os
 import re
 import sys
 
 try:
-    payload_b64 = sys.argv[1].split(".", 1)[0]
+    token = os.fdopen(3, "r", encoding="ascii").read().rstrip("\n")
+    payload_b64 = token.split(".", 1)[0]
     payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=" * (-len(payload_b64) % 4)))
     names = ("branch", "commit", "deploy_task", "target", "artifact_basename", "artifact_sha256")
     values = [payload[name] for name in names]
@@ -238,6 +268,10 @@ fi
 
 if [ -z "$BRANCH" ] || [ -z "$COMMIT" ]; then
   echo "eng_deploy.sh: --branch and --commit are required" >&2
+  exit 64
+fi
+if ! git check-ref-format --branch "$BRANCH" >/dev/null 2>&1; then
+  echo "eng_deploy.sh: branch is not a valid Git branch name." >&2
   exit 64
 fi
 
@@ -356,7 +390,7 @@ case "$approved" in
     ;;
 esac
 
-signed_approval="$("$PYTHON_BIN" - "${APPROVAL_TOKEN}" "${APPROVAL_PUBLIC_KEY_FILE}" "${BRANCH}" "${COMMIT}" "${DEPLOY_TASK}" "${VERIFIED_APPROVAL_TASK}" "${TARGET}" "${ARTIFACT_BASENAME}" "${ARTIFACT_SHA256}" "${ARTIFACT_BOUND}" <<'PY' 2>/dev/null || echo ERROR
+signed_approval="$("$PYTHON_BIN" - "${APPROVAL_PUBLIC_KEY_FILE}" "${BRANCH}" "${COMMIT}" "${DEPLOY_TASK}" "${VERIFIED_APPROVAL_TASK}" "${TARGET}" "${ARTIFACT_BASENAME}" "${ARTIFACT_SHA256}" "${ARTIFACT_BOUND}" 3<<<"$APPROVAL_TOKEN" <<'PY' 2>/dev/null || echo ERROR
 import base64
 import json
 import os
@@ -373,7 +407,6 @@ except Exception:
     sys.exit(0)
 
 (
-    token,
     key_file,
     branch,
     commit,
@@ -383,7 +416,8 @@ except Exception:
     artifact_basename,
     artifact_sha256,
     artifact_bound,
-) = sys.argv[1:11]
+) = sys.argv[1:10]
+token = os.fdopen(3, "r", encoding="ascii").read().rstrip("\n")
 
 def b64url_decode(value):
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
@@ -506,11 +540,13 @@ if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
   echo "eng_deploy.sh: real deploy commit must be a full lowercase git SHA." >&2
   exit 64
 fi
+
 case "$TARGET" in
   maya-hermes-wheel)
-    case "$MAYA_HOST" in
-      (*[!A-Za-z0-9_.@:-]* | "" | -*) echo "eng_deploy.sh: invalid ENG_DEPLOY_MAYA_HOST: $MAYA_HOST" >&2; exit 64 ;;
-    esac
+    if [ "$MAYA_HOST" != "local" ]; then
+      echo "eng_deploy.sh: remote/self-SSH deploy is disabled; run the ops membrane on Maya." >&2
+      exit 64
+    fi
     case "$MAYA_SERVICE" in
       (*[!A-Za-z0-9_.@:-]* | "" | -*) echo "eng_deploy.sh: invalid ENG_DEPLOY_MAYA_SERVICE: $MAYA_SERVICE" >&2; exit 64 ;;
     esac
@@ -525,65 +561,38 @@ case "$TARGET" in
     case "$MAYA_PYTHON" in
       (*[!A-Za-z0-9_./-]* | */../* | */.. | *//* | "") echo "eng_deploy.sh: invalid ENG_DEPLOY_MAYA_PYTHON: $MAYA_PYTHON" >&2; exit 64 ;;
     esac
-    wheel_base="$ARTIFACT_BASENAME"
-    if [ "$MAYA_HOST" = "local" ]; then
-      echo "eng_deploy.sh: deploying wheel locally on Maya service=$MAYA_SERVICE target=$TARGET"
-      verify_artifact_unchanged
-      "$MAYA_PYTHON" -m pip install --force-reinstall --no-deps "$WHEEL"
-      write_build_identity
-      systemctl restart "$MAYA_SERVICE"
-      systemctl is-active "$MAYA_SERVICE"
-      curl -fsS "$MAYA_HEALTH_URL" >/dev/null
-      echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=local service=$MAYA_SERVICE ts=$STAMP)"
-      exit 0
-    fi
-    remote_wheel="/root/$wheel_base"
-    echo "eng_deploy.sh: deploying wheel to Maya host=$MAYA_HOST service=$MAYA_SERVICE target=$TARGET"
+    [ -f "$RELEASE_HELPER" ] || { echo "eng_deploy.sh: release helper is missing." >&2; exit 70; }
+    echo "eng_deploy.sh: starting atomic local release service=$MAYA_SERVICE target=$TARGET"
     verify_artifact_unchanged
-    scp -q -- "$WHEEL" "$MAYA_HOST:$remote_wheel"
-    ssh -o BatchMode=yes -- "$MAYA_HOST" bash -s -- "$remote_wheel" "$ARTIFACT_SHA256" "$MAYA_SERVICE" "$MAYA_HEALTH_URL" "$MAYA_PYTHON" "$COMMIT" <<'REMOTE'
-set -euo pipefail
-remote_wheel="$1"
-expected_sha256="$2"
-service="$3"
-health_url="$4"
-python_bin="$5"
-commit="$6"
-actual_sha256="$(sha256sum "$remote_wheel" | awk '{print $1}')"
-if [ "$actual_sha256" != "$expected_sha256" ]; then
-  echo "eng_deploy.sh: REFUSE - transferred artifact SHA-256 mismatch." >&2
-  exit 78
-fi
-"$python_bin" -m pip install --force-reinstall --no-deps "$remote_wheel"
-"$python_bin" - "$commit" <<'PY'
-import os
-import re
-import sys
-import sysconfig
-import tempfile
-from pathlib import Path
-
-commit = sys.argv[1]
-if not re.fullmatch(r"[0-9a-f]{40}", commit):
-    raise SystemExit("deploy commit must be a full lowercase git SHA")
-target = Path(sysconfig.get_paths()["purelib"]) / ".hermes_build_sha"
-fd, temporary = tempfile.mkstemp(prefix=".hermes_build_sha.", dir=target.parent)
-try:
-    with os.fdopen(fd, "w", encoding="ascii") as handle:
-        handle.write(commit + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.chmod(temporary, 0o644)
-    os.replace(temporary, target)
-finally:
-    if os.path.exists(temporary):
-        os.unlink(temporary)
-PY
-systemctl restart "$service"
-systemctl is-active "$service"
-curl -fsS "$health_url" >/dev/null
-REMOTE
-    echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=$MAYA_HOST service=$MAYA_SERVICE ts=$STAMP)"
+    # Spend the exact signed token only after every preflight has passed and
+    # immediately before the release transaction. The root-only noclobber ledger
+    # prevents replay of both task-file and direct human tokens.
+    token_digest="$(printf '%s' "$APPROVAL_TOKEN" | "$PYTHON_BIN" -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+    install -d -m 700 "$APPROVAL_USED_DIR"
+    used_dir_meta="$(path_metadata "$APPROVAL_USED_DIR" 2>/dev/null || true)"
+    read -r used_dir_uid used_dir_mode used_dir_kind <<< "$used_dir_meta"
+    if [ -L "$APPROVAL_USED_DIR" ] || [ "$used_dir_uid" != "$(id -u)" ] \
+       || [ $((8#${used_dir_mode:-777} & 077)) -ne 0 ] \
+       || [ "$used_dir_kind" != "directory" ]; then
+      echo "eng_deploy.sh: approval replay ledger directory is unsafe." >&2
+      exit 77
+    fi
+    if ! (set -o noclobber; umask 077; printf '%s\n' "$DEPLOY_TASK" > "$APPROVAL_USED_DIR/$token_digest") 2>/dev/null; then
+      echo "eng_deploy.sh: REFUSE - this signed approval token was already spent." >&2
+      exit 77
+    fi
+    if [ -n "$APPROVAL_TOKEN_FILE" ]; then
+      rm -f -- "$APPROVAL_TOKEN_FILE"
+    fi
+    "$PYTHON_BIN" "$RELEASE_HELPER" \
+      --artifact "$WHEEL" \
+      --artifact-sha256 "$ARTIFACT_SHA256" \
+      --commit "$COMMIT" \
+      --repo "$REPO_ROOT" \
+      --source-python "$MAYA_PYTHON" \
+      --service "$MAYA_SERVICE" \
+      --health-url "$MAYA_HEALTH_URL"
+    echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=local service=$MAYA_SERVICE ts=$STAMP)"
     exit 0
     ;;
 esac

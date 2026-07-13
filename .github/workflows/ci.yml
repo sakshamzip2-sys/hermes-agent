@@ -129,15 +129,16 @@ jobs:
 
   # ─────────────────────────────────────────────────────────────────────
   # Gate: runs after everything. ``if: always()`` ensures it reports a
-  # status even when some deps were skipped. Only ``success`` and an
-  # intentional ``skipped`` result are accepted; cancelled/unknown states
-  # fail closed so branch protection cannot report a false green.
+  # status even when detect or a lane fails. The detector itself must pass,
+  # every selected lane must succeed, and every unselected lane must be
+  # skipped. There is no generic "skipped is fine" escape hatch.
   #
   # Branch protection should require ONLY this check.
   # ─────────────────────────────────────────────────────────────────────
   all-checks-pass:
     name: All required checks pass
     needs:
+      - detect
       - tests
       - lint
       - typecheck
@@ -146,26 +147,109 @@ jobs:
       - contributor-check
       - uv-lockfile
       - docker-lint
+      - docker
       - supply-chain
       - osv-scanner
-      # we don't require docker to pass rn because it's so slow lol
-      # - docker
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Evaluate job results
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
+          DETECT_RESULT: ${{ needs.detect.result }}
+          TESTS_RESULT: ${{ needs.tests.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          TYPECHECK_RESULT: ${{ needs.typecheck.result }}
+          DOCS_SITE_RESULT: ${{ needs['docs-site'].result }}
+          HISTORY_CHECK_RESULT: ${{ needs['history-check'].result }}
+          CONTRIBUTOR_CHECK_RESULT: ${{ needs['contributor-check'].result }}
+          UV_LOCKFILE_RESULT: ${{ needs['uv-lockfile'].result }}
+          DOCKER_LINT_RESULT: ${{ needs['docker-lint'].result }}
+          DOCKER_RESULT: ${{ needs.docker.result }}
+          SUPPLY_CHAIN_RESULT: ${{ needs['supply-chain'].result }}
+          OSV_SCANNER_RESULT: ${{ needs['osv-scanner'].result }}
+          DETECT_PYTHON: ${{ needs.detect.outputs.python }}
+          DETECT_FRONTEND: ${{ needs.detect.outputs.frontend }}
+          DETECT_SITE: ${{ needs.detect.outputs.site }}
+          DETECT_SCAN: ${{ needs.detect.outputs.scan }}
+          DETECT_DEPS: ${{ needs.detect.outputs.deps }}
+          DETECT_DOCKER_META: ${{ needs.detect.outputs.docker_meta }}
+          DETECT_MCP_CATALOG: ${{ needs.detect.outputs.mcp_catalog }}
+          DETECT_EVENT_NAME: ${{ needs.detect.outputs.event_name }}
         run: |
-          echo "$RESULTS" | python3 -c "
-          import json, sys
-          results = json.load(sys.stdin)
-          unacceptable = [r for r in results if r not in {'success', 'skipped'}]
-          if unacceptable:
-              print(f'::error::Required jobs ended in unacceptable states: {unacceptable}')
+          python3 <<'PY'
+          import os
+          import sys
+
+          results = {
+              "detect": os.environ["DETECT_RESULT"],
+              "tests": os.environ["TESTS_RESULT"],
+              "lint": os.environ["LINT_RESULT"],
+              "typecheck": os.environ["TYPECHECK_RESULT"],
+              "docs-site": os.environ["DOCS_SITE_RESULT"],
+              "history-check": os.environ["HISTORY_CHECK_RESULT"],
+              "contributor-check": os.environ["CONTRIBUTOR_CHECK_RESULT"],
+              "uv-lockfile": os.environ["UV_LOCKFILE_RESULT"],
+              "docker-lint": os.environ["DOCKER_LINT_RESULT"],
+              "docker": os.environ["DOCKER_RESULT"],
+              "supply-chain": os.environ["SUPPLY_CHAIN_RESULT"],
+              "osv-scanner": os.environ["OSV_SCANNER_RESULT"],
+          }
+          if results["detect"] != "success":
+              print(f"::error::detect must succeed, got {results['detect']!r}")
               sys.exit(1)
-          print('All checks passed (or were skipped)')
-          "
+
+          detector_flags = {
+              name: os.environ[name]
+              for name in (
+                  "DETECT_PYTHON", "DETECT_FRONTEND", "DETECT_SITE",
+                  "DETECT_SCAN", "DETECT_DEPS", "DETECT_DOCKER_META",
+                  "DETECT_MCP_CATALOG",
+              )
+          }
+          malformed = {
+              name: value
+              for name, value in detector_flags.items()
+              if value not in {"true", "false"}
+          }
+          if malformed:
+              print(f"::error::detect emitted malformed lane outputs: {malformed}")
+              sys.exit(1)
+
+          flag = lambda name: detector_flags[name] == "true"
+          is_pr = os.environ["DETECT_EVENT_NAME"] == "pull_request"
+          python_changed = flag("DETECT_PYTHON")
+          frontend_changed = flag("DETECT_FRONTEND")
+          docker_changed = flag("DETECT_DOCKER_META")
+          expected = {
+              "tests": python_changed,
+              "lint": python_changed,
+              "typecheck": frontend_changed,
+              "docs-site": flag("DETECT_SITE"),
+              "history-check": is_pr,
+              "contributor-check": python_changed,
+              "uv-lockfile": True,
+              "docker-lint": docker_changed,
+              "docker": python_changed or frontend_changed or docker_changed,
+              "supply-chain": is_pr and any(
+                  flag(name)
+                  for name in ("DETECT_SCAN", "DETECT_DEPS", "DETECT_MCP_CATALOG")
+              ),
+              "osv-scanner": True,
+          }
+
+          failures = []
+          for job, should_run in expected.items():
+              required_result = "success" if should_run else "skipped"
+              if results[job] != required_result:
+                  failures.append(
+                      f"{job}: expected {required_result}, got {results[job]}"
+                  )
+          if failures:
+              for failure in failures:
+                  print(f"::error::{failure}")
+              sys.exit(1)
+          print("Detector succeeded and every required CI lane matched its explicit policy.")
+          PY
 
   # ─────────────────────────────────────────────────────────────────────
   # CI timing report: collect per-job/step durations from the GitHub API,
