@@ -20,6 +20,13 @@ import urllib.request
 from pathlib import Path
 
 
+def _effective_uid() -> int:
+    getter = getattr(os, "geteuid", None)
+    if getter is None:
+        raise RuntimeError("atomic release installation requires a POSIX effective UID")
+    return int(getter())
+
+
 def _run(args: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(args, check=True, stdin=subprocess.DEVNULL, **kwargs)
 
@@ -45,7 +52,7 @@ def _assert_secure_owned_path(path: Path, *, directory: bool) -> os.stat_result:
     expected_type = stat.S_ISDIR if directory else stat.S_ISREG
     if not expected_type(metadata.st_mode):
         raise RuntimeError(f"unsafe deployment path type: {path}")
-    if metadata.st_uid != os.geteuid():
+    if metadata.st_uid != _effective_uid():
         raise RuntimeError(f"deployment path is not owned by the deploy principal: {path}")
     if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise RuntimeError(f"deployment path is group/world writable: {path}")
@@ -58,7 +65,7 @@ def _deployment_lock(path: Path):
     fd = os.open(path, flags, 0o600)
     try:
         metadata = os.fstat(fd)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid():
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != _effective_uid():
             raise RuntimeError("deployment lock ownership or type is unsafe")
         if metadata.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
             raise RuntimeError("deployment lock permissions are unsafe")
@@ -74,7 +81,7 @@ def _copy_approved_artifact(source: Path, destination: Path, expected: str) -> N
         metadata = os.fstat(source_fd)
         if not stat.S_ISREG(metadata.st_mode):
             raise RuntimeError("approved artifact is not a regular file")
-        if metadata.st_uid != os.geteuid() or metadata.st_mode & (
+        if metadata.st_uid != _effective_uid() or metadata.st_mode & (
             stat.S_IWGRP | stat.S_IWOTH
         ):
             raise RuntimeError("approved artifact ownership or mode is unsafe")
@@ -184,7 +191,7 @@ def _atomic_symlink(target: Path, link: Path) -> None:
 
 def _current_release(link: Path, release_root: Path) -> Path:
     metadata = os.lstat(link)
-    if not stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != os.geteuid():
+    if not stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != _effective_uid():
         raise RuntimeError("current release link ownership or type is unsafe")
     target = link.resolve(strict=True)
     root = release_root.resolve(strict=True)
