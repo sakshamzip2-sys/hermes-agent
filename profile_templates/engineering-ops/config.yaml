@@ -21,8 +21,8 @@
 #
 # SECRET: production deploy credentials are NOT committed here. After install, add them
 # to the runtime ~/.hermes/profiles/engineering-ops/.env ONLY — never to this template,
-# and never to the `engineering` membrane. The model api_key is likewise supplied at
-# runtime or via the gateway.
+# and never to the `engineering` membrane. Store the router credential as
+# `TRYOPENCOMPUTER_API_KEY` in this profile's `.env`; never use an inline YAML key.
 model:
   default: claude-opus-4-8
   provider: custom

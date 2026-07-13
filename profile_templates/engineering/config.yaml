@@ -25,8 +25,9 @@
 # protocol and the human deploy gate. The provider is pinned to OC-router so the CLI
 # launch (`oc -p engineering`) routes a claude-* model correctly; a bare `model:`
 # string would lose the provider and auto-route claude-* to the anthropic endpoint.
-# SECRET: the api_key is NOT committed here. Supply it in your installed
-# ~/.hermes/profiles/engineering/config.yaml, or run through the gateway which has it.
+# SECRET: the api_key is NOT committed here. The runtime derives the scoped
+# `TRYOPENCOMPUTER_API_KEY` name from this host; store it in the installed
+# profile's `.env`, verify resolution, and never add an inline YAML key.
 model:
   default: claude-opus-4-8
   provider: custom

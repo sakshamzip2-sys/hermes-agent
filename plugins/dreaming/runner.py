@@ -351,19 +351,40 @@ def _agent_profile_homes() -> list[Path]:
     return out
 
 
+def _profile_dreaming_disabled() -> bool:
+    """Return whether the active profile explicitly opts out of dreaming.
+
+    Gallery profiles historically inherit the global dreaming configuration.
+    Preserve that behavior unless a profile has an explicit
+    ``dreaming.enabled: false`` veto. This lets deterministic profiles protect
+    their memory without changing dreaming for the main agent or other profiles.
+    """
+    try:
+        from hermes_cli.config import load_config
+
+        block = (load_config() or {}).get("dreaming")
+        if not isinstance(block, dict) or "enabled" not in block:
+            return False
+        return not load_dreaming_config(block).enabled
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dreaming: could not resolve profile opt-out: %s", exc)
+        return False
+
+
 async def run_dream_cycle_all_profiles(*, force: bool = False) -> list["DreamRunSummary"]:
     """Run a dream cycle for the global home AND each gallery-agent profile.
 
     Each profile cycle is scoped to that profile's ``state.db`` + ``MEMORY.md``
     via the ``HERMES_HOME`` ContextVar override (which both ``default_state_db_path``
     and ``memory_io`` honor). The user's GLOBAL dreaming config is resolved once
-    (no override) and passed to every cycle, so enabling dreaming once applies to
-    all of that user's agents. The override is a per-task ContextVar, so this never
-    races concurrent gateway turns.
+    (no override) and passed to profiles that inherit it. A profile may veto its
+    own cycle with an explicit ``dreaming.enabled: false``. The override is a
+    per-task ContextVar, so this never races concurrent gateway turns.
     """
     summaries: list[DreamRunSummary] = []
     # Resolve the user's dreaming config from the global scope (no override) and
-    # reuse it for every profile so per-profile config gaps don't silently disable.
+    # reuse it for profiles without an explicit opt-out so config gaps don't
+    # silently disable existing agents.
     try:
         global_cfg = load_dreaming_config()
     except Exception:  # noqa: BLE001
@@ -390,6 +411,9 @@ async def run_dream_cycle_all_profiles(*, force: bool = False) -> list["DreamRun
         token = None
         try:
             token = set_hermes_home_override(str(home))
+            if _profile_dreaming_disabled():
+                logger.debug("dreaming: profile opted out (%s)", home.name)
+                continue
             summaries.append(await run_dream_cycle(force=force, config=global_cfg))
         except Exception as exc:  # noqa: BLE001
             logger.debug("dreaming: profile cycle error (%s): %s", home.name, exc)
@@ -458,6 +482,8 @@ def _any_profile_due(*, force: bool = False) -> bool:
         token = None
         try:
             token = set_hermes_home_override(str(home))
+            if _profile_dreaming_disabled():
+                continue
             if _due(_store_path()):
                 return True
         except Exception:  # noqa: BLE001
