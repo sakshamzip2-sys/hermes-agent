@@ -33,6 +33,7 @@ def agent(
     schema: Optional[Dict[str, Any]] = None,
     max_iterations: Optional[int] = None,
     cwd: Optional[str] = None,
+    profile_name: Optional[str] = None,
     worktree: bool = False,
 ) -> Any:
     """Run one subagent and return its result.

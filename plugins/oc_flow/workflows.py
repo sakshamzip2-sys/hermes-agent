@@ -139,6 +139,7 @@ def validate_spec(payload: Any) -> Dict[str, Any]:
             if _clean_str(a, limit=4096)
         ][:20]
         model = _clean_str(raw.get("model"), limit=120) or None
+        provider = _clean_str(raw.get('provider'), limit=120) or None
         # Per-edge mode: how this step connects to the previous one. The first
         # step has no incoming edge. Any later step without a valid edge inherits
         # the run-level ``mode`` (keeps old single-mode specs working).
@@ -151,6 +152,7 @@ def validate_spec(payload: Any) -> Dict[str, Any]:
                 "system_prompt": system_prompt,
                 "attachments": attachments,
                 "model": model,
+                'provider': provider,
                 "edge": edge,
             }
         )
@@ -229,6 +231,7 @@ def _lean_meta(spec: Dict[str, Any]) -> Dict[str, Any]:
                     "agent_name": s["agent_name"],
                     "prompt": s["prompt"],
                     "attachments": s.get("attachments") or [],
+                    'provider': s.get('provider'),
                     # Per-edge mode (None on the first step) so the detail pane
                     # can show the real structure, not just one global mode.
                     "edge": s.get("edge"),

@@ -21,6 +21,18 @@ from typing import Any, Dict, List, Optional
 from . import db
 
 
+def _infer_profile_name(meta: Dict[str, Any] | None) -> Optional[str]:
+    if not isinstance(meta, dict):
+        return None
+    explicit = str(meta.get("profile_name") or "").strip()
+    if explicit:
+        return explicit
+    label = str(meta.get("persona_name") or "").strip().lower()
+    if not label:
+        return None
+    return label.replace(" ", "-")
+
+
 def _bg_clarify_callback(question: str, choices=None) -> str:
     """Clarify is disabled for unattended background sessions — instruct the
     agent to pick a sensible default and continue rather than stall."""
@@ -266,6 +278,19 @@ def run_worker(session_id: str) -> int:
     row = db.get_session(session_id)
     if row is None:
         return 2
+
+    try:
+        import json
+        _meta = json.loads(row.get("meta") or "null")
+    except Exception:
+        _meta = None
+    _profile_name = _infer_profile_name(_meta)
+    if _profile_name:
+        try:
+            from hermes_cli.profiles import get_profile_dir
+            os.environ[HERMES_HOME] = str(get_profile_dir(_profile_name))
+        except Exception:
+            pass
 
     db.set_pid(session_id, os.getpid())
     log_path = row.get("log_path") or str(db.logs_dir() / f"{session_id}.log")
