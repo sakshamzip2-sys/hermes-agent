@@ -73,6 +73,7 @@ def test_dropped_worker_profile_acl_opens_traversal_parents(tmp_path, monkeypatc
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(kb.subprocess, "run", fake_run)
+    monkeypatch.setattr(kb, "_root_own_profile_path", lambda *_args, **_kwargs: None)
 
     kb._grant_dropped_worker_profile_access(str(profile), "ocworker")
 
@@ -81,7 +82,10 @@ def test_dropped_worker_profile_acl_opens_traversal_parents(tmp_path, monkeypatc
     assert str(tmp_path / "root") in traverse_targets
     assert str(tmp_path / "root" / ".hermes") in traverse_targets
     assert str(tmp_path / "root" / ".hermes" / "profiles") in traverse_targets
-    assert ["setfacl", "-m", "u:ocworker:r-x,m::rwx", str(profile)] in calls
+    assert ["setfacl", "-b", str(profile)] in calls
+    assert ["setfacl", "-k", str(profile)] in calls
+    assert ["setfacl", "-R", "-P", "-b", str(profile)] in calls
+    assert ["setfacl", "-R", "-P", "-k", str(profile)] in calls
     assert ["setfacl", "-R", "-P", "-m", "u:ocworker:r-X,m::rwx", str(profile)] in calls
     assert ["setfacl", "-R", "-P", "-m", "d:u:ocworker:r-X,d:m::rwx", str(profile)] in calls
     assert not any(

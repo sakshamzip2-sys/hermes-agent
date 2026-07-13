@@ -813,15 +813,198 @@ def _grant_worker_uid_board_access(board_path: "Path") -> None:
                 _log.warning("setfacl on board %s for %s failed: %s", board_path, user, exc)
 
 
+def _root_own_profile_path(
+    path: Path,
+    *,
+    recursive: bool = False,
+    root_mode: Optional[int] = None,
+    must_be_dir: bool = False,
+) -> None:
+    """Make a profile path root-owned without following links.
+
+    Protected profile files may have been created by an older mapped worker.
+    A named read-only ACL does not constrain that user while it remains the
+    inode owner, so ownership is part of the isolation boundary. Every open is
+    no-follow and fd-relative; symlinks, hardlinked regular files, path races,
+    special files, and partial traversal fail closed.
+    """
+    import stat as _stat
+
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        raise RuntimeError(
+            "kanban worker isolation: root ownership repair requires a root dispatcher"
+        )
+    required_dir_fd = (os.open, os.stat)
+    if (
+        not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_DIRECTORY")
+        or any(func not in os.supports_dir_fd for func in required_dir_fd)
+    ):
+        raise RuntimeError(
+            "kanban worker isolation: fd-relative no-follow ownership repair is unavailable"
+        )
+
+    nofollow = os.O_NOFOLLOW
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+
+    def _verify_opened(fd: int, expected: os.stat_result, display: Path) -> os.stat_result:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino):
+            raise RuntimeError(
+                f"kanban worker isolation: protected path changed during ownership repair: {display}"
+            )
+        if _stat.S_ISREG(opened.st_mode) and opened.st_nlink != 1:
+            raise RuntimeError(
+                f"kanban worker isolation: protected file has multiple links: {display}"
+            )
+        if not (_stat.S_ISREG(opened.st_mode) or _stat.S_ISDIR(opened.st_mode)):
+            raise RuntimeError(
+                f"kanban worker isolation: unsupported protected inode: {display}"
+            )
+        return opened
+
+    def _secure_fd(
+        fd: int,
+        display: Path,
+        *,
+        descend: bool,
+        depth: int = 0,
+        exact_mode: Optional[int] = None,
+    ) -> None:
+        if depth > 64:
+            raise RuntimeError(
+                f"kanban worker isolation: protected tree exceeds depth limit: {display}"
+            )
+        current = os.fstat(fd)
+        try:
+            os.fchown(fd, 0, 0)
+            hardened_mode = (
+                exact_mode
+                if exact_mode is not None
+                else _stat.S_IMODE(current.st_mode) & 0o755
+            )
+            os.fchmod(fd, hardened_mode)
+        except OSError as exc:
+            raise RuntimeError(
+                f"kanban worker isolation: could not root-own protected path {display}: {exc}"
+            ) from exc
+        if not descend or not _stat.S_ISDIR(current.st_mode):
+            return
+        try:
+            names = os.listdir(fd)
+        except OSError as exc:
+            raise RuntimeError(
+                f"kanban worker isolation: could not enumerate protected tree {display}: {exc}"
+            ) from exc
+        for name in names:
+            child_display = display / name
+            try:
+                child = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"kanban worker isolation: could not inspect protected path {child_display}: {exc}"
+                ) from exc
+            if _stat.S_ISLNK(child.st_mode):
+                raise RuntimeError(
+                    f"kanban worker isolation: refusing symlink in protected tree {child_display}"
+                )
+            if _stat.S_ISREG(child.st_mode) and child.st_nlink != 1:
+                raise RuntimeError(
+                    f"kanban worker isolation: protected file has multiple links: {child_display}"
+                )
+            is_dir = _stat.S_ISDIR(child.st_mode)
+            if not (is_dir or _stat.S_ISREG(child.st_mode)):
+                raise RuntimeError(
+                    f"kanban worker isolation: unsupported protected inode: {child_display}"
+                )
+            flags = os.O_RDONLY | nofollow | cloexec
+            if is_dir:
+                flags |= os.O_DIRECTORY
+            try:
+                child_fd = os.open(name, flags, dir_fd=fd)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"kanban worker isolation: could not pin protected path {child_display}: {exc}"
+                ) from exc
+            try:
+                _verify_opened(child_fd, child, child_display)
+                _secure_fd(
+                    child_fd,
+                    child_display,
+                    descend=is_dir,
+                    depth=depth + 1,
+                )
+            finally:
+                os.close(child_fd)
+
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    parts = absolute.parts
+    if not parts or parts[0] != os.path.sep:
+        raise RuntimeError(
+            f"kanban worker isolation: protected path must be absolute: {path}"
+        )
+    try:
+        root_fd = os.open(os.path.sep, os.O_RDONLY | os.O_DIRECTORY | cloexec)
+    except OSError as exc:
+        raise RuntimeError(
+            f"kanban worker isolation: could not pin filesystem root for {path}: {exc}"
+        ) from exc
+    try:
+        display = Path(os.path.sep)
+        for index, name in enumerate(parts[1:]):
+            display /= name
+            try:
+                expected = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"kanban worker isolation: could not inspect protected path {display}: {exc}"
+                ) from exc
+            if _stat.S_ISLNK(expected.st_mode):
+                raise RuntimeError(
+                    f"kanban worker isolation: refusing symlink in protected path {display}"
+                )
+            is_final = index == len(parts) - 2
+            is_dir = _stat.S_ISDIR(expected.st_mode)
+            if not is_final and not is_dir:
+                raise RuntimeError(
+                    f"kanban worker isolation: protected path ancestor is not a directory: {display}"
+                )
+            flags = os.O_RDONLY | nofollow | cloexec
+            if is_dir:
+                flags |= os.O_DIRECTORY
+            try:
+                child_fd = os.open(name, flags, dir_fd=root_fd)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"kanban worker isolation: could not pin protected path {display}: {exc}"
+                ) from exc
+            try:
+                _verify_opened(child_fd, expected, display)
+            except Exception:
+                os.close(child_fd)
+                raise
+            os.close(root_fd)
+            root_fd = child_fd
+
+        opened = os.fstat(root_fd)
+        if must_be_dir and not _stat.S_ISDIR(opened.st_mode):
+            raise RuntimeError(
+                f"kanban worker isolation: protected path is not a directory: {absolute}"
+            )
+        _secure_fd(root_fd, absolute, descend=recursive, exact_mode=root_mode)
+    finally:
+        os.close(root_fd)
+
+
 def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: str) -> None:
     """Give a dropped worker least-privilege access to its named profile.
 
     The profile is deny-by-default: the mapped user can read/traverse it, but
     can write only runtime state (``state.db`` and selected runtime dirs).
-    Control-plane files and trees stay read-only, including inherited default
-    ACLs under ``memories/`` and ``skills/``. The profile root itself is never
-    worker-writable; otherwise the worker could replace a read-only ``.env`` or
-    ``config.yaml`` by unlinking it through the writable parent directory.
+    Control-plane files and trees stay root-owned and read-only, including
+    inherited default ACLs under ``memories/``, ``skills/``, and ``runtime/``.
+    The profile root itself is never worker-writable; otherwise the worker
+    could replace a read-only ``.env`` or ``config.yaml`` through the parent.
 
     Scope is deliberately limited to named profiles under
     ``.../profiles/<name>``. ACL setup fails closed because a stale recursive
@@ -829,31 +1012,22 @@ def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: 
     """
     if _IS_WINDOWS or not profile_home or not username:
         return
-    profile_path = Path(profile_home)
-    try:
-        resolved = profile_path.resolve(strict=False)
-    except OSError:
-        resolved = profile_path
-    if resolved.parent.name != "profiles" or not resolved.is_dir():
+    profile_path = Path(os.path.abspath(os.fspath(profile_home)))
+    if profile_path.parent.name != "profiles":
         _log.warning(
             "kanban worker isolation: refusing to ACL-open non-profile home %s for %s",
             profile_home,
             username,
         )
         return
-    profile_path = resolved
     if not shutil.which("setfacl"):
         raise RuntimeError(
             "kanban worker isolation: `setfacl` is unavailable; refusing to "
             f"spawn mapped worker {username!r} with an unenforced profile ACL"
         )
 
-    def _set_profile_acl(target: Path, spec: str, *, recursive: bool = False) -> None:
-        args = ["setfacl"]
-        if recursive:
-            # Never follow a worker-controlled symlink outside the profile.
-            args.extend(["-R", "-P"])
-        args.extend(["-m", spec, str(target)])
+    def _run_setfacl(target: Path, *options: str) -> None:
+        args = ["setfacl", *options, str(target)]
         try:
             result = subprocess.run(args, check=False, capture_output=True)
         except Exception as exc:  # pragma: no cover - defensive
@@ -870,15 +1044,29 @@ def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: 
                 + (f": {detail}" if detail else "")
             )
 
-    # Revoke the old profile-wide write grant before filesystem preparation.
-    # This closes replacement attacks on root-level controls immediately.
-    _set_profile_acl(profile_path, f"u:{username}:r-x,m::rwx")
+    def _set_profile_acl(target: Path, spec: str, *, recursive: bool = False) -> None:
+        options = ["-m", spec]
+        if recursive:
+            # Never follow a worker-controlled symlink outside the profile.
+            options = ["-R", "-P", *options]
+        _run_setfacl(target, *options)
+
+    # First collapse the profile-root mode through its pinned fd. chmod also
+    # collapses the ACL mask, immediately making stale named-user grants
+    # ineffective. Then clear root ACLs, validate/root-own the complete tree,
+    # and only after that use recursive setfacl. This ordering prevents setfacl
+    # from changing an external inode through a hardlink before we reject it.
+    _root_own_profile_path(profile_path, root_mode=0o700, must_be_dir=True)
+    _run_setfacl(profile_path, "-b")
+    _run_setfacl(profile_path, "-k")
+    _root_own_profile_path(profile_path, recursive=True, root_mode=0o700)
+    _run_setfacl(profile_path, "-R", "-P", "-b")
+    _run_setfacl(profile_path, "-R", "-P", "-k")
 
     runtime_dir_names = (
         "sessions",
         "logs",
         "cache",
-        "runtime",
         "audio_cache",
         "image_cache",
         "document_cache",
@@ -892,11 +1080,9 @@ def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: 
     for dirname in runtime_dir_names:
         path = profile_path / dirname
         if path.is_symlink():
-            _log.warning(
-                "kanban worker isolation: refusing writable ACL on symlinked runtime dir %s",
-                path,
+            raise RuntimeError(
+                f"kanban worker isolation: refusing symlinked writable runtime dir {path}"
             )
-            continue
         try:
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError as exc:
@@ -907,6 +1093,7 @@ def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: 
             raise RuntimeError(
                 f"kanban worker isolation: runtime path is not a directory: {path}"
             )
+        _root_own_profile_path(path)
         runtime_dirs.append(path)
 
     # SQLite needs WAL/SHM sidecars beside state.db. Pre-create them as root so
@@ -914,12 +1101,46 @@ def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: 
     # Rollback-journal mode cannot satisfy this boundary because SQLite must
     # unlink the journal at commit; fail closed on filesystems without WAL.
     state_path = profile_path / "state.db"
-    if state_path.is_symlink():
-        raise RuntimeError(
-            f"kanban worker isolation: refusing symlinked state database {state_path}"
-        )
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+
+    def _prepare_state_file(path: Path) -> None:
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            try:
+                fd = os.open(
+                    path,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
+                    0o600,
+                )
+                os.close(fd)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"kanban worker isolation: could not create state file {path}: {exc}"
+                ) from exc
+        except OSError as exc:
+            raise RuntimeError(
+                f"kanban worker isolation: could not inspect state file {path}: {exc}"
+            ) from exc
+        else:
+            import stat as _stat
+
+            if _stat.S_ISLNK(metadata.st_mode):
+                raise RuntimeError(
+                    f"kanban worker isolation: refusing symlinked state file {path}"
+                )
+            if not _stat.S_ISREG(metadata.st_mode):
+                raise RuntimeError(
+                    f"kanban worker isolation: state path is not a regular file: {path}"
+                )
+        _root_own_profile_path(path)
+
+    state_paths = [state_path, Path(f"{state_path}-wal"), Path(f"{state_path}-shm")]
     try:
-        new_or_empty = not state_path.exists() or state_path.stat().st_size == 0
+        for path in state_paths:
+            _prepare_state_file(path)
+        new_or_empty = state_path.stat().st_size == 0
         conn = sqlite3.connect(str(state_path))
         try:
             row = conn.execute("PRAGMA journal_mode").fetchone()
@@ -940,33 +1161,10 @@ def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: 
         raise RuntimeError(
             f"kanban worker isolation: could not prepare {state_path}: {exc}"
         ) from exc
-    if not state_path.is_file() or state_path.stat().st_nlink != 1:
-        raise RuntimeError(
-            f"kanban worker isolation: state database must be a single-link regular file: {state_path}"
-        )
-
-    state_paths = [state_path]
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    cloexec = getattr(os, "O_CLOEXEC", 0)
-    for suffix in ("-wal", "-shm"):
-        path = Path(f"{state_path}{suffix}")
-        if path.is_symlink():
-            raise RuntimeError(
-                f"kanban worker isolation: refusing symlinked state sidecar {path}"
-            )
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | nofollow | cloexec, 0o600)
-            os.close(fd)
-            st = path.stat()
-        except OSError as exc:
-            raise RuntimeError(
-                f"kanban worker isolation: could not prepare state sidecar {path}: {exc}"
-            ) from exc
-        if not path.is_file() or st.st_nlink != 1:
-            raise RuntimeError(
-                f"kanban worker isolation: state sidecar must be a single-link regular file: {path}"
-            )
-        state_paths.append(path)
+    # SQLite may remove empty WAL/SHM files after the last connection closes.
+    # Recreate and revalidate them before granting the worker access.
+    for path in state_paths:
+        _prepare_state_file(path)
 
     traverse_spec = f"u:{username}:--x,m::--x"
     parents: list[Path] = []
@@ -998,7 +1196,7 @@ def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: 
 
     # Explicit final reassertion for the highest-risk control-plane paths.
     # Default ACLs keep root-created future memory/skill files read-only.
-    for dirname in ("memories", "skills"):
+    for dirname in ("memories", "skills", "runtime"):
         path = profile_path / dirname
         if path.is_dir() and not path.is_symlink():
             _set_profile_acl(path, readonly_access, recursive=True)
