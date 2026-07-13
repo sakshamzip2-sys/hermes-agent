@@ -41,16 +41,15 @@ def test_versioned_review_workflow_has_bounded_adversarial_fanout():
     assert "Write" not in text
 
 
-def test_review_and_security_skills_invoke_workflow_read_only_with_budgets():
+def test_review_and_security_skills_invoke_operator_workflow_read_only_with_budgets():
     for skill_name in ("eng-review", "eng-security"):
         text = (ENG / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
-        assert "ultracode:" in text
-        assert "engineering-review.js" in text
+        assert '"$HERMES_HOME/runtime/eng_review_workflow"' in text
+        assert "--model claude-opus-4-8" in text
         assert "Workflow" in text
         assert "--max-budget-usd" in text
-        assert "Read Glob Grep" in text
-        assert " Edit" not in text
-        assert " Write" not in text
+        assert "read-only" in text.lower()
+        assert "--repo <worktree>" in text
 
 
 def test_eval_profile_defaults_remote_execution_off_and_bounded():
@@ -64,16 +63,19 @@ def test_eval_profile_defaults_remote_execution_off_and_bounded():
     assert eval_config["remote"]["api_token_env"] == "OC_EVAL_API_TOKEN"
 
 
-def test_eval_skill_requires_exact_candidate_cleanup_and_evidence_digest():
+def test_eval_skill_requires_exact_candidate_identity_cleanup_and_evidence_digest():
     text = (ENG / "skills" / "eng-eval" / "SKILL.md").read_text(encoding="utf-8")
     low = text.lower()
 
-    assert "candidate digest" in low
+    assert "--base <full-base-sha>" in text
+    assert "--head <full-head-sha>" in text
+    assert "--expected-spec-sha256 <planner-spec-sha256>" in text
+    assert "wrong commit/tree/spec/model/suite/workflow" in low
     assert "cleanup" in low
-    assert "evidence" in low
+    assert "evidence digest" in low
     assert "ready_for_human_approval" in text
     assert "scripts/eng_eval.py" in text
-    assert "production promotion" in low
+    assert "no deploy/promotion action" in low
 
 
 def test_engineering_runtime_launchers_are_operator_pinned():
