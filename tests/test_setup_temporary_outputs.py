@@ -1,6 +1,7 @@
 """Test that setup.py uses temporary output directories when the source
 tree is read-only (as it is inside the Docker WebUI install surface).
 """
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -50,6 +51,10 @@ def test_setup_uses_temporary_outputs_when_source_tree_is_read_only(
     build_cmd.finalize_options()
     assert not _is_under(build_cmd.build_base, REPO_ROOT)
     assert Path(build_cmd.build_base).name.startswith("hermes-agent-build")
+    bundled_data = dict(build_cmd.distribution.data_files or [])
+    assert "skills/skill-router" in bundled_data
+    assert "skills/skill-router/route.py" in bundled_data["skills/skill-router"]
+    assert "skills/cron-scheduling/SKILL.md" in bundled_data["skills/cron-scheduling"]
 
     source_relative_build = cmdclass["build"](Distribution())
     source_relative_build.initialize_options()
