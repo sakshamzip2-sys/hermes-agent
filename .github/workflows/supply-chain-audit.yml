@@ -1,11 +1,9 @@
 name: Supply Chain Audit
 
 on:
-  # No paths filter — the jobs must always run so required checks
-  # report a status (path-gated workflows leave checks "pending" forever
-  # when no matching files change, which blocks merge).
-  pull_request:
-    types: [opened, synchronize, reopened]
+  # Called by ci.yml only when its shared detector selects a supply-chain
+  # lane. The jobs retain their narrower internal classification.
+  workflow_call:
 
 permissions:
   pull-requests: write
