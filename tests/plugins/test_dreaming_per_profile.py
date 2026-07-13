@@ -120,3 +120,24 @@ def test_explicit_profile_opt_in_keeps_global_behavior(tmp_path, monkeypatch):
     assert len(seen) == 2, seen
     assert seen[0] is None
     assert str(seen[1]).endswith("agent-profiles/engineering")
+
+
+def test_malformed_profile_config_fails_closed(tmp_path, monkeypatch):
+    malformed = _mk_profile(tmp_path, "engineering")
+    (malformed / "config.yaml").write_text("dreaming: [\n", encoding="utf-8")
+    _mk_profile(tmp_path, "finance")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    seen = []
+
+    async def fake_cycle(*, force=False, config=None, db_path=None, store=None):
+        seen.append(get_hermes_home_override())
+        return DreamRunSummary()
+
+    monkeypatch.setattr(runner, "run_dream_cycle", fake_cycle)
+    asyncio.run(run_dream_cycle_all_profiles(force=True))
+
+    assert len(seen) == 2, seen
+    assert seen[0] is None
+    assert str(seen[1]).endswith("agent-profiles/finance"), seen
+    assert not any("engineering" in (str(home) or "") for home in seen)

@@ -360,15 +360,31 @@ def _profile_dreaming_disabled() -> bool:
     their memory without changing dreaming for the main agent or other profiles.
     """
     try:
-        from hermes_cli.config import load_config
+        import yaml
 
-        block = (load_config() or {}).get("dreaming")
-        if not isinstance(block, dict) or "enabled" not in block:
+        from hermes_constants import get_config_path
+
+        path = get_config_path()
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return False
-        return not load_dreaming_config(block).enabled
+        if raw is None:
+            return False
+        if not isinstance(raw, dict):
+            return True
+        block = raw.get("dreaming")
+        if block is None:
+            return False
+        if not isinstance(block, dict):
+            return True
+        if "enabled" not in block:
+            return False
+        enabled = block["enabled"]
+        return not enabled if isinstance(enabled, bool) else True
     except Exception as exc:  # noqa: BLE001
-        logger.debug("dreaming: could not resolve profile opt-out: %s", exc)
-        return False
+        logger.warning("dreaming: profile config unreadable; skipping cycle: %s", exc)
+        return True
 
 
 async def run_dream_cycle_all_profiles(*, force: bool = False) -> list["DreamRunSummary"]:
