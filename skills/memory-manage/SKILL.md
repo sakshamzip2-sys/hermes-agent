@@ -3,8 +3,9 @@ name: memory-manage
 destructive: true
 description: >-
   Use when the user wants to inspect or edit the agent's long-term memory,
-  including recalling, saving, forgetting, removing, or resetting memory.
-  Confirm before removing an entry or resetting memory.
+  including asking what it can remember, saving a note, forgetting or removing
+  a note such as an address, or resetting memory. Confirm before removing an
+  entry or resetting memory.
 ---
 
 # Memory

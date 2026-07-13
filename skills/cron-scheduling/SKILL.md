@@ -3,8 +3,9 @@ name: cron-scheduling
 destructive: true
 description: >-
   Use when the user wants to schedule, automate, list, pause, resume, stop, or
-  delete recurring or timed tasks. Covers the full cron set. Confirm before
-  deleting a job.
+  delete recurring or timed tasks, including running a backup or report every
+  day, every morning, or at a specific time such as 9am. Covers the full cron
+  set. Confirm before deleting a job.
 ---
 
 # Cron scheduling

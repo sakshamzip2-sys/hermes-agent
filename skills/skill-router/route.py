@@ -25,12 +25,15 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import yaml
+
 _STOPWORDS = {
     "a", "an", "the", "to", "of", "for", "and", "or", "in", "on", "at", "is",
     "are", "do", "does", "did", "i", "me", "my", "you", "your", "it", "that",
     "this", "these", "those", "with", "please", "can", "could", "would", "will",
     "want", "need", "get", "have", "has", "be", "let", "us", "we", "what", "how",
     "from", "into", "by", "as", "so", "if", "then", "now", "just", "some", "any",
+    "about",
 }
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
@@ -170,20 +173,24 @@ def _parse_frontmatter(skill_md: Path) -> Optional[Dict[str, str]]:
             first = fh.readline()
             if first.strip() != "---":
                 return None
-            name = desc = ""
-            destructive = False
-            offensive = False
+            frontmatter = []
             for line in fh:  # stops at the closing --- (we break there)
                 if line.strip() == "---":
                     break
-                if line.startswith("name:"):
-                    name = line.split(":", 1)[1].strip()
-                elif line.startswith("description:"):
-                    desc = line.split(":", 1)[1].strip()
-                elif line.startswith("destructive:"):
-                    destructive = line.split(":", 1)[1].strip().lower() in {"true", "yes", "1"}
-                elif line.startswith("offensive:"):
-                    offensive = line.split(":", 1)[1].strip().lower() in {"true", "yes", "1"}
+                frontmatter.append(line)
+
+            data = yaml.safe_load("".join(frontmatter)) or {}
+            if not isinstance(data, dict):
+                return None
+
+            name = str(data.get("name") or "").strip()
+            desc = str(data.get("description") or "").strip()
+            destructive = str(data.get("destructive") or "").strip().lower() in {
+                "true", "yes", "1",
+            }
+            offensive = str(data.get("offensive") or "").strip().lower() in {
+                "true", "yes", "1",
+            }
             if not name:
                 name = skill_md.parent.name
             # Category = the top-level dir under the skills root (mirrors the
@@ -198,7 +205,7 @@ def _parse_frontmatter(skill_md: Path) -> Optional[Dict[str, str]]:
             return {"name": name, "description": desc, "category": category,
                     "destructive": "true" if destructive else "",
                     "offensive": "true" if offensive else ""}
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
         return None
 
 

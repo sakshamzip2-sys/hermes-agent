@@ -2,8 +2,9 @@
 name: skills-manage
 destructive: true
 description: >-
-  Use when the user wants to inspect or manage an individual skill rather than
-  run it or manage bundles. Confirm before deleting a skill or its files.
+  Use when the user wants to inspect, show, or manage an individual skill such
+  as xlsx rather than run it or manage bundles. Confirm before deleting a skill
+  or its files.
 ---
 
 # Skills management
