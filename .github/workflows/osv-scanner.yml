@@ -45,3 +45,7 @@ jobs:
         --lockfile=package-lock.json
         --lockfile=website/package-lock.json
       fail-on-vuln: false
+      # This repository does not have GitHub Advanced Security enabled. Keep
+      # the scan and downloadable SARIF artifact without a guaranteed-failing
+      # code-scanning dashboard upload.
+      upload-sarif: false
