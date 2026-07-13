@@ -371,13 +371,22 @@ def test_dropped_worker_profile_acl_enforces_protected_and_runtime_access(monkey
         os.chmod(profile.parent, 0o755)
         for dirname in ("memories", "skills", "runtime", "sessions", "logs"):
             (profile / dirname).mkdir(mode=0o700)
+        runtime_template = (
+            Path(__file__).resolve().parents[1]
+            / "profile_templates"
+            / "engineering"
+            / "runtime"
+        )
         protected = {
             ".env": "secret\n",
             "config.yaml": "model: protected\n",
             "SOUL.md": "identity\n",
             "memories/MEMORY.md": "memory\n",
             "skills/SKILL.md": "skill\n",
-            "runtime/eng_eval": "runtime policy\n",
+            "runtime/eng_eval": (runtime_template / "eng_eval").read_text(encoding="utf-8"),
+            "runtime/eng_review_workflow": (runtime_template / "eng_review_workflow").read_text(
+                encoding="utf-8"
+            ),
         }
         for relative, content in protected.items():
             path = profile / relative
@@ -448,6 +457,7 @@ def test_dropped_worker_profile_acl_enforces_protected_and_runtime_access(monkey
         (future_memory / "entry.md").write_text("future\n", encoding="utf-8")
 
         worker_script = r'''
+import ast
 import json
 import os
 import sqlite3
@@ -465,6 +475,7 @@ protected = [
     profile / "memories" / "future" / "entry.md",
     profile / "skills" / "SKILL.md",
     profile / "runtime" / "eng_eval",
+    profile / "runtime" / "eng_review_workflow",
 ]
 result["readable"] = all(path.read_text(encoding="utf-8") for path in protected)
 blocked = []
@@ -475,6 +486,25 @@ for path in protected:
     except PermissionError:
         blocked.append(str(path.relative_to(profile)))
 result["blocked"] = blocked
+
+for launcher_name in ("eng_eval", "eng_review_workflow"):
+    launcher = profile / "runtime" / launcher_name
+    tree = ast.parse(launcher.read_text(encoding="utf-8"), filename=str(launcher))
+    definitions = []
+    for node in tree.body:
+        if isinstance(node, ast.Try):
+            break
+        definitions.append(node)
+    namespace = {"__file__": str(launcher)}
+    exec(
+        compile(ast.Module(body=definitions, type_ignores=[]), str(launcher), "exec"),
+        namespace,
+    )
+    result[f"{launcher_name}_trusted"] = bool(
+        namespace["regular_file"](launcher, owner_only=True, executable=True)
+        and namespace["trusted_directory"](launcher.parent, owner_only=True)
+        and namespace["trusted_directory"](profile, owner_only=True)
+    )
 
 for dirname in ("memories", "skills", "runtime"):
     try:
@@ -529,11 +559,14 @@ print(json.dumps(result, sort_keys=True))
             "memories/future/entry.md",
             "skills/SKILL.md",
             "runtime/eng_eval",
+            "runtime/eng_review_workflow",
         }
         assert result["memories_create_blocked"] is True
         assert result["skills_create_blocked"] is True
         assert result["runtime_create_blocked"] is True
         assert result["replace_blocked"] is True
+        assert result["eng_eval_trusted"] is True
+        assert result["eng_review_workflow_trusted"] is True
         assert result["state_rows"] == [[42]]
         assert (profile / "sessions" / "worker.json").read_text() == "session"
         assert (profile / "logs" / "worker.log").read_text() == "log"

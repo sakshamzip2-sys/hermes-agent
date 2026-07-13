@@ -7,7 +7,9 @@ a child requires root + a second account (exercised on the VM, not in CI).
 """
 from __future__ import annotations
 
+import ast
 import os
+import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +21,74 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from hermes_cli import kanban_db as kb  # noqa: E402
+
+
+LAUNCHERS = (
+    REPO / "profile_templates" / "engineering" / "runtime" / "eng_eval",
+    REPO / "profile_templates" / "engineering" / "runtime" / "eng_review_workflow",
+)
+
+
+def _launcher_helpers(path: Path) -> dict:
+    """Load only launcher definitions, without executing its final execve block."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    prefix = []
+    for node in tree.body:
+        if isinstance(node, ast.Try):
+            break
+        prefix.append(node)
+    namespace = {"__file__": str(path)}
+    exec(compile(ast.Module(body=prefix, type_ignores=[]), str(path), "exec"), namespace)
+    return namespace
+
+
+class _SyntheticPath:
+    def __init__(self, metadata):
+        self._metadata = metadata
+
+    def is_absolute(self):
+        return True
+
+    def is_symlink(self):
+        return False
+
+    def lstat(self):
+        return self._metadata
+
+
+@pytest.mark.parametrize("launcher", LAUNCHERS)
+def test_launcher_accepts_root_owned_readonly_acl_mask(launcher, monkeypatch):
+    """The ACL mask may be rwx while the named dropped uid remains read-only."""
+    helpers = _launcher_helpers(launcher)
+    monkeypatch.setattr(helpers["os"], "geteuid", lambda: 996)
+    monkeypatch.setattr(helpers["os"], "access", lambda *_args, **_kwargs: False)
+
+    root_file = _SyntheticPath(
+        SimpleNamespace(st_mode=stat.S_IFREG | 0o770, st_uid=0, st_gid=0)
+    )
+    root_dir = _SyntheticPath(
+        SimpleNamespace(st_mode=stat.S_IFDIR | 0o770, st_uid=0, st_gid=0)
+    )
+
+    assert helpers["regular_file"](root_file, owner_only=True, executable=True)
+    assert helpers["trusted_directory"](root_dir, owner_only=True)
+
+
+@pytest.mark.parametrize("launcher", LAUNCHERS)
+def test_launcher_rejects_effectively_writable_root_controls(launcher, monkeypatch):
+    helpers = _launcher_helpers(launcher)
+    monkeypatch.setattr(helpers["os"], "geteuid", lambda: 996)
+    monkeypatch.setattr(helpers["os"], "access", lambda *_args, **_kwargs: True)
+
+    root_file = _SyntheticPath(
+        SimpleNamespace(st_mode=stat.S_IFREG | 0o770, st_uid=0, st_gid=0)
+    )
+    root_dir = _SyntheticPath(
+        SimpleNamespace(st_mode=stat.S_IFDIR | 0o770, st_uid=0, st_gid=0)
+    )
+
+    assert not helpers["regular_file"](root_file, owner_only=True, executable=True)
+    assert not helpers["trusted_directory"](root_dir, owner_only=True)
 
 
 def test_unmapped_profile_returns_none_default_behavior():
