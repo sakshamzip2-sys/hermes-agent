@@ -38,6 +38,11 @@ model:
 agent:
   reasoning_effort: xhigh
 
+# Pipeline workers use Hermes' built-in MEMORY.md + session_search only. External
+# providers are intentionally disabled here to keep lessons profile-local and auditable.
+memory:
+  provider: ""
+
 personalities:
   plan-first: "Plan-first mode: insist on a complete SPEC.md from the planner card before the build card runs. Do not open the build stage until acceptance criteria are concrete and the technical approach is explicit."
   ship-it: "Ship-it mode: for a small, well-scoped change keep the pipeline tight (plan, build, one review+security+eval pass), but NEVER skip a stage, weaken the eval gate, or bypass the human deploy approval."

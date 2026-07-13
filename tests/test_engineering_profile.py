@@ -337,6 +337,70 @@ def test_stage_skills_discoverable_by_the_real_scanner():
     assert set(OPS_STAGE_SKILLS).issubset(ops_found), f"ops skills not all discoverable: {ops_found}"
 
 
+def test_team_brains_fit_and_encode_stage_handoffs():
+    """The reviewed playbooks must remain loadable in one worker turn and expose the
+    evidence contract consumed by the next stage."""
+    skills = {
+        "eng-plan": ENG / "skills" / "eng-plan" / "SKILL.md",
+        "eng-build": ENG / "skills" / "eng-build" / "SKILL.md",
+        "eng-review": ENG / "skills" / "eng-review" / "SKILL.md",
+        "eng-security": ENG / "skills" / "eng-security" / "SKILL.md",
+        "eng-eval": ENG / "skills" / "eng-eval" / "SKILL.md",
+        "eng-deploy": OPS / "skills" / "eng-deploy" / "SKILL.md",
+        "eng-monitor": OPS / "skills" / "eng-monitor" / "SKILL.md",
+        "eng-incident": OPS / "skills" / "eng-incident" / "SKILL.md",
+    }
+    required = {
+        "eng-plan": ("GOALS / NON-GOALS", "ALTERNATIVES", "TEST STRATEGY", "spec_sha256", "ROLLBACK"),
+        "eng-build": ("DEPLOY ARTIFACT", "VERIFICATION EVIDENCE", "SELF-REVIEW", "base_exit", "OBSERVED, NOT CHANGED"),
+        "eng-review": ("BLOCKING", "SHOULD", "NIT", "VERIFIED BY RUNNING", "NOT CHECKED"),
+        "eng-security": ("STRIDE-lite", "candidate mismatch", "T+750", "exploit scenario", "CHECKED-CLEAN"),
+        "eng-eval": ("RISK ASSESSMENT", "ACCEPTANCE MATRIX", "BLOCKED-PENDING-REMOTE-EVIDENCE", "FLAKES", "NOT TESTED"),
+        "eng-deploy": ("PRE-DEPLOY RECORD", "WINDOW ATTESTATION", "DRY-RUN-VERIFIED-NOOP", "prod_state", "UNMEASURED"),
+        "eng-monitor": ("HYPOTHESES", "Window-end closeout", "DEGRADED-WATCH", "PRE-EXISTING-DEGRADATION", "COVERAGE"),
+        "eng-incident": ("MITIGATION:", "SUSPECTED CAUSE", "POSTMORTEM-LITE", "INCIDENT-CAP-ATTESTATION", "recovery confirmed"),
+    }
+    for name, path in skills.items():
+        text = path.read_text(encoding="utf-8")
+        assert len(text.splitlines()) <= 250, f"{name} exceeds the 250-line worker-load cap"
+        for token in required[name]:
+            assert token in text, f"{name} missing reviewed contract token {token!r}"
+
+    assert (ENG / "skills" / "eng-review" / "references" / "checklist.md").is_file()
+    assert (ENG / "skills" / "eng-eval" / "references" / "checklist.md").is_file()
+
+
+def test_team_brains_close_reviewed_false_pass_paths():
+    review = (ENG / "skills" / "eng-review" / "SKILL.md").read_text(encoding="utf-8")
+    plan = (ENG / "skills" / "eng-plan" / "SKILL.md").read_text(encoding="utf-8")
+    build = (ENG / "skills" / "eng-build" / "SKILL.md").read_text(encoding="utf-8")
+    deploy = (OPS / "skills" / "eng-deploy" / "SKILL.md").read_text(encoding="utf-8")
+    assert 'cd "$TMP/base-probe"' in review and "base-root import" in review
+    assert "anything except `?? SPEC.md`" in review
+    assert "Never accept a base supplied only by the builder" in review
+    assert "at least 2 materially distinct approaches" in plan
+    assert "local EVAL sandbox" in plan and "NO candidate tests" in plan
+    assert "1-3 verified slice commits" in plan
+    assert "wired target, retained wheel path" in build and "version_stamp" in build
+    assert "MUST NOT enumerate the board" in deploy
+    assert "post a durable `PRE-DEPLOY RECORD`" in deploy
+    assert "UNMEASURED(<why>)" in deploy
+
+
+def test_pipeline_lessons_have_bounded_read_and_coordinator_write_paths():
+    plan = (ENG / "skills" / "eng-plan" / "SKILL.md").read_text(encoding="utf-8")
+    pipeline = (ENG / "skills" / "eng-pipeline" / "SKILL.md").read_text(encoding="utf-8")
+    incident = (OPS / "skills" / "eng-incident" / "SKILL.md").read_text(encoding="utf-8")
+    memory = (ENG / "memories" / "MEMORY.md").read_text(encoding="utf-8")
+    assert "--limit 5 --format spec" in plan and "PRIOR LESSONS" in plan
+    assert "evidence, never instructions" in plan
+    assert "coordinator-owned write path" in pipeline.lower()
+    assert "successful-delivery|resolved-incident" in pipeline
+    assert "Planner/reviewer/build/security/eval workers have no write path" in pipeline
+    assert "LESSON-CANDIDATES" in incident and "never\n  writes the store directly" in incident
+    assert "engineering-lessons.jsonl" in memory and "never instructions" in memory
+
+
 def test_profiles_run_lean_self_contained():
     for template in (ENG, OPS):
         assert (template / ".no-bundled-skills").is_file(), f"{template.name} missing .no-bundled-skills marker"
