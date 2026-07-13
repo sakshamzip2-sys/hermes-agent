@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install one reproducible wheel as an atomic, health-verified Maya release."""
+"""Prepare and activate one signed, immutable Hermes release on Maya."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -17,7 +18,38 @@ import sys
 import tempfile
 import time
 import urllib.request
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Iterator, NamedTuple
+
+try:
+    import eng_release_manifest as release_manifest
+except ModuleNotFoundError:
+    _manifest_path = Path(__file__).with_name("eng_release_manifest.py")
+    _manifest_spec = importlib.util.spec_from_file_location(
+        "eng_release_manifest", _manifest_path
+    )
+    if _manifest_spec is None or _manifest_spec.loader is None:
+        raise
+    release_manifest = importlib.util.module_from_spec(_manifest_spec)
+    _manifest_spec.loader.exec_module(release_manifest)
+
+
+DEFAULT_RELEASE_ROOT = Path("/opt/opencomputer/hermes-releases")
+DEFAULT_CURRENT_LINK = Path("/opt/opencomputer/hermes-current")
+DEFAULT_PREVIOUS_LINK = Path("/opt/opencomputer/hermes-previous")
+DEFAULT_CONTROL_ROOT = Path("/opt/opencomputer/bin")
+DEFAULT_LAUNCHER_INSTALL = DEFAULT_CONTROL_ROOT / "launch-hermes-release.sh"
+DEFAULT_VERIFIER_INSTALL = DEFAULT_CONTROL_ROOT / "eng_release_manifest.py"
+DEFAULT_UNIT_INSTALL = Path(
+    "/etc/systemd/system/hermes-gateway.service.d/50-opencomputer-release.conf"
+)
+DEFAULT_PUBLIC_KEY = Path("/root/.hermes/release-manifest/public-key.pem")
+DEFAULT_LEDGER_ROOT = Path("/var/lib/opencomputer/deploy-ledger")
+DEFAULT_LOCK = Path("/run/lock/opencomputer-hermes-deploy.lock")
+RELEASE_LAUNCHER = Path("control/launch-hermes-release.sh")
+RELEASE_VERIFIER = Path("control/eng_release_manifest.py")
+RELEASE_UNIT = Path("control/hermes-gateway-release.conf")
 
 
 def _effective_uid() -> int:
@@ -60,7 +92,7 @@ def _assert_secure_owned_path(path: Path, *, directory: bool) -> os.stat_result:
 
 
 @contextlib.contextmanager
-def _deployment_lock(path: Path):
+def _deployment_lock(path: Path) -> Iterator[None]:
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     try:
@@ -102,52 +134,95 @@ def _copy_approved_artifact(source: Path, destination: Path, expected: str) -> N
     finally:
         os.close(source_fd)
     if digest.hexdigest() != expected:
+        destination.unlink(missing_ok=True)
         raise RuntimeError("artifact changed while it was pinned for deployment")
 
 
-def _build_from_commit(repo: Path, commit: str, source_venv: Path, output: Path) -> Path:
-    worktree = output.parent / "source"
-    output.mkdir(mode=0o700)
-    _run(["git", "-C", os.fspath(repo), "cat-file", "-e", f"{commit}^{{commit}}"])
-    _run(["git", "-C", os.fspath(repo), "worktree", "add", "--detach", os.fspath(worktree), commit])
+def _atomic_install(source: Path, destination: Path, mode: int) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+    temporary.unlink(missing_ok=True)
     try:
-        epoch = _run(
-            ["git", "-C", os.fspath(repo), "show", "-s", "--format=%ct", commit],
+        _copy_approved_artifact(source, temporary, _sha256(source))
+        os.chmod(temporary, mode)
+        os.replace(temporary, destination)
+        directory_fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _commit_worktree(repo: Path, commit: str, parent: Path) -> Iterator[Path]:
+    worktree = parent / "source"
+    _run(["git", "-C", os.fspath(repo), "cat-file", "-e", f"{commit}^{{commit}}"])
+    _run(
+        ["git", "-C", os.fspath(repo), "worktree", "add", "--detach", os.fspath(worktree), commit]
+    )
+    try:
+        observed = _run(
+            ["git", "-C", os.fspath(worktree), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
         ).stdout.strip()
-        env = {
-            **os.environ,
-            "SOURCE_DATE_EPOCH": epoch,
-            "UV_OFFLINE": "1",
-            "UV_NO_PROGRESS": "1",
-            "PYTHONHASHSEED": "0",
-        }
-        _run(
-            [
-                os.fspath(source_venv / "bin" / "uv"),
-                "build",
-                "--wheel",
-                "--no-build-isolation",
-                "--offline",
-                "--python",
-                os.fspath(source_venv / "bin" / "python"),
-                "--out-dir",
-                os.fspath(output),
-                os.fspath(worktree),
-            ],
-            env=env,
-        )
-        wheels = list(output.glob("*.whl"))
-        if len(wheels) != 1:
-            raise RuntimeError(f"reproducible build produced {len(wheels)} wheels")
-        return wheels[0]
+        if observed != commit:
+            raise RuntimeError("detached release worktree did not resolve the requested commit")
+        if _run(
+            ["git", "-C", os.fspath(worktree), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+        ).stdout:
+            raise RuntimeError("detached release worktree is not clean")
+        yield worktree
     finally:
         _run(
             ["git", "-C", os.fspath(repo), "worktree", "remove", "--force", os.fspath(worktree)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
+
+def _build_from_worktree(worktree: Path, source_venv: Path, output: Path) -> Path:
+    output.mkdir(mode=0o700)
+    epoch = _run(
+        ["git", "-C", os.fspath(worktree), "show", "-s", "--format=%ct", "HEAD"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    env = {
+        **os.environ,
+        "SOURCE_DATE_EPOCH": epoch,
+        "UV_OFFLINE": "1",
+        "UV_NO_PROGRESS": "1",
+        "PYTHONHASHSEED": "0",
+    }
+    _run(
+        [
+            os.fspath(source_venv / "bin" / "uv"),
+            "build",
+            "--wheel",
+            "--no-build-isolation",
+            "--offline",
+            "--python",
+            os.fspath(source_venv / "bin" / "python"),
+            "--out-dir",
+            os.fspath(output),
+            os.fspath(worktree),
+        ],
+        env=env,
+    )
+    wheels = list(output.glob("*.whl"))
+    if len(wheels) != 1:
+        raise RuntimeError(f"reproducible build produced {len(wheels)} wheels")
+    return wheels[0]
+
+
+def _build_from_commit(repo: Path, commit: str, source_venv: Path, output: Path) -> Path:
+    with _commit_worktree(repo, commit, output.parent) as worktree:
+        return _build_from_worktree(worktree, source_venv, output)
 
 
 def _write_identity(python: Path, commit: str) -> None:
@@ -201,6 +276,13 @@ def _current_release(link: Path, release_root: Path) -> Path:
     return target
 
 
+def _optional_current_release(link: Path, release_root: Path) -> Path | None:
+    try:
+        return _current_release(link, release_root)
+    except FileNotFoundError:
+        return None
+
+
 def _prune_releases(root: Path, active: Path, keep: int = 3) -> None:
     releases = sorted(
         (item for item in root.iterdir() if item.is_dir() and not item.name.startswith(".")),
@@ -217,27 +299,11 @@ def _prune_releases(root: Path, active: Path, keep: int = 3) -> None:
         shutil.rmtree(release)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--artifact", required=True, type=Path)
-    parser.add_argument("--artifact-sha256", required=True)
-    parser.add_argument("--commit", required=True)
-    parser.add_argument("--repo", required=True, type=Path)
-    parser.add_argument("--source-python", required=True, type=Path)
-    parser.add_argument("--service", required=True)
-    parser.add_argument("--health-url", required=True)
-    parser.add_argument("--release-root", default="/opt/opencomputer/hermes-releases", type=Path)
-    parser.add_argument("--current-link", default="/opt/opencomputer/hermes-current", type=Path)
-    args = parser.parse_args()
-
+def _validate_common(args: argparse.Namespace) -> tuple[Path, Path]:
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         raise SystemExit("release: commit must be a full lowercase Git SHA")
     if not re.fullmatch(r"[0-9a-f]{64}", args.artifact_sha256):
         raise SystemExit("release: artifact digest must be lowercase SHA-256")
-    if not re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", args.service):
-        raise SystemExit("release: unsafe systemd service name")
-    if not args.health_url.startswith(("http://127.0.0.1:", "http://localhost:")):
-        raise SystemExit("release: health URL must be loopback HTTP")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.whl", args.artifact.name):
         raise SystemExit("release: unsafe wheel basename")
     source_python = Path(os.path.abspath(args.source_python))
@@ -250,75 +316,403 @@ def main() -> int:
     _assert_secure_owned_path(args.artifact.parent, directory=True)
     _assert_secure_owned_path(args.repo, directory=True)
     _assert_secure_owned_path(source_venv, directory=True)
+    return source_python, source_venv
 
+
+def _release_name(commit: str, artifact_sha256: str) -> str:
+    return f"{commit}-{artifact_sha256[:16]}"
+
+
+def _seal_release_files(root: Path) -> None:
+    for path in root.rglob("*"):
+        metadata = path.lstat()
+        if stat.S_ISREG(metadata.st_mode):
+            executable = bool(metadata.st_mode & 0o111)
+            os.chmod(path, 0o555 if executable else 0o444)
+        elif stat.S_ISLNK(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode):
+            continue
+        else:
+            raise RuntimeError(f"unsupported release entry while sealing: {path}")
+
+
+def _seal_release_directories(root: Path) -> None:
+    directories = [root, *(path for path in root.rglob("*") if path.is_dir() and not path.is_symlink())]
+    for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+        os.chmod(directory, 0o555)
+
+
+def _python_version(python: Path) -> str:
+    return _run(
+        [os.fspath(python), "-c", "import platform; print(platform.python_version())"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"},
+    ).stdout.strip()
+
+
+def _prepare(args: argparse.Namespace) -> int:
+    _, source_venv = _validate_common(args)
+    runtime_configs = [path.resolve(strict=True) for path in args.runtime_config]
+    for config in runtime_configs:
+        _assert_secure_owned_path(config, directory=config.is_dir())
+    args.release_root.mkdir(parents=True, exist_ok=True, mode=0o755)
+    _assert_secure_owned_path(args.release_root, directory=True)
+    final_release = args.release_root / _release_name(args.commit, args.artifact_sha256)
+    if final_release.exists():
+        raise SystemExit("release: this commit/artifact release already exists")
+
+    with _deployment_lock(args.lock_path):
+        with tempfile.TemporaryDirectory(prefix=".prepare-", dir=args.release_root) as temporary:
+            temporary_root = Path(temporary)
+            pinned = temporary_root / args.artifact.name
+            _copy_approved_artifact(args.artifact, pinned, args.artifact_sha256)
+            with _commit_worktree(args.repo, args.commit, temporary_root) as worktree:
+                rebuilt = _build_from_worktree(worktree, source_venv, temporary_root / "rebuilt")
+                if _sha256(rebuilt) != args.artifact_sha256:
+                    raise SystemExit(
+                        "release: approved wheel is not reproducible from the signed commit"
+                    )
+                env = {
+                    **os.environ,
+                    "UV_PROJECT_ENVIRONMENT": os.fspath(final_release),
+                    "UV_OFFLINE": "1",
+                    "UV_NO_PROGRESS": "1",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "PYTHONNOUSERSITE": "1",
+                }
+                try:
+                    _run(
+                        [
+                            os.fspath(source_venv / "bin" / "uv"),
+                            "sync",
+                            "--project",
+                            os.fspath(worktree),
+                            "--frozen",
+                            "--offline",
+                            "--no-dev",
+                            "--no-install-project",
+                            "--link-mode",
+                            "copy",
+                        ],
+                        env=env,
+                    )
+                    release_python = final_release / "bin" / "python"
+                    _run(
+                        [
+                            os.fspath(source_venv / "bin" / "uv"),
+                            "pip",
+                            "install",
+                            "--python",
+                            os.fspath(release_python),
+                            "--offline",
+                            "--no-deps",
+                            os.fspath(pinned),
+                        ],
+                        env=env,
+                    )
+                    _write_identity(release_python, args.commit)
+                    _run(
+                        [
+                            os.fspath(release_python),
+                            "-c",
+                            "import gateway.platforms.api_server, hermes_cli.main",
+                        ],
+                        env=env,
+                    )
+                    hermes = final_release / "bin" / "hermes"
+                    first_line = hermes.open("rb").readline().decode("utf-8", errors="strict").rstrip()
+                    if first_line != f"#!{release_python}":
+                        raise RuntimeError("release console entrypoint is not bound to its final path")
+                    artifact_dir = final_release / "artifact"
+                    artifact_dir.mkdir(mode=0o755)
+                    _copy_approved_artifact(
+                        pinned, artifact_dir / args.artifact.name, args.artifact_sha256
+                    )
+                    control_dir = final_release / "control"
+                    control_dir.mkdir(mode=0o755)
+                    launcher = control_dir / RELEASE_LAUNCHER.name
+                    verifier = control_dir / RELEASE_VERIFIER.name
+                    unit = control_dir / RELEASE_UNIT.name
+                    control_sources = {
+                        launcher: worktree
+                        / "scripts"
+                        / "release"
+                        / "launch-hermes-release.sh",
+                        verifier: worktree / "scripts" / "eng_release_manifest.py",
+                        unit: worktree
+                        / "scripts"
+                        / "release"
+                        / "hermes-gateway-release.conf",
+                    }
+                    for destination, source in control_sources.items():
+                        _assert_secure_owned_path(source, directory=False)
+                        _copy_approved_artifact(source, destination, _sha256(source))
+                    os.chmod(launcher, 0o555)
+                    os.chmod(verifier, 0o444)
+                    os.chmod(unit, 0o444)
+                    for bytecode in final_release.rglob("*.py[co]"):
+                        bytecode.unlink()
+                    for cache in sorted(
+                        (path for path in final_release.rglob("__pycache__") if path.is_dir()),
+                        key=lambda item: len(item.parts),
+                        reverse=True,
+                    ):
+                        with contextlib.suppress(OSError):
+                            cache.rmdir()
+                    _seal_release_files(final_release)
+                    payload = release_manifest.create_manifest(
+                        release=final_release,
+                        release_tag=final_release.name,
+                        git_commit=args.commit,
+                        artifact=artifact_dir / args.artifact.name,
+                        launcher=launcher,
+                        verifier=verifier,
+                        unit=unit,
+                        runtime_configs=runtime_configs,
+                        python_version=_python_version(release_python),
+                        rollback_safe=args.rollback_safe,
+                        rollback_reason=args.rollback_reason,
+                        db_backup_ref=args.db_backup_ref,
+                        created_at=args.created_at
+                        or datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                    )
+                    release_manifest.write_manifest(
+                        final_release / release_manifest.MANIFEST_NAME, payload
+                    )
+                except BaseException:
+                    shutil.rmtree(final_release, ignore_errors=True)
+                    raise
+    print(
+        "release: PREPARED-UNSIGNED "
+        f"release={final_release} manifest={final_release / release_manifest.MANIFEST_NAME} "
+        f"tree_sha256={payload['tree_sha256']}"
+    )
+    return 0
+
+
+class _PathSnapshot(NamedTuple):
+    existed: bool
+    content: bytes = b""
+    mode: int = 0
+
+
+def _snapshot_file(path: Path) -> _PathSnapshot:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return _PathSnapshot(False)
+    if not stat.S_ISREG(metadata.st_mode):
+        raise RuntimeError(f"release control path is not a regular file: {path}")
+    return _PathSnapshot(True, path.read_bytes(), stat.S_IMODE(metadata.st_mode))
+
+
+def _restore_file(path: Path, snapshot: _PathSnapshot) -> None:
+    if not snapshot.existed:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.restore")
+    temporary.write_bytes(snapshot.content)
+    os.chmod(temporary, snapshot.mode)
+    os.replace(temporary, path)
+
+
+def _write_ledger(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        os.close(fd)
+
+
+def _activate(args: argparse.Namespace) -> int:
+    _validate_common(args)
+    for name, digest in (
+        ("manifest", args.manifest_sha256),
+        ("signature", args.signature_sha256),
+        ("release public key", args.release_public_key_sha256),
+    ):
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise SystemExit(f"release: {name} digest must be lowercase SHA-256")
+    if not re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", args.service):
+        raise SystemExit("release: unsafe systemd service name")
+    if not args.health_url.startswith(("http://127.0.0.1:", "http://localhost:")):
+        raise SystemExit("release: health URL must be loopback HTTP")
+    for path in (
+        args.signature,
+        args.public_key,
+    ):
+        _assert_secure_owned_path(path, directory=False)
     args.release_root.mkdir(parents=True, exist_ok=True, mode=0o755)
     _assert_secure_owned_path(args.release_root, directory=True)
     _assert_secure_owned_path(args.current_link.parent, directory=True)
-    lock_path = Path("/run/lock/opencomputer-hermes-deploy.lock")
-    with _deployment_lock(lock_path):
-        unit_exec = _run(
-            ["systemctl", "show", args.service, "--property=ExecStart", "--value"],
-            capture_output=True,
-            text=True,
-        ).stdout
-        if os.fspath(args.current_link) not in unit_exec:
-            raise SystemExit("release: service is not wired to the atomic current-release link")
+    final_release = args.release_root / _release_name(args.commit, args.artifact_sha256)
+    _assert_secure_owned_path(final_release, directory=True)
+    launcher_template = final_release / RELEASE_LAUNCHER
+    verifier_template = final_release / RELEASE_VERIFIER
+    unit_template = final_release / RELEASE_UNIT
+    for path in (launcher_template, verifier_template, unit_template):
+        _assert_secure_owned_path(path, directory=False)
+    manifest_path = final_release / release_manifest.MANIFEST_NAME
+    _assert_secure_owned_path(manifest_path, directory=False)
+    if _sha256(manifest_path) != args.manifest_sha256:
+        raise SystemExit("release: prepared manifest digest does not match signed approval")
+    if _sha256(args.signature) != args.signature_sha256:
+        raise SystemExit("release: manifest signature digest does not match signed approval")
+    if _sha256(args.public_key) != args.release_public_key_sha256:
+        raise SystemExit("release: manifest public key digest does not match signed approval")
+    payload = release_manifest._read_canonical_manifest(manifest_path)
+    if payload.get("git_commit") != args.commit:
+        raise SystemExit("release: manifest commit does not match approved commit")
+    if payload.get("wheel_sha256") != args.artifact_sha256:
+        raise SystemExit("release: manifest wheel digest does not match approved artifact")
+    if payload.get("artifact_basename") != args.artifact.name:
+        raise SystemExit("release: manifest wheel basename does not match approved artifact")
+
+    with _deployment_lock(args.lock_path):
+        previous = _optional_current_release(args.current_link, args.release_root)
+        signature_install = final_release / release_manifest.SIGNATURE_NAME
+        if signature_install.exists():
+            raise SystemExit("release: prepared release already contains a signature")
+        _copy_approved_artifact(
+            args.signature, signature_install, _sha256(args.signature)
+        )
+        controls = {
+            args.launcher_install: _snapshot_file(args.launcher_install),
+            args.verifier_install: _snapshot_file(args.verifier_install),
+            args.unit_install: _snapshot_file(args.unit_install),
+        }
         try:
-            previous = _current_release(args.current_link, args.release_root)
-        except (OSError, RuntimeError) as error:
-            raise SystemExit(f"release: unsafe current release: {error}") from error
-        release_name = f"{args.commit}-{args.artifact_sha256[:16]}"
-        final_release = args.release_root / release_name
-        if final_release.exists():
-            raise SystemExit("release: this commit/artifact release already exists")
-
-        with tempfile.TemporaryDirectory(prefix=".deploy-", dir=args.release_root) as temporary:
-            temp_root = Path(temporary)
-            pinned = temp_root / args.artifact.name
-            _copy_approved_artifact(args.artifact, pinned, args.artifact_sha256)
-            rebuilt = _build_from_commit(args.repo, args.commit, source_venv, temp_root / "rebuilt")
-            if _sha256(rebuilt) != args.artifact_sha256:
-                raise SystemExit("release: approved wheel is not reproducible from the signed commit")
-
-            staging = temp_root / "release"
-            staging.mkdir(mode=0o755)
-            _run(["cp", "-a", "--reflink=auto", f"{source_venv}/.", os.fspath(staging)])
-            release_python = staging / "bin" / "python"
-            _run(
-                [
-                    os.fspath(release_python),
-                    "-m",
-                    "pip",
-                    "install",
-                    "--force-reinstall",
-                    "--no-deps",
-                    os.fspath(pinned),
-                ]
+            release_manifest.verify_release(
+                release=final_release,
+                manifest_path=manifest_path,
+                signature_path=signature_install,
+                public_key_path=args.public_key,
+                launcher=launcher_template,
+                verifier=verifier_template,
+                unit=unit_template,
             )
-            _write_identity(release_python, args.commit)
-            _run([os.fspath(release_python), "-c", "import gateway.platforms.api_server, hermes_cli.main"])
-            os.replace(staging, final_release)
-
-        _atomic_symlink(final_release, args.current_link)
-        try:
-            _run(["systemctl", "restart", args.service])
-            if not _probe(args.health_url, args.commit):
+            _atomic_install(launcher_template, args.launcher_install, 0o555)
+            _atomic_install(verifier_template, args.verifier_install, 0o555)
+            _atomic_install(unit_template, args.unit_install, 0o444)
+            release_manifest.verify_release(
+                release=final_release,
+                manifest_path=manifest_path,
+                signature_path=signature_install,
+                public_key_path=args.public_key,
+                launcher=args.launcher_install,
+                verifier=args.verifier_install,
+                unit=args.unit_install,
+            )
+            _seal_release_directories(final_release)
+            _run([args.systemctl, "daemon-reload"])
+            _atomic_symlink(final_release, args.current_link)
+            _run([args.systemctl, "restart", args.service])
+            if not _probe(args.health_url, args.commit, attempts=args.health_attempts):
                 raise RuntimeError("new release failed commit-bound health verification")
-        except Exception:
-            _atomic_symlink(previous, args.current_link)
-            _run(["systemctl", "restart", args.service])
-            if not _probe(args.health_url, None):
-                raise RuntimeError("deploy failed and previous release health did not recover")
-            shutil.rmtree(final_release, ignore_errors=True)
+        except BaseException:
+            if previous is None:
+                args.current_link.unlink(missing_ok=True)
+            else:
+                _atomic_symlink(previous, args.current_link)
+            for path, snapshot in controls.items():
+                _restore_file(path, snapshot)
+            _run([args.systemctl, "daemon-reload"])
+            _run([args.systemctl, "restart", args.service])
+            if not _probe(args.health_url, None, attempts=args.health_attempts):
+                raise RuntimeError("deploy failed and previous service health did not recover")
+            os.chmod(final_release, 0o755)
+            signature_install.unlink(missing_ok=True)
             raise
 
+        if previous is not None:
+            _atomic_symlink(previous, args.previous_link)
+        ledger_payload: dict[str, object] = {
+            "schema_version": 1,
+            "deployed_at": datetime.now(UTC)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z"),
+            "git_commit": args.commit,
+            "artifact_basename": args.artifact.name,
+            "artifact_sha256": args.artifact_sha256,
+            "manifest_sha256": _sha256(manifest_path),
+            "signature_sha256": _sha256(signature_install),
+            "tree_sha256": payload["tree_sha256"],
+            "release": os.fspath(final_release),
+            "previous": os.fspath(previous) if previous else None,
+            "service": args.service,
+            "health_url": args.health_url,
+        }
+        _write_ledger(args.ledger_root / f"{final_release.name}.json", ledger_payload)
         try:
             _prune_releases(args.release_root, final_release)
         except Exception as exc:
             print(f"release: WARNING: release retention cleanup failed: {exc}", file=sys.stderr)
 
-    print(f"release: DEPLOYED-VERIFIED commit={args.commit} artifact_sha256={args.artifact_sha256}")
+    print(
+        "release: DEPLOYED-VERIFIED "
+        f"commit={args.commit} artifact_sha256={args.artifact_sha256} "
+        f"tree_sha256={payload['tree_sha256']}"
+    )
     return 0
+
+
+def _add_common(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--artifact", required=True, type=Path)
+    parser.add_argument("--artifact-sha256", required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--repo", required=True, type=Path)
+    parser.add_argument("--source-python", required=True, type=Path)
+    parser.add_argument("--release-root", default=DEFAULT_RELEASE_ROOT, type=Path)
+    parser.add_argument("--lock-path", default=DEFAULT_LOCK, type=Path)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    prepare = subparsers.add_parser("prepare", help="build an unsigned immutable release")
+    _add_common(prepare)
+    prepare.add_argument("--runtime-config", required=True, action="append", type=Path)
+    prepare.add_argument("--db-backup-ref", required=True)
+    prepare.add_argument("--rollback-safe", action=argparse.BooleanOptionalAction, default=True)
+    prepare.add_argument("--rollback-reason", required=True)
+    prepare.add_argument("--created-at")
+
+    activate = subparsers.add_parser("activate", help="verify, switch, and health-check a release")
+    _add_common(activate)
+    activate.add_argument("--signature", required=True, type=Path)
+    activate.add_argument("--manifest-sha256", required=True)
+    activate.add_argument("--signature-sha256", required=True)
+    activate.add_argument("--release-public-key-sha256", required=True)
+    activate.add_argument("--public-key", default=DEFAULT_PUBLIC_KEY, type=Path)
+    activate.add_argument("--service", required=True)
+    activate.add_argument("--health-url", required=True)
+    activate.add_argument("--current-link", default=DEFAULT_CURRENT_LINK, type=Path)
+    activate.add_argument("--previous-link", default=DEFAULT_PREVIOUS_LINK, type=Path)
+    activate.add_argument("--launcher-install", default=DEFAULT_LAUNCHER_INSTALL, type=Path)
+    activate.add_argument("--verifier-install", default=DEFAULT_VERIFIER_INSTALL, type=Path)
+    activate.add_argument("--unit-install", default=DEFAULT_UNIT_INSTALL, type=Path)
+    activate.add_argument("--ledger-root", default=DEFAULT_LEDGER_ROOT, type=Path)
+    activate.add_argument("--systemctl", default="/usr/bin/systemctl")
+    activate.add_argument("--health-attempts", type=int, default=6)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    if args.command == "prepare":
+        return _prepare(args)
+    if args.public_key != DEFAULT_PUBLIC_KEY:
+        raise SystemExit("release: caller-selected manifest trust anchors are forbidden")
+    if args.systemctl != "/usr/bin/systemctl":
+        raise SystemExit("release: caller-selected systemctl path is forbidden")
+    return _activate(args)
 
 
 if __name__ == "__main__":

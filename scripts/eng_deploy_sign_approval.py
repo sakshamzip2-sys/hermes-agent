@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -23,6 +24,16 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+
+_MANIFEST_PATH = Path(__file__).with_name("eng_release_manifest.py")
+_MANIFEST_SPEC = importlib.util.spec_from_file_location(
+    "eng_release_manifest", _MANIFEST_PATH
+)
+if _MANIFEST_SPEC is None or _MANIFEST_SPEC.loader is None:
+    raise RuntimeError("could not load release manifest verifier")
+release_manifest = importlib.util.module_from_spec(_MANIFEST_SPEC)
+_MANIFEST_SPEC.loader.exec_module(release_manifest)
 
 
 def _b64url(data: bytes) -> str:
@@ -64,6 +75,52 @@ def _artifact_binding(path: Path) -> tuple[str, str]:
     return basename, hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _release_binding(
+    *,
+    manifest_path: Path,
+    signature_path: Path,
+    public_key_path: Path,
+    commit: str,
+    artifact_basename: str,
+    artifact_sha256: str,
+) -> tuple[str, str, str, str, str]:
+    paths = (manifest_path, signature_path, public_key_path)
+    for path in paths:
+        if not path.is_absolute() or path.is_symlink() or path.resolve(strict=True) != path:
+            raise ValueError("release material paths must be absolute canonical non-symlinks")
+        if not path.is_file():
+            raise ValueError(f"release material is not a regular file: {path}")
+    if not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]*\.manifest\.json", manifest_path.name
+    ):
+        raise ValueError("manifest basename is unsafe")
+    if not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]*\.manifest\.sig", signature_path.name
+    ):
+        raise ValueError("manifest signature basename is unsafe")
+    payload = release_manifest._read_canonical_manifest(manifest_path)
+    release_manifest._validate_payload(payload)
+    if payload.get("git_commit") != commit:
+        raise ValueError("release manifest commit does not match approval commit")
+    if payload.get("artifact_basename") != artifact_basename:
+        raise ValueError("release manifest artifact basename does not match approval artifact")
+    if payload.get("wheel_sha256") != artifact_sha256:
+        raise ValueError("release manifest wheel digest does not match approval artifact")
+    try:
+        release_manifest._load_public_key(public_key_path).verify(
+            signature_path.read_bytes(), manifest_path.read_bytes()
+        )
+    except Exception as exc:
+        raise ValueError("release manifest signature is invalid") from exc
+    return (
+        manifest_path.name,
+        hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        signature_path.name,
+        hashlib.sha256(signature_path.read_bytes()).hexdigest(),
+        hashlib.sha256(public_key_path.read_bytes()).hexdigest(),
+    )
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Mint an eng_deploy.sh signed approval token")
     p.add_argument("--private-key", required=True, type=Path, help="PEM Ed25519 private key held by the approver")
@@ -80,6 +137,9 @@ def _parser() -> argparse.ArgumentParser:
         "--artifact", "--wheel", dest="artifact", type=Path,
         help="exact wheel bytes to hash and bind (required with --target)",
     )
+    p.add_argument("--manifest", type=Path, help="canonical signed release manifest")
+    p.add_argument("--manifest-signature", type=Path, help="detached Ed25519 manifest signature")
+    p.add_argument("--release-public-key", type=Path, help="public key that verifies the release manifest")
     p.add_argument("--ttl-seconds", type=int, default=600)
     p.add_argument("--nonce", default=None, help="optional deterministic nonce for tests/audits")
     p.add_argument("--json", action="store_true", help="emit JSON with token, public_key, and payload")
@@ -91,18 +151,40 @@ def main(argv: list[str] | None = None) -> int:
     if args.ttl_seconds <= 0 or args.ttl_seconds > 86400:
         print("eng_deploy_sign_approval.py: --ttl-seconds must be 1..86400", file=sys.stderr)
         return 64
-    if (args.target is None) != (args.artifact is None):
-        print("eng_deploy_sign_approval.py: --target and --artifact are required together", file=sys.stderr)
+    release_values = (
+        args.target,
+        args.artifact,
+        args.manifest,
+        args.manifest_signature,
+        args.release_public_key,
+    )
+    if any(value is not None for value in release_values) and not all(
+        value is not None for value in release_values
+    ):
+        print(
+            "eng_deploy_sign_approval.py: --target, --artifact, --manifest, "
+            "--manifest-signature, and --release-public-key are required together",
+            file=sys.stderr,
+        )
         return 64
     artifact_binding = None
+    release_binding = None
     if args.artifact is not None:
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", args.target or ""):
             print("eng_deploy_sign_approval.py: --target has an unsafe value", file=sys.stderr)
             return 64
         try:
             artifact_binding = _artifact_binding(args.artifact)
+            release_binding = _release_binding(
+                manifest_path=args.manifest,
+                signature_path=args.manifest_signature,
+                public_key_path=args.release_public_key,
+                commit=args.commit,
+                artifact_basename=artifact_binding[0],
+                artifact_sha256=artifact_binding[1],
+            )
         except ValueError as exc:
-            print(f"eng_deploy_sign_approval.py: invalid artifact: {exc}", file=sys.stderr)
+            print(f"eng_deploy_sign_approval.py: invalid release material: {exc}", file=sys.stderr)
             return 64
     try:
         key = _load_private_key(args.private_key, args.private_key_passphrase_env)
@@ -122,11 +204,24 @@ def main(argv: list[str] | None = None) -> int:
     }
     if artifact_binding is not None:
         artifact_basename, artifact_sha256 = artifact_binding
+        assert release_binding is not None
+        (
+            manifest_basename,
+            manifest_sha256,
+            signature_basename,
+            signature_sha256,
+            release_public_key_sha256,
+        ) = release_binding
         payload.update({
-            "v": 2,
+            "v": 3,
             "target": args.target,
             "artifact_basename": artifact_basename,
             "artifact_sha256": artifact_sha256,
+            "manifest_basename": manifest_basename,
+            "manifest_sha256": manifest_sha256,
+            "signature_basename": signature_basename,
+            "signature_sha256": signature_sha256,
+            "release_public_key_sha256": release_public_key_sha256,
         })
     payload_b64 = _b64url(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     sig_b64 = _b64url(key.sign(payload_b64.encode("ascii")))

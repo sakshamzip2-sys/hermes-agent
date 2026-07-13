@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.util
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -102,3 +105,257 @@ def test_signed_approval_token_is_not_passed_in_process_arguments() -> None:
     assert '3<<<"$APPROVAL_TOKEN"' in source
     assert '"$PYTHON_BIN" - "$APPROVAL_TOKEN"' not in source
     assert '"$PYTHON_BIN" - "${APPROVAL_TOKEN}"' not in source
+
+
+def _write_keypair(tmp_path: Path) -> tuple[Path, Path]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    private_key = tmp_path / "release-private.pem"
+    public_key = tmp_path / "release-public.pem"
+    private_key.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    public_key.write_bytes(
+        key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    private_key.chmod(0o600)
+    public_key.chmod(0o400)
+    return private_key, public_key
+
+
+def _activation_fixture(tmp_path: Path) -> tuple[argparse.Namespace, Path, dict[Path, bytes]]:
+    commit = "c" * 40
+    artifact = tmp_path / "candidate.whl"
+    artifact.write_bytes(b"approved-wheel")
+    artifact.chmod(0o400)
+    artifact_sha256 = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    release_root = tmp_path / "releases"
+    release_root.mkdir()
+    final_release = release_root / release._release_name(commit, artifact_sha256)
+    (final_release / "bin").mkdir(parents=True)
+    (final_release / "bin" / "python").write_bytes(b"runtime")
+    artifact_dir = final_release / "artifact"
+    artifact_dir.mkdir()
+    release_artifact = artifact_dir / artifact.name
+    release_artifact.write_bytes(artifact.read_bytes())
+    config = tmp_path / "config.yaml"
+    config.write_text("model: pinned\n", encoding="utf-8")
+    control_dir = final_release / "control"
+    control_dir.mkdir()
+    launcher_template = final_release / release.RELEASE_LAUNCHER
+    verifier_template = final_release / release.RELEASE_VERIFIER
+    unit_template = final_release / release.RELEASE_UNIT
+    launcher_template.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    verifier_template.write_text("print('verify')\n", encoding="utf-8")
+    unit_template.write_text("[Service]\nExecStart=/launcher\n", encoding="utf-8")
+    launcher_template.chmod(0o555)
+    verifier_template.chmod(0o444)
+    unit_template.chmod(0o444)
+    private_key, public_key = _write_keypair(tmp_path)
+    payload = release.release_manifest.create_manifest(
+        release=final_release,
+        release_tag=final_release.name,
+        git_commit=commit,
+        artifact=release_artifact,
+        launcher=launcher_template,
+        verifier=verifier_template,
+        unit=unit_template,
+        runtime_configs=[config],
+        python_version="3.11.15",
+        rollback_safe=True,
+        rollback_reason="transaction test",
+        db_backup_ref="backup-test",
+        created_at="2026-07-13T00:00:00Z",
+    )
+    manifest_path = final_release / release.release_manifest.MANIFEST_NAME
+    release.release_manifest.write_manifest(manifest_path, payload)
+    staged_signature = tmp_path / "candidate.manifest.sig"
+    release.release_manifest.sign_manifest(manifest_path, staged_signature, private_key)
+    staged_signature.chmod(0o400)
+    control_root = tmp_path / "controls"
+    launcher_install = control_root / "launch.sh"
+    verifier_install = control_root / "verify.py"
+    unit_install = tmp_path / "systemd" / "release.conf"
+    old_controls = {
+        launcher_install: b"old launcher\n",
+        verifier_install: b"old verifier\n",
+        unit_install: b"old unit\n",
+    }
+    for path, content in old_controls.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        path.chmod(0o444)
+    args = argparse.Namespace(
+        artifact=artifact,
+        artifact_sha256=artifact_sha256,
+        commit=commit,
+        repo=tmp_path,
+        source_python=Path(sys.executable),
+        release_root=release_root,
+        lock_path=tmp_path / "deploy.lock",
+        signature=staged_signature,
+        manifest_sha256=hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        signature_sha256=hashlib.sha256(staged_signature.read_bytes()).hexdigest(),
+        release_public_key_sha256=hashlib.sha256(public_key.read_bytes()).hexdigest(),
+        public_key=public_key,
+        service="hermes-gateway.service",
+        health_url="http://127.0.0.1:8642/health",
+        current_link=tmp_path / "current",
+        previous_link=tmp_path / "previous",
+        launcher_install=launcher_install,
+        verifier_install=verifier_install,
+        unit_install=unit_install,
+        ledger_root=tmp_path / "ledger",
+        systemctl="/usr/bin/systemctl",
+        health_attempts=1,
+    )
+    return args, final_release, old_controls
+
+
+def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, monkeypatch) -> None:
+    args, final_release, _ = _activation_fixture(tmp_path)
+    commands: list[list[str]] = []
+    monkeypatch.setattr(release, "_validate_common", lambda _args: (Path(sys.executable), Path(sys.prefix)))
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        release,
+        "_run",
+        lambda command, **_kwargs: commands.append(command)
+        or subprocess.CompletedProcess(command, 0),
+    )
+
+    assert release._activate(args) == 0
+
+    assert args.current_link.resolve() == final_release
+    assert not args.previous_link.exists()
+    assert args.launcher_install.read_bytes() == (final_release / release.RELEASE_LAUNCHER).read_bytes()
+    assert args.verifier_install.read_bytes() == (final_release / release.RELEASE_VERIFIER).read_bytes()
+    assert args.unit_install.read_bytes() == (final_release / release.RELEASE_UNIT).read_bytes()
+    assert commands == [
+        ["/usr/bin/systemctl", "daemon-reload"],
+        ["/usr/bin/systemctl", "restart", "hermes-gateway.service"],
+    ]
+    ledgers = list(args.ledger_root.glob("*.json"))
+    assert len(ledgers) == 1
+
+
+def test_failed_first_activation_restores_original_controls(tmp_path: Path, monkeypatch) -> None:
+    args, final_release, old_controls = _activation_fixture(tmp_path)
+    probe_results = iter((False, True))
+    monkeypatch.setattr(release, "_validate_common", lambda _args: (Path(sys.executable), Path(sys.prefix)))
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: next(probe_results))
+    monkeypatch.setattr(
+        release,
+        "_run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0),
+    )
+
+    with pytest.raises(RuntimeError, match="commit-bound health"):
+        release._activate(args)
+
+    assert not args.current_link.exists()
+    assert not args.previous_link.exists()
+    assert not (final_release / release.release_manifest.SIGNATURE_NAME).exists()
+    for path, original in old_controls.items():
+        assert path.read_bytes() == original
+    assert not list(args.ledger_root.glob("*.json")) if args.ledger_root.exists() else True
+
+
+@pytest.mark.integration
+def test_prepare_builds_lock_bound_runtime_at_its_final_path(tmp_path: Path) -> None:
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    epoch = subprocess.run(
+        ["git", "show", "-s", "--format=%ct", commit],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    wheel_dir = tmp_path / "wheel"
+    wheel_dir.mkdir()
+    subprocess.run(
+        [
+            str(ROOT / ".venv" / "bin" / "uv"),
+            "build",
+            "--wheel",
+            "--no-build-isolation",
+            "--offline",
+            "--python",
+            str(ROOT / ".venv" / "bin" / "python"),
+            "--out-dir",
+            str(wheel_dir),
+            str(ROOT),
+        ],
+        check=True,
+        cwd=ROOT,
+        env={**os.environ, "SOURCE_DATE_EPOCH": epoch, "UV_OFFLINE": "1"},
+    )
+    artifact = next(wheel_dir.glob("*.whl"))
+    artifact.chmod(0o400)
+    config = tmp_path / "config.yaml"
+    config.write_text("model: pinned\n", encoding="utf-8")
+    release_root = tmp_path / "releases"
+    args = release._parser().parse_args(
+        [
+            "prepare",
+            "--artifact",
+            str(artifact),
+            "--artifact-sha256",
+            hashlib.sha256(artifact.read_bytes()).hexdigest(),
+            "--commit",
+            commit,
+            "--repo",
+            str(ROOT),
+            "--source-python",
+            str(ROOT / ".venv" / "bin" / "python"),
+            "--release-root",
+            str(release_root),
+            "--lock-path",
+            str(tmp_path / "prepare.lock"),
+            "--runtime-config",
+            str(config),
+            "--db-backup-ref",
+            "backup-test",
+            "--rollback-reason",
+            "integration test",
+            "--created-at",
+            "2026-07-13T00:00:00Z",
+        ]
+    )
+
+    assert release._prepare(args) == 0
+
+    final_release = release_root / release._release_name(
+        commit, hashlib.sha256(artifact.read_bytes()).hexdigest()
+    )
+    python = final_release / "bin" / "python"
+    hermes = final_release / "bin" / "hermes"
+    assert python.is_file()
+    assert hermes.read_text(encoding="utf-8").splitlines()[0] == f"#!{python}"
+    observed_prefix = subprocess.run(
+        [str(python), "-c", "import sys; print(sys.prefix)"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"},
+    ).stdout.strip()
+    assert observed_prefix == str(final_release)
+    assert (final_release / release.release_manifest.MANIFEST_NAME).is_file()
+    assert not (final_release / release.release_manifest.SIGNATURE_NAME).exists()

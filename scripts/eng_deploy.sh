@@ -9,7 +9,7 @@
 # It runs only AFTER a human completed the unassigned deploy-approval card and an operator
 # staged/receipted the release materials before explicitly unblocking deploy. By default it runs
 # in DRY-RUN mode only for direct/manual invocations without --execute. A spawned worker's
-# zero-argument mode loads a task-scoped v2 token and executes only its exact bound artifact.
+# zero-argument mode loads a task-scoped v3 token and executes only its exact signed release.
 #
 # Never echo a credential here. Prod secrets live in the engineering-ops profile .env and
 # must be consumed by the real deploy command, never printed.
@@ -23,11 +23,14 @@ BRANCH=""
 COMMIT=""
 TARGET="${ENG_DEPLOY_TARGET:-staging}"
 WHEEL="${ENG_DEPLOY_WHEEL:-}"
+MANIFEST="${ENG_DEPLOY_MANIFEST:-}"
+MANIFEST_SIGNATURE="${ENG_DEPLOY_MANIFEST_SIGNATURE:-}"
 EXECUTE=0
 APPROVAL_TASK=""
 DEPLOY_TASK="${HERMES_KANBAN_TASK:-}"
 APPROVAL_TOKEN="${ENG_DEPLOY_APPROVAL_TOKEN:-}"
 APPROVAL_PUBLIC_KEY_FILE="/root/.hermes/deploy-approval/public-key.pem"
+RELEASE_PUBLIC_KEY_FILE="/root/.hermes/release-manifest/public-key.pem"
 APPROVAL_TOKEN_DIR="/root/.hermes/deploy-approval/tokens"
 APPROVAL_USED_DIR="/root/.hermes/deploy-approval/used"
 APPROVAL_TOKEN_FILE=""
@@ -35,6 +38,14 @@ ARTIFACT_ROOT="/root/deploy-artifacts"
 ARTIFACT_BASENAME=""
 ARTIFACT_SHA256=""
 TOKEN_ARTIFACT_SHA256=""
+MANIFEST_BASENAME=""
+MANIFEST_SHA256=""
+TOKEN_MANIFEST_SHA256=""
+SIGNATURE_BASENAME=""
+SIGNATURE_SHA256=""
+TOKEN_SIGNATURE_SHA256=""
+RELEASE_PUBLIC_KEY_SHA256=""
+TOKEN_RELEASE_PUBLIC_KEY_SHA256=""
 ARTIFACT_BOUND=0
 NO_MODEL_ARGUMENTS=0
 MAYA_HOST="${ENG_DEPLOY_MAYA_HOST:-local}"
@@ -159,6 +170,45 @@ validate_artifact_path() {
   ARTIFACT_BOUND=1
 }
 
+validate_release_material_path() {
+  local path="$1" kind="$2" expected_suffix="$3" canonical basename digest
+  case "$path" in
+    /*) ;;
+    *) echo "eng_deploy.sh: unsafe $kind path (must be absolute): $path" >&2; exit 64 ;;
+  esac
+  if [ -L "$path" ]; then
+    echo "eng_deploy.sh: unsafe $kind path (symlinks are not allowed): $path" >&2
+    exit 64
+  fi
+  canonical="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$path")"
+  if [ "$canonical" != "$path" ] || [ ! -f "$path" ]; then
+    echo "eng_deploy.sh: unsafe or missing $kind path: $path" >&2
+    exit 66
+  fi
+  basename="${path##*/}"
+  case "$basename" in
+    (*[!A-Za-z0-9_.-]* | "" | -* | *..*)
+      echo "eng_deploy.sh: invalid $kind basename: $basename" >&2
+      exit 64
+      ;;
+    (*"$expected_suffix") ;;
+    (*) echo "eng_deploy.sh: invalid $kind basename: $basename" >&2; exit 64 ;;
+  esac
+  if [ "$EXECUTE" -eq 1 ] && [ "$path" != "$ARTIFACT_ROOT/$basename" ]; then
+    echo "eng_deploy.sh: real deploy $kind must be staged directly under the fixed artifact root." >&2
+    exit 64
+  fi
+  digest="$(hash_artifact "$path")" || {
+    echo "eng_deploy.sh: could not hash $kind: $path" >&2
+    exit 66
+  }
+  case "$kind" in
+    manifest) MANIFEST_BASENAME="$basename"; MANIFEST_SHA256="$digest" ;;
+    signature) SIGNATURE_BASENAME="$basename"; SIGNATURE_SHA256="$digest" ;;
+    *) echo "eng_deploy.sh: internal release material kind error" >&2; exit 70 ;;
+  esac
+}
+
 verify_artifact_unchanged() {
   local current_sha256
   current_sha256="$(hash_artifact "$WHEEL")" || {
@@ -171,12 +221,34 @@ verify_artifact_unchanged() {
   fi
 }
 
+verify_release_materials_unchanged() {
+  local current
+  verify_artifact_unchanged
+  current="$(hash_artifact "$MANIFEST")" || exit 78
+  [ "$current" = "$MANIFEST_SHA256" ] || {
+    echo "eng_deploy.sh: REFUSE - manifest changed after approval verification." >&2
+    exit 78
+  }
+  current="$(hash_artifact "$MANIFEST_SIGNATURE")" || exit 78
+  [ "$current" = "$SIGNATURE_SHA256" ] || {
+    echo "eng_deploy.sh: REFUSE - manifest signature changed after approval verification." >&2
+    exit 78
+  }
+  current="$(hash_artifact "$RELEASE_PUBLIC_KEY_FILE")" || exit 78
+  [ "$current" = "$RELEASE_PUBLIC_KEY_SHA256" ] || {
+    echo "eng_deploy.sh: REFUSE - release public key changed after approval verification." >&2
+    exit 78
+  }
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --branch) BRANCH="${2:-}"; shift 2 ;;
     --commit) COMMIT="${2:-}"; shift 2 ;;
     --target) TARGET="${2:-}"; shift 2 ;;
     --wheel) WHEEL="${2:-}"; shift 2 ;;
+    --manifest) MANIFEST="${2:-}"; shift 2 ;;
+    --manifest-signature) MANIFEST_SIGNATURE="${2:-}"; shift 2 ;;
     --approval-task) APPROVAL_TASK="${2:-}"; shift 2 ;;
     --deploy-task|--task-id) DEPLOY_TASK="${2:-}"; shift 2 ;;
     --execute) EXECUTE=1; shift ;;
@@ -226,16 +298,29 @@ try:
     token = os.fdopen(3, "r", encoding="ascii").read().rstrip("\n")
     payload_b64 = token.split(".", 1)[0]
     payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=" * (-len(payload_b64) % 4)))
-    names = ("branch", "commit", "deploy_task", "target", "artifact_basename", "artifact_sha256")
+    names = (
+        "branch", "commit", "deploy_task", "target", "artifact_basename",
+        "artifact_sha256", "manifest_basename", "manifest_sha256",
+        "signature_basename", "signature_sha256", "release_public_key_sha256",
+    )
     values = [payload[name] for name in names]
     if any(not isinstance(value, str) or not value or re.search(r"[\x00-\x1f\x7f]", value) for value in values):
         raise ValueError
-    branch, commit, deploy_task, target, artifact, digest = values
+    (
+        branch, commit, deploy_task, target, artifact, digest, manifest,
+        manifest_digest, signature, signature_digest, release_key_digest,
+    ) = values
     if target != "maya-hermes-wheel":
         raise ValueError
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.whl", artifact) or ".." in artifact:
         raise ValueError
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.manifest\.json", manifest) or ".." in manifest:
+        raise ValueError
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.manifest\.sig", signature) or ".." in signature:
+        raise ValueError
+    if any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in (manifest_digest, signature_digest, release_key_digest)):
         raise ValueError
 except Exception:
     print("BAD_EXECUTION_TOKEN")
@@ -247,12 +332,16 @@ PY
     echo "eng_deploy.sh: unsafe or incomplete artifact-bound execution token." >&2
     exit 64
   fi
-  IFS=$'\t' read -r BRANCH COMMIT token_deploy_task TARGET ARTIFACT_BASENAME TOKEN_ARTIFACT_SHA256 <<< "$token_fields"
+  IFS=$'\t' read -r BRANCH COMMIT token_deploy_task TARGET ARTIFACT_BASENAME TOKEN_ARTIFACT_SHA256 \
+    MANIFEST_BASENAME TOKEN_MANIFEST_SHA256 SIGNATURE_BASENAME TOKEN_SIGNATURE_SHA256 \
+    TOKEN_RELEASE_PUBLIC_KEY_SHA256 <<< "$token_fields"
   if [ "$token_deploy_task" != "$DEPLOY_TASK" ]; then
     echo "eng_deploy.sh: REFUSE - token deploy task does not match HERMES_KANBAN_TASK." >&2
     exit 77
   fi
   WHEEL="$ARTIFACT_ROOT/$ARTIFACT_BASENAME"
+  MANIFEST="$ARTIFACT_ROOT/$MANIFEST_BASENAME"
+  MANIFEST_SIGNATURE="$ARTIFACT_ROOT/$SIGNATURE_BASENAME"
   EXECUTE=1
   NO_MODEL_ARGUMENTS=1
 fi
@@ -282,8 +371,32 @@ fi
 if [ -n "$WHEEL" ]; then
   validate_artifact_path
 fi
+if [ -n "$MANIFEST" ]; then
+  validate_release_material_path "$MANIFEST" manifest .manifest.json
+fi
+if [ -n "$MANIFEST_SIGNATURE" ]; then
+  validate_release_material_path "$MANIFEST_SIGNATURE" signature .manifest.sig
+fi
+if [ "$EXECUTE" -eq 1 ] && { [ -z "$MANIFEST" ] || [ -z "$MANIFEST_SIGNATURE" ]; }; then
+  echo "eng_deploy.sh: real deploy requires a signed release manifest." >&2
+  exit 64
+fi
+if [ "$EXECUTE" -eq 1 ]; then
+  RELEASE_PUBLIC_KEY_SHA256="$(hash_artifact "$RELEASE_PUBLIC_KEY_FILE")" || {
+    echo "eng_deploy.sh: fixed release manifest public key is missing or unsafe." >&2
+    exit 77
+  }
+fi
 if [ "$NO_MODEL_ARGUMENTS" -eq 1 ] && [ "$TOKEN_ARTIFACT_SHA256" != "$ARTIFACT_SHA256" ]; then
   echo "eng_deploy.sh: REFUSE - APPROVAL_TOKEN_MISMATCH for artifact SHA-256." >&2
+  exit 77
+fi
+if [ "$NO_MODEL_ARGUMENTS" -eq 1 ] && {
+  [ "$TOKEN_MANIFEST_SHA256" != "$MANIFEST_SHA256" ] \
+    || [ "$TOKEN_SIGNATURE_SHA256" != "$SIGNATURE_SHA256" ] \
+    || [ "$TOKEN_RELEASE_PUBLIC_KEY_SHA256" != "$RELEASE_PUBLIC_KEY_SHA256" ];
+}; then
+  echo "eng_deploy.sh: REFUSE - APPROVAL_TOKEN_MISMATCH for signed release materials." >&2
   exit 77
 fi
 if [ "$EXECUTE" -eq 1 ] && [ "$ARTIFACT_BOUND" -ne 1 ]; then
@@ -390,7 +503,7 @@ case "$approved" in
     ;;
 esac
 
-signed_approval="$("$PYTHON_BIN" - "${APPROVAL_PUBLIC_KEY_FILE}" "${BRANCH}" "${COMMIT}" "${DEPLOY_TASK}" "${VERIFIED_APPROVAL_TASK}" "${TARGET}" "${ARTIFACT_BASENAME}" "${ARTIFACT_SHA256}" "${ARTIFACT_BOUND}" 3<<<"$APPROVAL_TOKEN" <<'PY' 2>/dev/null || echo ERROR
+signed_approval="$("$PYTHON_BIN" - "${APPROVAL_PUBLIC_KEY_FILE}" "${BRANCH}" "${COMMIT}" "${DEPLOY_TASK}" "${VERIFIED_APPROVAL_TASK}" "${TARGET}" "${ARTIFACT_BASENAME}" "${ARTIFACT_SHA256}" "${ARTIFACT_BOUND}" "${MANIFEST_BASENAME}" "${MANIFEST_SHA256}" "${SIGNATURE_BASENAME}" "${SIGNATURE_SHA256}" "${RELEASE_PUBLIC_KEY_SHA256}" 3<<<"$APPROVAL_TOKEN" <<'PY' 2>/dev/null || echo ERROR
 import base64
 import json
 import os
@@ -416,7 +529,12 @@ except Exception:
     artifact_basename,
     artifact_sha256,
     artifact_bound,
-) = sys.argv[1:10]
+    manifest_basename,
+    manifest_sha256,
+    signature_basename,
+    signature_sha256,
+    release_public_key_sha256,
+) = sys.argv[1:15]
 token = os.fdopen(3, "r", encoding="ascii").read().rstrip("\n")
 
 def b64url_decode(value):
@@ -485,7 +603,7 @@ except (InvalidSignature, Exception):
     print("BAD_APPROVAL_TOKEN")
     sys.exit(0)
 expected = {
-    "v": 2 if artifact_bound == "1" else 1,
+    "v": 3 if artifact_bound == "1" else 1,
     "scope": "eng-deploy-approval",
     "branch": branch,
     "commit": commit,
@@ -497,6 +615,11 @@ if artifact_bound == "1":
         "target": target,
         "artifact_basename": artifact_basename,
         "artifact_sha256": artifact_sha256,
+        "manifest_basename": manifest_basename,
+        "manifest_sha256": manifest_sha256,
+        "signature_basename": signature_basename,
+        "signature_sha256": signature_sha256,
+        "release_public_key_sha256": release_public_key_sha256,
     })
 for key, value in expected.items():
     if payload.get(key) != value:
@@ -519,7 +642,7 @@ PY
 if [ "$signed_approval" != "SIGNED_APPROVAL_OK" ]; then
   echo "eng_deploy.sh: REFUSE — signed approval token invalid for this deploy (got: ${signed_approval})." >&2
   echo "  Deploy runs need both the done+UNASSIGNED direct-parent approval card and" >&2
-  echo "  ENG_DEPLOY_APPROVAL_TOKEN verified against the fixed deploy-side trust anchor /root/.hermes/deploy-approval/public-key.pem, bound to branch/commit/task ids plus target/artifact/SHA-256." >&2
+  echo "  ENG_DEPLOY_APPROVAL_TOKEN must bind the commit, wheel, signed manifest, and fixed release-key fingerprint." >&2
   exit 77
 fi
 echo "eng_deploy.sh: human-approval verified (done + unassigned gate card + signed approval token)."
@@ -563,7 +686,7 @@ case "$TARGET" in
     esac
     [ -f "$RELEASE_HELPER" ] || { echo "eng_deploy.sh: release helper is missing." >&2; exit 70; }
     echo "eng_deploy.sh: starting atomic local release service=$MAYA_SERVICE target=$TARGET"
-    verify_artifact_unchanged
+    verify_release_materials_unchanged
     # Spend the exact signed token only after every preflight has passed and
     # immediately before the release transaction. The root-only noclobber ledger
     # prevents replay of both task-file and direct human tokens.
@@ -584,12 +707,16 @@ case "$TARGET" in
     if [ -n "$APPROVAL_TOKEN_FILE" ]; then
       rm -f -- "$APPROVAL_TOKEN_FILE"
     fi
-    "$PYTHON_BIN" "$RELEASE_HELPER" \
+    "$PYTHON_BIN" "$RELEASE_HELPER" activate \
       --artifact "$WHEEL" \
       --artifact-sha256 "$ARTIFACT_SHA256" \
       --commit "$COMMIT" \
       --repo "$REPO_ROOT" \
       --source-python "$MAYA_PYTHON" \
+      --signature "$MANIFEST_SIGNATURE" \
+      --manifest-sha256 "$MANIFEST_SHA256" \
+      --signature-sha256 "$SIGNATURE_SHA256" \
+      --release-public-key-sha256 "$RELEASE_PUBLIC_KEY_SHA256" \
       --service "$MAYA_SERVICE" \
       --health-url "$MAYA_HEALTH_URL"
     echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=local service=$MAYA_SERVICE ts=$STAMP)"

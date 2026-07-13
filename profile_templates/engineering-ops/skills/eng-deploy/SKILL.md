@@ -1,7 +1,7 @@
 ---
 name: eng-deploy
-description: "Engineering pipeline DEPLOY stage: run the single zero-argument production deploy entrypoint only after human approval, out-of-band artifact/token staging, a durable release-materials receipt, and an explicit operator unblock."
-version: 1.2.0
+description: "Engineering pipeline DEPLOY stage: run the single zero-argument production deploy entrypoint only after human approval, signed immutable release preparation, a v3 release-materials receipt, and explicit operator unblock."
+version: 1.3.0
 author: OpenComputer
 license: MIT
 platforms: [linux]
@@ -20,20 +20,31 @@ reviewed, zero-argument entrypoint:
 `<REPO>/scripts/eng_deploy.sh`
 
 Never add flags, interpolate handoff text, invoke another command, or run ad hoc checks.
-The signed v2 token supplies branch, full commit, deploy/approval task ids, target,
-artifact basename, and artifact SHA-256. The script resolves the basename only under
-`/root/deploy-artifacts`, rehashes it, re-checks the human gate, rebuilds the wheel from
-the signed commit offline, installs into a new release environment, atomically switches
-the service symlink, and requires commit-bound health. A failed activation restores the
-previous symlink and verifies recovery before returning failure.
+The signed v3 token supplies branch, full commit, deploy/approval task ids, target, and
+the exact wheel, canonical manifest, detached signature, and release-key digests. Before
+this card can run, an operator has already used `eng_deploy_release.py prepare` to create
+an unsigned immutable release directly at its final path, signed its manifest with the
+separate release-manifest key, staged the signed materials, and posted a non-secret v3
+receipt. Preparation does not activate or restart the service.
+As part of preparation, the operator rebuilds the wheel from the signed commit offline
+and refuses the release unless the rebuilt wheel digest matches the staged artifact.
+
+The zero-argument entrypoint resolves all material basenames only under
+`/root/deploy-artifacts`, rehashes them, re-checks the canonical Kanban human gate and v3
+token, and invokes `eng_deploy_release.py activate`. Activation verifies the signed tree,
+installs the root launcher/verifier/systemd drop-in, atomically switches the current
+symlink, restarts the gateway, and requires commit-bound health. The launcher verifies
+the signature, release tree, runtime configs, and installed controls on every service
+start before executing the release Python.
 
 ## Why this card could spawn
 
 Two independent release events happened before dispatch:
 
 1. A human completed the direct, unassigned deploy-approval parent.
-2. A trusted operator staged and receipted the exact root-owned wheel and task-scoped
-   token, then explicitly unblocked this sticky-BLOCKED card.
+2. A trusted operator prepared the immutable tree; signed and staged the exact wheel,
+   manifest, detached signature, release public key, and task-scoped v3 token; posted the
+   receipt; then explicitly unblocked this sticky-BLOCKED card.
 
 Approval alone is insufficient. A worker cannot complete the approval or unblock this
 card: both shell forms and `kanban_unblock` are denied in agent membranes.
@@ -48,9 +59,10 @@ Require all of the following:
 - eval says `ready_for_human_approval=true` and names the same full commit;
 - a coordinator-authored `WINDOW ATTESTATION` is true, target-matched, and under one
   hour old;
-- this card contains exactly one `RELEASE-MATERIALS RECEIPT` with `v=1`, this deploy
+- this card contains exactly one `RELEASE-MATERIALS RECEIPT` with `v=3`, this deploy
   id, the direct approval id, branch, 40-hex commit, `target=maya-hermes-wheel`, a safe
-  `/root/deploy-artifacts/*.whl` path, 64-hex artifact and token digests, `owner=0:0`,
+  `/root/deploy-artifacts/*.whl` path, safe manifest and signature paths under the same
+  root, 64-hex wheel/manifest/signature/release-key/token digests, `owner=0:0`,
   `mode=0444`, future `exp`, staging UTC, and operator identity;
 - the root-owned task token file for this deploy exists with mode `0600`; never read or
   print it yourself. Environment-injected tokens are a direct human/test facility, not
@@ -67,6 +79,8 @@ Before terminal execution, post a durable `PRE-DEPLOY RECORD` with `kanban_comme
 PRE-DEPLOY RECORD
 deploy_task=<id> approval_task=<id> commit=<full-sha> target=maya-hermes-wheel
 artifact=<safe basename> artifact_sha256=<digest> token_sha256=<digest> exp=<unix>
+manifest=<safe basename> manifest_sha256=<digest>
+signature=<safe basename> signature_sha256=<digest> release_public_key_sha256=<digest>
 WINDOW ATTESTATION=<checked UTC> rollback=NEW HUMAN-GATED DEPLOY
 abort=nonzero exit | timeout | artifact/token mismatch | health/identity mismatch
 ```
@@ -104,13 +118,16 @@ VERDICT: DEPLOYED-VERIFIED | DEPLOYED-UNVERIFIED(<list>) | DRY-RUN-VERIFIED-NOOP
 PROD_STATE: prod_state=UNCHANGED | CHANGED | UNKNOWN
 APPROVAL: human=<name> approval_task=<id> completed_utc=<UTC>
 RELEASE_MATERIALS: deploy_task=<id> commit=<sha> target=<target> artifact=<basename>
-                   artifact_sha256=<digest> token_sha256=<digest> exp=<unix>
+                   artifact_sha256=<digest> manifest=<basename> manifest_sha256=<digest>
+                   signature=<basename> signature_sha256=<digest>
+                   release_public_key_sha256=<digest> token_sha256=<digest> exp=<unix>
 WINDOW: WINDOW ATTESTATION=<UTC>
 ENTRYPOINT: <REPO>/scripts/eng_deploy.sh argc=0 exit=<code> elapsed=<seconds>
 IDENTITY: expected=<full-sha> observed=<full-sha|missing> result=PASS|FAIL|UNMEASURED(<why>)
 HEALTH: <bounded script evidence | UNMEASURED(<why>)>
-ROLLBACK: failed activation auto-restores the prior release; post-success rollback requires
-          a fresh unassigned approval, staged known-good wheel, task token, receipt, and unblock
+ROLLBACK: failed first activation removes the new current link and restores/removes controls;
+          failed upgrade restores the prior release and controls; both require recovery health.
+          Post-success rollback requires a fresh signed release and human-gated deployment.
 NOT VERIFIED: <items and reasons | none>
 ```
 
@@ -122,7 +139,10 @@ continuous monitoring.
 1. **No model arguments**: the deploy command is exactly zero arguments.
 2. **No open shell**: every other terminal command remains external-approval gated.
 3. **No secret receipts**: only token SHA-256 and public claims enter the board.
-4. **No self-release**: workers never stage, sign, deliver, complete approval, or unblock.
-5. **Bounded rollback**: failed activation auto-restores the prior symlink; reverting an
-   already healthy release is a fresh human-gated deployment.
+4. **No self-release**: workers never prepare, stage, sign, deliver, complete approval, or
+   unblock. This gated deploy worker may only activate the exact prepared release.
+5. **Bounded bootstrap and rollback**: first deploy may start without an existing current
+   symlink or installed release controls. Failed activation restores the exact pre-activation
+   symlink/control state and requires recovery health; failed activation auto-restores before
+   returning failure. A post-success rollback requires a fresh human-gated deployment.
 6. **One attempt**: a refusal or failure returns to the operator with evidence.

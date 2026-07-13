@@ -107,6 +107,9 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
     ).replace(
         "/root/.hermes/deploy-approval/tokens",
         str(trust_root / "deploy-approval" / "tokens"),
+    ).replace(
+        "/root/.hermes/release-manifest/public-key.pem",
+        str(trust_root / "release-manifest" / "public-key.pem"),
     )
     artifact_root = tmp_path / "deploy-artifacts"
     artifact_root.mkdir(exist_ok=True)
@@ -153,11 +156,48 @@ def _signed_deploy_approval_env(
     }
     if target is not None or artifact is not None:
         assert target is not None and artifact is not None
+        assert trust_root is not None
+        release_key = Ed25519PrivateKey.generate()
+        manifest = artifact.with_name(f"{artifact.name}.manifest.json")
+        signature = artifact.with_name(f"{artifact.name}.manifest.sig")
+        manifest.write_text(
+            json.dumps(
+                {
+                    "schema": "opencomputer-release/v1",
+                    "commit": commit,
+                    "artifact": {
+                        "basename": artifact.name,
+                        "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                    },
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ) + "\n",
+            encoding="utf-8",
+        )
+        signature.write_bytes(release_key.sign(manifest.read_bytes()))
+        release_public_raw = release_key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        release_public_key = trust_root / "release-manifest" / "public-key.pem"
+        release_public_key.parent.mkdir(parents=True, exist_ok=True)
+        release_public_key.parent.chmod(0o700)
+        release_public_key.write_text(
+            base64.b64encode(release_public_raw).decode("ascii"),
+            encoding="utf-8",
+        )
+        release_public_key.chmod(0o600)
         payload.update({
-            "v": 2,
+            "v": 3,
             "target": target,
             "artifact_basename": artifact.name,
             "artifact_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+            "manifest_basename": manifest.name,
+            "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            "signature_basename": signature.name,
+            "signature_sha256": hashlib.sha256(signature.read_bytes()).hexdigest(),
+            "release_public_key_sha256": hashlib.sha256(release_public_key.read_bytes()).hexdigest(),
         })
     if payload_overrides:
         payload.update(payload_overrides)
@@ -169,6 +209,11 @@ def _signed_deploy_approval_env(
     )
     public_key_text = base64.b64encode(public_raw).decode("ascii")
     env = {"ENG_DEPLOY_APPROVAL_TOKEN": f"{payload_b64}.{sig_b64}"}
+    if target is not None and artifact is not None:
+        env.update({
+            "ENG_DEPLOY_MANIFEST": str(manifest),
+            "ENG_DEPLOY_MANIFEST_SIGNATURE": str(signature),
+        })
     if trust_root is not None:
         trusted_key = trust_root / "deploy-approval" / "public-key.pem"
         trusted_key.parent.mkdir(parents=True, exist_ok=True)
@@ -764,7 +809,8 @@ def test_eng_deploy_execute_maya_target_supports_local_vm_flow(tmp_path):
     python = fake_bin / "python3"
     python.write_text(
         "#!/usr/bin/env bash\n"
-        "if [ \"${1:-}\" = \"-\" ]; then\n"
+        "if [ \"${1:-}\" = \"-\" ] || [ \"${1:-}\" = \"-c\" ] "
+        "|| [[ \"${1:-}\" = */eng_deploy_release.py ]]; then\n"
         f"  exec {real_python} \"$@\"\n"
         "fi\n"
         f"printf 'python3 %s\\n' \"$*\" >> {log}\n"
@@ -853,6 +899,7 @@ def test_eng_deploy_rehashes_artifact_immediately_before_local_install(tmp_path)
 
     fake_bin = tmp_path / "bin"; fake_bin.mkdir()
     log = tmp_path / "deploy.log"
+    real_python = sys.executable
     date = fake_bin / "date"
     date.write_text(
         "#!/usr/bin/env bash\n"
@@ -861,7 +908,19 @@ def test_eng_deploy_rehashes_artifact_immediately_before_local_install(tmp_path)
         encoding="utf-8",
     )
     date.chmod(0o755)
-    for name in ("python3", "systemctl", "curl"):
+    python = fake_bin / "python3"
+    python.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [ \"${1:-}\" = \"-\" ] || [ \"${1:-}\" = \"-c\" ] "
+        "|| [[ \"${1:-}\" = */eng_deploy_release.py ]]; then\n"
+        f"  exec {real_python} \"$@\"\n"
+        "fi\n"
+        f"printf 'python3 %s\\n' \"$*\" >> {log}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    for name in ("systemctl", "curl"):
         path = fake_bin / name
         path.write_text(
             "#!/usr/bin/env bash\n"
@@ -974,7 +1033,20 @@ def test_eng_deploy_no_argument_worker_mode_executes_only_signed_artifact(tmp_pa
 
     fake_bin = tmp_path / "bin"; fake_bin.mkdir()
     log = tmp_path / "deploy.log"
-    for name in ("python3", "systemctl", "curl"):
+    real_python = sys.executable
+    python = fake_bin / "python3"
+    python.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [ \"${1:-}\" = \"-\" ] || [ \"${1:-}\" = \"-c\" ] "
+        "|| [[ \"${1:-}\" = */eng_deploy_release.py ]]; then\n"
+        f"  exec {real_python} \"$@\"\n"
+        "fi\n"
+        f"printf 'python3 %s\\n' \"$*\" >> {log}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    for name in ("systemctl", "curl"):
         path = fake_bin / name
         path.write_text(
             "#!/usr/bin/env bash\n"

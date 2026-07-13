@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Create, sign, and verify an immutable Hermes release manifest."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+MANIFEST_NAME = "manifest.json"
+SIGNATURE_NAME = "manifest.sig"
+TREE_ALGORITHM = "sha256-path-type-mode-content-v1"
+EXCLUDED_TREE_PATHS = frozenset({MANIFEST_NAME, SIGNATURE_NAME})
+
+
+class ManifestError(RuntimeError):
+    """A release manifest or its bound runtime failed verification."""
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _tree_records(root: Path) -> list[bytes]:
+    root = root.resolve(strict=True)
+    records: list[bytes] = []
+
+    def visit(path: Path, relative: Path) -> None:
+        metadata = path.lstat()
+        relative_text = relative.as_posix()
+        if relative_text in EXCLUDED_TREE_PATHS:
+            return
+        if stat.S_ISDIR(metadata.st_mode):
+            for child in sorted(path.iterdir(), key=lambda item: os.fsencode(item.name)):
+                visit(child, relative / child.name)
+            return
+        encoded_path = relative_text.encode("utf-8", errors="strict")
+        mode = f"{stat.S_IMODE(metadata.st_mode):04o}".encode("ascii")
+        if stat.S_ISREG(metadata.st_mode):
+            content = sha256_file(path).encode("ascii")
+            kind = b"file"
+        elif stat.S_ISLNK(metadata.st_mode):
+            content = os.fsencode(os.readlink(path))
+            kind = b"symlink"
+        else:
+            raise ManifestError(f"unsupported release tree entry: {relative_text}")
+        fields = (kind, encoded_path, mode, content)
+        records.append(b"".join(len(field).to_bytes(8, "big") + field for field in fields))
+
+    for child in sorted(root.iterdir(), key=lambda item: os.fsencode(item.name)):
+        visit(child, Path(child.name))
+    return records
+
+
+def tree_sha256(root: Path) -> str:
+    digest = hashlib.sha256()
+    for record in _tree_records(root):
+        digest.update(len(record).to_bytes(8, "big"))
+        digest.update(record)
+    return digest.hexdigest()
+
+
+def path_sha256(path: Path) -> str:
+    metadata = path.lstat()
+    if stat.S_ISREG(metadata.st_mode):
+        return sha256_file(path)
+    if stat.S_ISDIR(metadata.st_mode):
+        return tree_sha256(path)
+    raise ManifestError(f"runtime config must be a regular file or directory: {path}")
+
+
+def canonical_bytes(payload: dict[str, Any]) -> bytes:
+    return (
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        + "\n"
+    ).encode("ascii")
+
+
+def write_manifest(path: Path, payload: dict[str, Any]) -> None:
+    data = canonical_bytes(payload)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o444)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _load_private_key(path: Path, passphrase_env: str | None):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    password = None
+    if passphrase_env:
+        value = os.environ.get(passphrase_env)
+        if value is None:
+            raise ManifestError(f"passphrase env var is not set: {passphrase_env}")
+        password = value.encode("utf-8")
+    key = serialization.load_pem_private_key(path.read_bytes(), password=password)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ManifestError("release manifest private key must be Ed25519")
+    return key
+
+
+def _load_public_key(path: Path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    key = serialization.load_pem_public_key(path.read_bytes())
+    if not isinstance(key, Ed25519PublicKey):
+        raise ManifestError("release manifest public key must be Ed25519")
+    return key
+
+
+def sign_manifest(
+    manifest_path: Path,
+    signature_path: Path,
+    private_key_path: Path,
+    *,
+    passphrase_env: str | None = None,
+) -> None:
+    key = _load_private_key(private_key_path, passphrase_env)
+    signature = key.sign(manifest_path.read_bytes())
+    fd = os.open(signature_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as handle:
+            handle.write(signature)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        os.close(fd)
+
+
+def _read_canonical_manifest(path: Path) -> dict[str, Any]:
+    raw = path.read_bytes()
+    try:
+        payload = json.loads(raw.decode("ascii"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ManifestError("manifest is not valid ASCII JSON") from exc
+    if not isinstance(payload, dict) or canonical_bytes(payload) != raw:
+        raise ManifestError("manifest is not canonical JSON")
+    return payload
+
+
+def _validate_payload(payload: dict[str, Any]) -> None:
+    required_strings = {
+        "release_tag",
+        "git_commit",
+        "artifact_basename",
+        "wheel_sha256",
+        "tree_sha256",
+        "tree_algorithm",
+        "launcher_sha256",
+        "verifier_sha256",
+        "unit_sha256",
+        "python_executable_sha256",
+        "python_version",
+        "rollback_reason",
+        "db_backup_ref",
+        "created_at",
+    }
+    if payload.get("schema_version") != 1:
+        raise ManifestError("unsupported manifest schema")
+    if any(not isinstance(payload.get(key), str) or not payload[key] for key in required_strings):
+        raise ManifestError("manifest has missing or invalid string fields")
+    if payload.get("tree_algorithm") != TREE_ALGORITHM:
+        raise ManifestError("unsupported release tree algorithm")
+    if not re.fullmatch(r"[0-9a-f]{40}", payload["git_commit"]):
+        raise ManifestError("manifest Git commit is invalid")
+    for key in (
+        "wheel_sha256",
+        "tree_sha256",
+        "launcher_sha256",
+        "verifier_sha256",
+        "unit_sha256",
+        "python_executable_sha256",
+    ):
+        if not re.fullmatch(r"[0-9a-f]{64}", payload[key]):
+            raise ManifestError(f"manifest {key} is invalid")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.whl", payload["artifact_basename"]):
+        raise ManifestError("manifest artifact basename is invalid")
+    if not isinstance(payload.get("rollback_safe"), bool):
+        raise ManifestError("manifest rollback_safe must be boolean")
+    configs = payload.get("runtime_config_digests")
+    if not isinstance(configs, dict) or not configs:
+        raise ManifestError("manifest must bind at least one runtime config")
+    for path, digest in configs.items():
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise ManifestError("manifest runtime config path must be absolute")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ManifestError("manifest runtime config digest is invalid")
+
+
+def create_manifest(
+    *,
+    release: Path,
+    release_tag: str,
+    git_commit: str,
+    artifact: Path,
+    launcher: Path,
+    verifier: Path,
+    unit: Path,
+    runtime_configs: list[Path],
+    python_version: str,
+    rollback_safe: bool,
+    rollback_reason: str,
+    db_backup_ref: str,
+    created_at: str,
+) -> dict[str, Any]:
+    if not runtime_configs:
+        raise ManifestError("at least one runtime config is required")
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "release_tag": release_tag,
+        "git_commit": git_commit,
+        "artifact_basename": artifact.name,
+        "wheel_sha256": sha256_file(artifact),
+        "tree_sha256": tree_sha256(release),
+        "tree_algorithm": TREE_ALGORITHM,
+        "runtime_config_digests": {
+            os.fspath(path.resolve(strict=True)): path_sha256(path)
+            for path in sorted(runtime_configs, key=lambda item: os.fsencode(item))
+        },
+        "launcher_sha256": sha256_file(launcher),
+        "verifier_sha256": sha256_file(verifier),
+        "unit_sha256": sha256_file(unit),
+        "python_executable_sha256": sha256_file(release / "bin" / "python"),
+        "python_version": python_version,
+        "rollback_safe": rollback_safe,
+        "rollback_reason": rollback_reason,
+        "db_backup_ref": db_backup_ref,
+        "created_at": created_at,
+    }
+    _validate_payload(payload)
+    return payload
+
+
+def verify_release(
+    *,
+    release: Path,
+    manifest_path: Path,
+    signature_path: Path,
+    public_key_path: Path,
+    launcher: Path,
+    verifier: Path,
+    unit: Path,
+) -> dict[str, Any]:
+    from cryptography.exceptions import InvalidSignature
+
+    payload = _read_canonical_manifest(manifest_path)
+    _validate_payload(payload)
+    try:
+        _load_public_key(public_key_path).verify(
+            signature_path.read_bytes(), manifest_path.read_bytes()
+        )
+    except (InvalidSignature, OSError, ValueError) as exc:
+        raise ManifestError("release manifest signature is invalid") from exc
+    actual_tree = tree_sha256(release)
+    if actual_tree != payload["tree_sha256"]:
+        raise ManifestError("release tree digest mismatch")
+    python = release / "bin" / "python"
+    if not python.exists() or sha256_file(python) != payload["python_executable_sha256"]:
+        raise ManifestError("release Python executable digest mismatch")
+    artifact = release / "artifact" / payload["artifact_basename"]
+    if not artifact.is_file() or sha256_file(artifact) != payload["wheel_sha256"]:
+        raise ManifestError("release wheel digest mismatch")
+    controls = {
+        "launcher_sha256": launcher,
+        "verifier_sha256": verifier,
+        "unit_sha256": unit,
+    }
+    for field, path in controls.items():
+        if not path.is_file() or sha256_file(path) != payload[field]:
+            raise ManifestError(f"release control digest mismatch: {field}")
+    for config_name, expected in payload["runtime_config_digests"].items():
+        config = Path(config_name)
+        try:
+            actual = path_sha256(config)
+        except (OSError, ManifestError) as exc:
+            raise ManifestError(f"runtime config is unavailable: {config_name}") from exc
+        if actual != expected:
+            raise ManifestError(f"runtime config digest mismatch: {config_name}")
+    return payload
+
+
+def assert_secure_runtime_paths(
+    *,
+    release: Path,
+    manifest_path: Path,
+    signature_path: Path,
+    public_key_path: Path,
+    launcher: Path,
+    verifier: Path,
+    unit: Path,
+) -> None:
+    expected_uid = os.geteuid()
+    for path in (release, *release.rglob("*")):
+        metadata = path.lstat()
+        if metadata.st_uid != expected_uid:
+            raise ManifestError(f"release entry has unsafe owner: {path}")
+        if not stat.S_ISLNK(metadata.st_mode) and metadata.st_mode & 0o222:
+            raise ManifestError(f"release entry is writable: {path}")
+    for path in (manifest_path, signature_path, public_key_path, launcher, verifier, unit):
+        metadata = path.lstat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != expected_uid:
+            raise ManifestError(f"release control has unsafe type or owner: {path}")
+        if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise ManifestError(f"release control is group/world writable: {path}")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    sign = subparsers.add_parser("sign", help="sign one canonical manifest")
+    sign.add_argument("--manifest", required=True, type=Path)
+    sign.add_argument("--signature", required=True, type=Path)
+    sign.add_argument("--private-key", required=True, type=Path)
+    sign.add_argument("--private-key-passphrase-env")
+
+    verify = subparsers.add_parser("verify", help="verify a signed runtime release")
+    verify.add_argument("--release", required=True, type=Path)
+    verify.add_argument("--manifest", required=True, type=Path)
+    verify.add_argument("--signature", required=True, type=Path)
+    verify.add_argument("--public-key", required=True, type=Path)
+    verify.add_argument("--launcher", required=True, type=Path)
+    verify.add_argument("--verifier", required=True, type=Path)
+    verify.add_argument("--unit", required=True, type=Path)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        if args.command == "sign":
+            sign_manifest(
+                args.manifest,
+                args.signature,
+                args.private_key,
+                passphrase_env=args.private_key_passphrase_env,
+            )
+            print(f"release-manifest: SIGNED sha256={sha256_file(args.manifest)}")
+            return 0
+        payload = verify_release(
+            release=args.release,
+            manifest_path=args.manifest,
+            signature_path=args.signature,
+            public_key_path=args.public_key,
+            launcher=args.launcher,
+            verifier=args.verifier,
+            unit=args.unit,
+        )
+        assert_secure_runtime_paths(
+            release=args.release,
+            manifest_path=args.manifest,
+            signature_path=args.signature,
+            public_key_path=args.public_key,
+            launcher=args.launcher,
+            verifier=args.verifier,
+            unit=args.unit,
+        )
+    except (ManifestError, OSError, ValueError) as exc:
+        print(f"release-manifest: REFUSE: {exc}", file=sys.stderr)
+        return 77
+    print(
+        "release-manifest: VERIFIED "
+        f"commit={payload['git_commit']} tree_sha256={payload['tree_sha256']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

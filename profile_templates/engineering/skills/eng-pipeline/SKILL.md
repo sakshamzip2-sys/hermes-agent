@@ -67,7 +67,7 @@ plan -> build -> review -> security -> eval -> deploy-approval -> deploy-execute
    deploy. If a worker CLI is missing, report it; do not silently skip a stage.
 3. **Pin the target repo path** and the feature branch name `feat/eng-<reqid>`.
 
-## Write the board graph (the v1 graph writer)
+## Write the board graph (fixed eight-card graph)
 
 Create one board per request and lay down the fixed 8-card parent-linked chain. Every
 flag below is verified against the installed CLI: `title` is POSITIONAL and `--board` is
@@ -176,46 +176,64 @@ spawn workers by hand. Watch the board (`oc kanban --board eng-<reqid> show <id>
 
 ## Release-material delivery (operator shell only, after human approval)
 
-No worker builds, stages, signs, delivers, or unblocks its own release. A coordinator
-may prepare the non-secret facts, but a trusted operator with no `HERMES_KANBAN_TASK`
-performs this procedure outside both agent membranes:
+No agent worker prepares, stages, signs, delivers, or unblocks its own release. A trusted
+operator with no `HERMES_KANBAN_TASK` performs this procedure outside both agent
+membranes. Only the gated `eng-deploy` worker may activate the already prepared release.
+The canonical Kanban card is authoritative; mirrored Linear state never authorizes any
+step.
 
-1. Re-read the done, unassigned approval and the eval receipt. Pin one full commit, one
-   branch, one target, the approval id, and this deploy id. Refuse branch-tip aliases.
-2. On the isolated release workstation that holds the Ed25519 key, check out the exact
-   commit cleanly and build the wheel offline from pinned dependencies. Keep those exact
-   wheel bytes local to the signer. With `umask 077`, redirect signer JSON to a private
-   file rather than the terminal or CI log:
-   `scripts/eng_deploy_sign_approval.py --private-key <key> --branch <branch> --commit
-   <full-sha> --deploy-task <deploy-id> --approval-task <approval-id> --target
-   maya-hermes-wheel --artifact <local-exact-wheel> --ttl-seconds 600 --json
-   > <private-material.json>`. Never paste or echo that file.
-3. Transfer the same wheel bytes and token through the approved out-of-band release
-   channel. Atomically install the wheel under `/root/deploy-artifacts/<safe-basename>.whl`;
-   require a regular canonical non-symlink owned by `0:0`, mode `0444`. Rehash the staged
-   bytes and compare them with the private v2 payload. Verify both task ids, full commit,
-   target, safe basename, staged SHA-256, and `now < exp <= now+600`. Any difference means
-   the transfer is invalid; never re-sign a different file under the same receipt.
-4. Deliver only the short-lived token to the root-owned task file
+1. Re-read the done, unassigned approval and eval receipt. Pin one full commit, branch,
+   target, approval id, and deploy id. Refuse branch-tip aliases.
+2. On Maya, stage the exact candidate wheel as a canonical root-owned, non-symlink file
+   under `/root/deploy-artifacts`, mode `0444`. Run
+   `scripts/eng_deploy_release.py prepare` with its exact digest, repository, source Python,
+   runtime config paths, database-backup reference, and an explicit rollback-safety reason.
+   Preparation uses a clean detached worktree, reproduces and compares the wheel, creates a
+   fresh lock-bound environment directly at its final path, copies commit-pinned controls,
+   seals the tree, and emits an unsigned canonical `manifest.json`. It must not switch the
+   current symlink, restart the service, or claim deployment.
+3. Transfer the exact canonical manifest to the isolated signer. With a release-manifest
+   Ed25519 private key that is distinct from the deploy-approval key, run
+   `scripts/eng_release_manifest.py sign --manifest <manifest.json> --private-key
+   <release-key> --signature <artifact>.manifest.sig`. Verify the detached signature before
+   staging the unchanged manifest and signature as root-owned immutable release materials.
+   Install only the corresponding public key at the fixed trust anchor
+   `/root/.hermes/release-manifest/public-key.pem`; never transfer the private key to Maya.
+4. On the isolated approval signer, mint a short-lived v3 token only after verifying the
+   signed manifest and its exact commit/wheel binding:
+   `scripts/eng_deploy_sign_approval.py --private-key <approval-key> --branch <branch>
+   --commit <full-sha> --deploy-task <deploy-id> --approval-task <approval-id> --target
+   maya-hermes-wheel --artifact <exact-wheel> --manifest <artifact>.manifest.json
+   --manifest-signature <artifact>.manifest.sig --release-public-key <release-public-key>
+   --ttl-seconds 600 --json > <private-material.json>`. The v3 payload binds the wheel,
+   manifest, signature, and release-public-key digests. Never paste or echo that file;
+   never print or post its token.
+5. Deliver only the short-lived token to the root-owned task file
    `/root/.hermes/deploy-approval/tokens/<deploy-id>.token`: create it atomically as a
    regular non-symlink file owned by `0:0`, mode `0600`, containing exactly one token
    line. The deploy entrypoint consumes/removes it and records the token digest as spent.
    Never put the token, private key, or token file contents on a card.
-5. Post this non-secret, single-line receipt to the deploy card:
-   `RELEASE-MATERIALS RECEIPT: v=1 deploy_task=<id> approval_task=<id> branch=<b>
+6. Rehash every staged file and compare it with the private v3 payload. Post this
+   non-secret, single-line receipt to the deploy card:
+   `RELEASE-MATERIALS RECEIPT: v=3 deploy_task=<id> approval_task=<id> branch=<b>
    commit=<40hex> target=maya-hermes-wheel artifact=/root/deploy-artifacts/<wheel>
-   artifact_sha256=<64hex> owner=0:0 mode=0444 exp=<unix> token_sha256=<64hex>
-   staged_utc=<UTC> staged_by=<operator>`.
-6. Re-read the staged file and receipt. Only when every field still matches, run
+   artifact_sha256=<64hex> manifest=/root/deploy-artifacts/<manifest> manifest_sha256=<64hex>
+   signature=/root/deploy-artifacts/<signature> signature_sha256=<64hex>
+   release_public_key_sha256=<64hex> owner=0:0 mode=0444 exp=<unix>
+   token_sha256=<64hex> staged_utc=<UTC> staged_by=<operator>`.
+   At receipt verification time, require `now < exp <= now+600`; a token outside that
+   window is stale or was minted with an excessive lifetime and must be replaced.
+7. Re-read all staged files and the receipt. Only when every field still matches, run
    `oc kanban --board eng-<reqid> unblock --reason "release materials receipt verified"
    "$DEPLOY"` from that same operator shell. This explicit unblock is the release event.
    Approval completion by itself must never make deploy ready.
-7. After the deploy worker exits, verify the task token file is gone. On a refusal before
+8. After the deploy worker exits, verify the task token file is gone. On a refusal before
    consumption, remove it manually before re-signing. Expiry is a backstop, not token
    lifecycle management.
 
-Any mismatch, expired token, unsafe owner/mode/path, missing receipt, or failed delivery
-leaves deploy BLOCKED. Rebuild or re-sign; never edit a receipt to fit different bytes.
+Any mismatch, expired token, unsafe owner/mode/path, unverifiable manifest, missing receipt,
+or failed delivery leaves deploy BLOCKED. Prepare or sign a new release; never edit a
+manifest, signature, token, or receipt to fit different bytes.
 
 ## Monitor-receipt delivery (operator shell only, after deploy completion)
 
@@ -267,7 +285,7 @@ probes, rewrite the receipt, create an incident, or unblock itself.
    FRESH fix chain with a FRESH unassigned approval card — never reuse a spent gate.
    Reconstruct the deploy and monitor cards with the same fail-closed sequence as the
    original graph: create unassigned, sticky-block, link the fresh parent, assign ops,
-   verify the postcondition. Then repeat the full v2 wheel/task-token/receipt/operator-
+   verify the postcondition. Then repeat the full prepare/sign/v3-token/receipt/operator-
    unblock lifecycle and authenticated monitor-receipt lifecycle; approval alone remains
    insufficient on every redeploy. Cap:
    **2 incident chains per component per 24h**, tracked on the board-root blackboard
@@ -301,11 +319,13 @@ handoff gap, never silently ignored.
    approve the deploy from any agent context. Do not try.
 3. **Credentials**: prod deploy secrets exist only in the `engineering-ops` `.env`; your
    pre-deploy stage workers do not have them.
-4. **Signed artifact binding**: an Ed25519 v2 token binds branch, commit, both task ids,
-   target, safe artifact basename, and lowercase SHA-256 of the exact root-owned wheel
-   bytes. A non-secret `RELEASE-MATERIALS RECEIPT` precedes the explicit unblock. The
-   deploy worker runs `scripts/eng_deploy.sh` with no arguments; the script resolves the
-   signed basename only under `/root/deploy-artifacts` and rehashes immediately before install.
+4. **Signed immutable release binding**: an Ed25519 v3 approval token binds branch, commit,
+   both task ids, target, exact wheel, canonical manifest, detached manifest signature, and
+   release-key fingerprint. The independently signed manifest binds the complete immutable
+   release tree, runtime configs, and commit-pinned launcher/verifier/unit controls. A
+   non-secret `RELEASE-MATERIALS RECEIPT` precedes explicit unblock. The deploy worker runs
+   `scripts/eng_deploy.sh` with no arguments; the script rehashes every staged material before
+   activation, and the root launcher verifies the signed release again on every service start.
 
 ## Rules
 
