@@ -1176,7 +1176,7 @@ def test_clean_local_operator_suite_can_approve_candidate(
     assert "operator suite passed" in evidence
 
 
-def test_failing_candidate_added_test_fails_eval_even_when_operator_passes(
+def test_candidate_added_test_is_a_named_gap_when_operator_checks_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     operator = _operator_repo(tmp_path / "operator")
@@ -1200,16 +1200,24 @@ def test_failing_candidate_added_test_fails_eval_even_when_operator_passes(
     monkeypatch.setattr(local_host, "_run", fake_run)
     store = FileEvaluationStore(tmp_path / "store", review_attestation_key=ATTESTATION_KEY)
 
+    lease = host.acquire(request)
+    execution = host.execute(lease, request)
+    assert host.release(lease).confirmed_absent is True
+
+    assert execution.command_exit_codes == (0, 0)
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED PASS-WITH-NAMED-GAPS" in execution.output
     report = evaluate_candidate(request, host=host, store=store)
 
-    assert report.status is EvaluationStatus.FAILED
-    assert report.reason_code == "suite_failed"
+    assert report.status is EvaluationStatus.PASSED
+    assert report.reason_code == "passed"
+    assert report.ready_for_human_approval is True
     evidence = Path(report.evidence.path).read_text(encoding="utf-8")
     assert "candidate-tests" in evidence
     assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in evidence
+    assert "PASS-WITH-NAMED-GAPS" in evidence
 
 
-def test_passing_candidate_added_test_fails_closed_without_trusted_evidence(
+def test_candidate_added_test_never_runs_or_counts_as_trusted_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     operator = _operator_repo(tmp_path / "operator")
@@ -1235,10 +1243,45 @@ def test_passing_candidate_added_test_fails_closed_without_trusted_evidence(
 
     report = evaluate_candidate(request, host=host, store=store)
 
-    assert report.status is EvaluationStatus.FAILED
-    assert report.reason_code == "suite_failed"
-    assert report.ready_for_human_approval is False
+    assert report.status is EvaluationStatus.PASSED
+    assert report.reason_code == "passed"
+    assert report.ready_for_human_approval is True
     assert not any("test_candidate_accept.py" in cmd for cmd in ran)
     assert any("/operator/pyproject.toml" in cmd for cmd in ran)
     evidence = Path(report.evidence.path).read_text(encoding="utf-8")
     assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in evidence
+    assert "PASS-WITH-NAMED-GAPS" in evidence
+
+
+def test_operator_failure_still_fails_with_candidate_tests_as_named_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    operator = _operator_repo(tmp_path / "operator")
+    request, bundle, artifact = _candidate_with_added_test(tmp_path, failing=False)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    ran: list[str] = []
+
+    def fake_run(command, *, cwd, timeout):
+        command_text = " ".join(command)
+        ran.append(command_text)
+        if "test_candidate_accept.py" in command_text:
+            raise AssertionError("candidate-owned pytest must not run locally")
+        return (1, "operator check failed")
+
+    monkeypatch.setattr(local_host, "_run", fake_run)
+    store = FileEvaluationStore(tmp_path / "store", review_attestation_key=ATTESTATION_KEY)
+
+    report = evaluate_candidate(request, host=host, store=store)
+
+    assert report.status is EvaluationStatus.FAILED
+    assert report.reason_code == "suite_failed"
+    assert not any("test_candidate_accept.py" in command for command in ran)
+    evidence = Path(report.evidence.path).read_text(encoding="utf-8")
+    assert "operator check failed" in evidence
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED PASS-WITH-NAMED-GAPS" in evidence

@@ -814,14 +814,18 @@ def _grant_worker_uid_board_access(board_path: "Path") -> None:
 
 
 def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: str) -> None:
-    """Grant one dropped worker user rwX on its own named profile home.
+    """Give a dropped worker least-privilege access to its named profile.
 
-    Worker OS-isolation runs the task process as a low-privilege uid while the
-    profile directory stays root-owned. The worker must still read that
-    profile's `.env` and write its own state.db/sessions/logs, so the dispatcher
-    reasserts the named-user ACL immediately before spawn. Scope is deliberately
-    limited to named profiles under ``.../profiles/<name>``; the default root
-    profile is too broad to ACL-open as a side effect of a worker map.
+    The profile is deny-by-default: the mapped user can read/traverse it, but
+    can write only runtime state (``state.db`` and selected runtime dirs).
+    Control-plane files and trees stay read-only, including inherited default
+    ACLs under ``memories/`` and ``skills/``. The profile root itself is never
+    worker-writable; otherwise the worker could replace a read-only ``.env`` or
+    ``config.yaml`` by unlinking it through the writable parent directory.
+
+    Scope is deliberately limited to named profiles under
+    ``.../profiles/<name>``. ACL setup fails closed because a stale recursive
+    write grant from an older dispatcher is itself an isolation bypass.
     """
     if _IS_WINDOWS or not profile_home or not username:
         return
@@ -830,21 +834,140 @@ def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: 
         resolved = profile_path.resolve(strict=False)
     except OSError:
         resolved = profile_path
-    if resolved.parent.name != "profiles" or not profile_path.is_dir():
+    if resolved.parent.name != "profiles" or not resolved.is_dir():
         _log.warning(
             "kanban worker isolation: refusing to ACL-open non-profile home %s for %s",
             profile_home,
             username,
         )
         return
+    profile_path = resolved
     if not shutil.which("setfacl"):
-        _log.warning(
-            "kanban worker_uid_map is set but `setfacl` is unavailable; profile %s "
-            "will not be writable by dropped worker %s.",
-            profile_home,
-            username,
+        raise RuntimeError(
+            "kanban worker isolation: `setfacl` is unavailable; refusing to "
+            f"spawn mapped worker {username!r} with an unenforced profile ACL"
         )
-        return
+
+    def _set_profile_acl(target: Path, spec: str, *, recursive: bool = False) -> None:
+        args = ["setfacl"]
+        if recursive:
+            # Never follow a worker-controlled symlink outside the profile.
+            args.extend(["-R", "-P"])
+        args.extend(["-m", spec, str(target)])
+        try:
+            result = subprocess.run(args, check=False, capture_output=True)
+        except Exception as exc:  # pragma: no cover - defensive
+            raise RuntimeError(
+                f"kanban worker isolation: setfacl failed on {target} for {username}: {exc}"
+            ) from exc
+        if result.returncode != 0:
+            stderr = getattr(result, "stderr", b"")
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            detail = str(stderr or "").strip()
+            raise RuntimeError(
+                f"kanban worker isolation: setfacl failed on {target} for {username}"
+                + (f": {detail}" if detail else "")
+            )
+
+    # Revoke the old profile-wide write grant before filesystem preparation.
+    # This closes replacement attacks on root-level controls immediately.
+    _set_profile_acl(profile_path, f"u:{username}:r-x,m::rwx")
+
+    runtime_dir_names = (
+        "sessions",
+        "logs",
+        "cache",
+        "runtime",
+        "audio_cache",
+        "image_cache",
+        "document_cache",
+        "browser_screenshots",
+        "checkpoints",
+        "plans",
+        "workspace",
+        "sandboxes",
+    )
+    runtime_dirs: list[Path] = []
+    for dirname in runtime_dir_names:
+        path = profile_path / dirname
+        if path.is_symlink():
+            _log.warning(
+                "kanban worker isolation: refusing writable ACL on symlinked runtime dir %s",
+                path,
+            )
+            continue
+        try:
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError(
+                f"kanban worker isolation: could not prepare runtime dir {path}: {exc}"
+            ) from exc
+        if not path.is_dir():
+            raise RuntimeError(
+                f"kanban worker isolation: runtime path is not a directory: {path}"
+            )
+        runtime_dirs.append(path)
+
+    # SQLite needs WAL/SHM sidecars beside state.db. Pre-create them as root so
+    # the worker can use SQLite without write access on the profile root.
+    # Rollback-journal mode cannot satisfy this boundary because SQLite must
+    # unlink the journal at commit; fail closed on filesystems without WAL.
+    state_path = profile_path / "state.db"
+    if state_path.is_symlink():
+        raise RuntimeError(
+            f"kanban worker isolation: refusing symlinked state database {state_path}"
+        )
+    try:
+        new_or_empty = not state_path.exists() or state_path.stat().st_size == 0
+        conn = sqlite3.connect(str(state_path))
+        try:
+            row = conn.execute("PRAGMA journal_mode").fetchone()
+            mode = str(row[0]).lower() if row else ""
+            if mode != "wal":
+                row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                mode = str(row[0]).lower() if row else ""
+        finally:
+            conn.close()
+        if mode != "wal":
+            raise RuntimeError(
+                "mapped worker state.db requires WAL-capable storage; "
+                f"SQLite selected {mode or 'an unknown journal mode'}"
+            )
+        if new_or_empty:
+            os.chmod(state_path, 0o600)
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        raise RuntimeError(
+            f"kanban worker isolation: could not prepare {state_path}: {exc}"
+        ) from exc
+    if not state_path.is_file() or state_path.stat().st_nlink != 1:
+        raise RuntimeError(
+            f"kanban worker isolation: state database must be a single-link regular file: {state_path}"
+        )
+
+    state_paths = [state_path]
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    for suffix in ("-wal", "-shm"):
+        path = Path(f"{state_path}{suffix}")
+        if path.is_symlink():
+            raise RuntimeError(
+                f"kanban worker isolation: refusing symlinked state sidecar {path}"
+            )
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | nofollow | cloexec, 0o600)
+            os.close(fd)
+            st = path.stat()
+        except OSError as exc:
+            raise RuntimeError(
+                f"kanban worker isolation: could not prepare state sidecar {path}: {exc}"
+            ) from exc
+        if not path.is_file() or st.st_nlink != 1:
+            raise RuntimeError(
+                f"kanban worker isolation: state sidecar must be a single-link regular file: {path}"
+            )
+        state_paths.append(path)
+
     traverse_spec = f"u:{username}:--x,m::--x"
     parents: list[Path] = []
     cur = profile_path.parent
@@ -855,35 +978,35 @@ def _grant_dropped_worker_profile_access(profile_home: Optional[str], username: 
             break
         cur = cur.parent
     for parent in reversed(parents):
-        try:
-            subprocess.run(
-                ["setfacl", "-m", traverse_spec, str(parent)],
-                check=False,
-                capture_output=True,
-            )
-        except Exception as exc:  # pragma: no cover - defensive
-            _log.warning(
-                "setfacl traversal grant on worker profile parent %s for %s failed: %s",
-                parent,
-                username,
-                exc,
-            )
-    spec_access = f"u:{username}:rwX,m::rwX"
-    spec_default = f"d:u:{username}:rwX,d:m::rwX"
-    for args in (["-R", "-m", spec_access], ["-R", "-m", spec_default]):
-        try:
-            subprocess.run(
-                ["setfacl", *args, str(profile_path)],
-                check=False,
-                capture_output=True,
-            )
-        except Exception as exc:  # pragma: no cover - defensive
-            _log.warning(
-                "setfacl on worker profile %s for %s failed: %s",
-                profile_home,
-                username,
-                exc,
-            )
+        _set_profile_acl(parent, traverse_spec)
+
+    readonly_access = f"u:{username}:r-X,m::rwx"
+    readonly_default = f"d:u:{username}:r-X,d:m::rwx"
+    writable_access = f"u:{username}:rwX,m::rwx"
+    writable_default = f"d:u:{username}:rwX,d:m::rwx"
+
+    # Remove legacy descendant write ACLs and make future descendants
+    # read-only by default. Runtime paths are reopened narrowly below.
+    _set_profile_acl(profile_path, readonly_access, recursive=True)
+    _set_profile_acl(profile_path, readonly_default, recursive=True)
+
+    for path in runtime_dirs:
+        _set_profile_acl(path, writable_access, recursive=True)
+        _set_profile_acl(path, writable_default, recursive=True)
+    for path in state_paths:
+        _set_profile_acl(path, f"u:{username}:rw-,m::rwx")
+
+    # Explicit final reassertion for the highest-risk control-plane paths.
+    # Default ACLs keep root-created future memory/skill files read-only.
+    for dirname in ("memories", "skills"):
+        path = profile_path / dirname
+        if path.is_dir() and not path.is_symlink():
+            _set_profile_acl(path, readonly_access, recursive=True)
+            _set_profile_acl(path, readonly_default, recursive=True)
+    for relative in (".env", "config.yaml", "SOUL.md", "memories/MEMORY.md"):
+        path = profile_path / relative
+        if path.is_file() and not path.is_symlink():
+            _set_profile_acl(path, f"u:{username}:r--,m::rwx")
 
 
 def list_boards(*, include_archived: bool = True) -> list[dict]:

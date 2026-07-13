@@ -18,12 +18,12 @@ Grep candidate tests for each case and record `PRESENT: file::test_name` or `MIS
 
 Emit these sections in this order on every path; use `none` explicitly and never truncate silently.
 
-1. VERDICT: PASS, FAIL, or BLOCKED with the decisive reason, including PENDING-REMOTE-EVIDENCE when applicable.
+1. VERDICT: PASS, PASS-WITH-NAMED-GAPS, FAIL, or BLOCKED with the decisive reason.
 2. CANDIDATE: branch, full base/head SHAs, candidate/request/evidence digests, suite, and review/security receipt verification.
-3. GATE EVIDENCE: evaluator mode, every command and exit code, smoke and ruff results, tests executed/passed/failed/skipped, cleanup receipt, readiness, and run IDs. State `0 executed -- local sandbox runs no tests` when true.
-4. ACCEPTANCE MATRIX: verbatim criterion, MET/NOT-MET/FLAKY/UNVERIFIABLE, and an existing evidence pointer. Regeneration rows also say FIXED or STILL-OPEN.
+3. GATE EVIDENCE: evaluator mode, every command and exit code, operator-owned smoke/ruff/check results, cleanup receipt, readiness, and run IDs. Always state `0 trusted candidate-owned tests`; exit-91 markers are gaps, not results.
+4. ACCEPTANCE MATRIX: verbatim criterion, MET/NOT-MET/FLAKY/UNVERIFIABLE, and an existing static or trusted operator-owned evidence pointer. Regeneration rows also say FIXED or STILL-OPEN.
 5. RISK ASSESSMENT: full top set with B x L x N factors, covering tests, and PRESENT/MISSING boundary, negative, injection, and migration cases; one line below the cut.
-6. COVERAGE DELTA: changed symbol to executed covering test or UNTESTED. This is a static symbol map, never a percentage.
+6. COVERAGE DELTA: changed symbol to trusted operator-owned executed check or UNTESTED. Candidate-owned tests never close a row; never report a percentage.
 7. FLAKES: reruns used, both outcomes and run IDs, and durable quarantine candidates.
-8. NOT TESTED: absent local behavioral execution, regression gaps, one-interpreter/platform limits, no staging/canary/soak, migration reversibility gaps, and budget skips.
+8. NOT TESTED: each uncovered behavioral criterion/risk, missing trusted check, consequence, regression gaps, one-interpreter/platform limits, no staging/canary/soak, migration reversibility gaps, and budget skips.
 9. COST: evaluator invocations, rerun count, and conservative-reader cost.

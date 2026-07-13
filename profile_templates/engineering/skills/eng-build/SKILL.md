@@ -4,7 +4,7 @@ description: "Engineering pipeline BUILD stage: implement the planner's SPEC.md 
 version: 1.2.0
 author: OpenComputer
 license: MIT
-platforms: [linux, macos, windows]
+platforms: [linux]
 metadata:
   opencomputer:
     tags: [Engineering, Build, Executor, Codex, Claude, Pipeline]
@@ -31,8 +31,20 @@ claim in your handoff must trace to command output you ran yourself.
    branch contamination. Re-verify matching `[T<n>]` slices and continue from the first
    unbuilt slice. BASE remains the planner's pinned commit on every retry.
    The local spec hash is an as-built cross-check, NOT the eval expected value (see §7.4).
-4. Run EVERY acceptance command at BASE, each wrapped in `timeout` (`timeout 300` per
-   command, or one bounded combined run); record exit codes. Classify each:
+   Before baseline setup, run `git status --porcelain=v1` in the candidate worktree. Only
+   `?? SPEC.md` is allowed. Any other entry is **DIRTY-RESUME** from an interrupted/foreign
+   run: BLOCK with the raw status; never adopt, delete, or build over uncommitted leftovers.
+4. **Materialize BASE, do not merely name it.** Create a disposable detached worktree from
+   the planner-pinned commit before running any baseline command:
+   ```
+   BASELINE_ROOT=$(mktemp -d); BASELINE_WT="$BASELINE_ROOT/base"
+   git worktree add --detach "$BASELINE_WT" "$BASE"
+   ```
+   Verify `git -C "$BASELINE_WT" rev-parse HEAD` equals the FULL `$BASE`. Never run
+   baseline commands in the candidate worktree, even on resume: HEAD already contains
+   prior slices there, so those exits would not be baseline evidence.
+5. Run EVERY acceptance command with `workdir="$BASELINE_WT"`, each wrapped in `timeout`
+   (`timeout 300` per command, or one bounded combined run); record exit codes. Classify:
    - EXPECTED-RED — fails because the feature doesn't exist yet.
    - GREEN-GUARD — passes at base; must STILL pass at the end (regression guard).
    - BROKEN-GATE — fails for a reason unrelated to the spec (env, missing dep).
@@ -40,9 +52,17 @@ claim in your handoff must trace to command output you ran yourself.
      ride silently to the dispatcher SIGKILL with zero evidence.
    - FLAKE — changes verdict on an immediate re-run: record BOTH exits, do not chase it,
      report it in OBSERVED, NOT CHANGED. Never classify a flaky-red base as BROKEN-GATE.
-5. IF BROKEN-GATE: try exactly one `uv sync`-class remedy. Still broken → BLOCK the card
+6. After EACH command set `BASELINE_HEAD=$(git -C "$BASELINE_WT" rev-parse --verify
+   HEAD^{commit})` and run `git -C "$BASELINE_WT" status --porcelain=v1`. If HEAD differs
+   from FULL `$BASE` OR status has output, mark **BASELINE-DIRTY** and capture status/diff.
+   Stop using that evidence; run `git worktree remove --force "$BASELINE_WT"` and
+   `rm -rf "$BASELINE_ROOT"`. BLOCK the card after cleanup; never silently reuse a
+   command that left tracked or untracked residue. Cleanup failure also BLOCKS. Remove the
+   clean detached worktree after the final baseline command before continuing.
+7. IF BROKEN-GATE: try exactly one `uv sync`-class remedy in a NEW detached BASE worktree,
+   with the same dirty check. Still broken → BLOCK the card
    with the raw failure output. Never build on a gate you cannot read.
-6. Sanity-check spec vs repo: does each APPROACH file exist? (`ls`/`grep` each.)
+8. Sanity-check spec vs repo: does each APPROACH file exist? (`ls`/`grep` each.)
    - Mechanical drift (file renamed/moved, minor signature difference): proceed against
      the REAL path and record it in DEVIATIONS — never blind-create the spec's stale path.
    - Approach invalid (target module/architecture absent; an acceptance command can never

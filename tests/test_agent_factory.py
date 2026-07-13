@@ -30,6 +30,7 @@ from pathlib import Path
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
+FULL_COMMIT = "c" * 40
 SCRIPTS = REPO / "scripts"
 EMIT = SCRIPTS / "agent_factory_emit.sh"
 VERIFY = SCRIPTS / "agent_factory_verify.sh"
@@ -96,11 +97,14 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
     trusted_key.parent.mkdir(parents=True, exist_ok=True)
     trusted_key.parent.chmod(0o700)
     script = tmp_path / "eng_deploy.sh"
+    script_text = DEPLOY.read_text(encoding="utf-8").replace(
+        "/root/.hermes/deploy-approval/public-key.pem",
+        str(trusted_key),
+    )
+    artifact_root = tmp_path / "deploy-artifacts"
+    artifact_root.mkdir(exist_ok=True)
     script.write_text(
-        DEPLOY.read_text(encoding="utf-8").replace(
-            "/root/.hermes/deploy-approval/public-key.pem",
-            str(trusted_key),
-        ),
+        script_text.replace("/root/deploy-artifacts", str(artifact_root)),
         encoding="utf-8",
     )
     script.chmod(0o755)
@@ -113,9 +117,14 @@ def _signed_deploy_approval_env(
     deploy_task: str,
     approval_task: str,
     *,
+    target: str | None = None,
+    artifact: Path | None = None,
+    payload_overrides: dict[str, object] | None = None,
     public_key_file: Path | None = None,
     trust_root: Path | None = None,
 ) -> dict[str, str]:
+    import hashlib
+
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -130,6 +139,16 @@ def _signed_deploy_approval_env(
         "exp": int(time.time()) + 300,
         "nonce": "test-nonce",
     }
+    if target is not None or artifact is not None:
+        assert target is not None and artifact is not None
+        payload.update({
+            "v": 2,
+            "target": target,
+            "artifact_basename": artifact.name,
+            "artifact_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        })
+    if payload_overrides:
+        payload.update(payload_overrides)
     payload_b64 = _b64url(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     sig_b64 = _b64url(key.sign(payload_b64.encode("ascii")))
     public_raw = key.public_key().public_bytes(
@@ -151,6 +170,21 @@ def _signed_deploy_approval_env(
     else:
         env["ENG_DEPLOY_APPROVAL_PUBLIC_KEY"] = public_key_text
     return env
+
+
+def _approved_deploy_board(home: Path, board: str = "deploy-test") -> tuple[str, str]:
+    def oc(args):
+        env = {**os.environ, "HERMES_HOME": str(home)}
+        return subprocess.run(["oc", "kanban", *args], env=env, capture_output=True, text=True)
+
+    oc(["boards", "create", board, "--switch"])
+    approval = json.loads(oc(["--board", board, "create", "APPROVAL", "--json"]).stdout)["id"]
+    deploy = json.loads(oc([
+        "--board", board, "create", "deploy", "--assignee", "engineering-ops",
+        "--parent", approval, "--json",
+    ]).stdout)["id"]
+    oc(["--board", board, "complete", approval, "--summary", "approved by human"])
+    return approval, deploy
 
 
 # --------------------------------------------------------------------------- #
@@ -691,10 +725,13 @@ def test_eng_deploy_execute_maya_target_uses_allowlisted_ssh_flow(tmp_path):
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "ENG_DEPLOY_MAYA_HOST": "root@100.124.164.84",
         "ENG_DEPLOY_MAYA_HEALTH_URL": "http://127.0.0.1:8642/health",
-        **_signed_deploy_approval_env("b", "c", deploy, appr, trust_root=trust_root),
+        **_signed_deploy_approval_env(
+            "b", FULL_COMMIT, deploy, appr, target="maya-hermes-wheel", artifact=wheel,
+            trust_root=trust_root,
+        ),
     }
 
-    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c",
+    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", FULL_COMMIT,
                         "--target", "maya-hermes-wheel", "--wheel", str(wheel),
                         "--execute", "--deploy-task", deploy, "--approval-task", appr],
                        env=env, capture_output=True, text=True)
@@ -724,6 +761,14 @@ def test_eng_deploy_execute_maya_target_supports_local_vm_flow(tmp_path):
         encoding="utf-8",
     )
     python.chmod(0o755)
+    maya_python = fake_bin / "maya-python"
+    maya_python.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf 'maya-python %s\\n' \"$*\" >> {log}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    maya_python.chmod(0o755)
     for name in ("systemctl", "curl"):
         path = fake_bin / name
         path.write_text(
@@ -763,10 +808,14 @@ def test_eng_deploy_execute_maya_target_supports_local_vm_flow(tmp_path):
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "ENG_DEPLOY_MAYA_HOST": "local",
         "ENG_DEPLOY_MAYA_HEALTH_URL": "http://127.0.0.1:8642/health",
-        **_signed_deploy_approval_env("b", "c", deploy, appr, trust_root=trust_root),
+        "ENG_DEPLOY_MAYA_PYTHON": str(maya_python),
+        **_signed_deploy_approval_env(
+            "b", FULL_COMMIT, deploy, appr, target="maya-hermes-wheel", artifact=wheel,
+            trust_root=trust_root,
+        ),
     }
 
-    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", "c",
+    r = subprocess.run(["bash", str(deploy_script), "--branch", "b", "--commit", FULL_COMMIT,
                         "--target", "maya-hermes-wheel", "--wheel", str(wheel),
                         "--execute", "--deploy-task", deploy, "--approval-task", appr],
                        env=env, capture_output=True, text=True)
@@ -774,11 +823,186 @@ def test_eng_deploy_execute_maya_target_supports_local_vm_flow(tmp_path):
     assert r.returncode == 0, f"{r.stdout}\n{r.stderr}\n{log.read_text(encoding='utf-8') if log.exists() else ''}"
     assert "DEPLOY: EXECUTE OK" in r.stdout
     log_text = log.read_text(encoding="utf-8")
-    assert "python3 -m pip install --break-system-packages --force-reinstall --no-deps" in log_text
+    assert "maya-python -m pip install --force-reinstall --no-deps" in log_text
+    assert f"maya-python - {FULL_COMMIT}" in log_text
     assert "systemctl restart hermes-gateway.service" in log_text
     assert "curl -fsS http://127.0.0.1:8642/health" in log_text
     assert "scp " not in log_text
     assert "ssh " not in log_text
+
+
+def test_eng_deploy_rehashes_artifact_immediately_before_local_install(tmp_path):
+    home = tmp_path / "home"; home.mkdir()
+    approval, deploy = _approved_deploy_board(home, "rehash")
+    trust_root = tmp_path / "trust"
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
+    wheel = tmp_path / "candidate.whl"
+    wheel.write_bytes(b"approved wheel bytes")
+
+    fake_bin = tmp_path / "bin"; fake_bin.mkdir()
+    log = tmp_path / "deploy.log"
+    date = fake_bin / "date"
+    date.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf 'replacement bytes' > \"$TEST_DEPLOY_WHEEL\"\n"
+        "printf '2026-07-13T00:00:00Z\\n'\n",
+        encoding="utf-8",
+    )
+    date.chmod(0o755)
+    for name in ("python3", "systemctl", "curl"):
+        path = fake_bin / name
+        path.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '{name} %s\\n' \"$*\" >> {log}\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        "HERMES_KANBAN_BOARD": "rehash",
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "TEST_DEPLOY_WHEEL": str(wheel),
+        "ENG_DEPLOY_MAYA_HOST": "local",
+        **_signed_deploy_approval_env(
+            "b", FULL_COMMIT, deploy, approval, target="maya-hermes-wheel", artifact=wheel,
+            trust_root=trust_root,
+        ),
+    }
+    r = subprocess.run([
+        "bash", str(deploy_script), "--branch", "b", "--commit", FULL_COMMIT,
+        "--target", "maya-hermes-wheel", "--wheel", str(wheel), "--execute",
+        "--deploy-task", deploy, "--approval-task", approval,
+    ], cwd=str(REPO), env=env, capture_output=True, text=True)
+
+    assert r.returncode == 78, f"{r.stdout}\n{r.stderr}"
+    assert "artifact changed" in (r.stdout + r.stderr).lower()
+    assert not log.exists() or "pip install" not in log.read_text(encoding="utf-8")
+
+
+def test_eng_deploy_rejects_artifact_bound_field_mismatches(tmp_path):
+    home = tmp_path / "home"; home.mkdir()
+    approval, deploy = _approved_deploy_board(home, "binding")
+    trust_root = tmp_path / "trust"
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
+    wheel = tmp_path / "candidate.whl"
+    wheel.write_bytes(b"approved wheel bytes")
+
+    mismatches = (
+        {"target": "other-target"},
+        {"artifact_basename": "other.whl"},
+        {"artifact_sha256": "0" * 64},
+    )
+    for mismatch in mismatches:
+        env = {
+            **os.environ,
+            "HERMES_HOME": str(home),
+            "HERMES_KANBAN_BOARD": "binding",
+            **_signed_deploy_approval_env(
+                "b", "c", deploy, approval, target="maya-hermes-wheel", artifact=wheel,
+                payload_overrides=mismatch, trust_root=trust_root,
+            ),
+        }
+        r = subprocess.run([
+            "bash", str(deploy_script), "--branch", "b", "--commit", "c",
+            "--target", "maya-hermes-wheel", "--wheel", str(wheel), "--execute",
+            "--deploy-task", deploy, "--approval-task", approval,
+        ], cwd=str(REPO), env=env, capture_output=True, text=True)
+        assert r.returncode == 77, f"mismatch={mismatch}: {r.stdout}\n{r.stderr}"
+        assert "APPROVAL_TOKEN_MISMATCH" in (r.stdout + r.stderr)
+
+
+def test_eng_deploy_rejects_unsafe_artifact_basename_and_path(tmp_path):
+    home = tmp_path / "home"; home.mkdir()
+    approval, deploy = _approved_deploy_board(home, "unsafe-artifact")
+    trust_root = tmp_path / "trust"
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
+    wheel = tmp_path / "candidate.whl"
+    wheel.write_bytes(b"approved wheel bytes")
+
+    no_arg_env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        "HERMES_KANBAN_BOARD": "unsafe-artifact",
+        "HERMES_KANBAN_TASK": deploy,
+        **_signed_deploy_approval_env(
+            "b", "c", deploy, approval, target="maya-hermes-wheel", artifact=wheel,
+            payload_overrides={"artifact_basename": "../candidate.whl"}, trust_root=trust_root,
+        ),
+    }
+    unsafe_name = subprocess.run(
+        ["bash", str(deploy_script)], cwd=str(REPO), env=no_arg_env,
+        capture_output=True, text=True,
+    )
+    assert unsafe_name.returncode == 64
+    assert "artifact" in (unsafe_name.stdout + unsafe_name.stderr).lower()
+
+    symlink = tmp_path / "candidate-link.whl"
+    symlink.symlink_to(wheel)
+    unsafe_path = subprocess.run([
+        "bash", str(deploy_script), "--branch", "b", "--commit", "c",
+        "--target", "maya-hermes-wheel", "--wheel", str(symlink), "--execute",
+        "--deploy-task", deploy, "--approval-task", approval,
+    ], cwd=str(REPO), env={**os.environ, "HERMES_HOME": str(home)},
+        capture_output=True, text=True)
+    assert unsafe_path.returncode == 64
+    assert "artifact path" in (unsafe_path.stdout + unsafe_path.stderr).lower()
+
+
+def test_eng_deploy_no_argument_worker_mode_executes_only_signed_artifact(tmp_path):
+    home = tmp_path / "home"; home.mkdir()
+    approval, deploy = _approved_deploy_board(home, "no-arguments")
+    trust_root = tmp_path / "trust"
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
+    artifact_root = tmp_path / "deploy-artifacts"
+    wheel = artifact_root / "candidate.whl"
+    wheel.write_bytes(b"approved wheel bytes")
+
+    fake_bin = tmp_path / "bin"; fake_bin.mkdir()
+    log = tmp_path / "deploy.log"
+    for name in ("python3", "systemctl", "curl"):
+        path = fake_bin / name
+        path.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '{name} %s\\n' \"$*\" >> {log}\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+    maya_python = fake_bin / "maya-python"
+    maya_python.write_text(
+        "#!/usr/bin/env bash\n"
+        f"printf 'maya-python %s\\n' \"$*\" >> {log}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    maya_python.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        "HERMES_KANBAN_BOARD": "no-arguments",
+        "HERMES_KANBAN_TASK": deploy,
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "ENG_DEPLOY_MAYA_HOST": "local",
+        "ENG_DEPLOY_MAYA_PYTHON": str(maya_python),
+        **_signed_deploy_approval_env(
+            "b", FULL_COMMIT, deploy, approval, target="maya-hermes-wheel", artifact=wheel,
+            trust_root=trust_root,
+        ),
+    }
+    r = subprocess.run(
+        ["bash", str(deploy_script)], cwd=str(REPO), env=env,
+        capture_output=True, text=True,
+    )
+
+    assert r.returncode == 0, f"{r.stdout}\n{r.stderr}"
+    assert "DEPLOY: EXECUTE OK" in r.stdout
+    log_text = log.read_text(encoding="utf-8")
+    assert "maya-python -m pip install --force-reinstall --no-deps" in log_text
+    assert f"maya-python - {FULL_COMMIT}" in log_text
 
 
 # --------------------------------------------------------------------------- #

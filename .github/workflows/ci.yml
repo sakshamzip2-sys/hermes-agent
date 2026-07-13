@@ -129,8 +129,9 @@ jobs:
 
   # ─────────────────────────────────────────────────────────────────────
   # Gate: runs after everything. ``if: always()`` ensures it reports a
-  # status even when some deps were skipped. Only actual ``failure``
-  # results cause it to fail; ``skipped`` is treated as success.
+  # status even when some deps were skipped. Only ``success`` and an
+  # intentional ``skipped`` result are accepted; cancelled/unknown states
+  # fail closed so branch protection cannot report a false green.
   #
   # Branch protection should require ONLY this check.
   # ─────────────────────────────────────────────────────────────────────
@@ -159,9 +160,9 @@ jobs:
           echo "$RESULTS" | python3 -c "
           import json, sys
           results = json.load(sys.stdin)
-          failed = [r for r in results if r == 'failure']
-          if failed:
-              print(f'::error::{len(failed)} job(s) failed')
+          unacceptable = [r for r in results if r not in {'success', 'skipped'}]
+          if unacceptable:
+              print(f'::error::Required jobs ended in unacceptable states: {unacceptable}')
               sys.exit(1)
           print('All checks passed (or were skipped)')
           "

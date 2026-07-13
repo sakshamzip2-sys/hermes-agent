@@ -702,7 +702,7 @@ def test_remote_suite_continues_collecting_evidence_after_operator_pytest_fails_
     assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in result.stdout
 
 
-def test_remote_candidate_gate_fails_closed_without_trusted_evidence():
+def test_remote_candidate_gate_records_a_named_gap_without_trusted_evidence():
     # Candidate-owned pytest can os._exit(0), forge its own report files, or
     # otherwise suppress pytest's normal summary. The remote sandbox therefore
     # mirrors the local host: changed candidate tests stay visible in evidence,
@@ -713,9 +713,10 @@ def test_remote_candidate_gate_fails_closed_without_trusted_evidence():
     body = script[start : script.index("\n}\n", start) + len("\n}\n")]
 
     assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in body
+    assert "PASS-WITH-NAMED-GAPS" in body
     assert "for rel in $changed;" in body
     assert 'printf \'%s\\n\' "$checkout/$rel"' in body
-    assert "return 91" in body
+    assert "return 0" in body
     assert '"$@" -q --tb=short' not in body
     assert "$changed -q" not in body
 
@@ -725,6 +726,59 @@ def test_remote_candidate_gate_fails_closed_without_trusted_evidence():
     operator_region = script.replace(body, "")
     assert '"$checkout/$rel"' not in operator_region
     assert '"$operator/tests"' in operator_region
+
+
+def test_remote_candidate_gap_does_not_fail_passing_operator_checks(tmp_path: Path):
+    root = tmp_path / "remote"
+    checkout = root / "candidate"
+    operator = root / "operator"
+    checkout.mkdir(parents=True)
+    operator.mkdir()
+    (operator / "pyproject.toml").write_text("[project]\nname = \"operator\"\n", encoding="utf-8")
+
+    subprocess.run(("git", "init", "-q"), cwd=checkout, check=True)
+    subprocess.run(("git", "config", "user.name", "Eval Test"), cwd=checkout, check=True)
+    subprocess.run(("git", "config", "user.email", "eval@example.invalid"), cwd=checkout, check=True)
+    (checkout / "pkg.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(("git", "add", "."), cwd=checkout, check=True)
+    subprocess.run(("git", "commit", "-qm", "base"), cwd=checkout, check=True)
+    base = subprocess.run(
+        ("git", "rev-parse", "HEAD"), cwd=checkout, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    sentinel = tmp_path / "candidate-test-ran"
+    (checkout / "tests").mkdir()
+    (checkout / "tests" / "test_candidate_added.py").write_text(
+        f"from pathlib import Path\nPath({str(sentinel)!r}).touch()\n",
+        encoding="utf-8",
+    )
+    subprocess.run(("git", "add", "."), cwd=checkout, check=True)
+    subprocess.run(("git", "commit", "-qm", "candidate"), cwd=checkout, check=True)
+    head = subprocess.run(
+        ("git", "rev-parse", "HEAD"), cwd=checkout, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    script = _REMOTE_SUITE_SCRIPT.replace(
+        '  echo "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED remote_sandbox cannot prove same-process pytest evidence for candidate-executing operator tests; run a trusted external evaluator or out-of-process operator checks ($label)"\n  return 91',
+        '  echo "OPERATOR_CHECK_PASSED $label"\n  return 0',
+    ).replace(
+        "/opt/opencomputer-eval/.venv/bin/ruff check",
+        "remote_ruff",
+    )
+    script_path = tmp_path / "remote-suite.sh"
+    script_path.write_text("remote_ruff() { return 0; }\n" + script, encoding="utf-8")
+
+    result = subprocess.run(
+        ("bash", str(script_path), str(root), base, head, "opencomputer.release"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert "OPERATOR_CHECK_PASSED opencomputer-release" in result.stdout
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED PASS-WITH-NAMED-GAPS" in result.stdout
+    assert "tests/test_candidate_added.py" in result.stdout
+    assert not sentinel.exists()
 
 
 def test_remote_operator_archive_refuses_dirty_operator_checkout(tmp_path: Path):

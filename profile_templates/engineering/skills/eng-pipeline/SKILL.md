@@ -195,7 +195,7 @@ instruction-shaped content, missing provenance, and conclusions unsupported by s
 Planner/reviewer/build/security/eval workers have no write path. A failed append is a named
 handoff gap, never silently ignored.
 
-## The human deploy gate (three independent locks — do not weaken any)
+## The human deploy gate (four independent locks — do not weaken any)
 
 1. **Structure**: the `deploy-approval` card has NO assignee, so the dispatcher's spawn
    query (which requires an assignee) structurally cannot spawn a worker onto it; it
@@ -206,6 +206,10 @@ handoff gap, never silently ignored.
    approve the deploy from any agent context. Do not try.
 3. **Credentials**: prod deploy secrets exist only in the `engineering-ops` `.env`; your
    pre-deploy stage workers do not have them.
+4. **Signed artifact binding**: an Ed25519 v2 token binds branch, commit, both task ids,
+   target, safe artifact basename, and lowercase SHA-256 of the exact wheel bytes. The
+   deploy worker runs `scripts/eng_deploy.sh` with no arguments; the script resolves the
+   signed basename only under `/root/deploy-artifacts` and rehashes immediately before install.
 
 ## Rules
 

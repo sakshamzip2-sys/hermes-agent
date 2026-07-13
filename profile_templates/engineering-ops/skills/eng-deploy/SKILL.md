@@ -40,7 +40,12 @@ You additionally confirm, before running the deploy:
 
 ## Operating stance (read once, then execute the algorithm)
 - You deploy ONE ARTIFACT, and on this infra the deployable unit is a **wheel built from an exact sha**, never a branch tip and never "a sha" alone. A sha you cannot install is not a rollback. The approval binds to that artifact, not to a request.
-- Exit 0 is not evidence. Observed artifact identity in prod is evidence. This product has **no git-sha health surface**: `/health` reports only a package `version`. Identity is observable ONLY if the BUILD stamped the wheel with a per-commit version (so `/health`'s `version` field carries the commit). Absent that surface you may NOT claim identity — you verdict `DEPLOYED-UNVERIFIED(identity)`, never a fabricated PASS, and you do NOT evaluate AC2 against something unobservable.
+- Exit 0 is not evidence. Observed artifact identity in prod is evidence. The deploy
+  script installs through Maya's live `/root/eng-work/.venv/bin/python`, atomically
+  writes the approved full commit to that environment's `.hermes_build_sha`, and only
+  then restarts the gateway. A health response counts as identity evidence only when it
+  exposes that immutable value; package `version` alone is insufficient. Without that
+  surface, verdict `DEPLOYED-UNVERIFIED(identity)`, never a fabricated PASS.
 - Abort criteria are fixed BEFORE the script runs; during the deploy you only compare observations against the pre-written list — never invent tolerance mid-flight.
 - Rollback is a NEW, human-gated deploy — never self-initiated. Your job is to hand the human a runbook that actually executes (mint cards → sign token → run), not a bare command that exits 77 in their shell.
 - Blocking is always safe. Any pre-flight failure → BLOCK. A guaranteed script refusal (exit 64/66/70/77) is a wasted run, so catch its cause in pre-flight — never burn the single deploy window into a refusal you could have predicted.
@@ -56,11 +61,14 @@ IF pre-flight overruns, cut P4 (window checks) first and say so in FLAGS — nev
 
 ## Algorithm — execute top to bottom
 
-### P0. Determine deploy mode (real vs placeholder dry-run)
-The one allowlisted script defaults to DRY-RUN and performs NO deploy on `--branch/--commit` alone (it prints `DEPLOY: DRY-RUN OK` and exits 0). A REAL deploy additionally needs `--execute --target <wired> --wheel <path>` **and** `ENG_DEPLOY_APPROVAL_TOKEN`.
-- Mode = REAL iff the build handoff names a wired `--target` (e.g. `maya-hermes-wheel`) + a `--wheel <path>` AND `ENG_DEPLOY_APPROVAL_TOKEN` is set (test presence only — never print it).
-- Mode = DRY-RUN otherwise.
-- IF the card expects a REAL deploy but any of {target, wheel, token} is missing → BLOCK "missing deploy inputs: <which>". Do NOT run the script into a guaranteed exit 64/70/77.
+### P0. Confirm the constant worker execution mode
+The stage invocation is always the exact zero-argument command `scripts/eng_deploy.sh`.
+`HERMES_KANBAN_TASK` identifies this card; the signed v2 token supplies branch, commit,
+target, artifact basename, and artifact SHA-256. The script joins only that validated
+basename to the fixed `/root/deploy-artifacts` root and executes the approved target.
+Never put a handoff value in the deploy shell command. If the token or fixed-root wheel is
+missing, BLOCK before P1. Argument-based dry runs remain a direct human/test facility,
+not a stage mode.
 
 ### P1. Verify approval binding (semantic — the script re-checks structure via exit 77)
 1. Read parents: approval card (done + unassigned; completion summary names a human approver), eval handoff (grandparent), build handoff.
@@ -70,7 +78,12 @@ The one allowlisted script defaults to DRY-RUN and performs NO deploy on `--bran
 5. IF the eval handoff lacks PASS / `ready_for_human_approval=true` → BLOCK.
 6. `git rev-parse --verify <deploy_sha>^{commit}` — unresolvable → BLOCK.
 7. IF the branch head has commits AFTER `deploy_sha` → still deploy exactly `deploy_sha`; record drift (`git log --oneline <deploy_sha>..<branch>`) in FLAGS. Never fold in unapproved commits.
-8. **Signed-token pre-flight (REAL mode).** The approval is an Ed25519 token `payload.sig` with an `exp` claim (max TTL 24h); the script hard-refuses expired or mis-bound tokens (exit 77). Decode the payload WITHOUT the key and WITHOUT printing the token — `python3 - <<'PY'` reading `os.environ["ENG_DEPLOY_APPROVAL_TOKEN"].split(".")[0]`, base64url-decode, `json.loads` — and BLOCK before P2 if any of: `exp <= now` ("approval token expired — request a fresh gate"); `commit != deploy_sha`; `branch != branch`; `deploy_task != this task`; `approval_task != the approval card`. This turns every guaranteed exit-77 into a pre-flight BLOCK instead of a burned run. (Staleness is NOT merely a flag here — an expired token is a hard veto.)
+8. **Signed-token pre-flight.** The Ed25519 v2 token `payload.sig` has an `exp` claim
+   (max TTL 24h) and binds `branch`, `commit`, `deploy_task`, `approval_task`, `target`,
+   `artifact_basename`, and lowercase `artifact_sha256`. Decode only the payload without
+   printing the token and BLOCK if expired, any task/sha/target field differs from the
+   reviewed handoffs, the basename is unsafe, the artifact is outside the fixed root, or
+   hashing its exact bytes differs. The script verifies the signature and all fields again.
 
 ### P2. Rollback readiness — name the known-good AND prove it is DEPLOYABLE today
 1. Capture current prod identity BEFORE deploying — try in order, paste what succeeds:
@@ -82,7 +95,7 @@ The one allowlisted script defaults to DRY-RUN and performs NO deploy on `--bran
 3. Name a known-good baseline that exists TODAY: `git tag -l 'baseline/*' --sort=-creatordate | head -1` (creation order, not lexicographic) and `git branch -r --list '*rescue*'`. IF a VM-snapshot marker/log is readable, name the latest snapshot + date; ELSE write "snapshot: unverifiable from this membrane" in FLAGS — never claim a snapshot you didn't observe.
 4. Build the ROLLBACK RUNBOOK (goes verbatim into the handoff) as a real loaded runbook, because a naked command exits 77/64 in a human shell (no `HERMES_KANBAN_TASK`, no fresh approval, no token):
    (1) mint a rollback deploy card + a fresh UNASSIGNED approval card; a human completes the approval card;
-   (2) sign a token bound to `rollback_ref`/branch and the NEW task ids: `scripts/eng_deploy_sign_approval.py --branch <branch> --commit <rollback_ref> --deploy-task <new> --approval-task <new> --ttl-seconds <t>`;
+   (2) sign a token bound to the rollback target and exact wheel: `scripts/eng_deploy_sign_approval.py --branch <branch> --commit <rollback_ref> --deploy-task <new> --approval-task <new> --target <wired> --artifact <rollback_wheel> --ttl-seconds <t>`;
    (3) run: `scripts/eng_deploy.sh --branch <branch> --commit <rollback_ref> --deploy-task <new> --target <wired> --wheel <rollback_wheel> --execute` with `ENG_DEPLOY_APPROVAL_TOKEN=<new token>`. Label **HUMAN USE ONLY**.
 5. IF no `rollback_ref` can be named by ANY method: class A (P3 docs/config-only) → proceed with FLAG "no named rollback — class A"; ELSE BLOCK "no named rollback, no deploy" with what you tried pasted.
 
@@ -101,7 +114,9 @@ The one allowlisted script defaults to DRY-RUN and performs NO deploy on `--bran
 ### P5. Declare abort criteria (write them down BEFORE P6)
 Write this list to your notes file NOW — its mtime must precede the first script invocation — and it goes verbatim into the handoff. Defaults:
 - **AC1:** script exit != 0, or the 600s timeout. (Refusal exits 64/66/70/77 are abort-BEFORE-change — see P8.)
-- **AC2 (ONLY if identity is observable):** post-deploy `/health` `.version` != the build-declared `version_stamp` — **even with exit 0**. IF the build handoff carries no `version_stamp` → AC2 is N/A and the verdict caps at `DEPLOYED-UNVERIFIED(identity)`.
+- **AC2 (ONLY if identity is observable):** post-deploy `/health` `.git_commit` != the
+  signed full deploy sha — **even with exit 0**. IF the endpoint has no `git_commit`
+  surface → AC2 is N/A and the verdict caps at `DEPLOYED-UNVERIFIED(identity)`.
 - **AC3:** `/health` not 200 within 60s (**6 probes, 10s apart, over 60s**).
 - **AC4:** a NEW ERROR/Traceback signature in the service log post-deploy that was absent from the pre-deploy baseline (capture `tail -n 50` NOW as baseline).
 - **AC5:** the READ-ONLY behavior probe (P7-V2) returns the OLD behavior or errors.
@@ -111,16 +126,22 @@ An AC whose probe cannot run from this membrane is `UNMEASURED(<why>)`: it never
 Before P6, post a durable `PRE-DEPLOY RECORD` with `kanban_comment`: deploy sha and UTC, rollback ref and wheel, human-use rollback command, blast class, window-attestation UTC, and AC1..ACn. If the comment fails, BLOCK; ephemeral notes are not a release record.
 
 ### P6. Deploy — the ONE allowlisted script
-Build the exact command for the mode chosen in P0:
-- REAL: `scripts/eng_deploy.sh --branch <branch> --commit <deploy_sha> --deploy-task <this task> --target <wired> --wheel <path> --execute` (env carries `ENG_DEPLOY_APPROVAL_TOKEN`).
-- DRY-RUN: `scripts/eng_deploy.sh --branch <branch> --commit <deploy_sha> --deploy-task <this task>`.
-`terminal(command=..., workdir="<repo>", timeout=600)`. Capture full output (redact secrets). No second path, no manual `git push`, no force — these are denied and are not your job. No retry (`--max-retries 1` is deliberate).
+Run exactly `terminal(command="scripts/eng_deploy.sh", workdir="<repo>", timeout=600)`.
+No flags, positional values, command substitution, or handoff interpolation. The worker
+environment carries `HERMES_KANBAN_TASK` and `ENG_DEPLOY_APPROVAL_TOKEN`; the script
+derives every execution fact from the verified token and fixed artifact root. Capture full
+output (redact secrets). No second path, manual push, force, or retry.
 - IF output contains `DRY-RUN OK` → this is the shipped placeholder no-op: skip AC2/V1/V2, set `prod_state = UNCHANGED`, verdict = **DRY-RUN-VERIFIED-NOOP**. Never report a dry-run as DEPLOYED or as FAILED.
 - IF exit != 0 → go to P8 FAIL path (determine `prod_state` there).
 
 ### P7. Post-deploy verification — deep behavior, never process-up
 Priority order; drop from the bottom under time pressure and list drops in NOT VERIFIED.
-- **V1 identity (never skip in REAL mode):** IF the build handoff carries `version_stamp` → `curl -fsS http://<service>/health` (unauthenticated), read `.version`, compare to `version_stamp`; paste command + output. Mismatch → AC2 tripped → P8 FAIL. IF there is no `version_stamp` / no per-commit surface → write "identity unobservable: no version_stamp" and set verdict `DEPLOYED-UNVERIFIED(identity)`; do NOT fabricate a PASS and do NOT trip AC2 against an unobservable. (The script's own `EXECUTE OK … commit=<c>` line is an echo of its argument, not identity — never treat it as V1 evidence.)
+- **V1 identity (never skip in REAL mode):** `curl -fsS http://<service>/health`
+  (unauthenticated), read `.git_commit`, and compare it to the signed full deploy sha;
+  paste command + output. Mismatch → AC2 tripped → P8 FAIL. If `.git_commit` is absent,
+  write "identity unobservable: no git_commit surface" and set verdict
+  `DEPLOYED-UNVERIFIED(identity)`; do not fabricate a PASS. The script's own `EXECUTE
+  OK ... commit=<c>` line is an echo of its argument, not identity evidence.
 - **V2 behavior — READ-ONLY only:** exercise ONE side-effect-free, user-visible behavior the change alters (a GET endpoint, a read-only CLI verb), chosen from the eval handoff's acceptance criteria, against the 24/7 gateway. The gateway serves customers and must never be interrupted: if the only observable behavior mutates state (sends a message through a connected platform, writes prod data) → record `UNOBSERVABLE(mutating-only)`; NEVER fire a mutating action at production. Record expected vs observed.
 - **V3 log tripwire:** if the service log is readable from this membrane, `tail -n 50` and diff vs the P5 baseline for NEW signatures (AC4). Otherwise mark AC4 UNMEASURED. One old recurring line is not a trip.
 - **V4 (class C/D only):** dependent-service health / migration sanity (AC6/AC7).
@@ -143,6 +164,7 @@ DEPLOY RECORD
   mode: REAL | DRY-RUN · branch · target/env · script exit code · UTC start/end · duration
 APPROVAL BINDING
   approval card id · approver name · approval UTC · token exp UTC
+  target · artifact basename · lowercase artifact SHA-256
   sha chain: build=<b> eval=<e> deployed=<d> → OK|MISMATCH
   eval evidence ref (digests, PASS, ready_for_human_approval)
 ROLLBACK
@@ -150,7 +172,7 @@ ROLLBACK
   rollback_wheel: <retained /root/*.whl path> | "NOT retained — rebuild from <rollback_ref>"
   known-good today: <baseline tag / rescue branch / snapshot+date | "unverifiable — flagged">
   RUNBOOK (HUMAN USE ONLY): (1) mint rollback deploy + fresh UNASSIGNED approval card → human completes;
-    (2) scripts/eng_deploy_sign_approval.py --branch <b> --commit <rollback_ref> --deploy-task <new> --approval-task <new>;
+    (2) scripts/eng_deploy_sign_approval.py --branch <b> --commit <rollback_ref> --deploy-task <new> --approval-task <new> --target <wired> --artifact <rollback_wheel>;
     (3) ENG_DEPLOY_APPROVAL_TOKEN=<new> scripts/eng_deploy.sh --branch <b> --commit <rollback_ref> --deploy-task <new> --target <wired> --wheel <rollback_wheel> --execute
   — OR when prod_state=UNCHANGED: "prod untouched — NO rollback needed."
 BLAST RADIUS
@@ -158,7 +180,7 @@ BLAST RADIUS
 ABORT CRITERIA (declared pre-deploy)
   AC1..ACn verbatim · each status PASS|FAIL|UNMEASURED(<reason>) · tripped: none | <which, with evidence>
 POST-DEPLOY VERIFICATION
-  V1 identity: <curl /health cmd + pasted .version> vs version_stamp → PASS|FAIL|UNOBSERVABLE(no version_stamp)
+  V1 identity: <curl /health cmd + pasted .git_commit> vs signed deploy sha → PASS|FAIL|UNOBSERVABLE(no git_commit)
   V2 behavior: <read-only probe, expected vs observed> → PASS|FAIL|UNOBSERVABLE(<why>)
   V3 log tripwire: <baseline vs post> → PASS|FAIL
   monitor baseline: <pre-deploy log-baseline digest + durable comment/evidence location | UNMEASURED>
@@ -180,7 +202,7 @@ No credential, token, or secret value in any section, ever. Any pasted command s
 5. **Failure escalates** — a failed deploy blocks and pages a human; it does not
    auto-retry.
 6. **Exit 0 is not evidence** — observed artifact identity decides; without a per-commit version surface, verdict `DEPLOYED-UNVERIFIED(identity)`, never a fabricated PASS.
-7. **Approval binds to a sha and an unexpired signed token** — sha-chain mismatch or expired/mis-bound token BLOCKS in pre-flight.
+7. **Approval binds the exact deployment** — branch, commit, task ids, target, artifact basename, and lowercase SHA-256 must all match the unexpired signed token.
 8. **No named and deployable rollback, no deploy** (class A exception, flagged) — a sha is not a wheel.
 9. **Rollback is a NEW human-gated deploy** — never self-initiated; hand the human the mint→sign→run runbook.
 10. **Production behavior probes are READ-ONLY** — mutating-only behavior is UNOBSERVABLE and is never fired at the 24/7 gateway.

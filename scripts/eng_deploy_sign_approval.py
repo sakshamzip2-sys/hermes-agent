@@ -3,16 +3,19 @@
 
 This utility intentionally does not create or manage approval keys. A human or
 separate approval authority keeps the Ed25519 private key and uses this script to
-mint a short-lived token bound to one branch/commit/deploy-task/approval-task
-combination. The deploy worker receives only the token and public key.
+mint a short-lived token bound to one branch/commit/deploy-task/approval-task,
+target, artifact basename, and SHA-256 combination. The deploy worker receives
+only the token; the public key is installed separately at the deploy trust root.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -39,6 +42,28 @@ def _load_private_key(path: Path, passphrase_env: str | None) -> Ed25519PrivateK
     return key
 
 
+def _artifact_binding(path: Path) -> tuple[str, str]:
+    if not path.is_absolute():
+        raise ValueError("artifact path must be absolute")
+    if path.is_symlink():
+        raise ValueError("artifact path must not be a symlink")
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"artifact is not readable: {exc}") from exc
+    if resolved != path:
+        raise ValueError("artifact path must be canonical")
+    basename = path.name
+    if (
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.whl", basename)
+        or ".." in basename
+    ):
+        raise ValueError("artifact basename must be a safe .whl filename")
+    if not path.is_file():
+        raise ValueError("artifact must be a regular file")
+    return basename, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Mint an eng_deploy.sh signed approval token")
     p.add_argument("--private-key", required=True, type=Path, help="PEM Ed25519 private key held by the approver")
@@ -50,6 +75,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--commit", required=True)
     p.add_argument("--deploy-task", required=True)
     p.add_argument("--approval-task", required=True)
+    p.add_argument("--target", help="approved deployment target (required with --artifact)")
+    p.add_argument(
+        "--artifact", "--wheel", dest="artifact", type=Path,
+        help="exact wheel bytes to hash and bind (required with --target)",
+    )
     p.add_argument("--ttl-seconds", type=int, default=600)
     p.add_argument("--nonce", default=None, help="optional deterministic nonce for tests/audits")
     p.add_argument("--json", action="store_true", help="emit JSON with token, public_key, and payload")
@@ -61,6 +91,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.ttl_seconds <= 0 or args.ttl_seconds > 86400:
         print("eng_deploy_sign_approval.py: --ttl-seconds must be 1..86400", file=sys.stderr)
         return 64
+    if (args.target is None) != (args.artifact is None):
+        print("eng_deploy_sign_approval.py: --target and --artifact are required together", file=sys.stderr)
+        return 64
+    artifact_binding = None
+    if args.artifact is not None:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", args.target or ""):
+            print("eng_deploy_sign_approval.py: --target has an unsafe value", file=sys.stderr)
+            return 64
+        try:
+            artifact_binding = _artifact_binding(args.artifact)
+        except ValueError as exc:
+            print(f"eng_deploy_sign_approval.py: invalid artifact: {exc}", file=sys.stderr)
+            return 64
     try:
         key = _load_private_key(args.private_key, args.private_key_passphrase_env)
     except Exception as exc:
@@ -77,6 +120,14 @@ def main(argv: list[str] | None = None) -> int:
         "exp": int(time.time()) + args.ttl_seconds,
         "nonce": args.nonce or secrets.token_urlsafe(18),
     }
+    if artifact_binding is not None:
+        artifact_basename, artifact_sha256 = artifact_binding
+        payload.update({
+            "v": 2,
+            "target": args.target,
+            "artifact_basename": artifact_basename,
+            "artifact_sha256": artifact_sha256,
+        })
     payload_b64 = _b64url(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     sig_b64 = _b64url(key.sign(payload_b64.encode("ascii")))
     public_key = key.public_key().public_bytes(

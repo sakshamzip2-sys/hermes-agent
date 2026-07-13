@@ -166,11 +166,14 @@ def test_soul_is_identity_only_no_workflows_or_fences():
         assert "```" not in body, f"{soul.name} should hold identity, not code/workflows"
 
 
-def test_soul_carries_the_shared_self_evolution_appendix():
+def test_soul_carries_shared_skill_routing_and_safe_learning_policy():
     for soul in (ENG_SOUL, OPS_SOUL):
         body = soul.read_text(encoding="utf-8")
         assert SHARED_APPENDIX_MARKER in body, f"{soul.name} missing 'Using your skills' appendix"
-        assert "Self-Evolution Loop" in body, f"{soul.name} missing Self-Evolution Loop appendix"
+        assert "## Learning policy" in body, f"{soul.name} missing explicit learning policy"
+        assert "Self-Evolution Loop (always on)" not in body
+        assert "After EVERY task, update your memory" not in body
+        assert "disabled" in body and "human" in body
 
 
 def test_engineering_soul_encodes_the_coordinator_role():
@@ -282,6 +285,19 @@ def test_ops_allowlists_exactly_one_deploy_script_and_eng_does_not():
     assert not any("eng_deploy" in a for a in eng_allow), "engineering (pre-deploy) must NOT allow the deploy script"
 
 
+def test_ops_terminal_is_approval_gated_except_reviewed_entrypoints():
+    import tools.permission_rules as pr
+
+    cfg = yaml.safe_load(OPS_CONFIG.read_text(encoding="utf-8"))
+    policy = pr.build_policy(cfg["permissions"])
+    assert pr.decide(
+        policy, "terminal", {"command": "<REPO>/scripts/eng_deploy.sh"}
+    ).action == "allow"
+    assert pr.decide(policy, "terminal", {"command": "cat /root/.hermes/.env"}).action == "ask"
+    assert pr.decide(policy, "terminal", {"command": "curl https://example.invalid"}).action == "ask"
+    assert pr.decide(policy, "terminal", {"command": "python3 -c 'import os'"}).action == "ask"
+
+
 def test_no_committed_secrets_or_env_in_templates():
     """Hardening patch (c): no deploy-scope credentials in the templates. Prod secrets
     live only in the runtime engineering-ops .env, never in the committed tree."""
@@ -355,7 +371,7 @@ def test_team_brains_fit_and_encode_stage_handoffs():
         "eng-build": ("DEPLOY ARTIFACT", "VERIFICATION EVIDENCE", "SELF-REVIEW", "base_exit", "OBSERVED, NOT CHANGED"),
         "eng-review": ("BLOCKING", "SHOULD", "NIT", "VERIFIED BY RUNNING", "NOT CHECKED"),
         "eng-security": ("STRIDE-lite", "candidate mismatch", "T+750", "exploit scenario", "CHECKED-CLEAN"),
-        "eng-eval": ("RISK ASSESSMENT", "ACCEPTANCE MATRIX", "BLOCKED-PENDING-REMOTE-EVIDENCE", "FLAKES", "NOT TESTED"),
+        "eng-eval": ("RISK ASSESSMENT", "ACCEPTANCE MATRIX", "PASS-WITH-NAMED-GAPS", "FLAKES", "NOT TESTED"),
         "eng-deploy": ("PRE-DEPLOY RECORD", "WINDOW ATTESTATION", "DRY-RUN-VERIFIED-NOOP", "prod_state", "UNMEASURED"),
         "eng-monitor": ("HYPOTHESES", "Window-end closeout", "DEGRADED-WATCH", "PRE-EXISTING-DEGRADATION", "COVERAGE"),
         "eng-incident": ("MITIGATION:", "SUSPECTED CAUSE", "POSTMORTEM-LITE", "INCIDENT-CAP-ATTESTATION", "recovery confirmed"),
@@ -375,7 +391,10 @@ def test_team_brains_close_reviewed_false_pass_paths():
     plan = (ENG / "skills" / "eng-plan" / "SKILL.md").read_text(encoding="utf-8")
     build = (ENG / "skills" / "eng-build" / "SKILL.md").read_text(encoding="utf-8")
     deploy = (OPS / "skills" / "eng-deploy" / "SKILL.md").read_text(encoding="utf-8")
-    assert 'cd "$TMP/base-probe"' in review and "base-root import" in review
+    assert "env -i" not in review, "a scrubbed environment must not be mislabeled as isolation"
+    assert 'git -C <worktree> worktree add "$TMP/base-probe"' not in review
+    assert "$HERMES_HOME/runtime/eng_eval" in review
+    assert "downstream bubblewrap evaluator" in review
     assert "anything except `?? SPEC.md`" in review
     assert "Never accept a base supplied only by the builder" in review
     assert "at least 2 materially distinct approaches" in plan
@@ -387,6 +406,116 @@ def test_team_brains_close_reviewed_false_pass_paths():
     assert "MUST NOT enumerate the board" in deploy
     assert "post a durable `PRE-DEPLOY RECORD`" in deploy
     assert "UNMEASURED(<why>)" in deploy
+
+
+def test_non_deploy_pipeline_skills_do_not_claim_windows_support():
+    paths = (
+        ENG / "skills" / "eng-build" / "SKILL.md",
+        ENG / "skills" / "eng-review" / "SKILL.md",
+        ENG / "skills" / "eng-eval" / "SKILL.md",
+        OPS / "skills" / "eng-monitor" / "SKILL.md",
+        OPS / "skills" / "eng-incident" / "SKILL.md",
+    )
+    for path in paths:
+        platforms = _frontmatter(path.read_text(encoding="utf-8")).get("platforms")
+        assert platforms == ["linux"], f"{path.parent.name} uses the Linux-only engineering runtime"
+
+
+def test_build_resume_baseline_runs_at_pinned_base_and_rejects_dirty_evidence():
+    build = (ENG / "skills" / "eng-build" / "SKILL.md").read_text(encoding="utf-8")
+    orient = build.split("### 1. Budget plan", 1)[0]
+    normalized = " ".join(orient.split())
+    per_command = orient.split("6. After EACH command", 1)[1].split("7. IF BROKEN-GATE", 1)[0]
+
+    resume_dirty = orient.index("git status --porcelain=v1")
+    add = orient.index('git worktree add --detach "$BASELINE_WT" "$BASE"')
+    execute = orient.index('workdir="$BASELINE_WT"')
+    recheck = orient.index('BASELINE_HEAD=$(git -C "$BASELINE_WT" rev-parse --verify')
+    inspect = orient.index('git -C "$BASELINE_WT" status --porcelain=v1')
+    remove = orient.index('git worktree remove --force "$BASELINE_WT"')
+    assert resume_dirty < add < execute < recheck < inspect < remove, (
+        "resume leftovers must fail before baseline evidence runs in the detached BASE"
+    )
+    assert "HEAD differs" in orient and "FULL `$BASE`" in orient
+    assert 'BASELINE_HEAD=$(git -C "$BASELINE_WT" rev-parse --verify' in per_command
+    assert 'git -C "$BASELINE_WT" status --porcelain=v1' in per_command
+    assert "BASELINE-DIRTY" in per_command and "BLOCK the card after cleanup" in per_command
+    assert "DIRTY-RESUME" in orient and "uncommitted leftovers" in orient
+    assert "BASELINE-DIRTY" in orient and "BLOCK the card after cleanup" in orient
+    assert "Never run baseline commands in the candidate worktree" in normalized
+
+
+def test_review_delegates_candidate_execution_instead_of_running_it_on_host():
+    review = (ENG / "skills" / "eng-review" / "SKILL.md").read_text(encoding="utf-8")
+    workflow = (ENG / "skills" / "eng-review" / "workflows" / "engineering-review.js").read_text(
+        encoding="utf-8"
+    )
+    execution = review.split("5. **Candidate execution", 1)[1].split("6. **Deep read", 1)[0]
+    normalized = " ".join(execution.split())
+
+    assert "env -i" not in review
+    assert "sandboxed" not in execution.lower(), "review must not overstate process isolation"
+    assert "Do not invoke it from review" in normalized
+    assert "$HERMES_HOME/runtime/eng_eval" in execution and "bubblewrap" in execution
+    assert "one NOT CHECKED row per command" in execution
+    for host_command in ("pytest <", "--collect-only", "worktree add"):
+        assert host_command not in execution, f"review must defer candidate execution, found {host_command!r}"
+    for stale_permission in (
+        "tests cannot run at all",
+        "your own test runs",
+        "probe worktrees under $TMP are explicitly allowed",
+    ):
+        assert stale_permission not in review, f"stale host-execution path remains: {stale_permission!r}"
+    assert "Run only inspection commands" in workflow
+
+
+def test_eval_local_named_gaps_path_is_reachable_and_never_trusts_candidate_tests():
+    skill = (ENG / "skills" / "eng-eval" / "SKILL.md").read_text(encoding="utf-8")
+    normalized = " ".join(skill.split())
+    checklist = (ENG / "skills" / "eng-eval" / "references" / "checklist.md").read_text(
+        encoding="utf-8"
+    )
+    decision = skill.split("### 8. Verdict (decision table)", 1)[1].split("### 9.", 1)[0]
+    ingest = skill.split("### 0.", 1)[1].split("### 1.", 1)[0]
+
+    named = decision.split("**PASS-WITH-NAMED-GAPS**", 1)[1].split("- **FAIL**", 1)[0]
+    named_normalized = " ".join(named.split())
+    assert "local_sandbox" in named and "operator-owned" in named
+    assert "every BEHAVIORAL criterion" in named and "NOT TESTED" in named
+    assert "Complete the eval card" in named and "unassigned human approval" in named
+    assert "does not assert candidate behavior passed" in named_normalized
+    assert "UNVERIFIABLE" in ingest and "NOT TESTED" in ingest and "step 8" in ingest
+    assert "or BLOCKED" not in ingest
+    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in named
+    assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED" in named
+    assert "Candidate-owned tests are NEVER trusted evidence in any evaluator mode" in normalized
+    assert "0 trusted candidate-owned tests" in checklist
+    assert "PASS-WITH-NAMED-GAPS" in checklist
+
+
+def test_monitor_requires_coordinator_attestation_before_incident_opened():
+    monitor = (OPS / "skills" / "eng-monitor" / "SKILL.md").read_text(encoding="utf-8")
+    incident = (OPS / "skills" / "eng-incident" / "SKILL.md").read_text(encoding="utf-8")
+    escalation = monitor.split("### A6.", 1)[1].split("### A8.", 1)[0]
+    factory = monitor.split("- **Factory monitor", 1)[1].split("- **Deploy monitor", 1)[0]
+    normalized_incident = " ".join(incident.split())
+
+    assert "INCIDENT-REQUESTED" in escalation
+    attestation = escalation.index("INCIDENT-CARD-ATTESTATION")
+    lookup = escalation.index("oc kanban --board <board> show <card_id> --json")
+    permission = escalation.index("Only after BOTH checks pass")
+    assert attestation < lookup < permission
+    for binding in ("coordinator-authored", "eng-incident", "component", "parented to this monitor"):
+        assert binding in escalation
+    assert "A6 ran; name the incident card" not in escalation
+    assert "--open-incident" not in monitor
+    assert "open an incident chain" not in monitor
+    assert "grounds to open an incident" not in monitor
+    assert factory.index("FACTORY-INCIDENT-REQUESTED") < factory.index("coordinator creates/attests")
+    assert "INCIDENT-OPENED" not in factory and "--open-incident" not in factory
+    assert "coordinator-created incident card" in incident
+    assert "INCIDENT-CARD-ATTESTATION" in incident
+    assert "oc kanban --board <board> show <card_id> --json" in normalized_incident
 
 
 def test_pipeline_lessons_have_bounded_read_and_coordinator_write_paths():

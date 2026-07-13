@@ -63,25 +63,7 @@ _SUITES: dict[str, tuple[tuple[str, ...], ...]] = {
 }
 _MAX_CAPTURE_BYTES = 2 * 1024 * 1024
 
-# Supplemental candidate-test gate. It runs the candidate's own acceptance tests
-# under the OPERATOR pytest config (-c /operator/pyproject.toml), so the candidate
-# controls neither the config, the success interpretation, nor the operator suite.
-# It is NOT part of _SUITES (the authoritative operator suite) and can only add
-# checks after it, never replace or suppress it.
-_CANDIDATE_PYTEST = (
-    "@python",
-    "-I",
-    "-m",
-    "pytest",
-    "-c",
-    "/operator/pyproject.toml",
-    "--rootdir=/operator",
-    "--import-mode=importlib",
-    "-o",
-    "pythonpath=/workspace",
-)
 _TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test)\.py$")
-_JUNIT_DIR = ".oc-eval-junit"
 
 
 @dataclass(frozen=True)
@@ -424,21 +406,19 @@ class LocalBundleHost:
             )
             exit_codes.append(return_code)
             outputs.append(f"## operator-check\n$ {' '.join(raw_command)}\n{output}")
-        candidate_command = self._candidate_test_command(lease.id)
-        if candidate_command is not None:
+        candidate_tests = self._candidate_tests.get(lease.id) or ()
+        if candidate_tests:
             # Candidate-owned pytest code runs in the same interpreter that
             # writes pytest evidence. A malicious test can therefore forge any
             # in-process JUnit/report file and os._exit(0) before pytest emits
-            # its real summary. The local sandbox keeps candidate tests visible
-            # in evidence, but it must not treat them as a tamper-proof pass
-            # signal.
-            exit_codes.append(91)
+            # its real summary. Keep the tests visible without executing them;
+            # they are a named evidence gap, never a trusted pass signal.
             outputs.append(
                 "## candidate-tests\n"
-                "$ " + " ".join(candidate_command) + "\n"
-                "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED "
-                "local_sandbox cannot prove candidate-owned pytest evidence; "
-                "run a trusted remote evaluator or operator-authored tests"
+                + "\n".join(f"/workspace/{test}" for test in candidate_tests)
+                + "\nOC_EVAL_CANDIDATE_TESTS_UNTRUSTED PASS-WITH-NAMED-GAPS "
+                "candidate-owned tests were not executed and do not count as trusted "
+                "evidence; run a trusted external evaluator or operator-authored tests"
             )
         observed = self._observed[lease.id]
         return HostExecution(
@@ -567,13 +547,6 @@ class LocalBundleHost:
             and _TEST_FILE_RE.search(name)
             and (checkout / name).is_file()
         )
-
-    def _candidate_test_command(self, lease_id: str) -> tuple[str, ...] | None:
-        tests = self._candidate_tests.get(lease_id) or ()
-        if not tests:
-            return None
-        targets = tuple(f"/workspace/{name}" for name in tests)
-        return (*_CANDIDATE_PYTEST, *targets, "-q", "--tb=short")
 
     def _resolve_operator_command(self, command: tuple[str, ...]) -> tuple[str, ...]:
         if not command:

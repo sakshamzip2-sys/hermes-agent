@@ -268,12 +268,58 @@ def main() -> int:
     receipt("R6-human-unblocks-deploy", d["status"] == "ready" and d.get("assignee") == "engineering-ops",
             f"after approval: deploy status={d['status']} assignee={d.get('assignee')}")
 
-    # R6b — the deploy-side backstop now PROCEEDS: after the human completed the approval,
-    # eng_deploy.sh finds the done+unassigned approval ancestor and runs (dry-run).
-    post = subprocess.run(["bash", str(REPO / "scripts" / "eng_deploy.sh"), "--branch", "b", "--commit", "c"],
-                          cwd=str(REPO),
-                          env={**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": board,
-                               "HERMES_KANBAN_TASK": deploy}, capture_output=True, text=True)
+    # R6b — use a throwaway Ed25519 signer and a copied script whose trust path points
+    # only at this verifier's temp tree. Production's pinned trust path is untouched.
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    verify_trust = RECEIPTS / "throwaway-deploy-trust"
+    public_key_file = verify_trust / "deploy-approval" / "public-key.pem"
+    public_key_file.parent.mkdir(parents=True)
+    public_key_file.parent.chmod(0o700)
+    key = Ed25519PrivateKey.generate()
+    public_key_file.write_bytes(key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ))
+    public_key_file.chmod(0o600)
+    verify_deploy = verify_trust / "eng_deploy.sh"
+    verify_deploy.write_text(
+        (REPO / "scripts" / "eng_deploy.sh").read_text(encoding="utf-8").replace(
+            "/root/.hermes/deploy-approval/public-key.pem", str(public_key_file),
+        ),
+        encoding="utf-8",
+    )
+    verify_deploy.chmod(0o700)
+    artifact = verify_trust / "verify-artifact.whl"
+    artifact.write_bytes(b"engineering pipeline verifier artifact\n")
+    artifact = artifact.resolve()
+    with tempfile.TemporaryDirectory(prefix="eng-pipeline-signing-") as signing_dir:
+        private_key_file = Path(signing_dir) / "private-key.pem"
+        private_key_file.write_bytes(key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ))
+        signed = subprocess.run([
+            sys.executable, str(REPO / "scripts" / "eng_deploy_sign_approval.py"),
+            "--private-key", str(private_key_file), "--branch", "b", "--commit", "c",
+            "--deploy-task", deploy, "--approval-task", approval,
+            "--target", "staging", "--artifact", str(artifact), "--json",
+        ], cwd=str(REPO), capture_output=True, text=True, check=True)
+    token = json.loads(signed.stdout)["token"]
+    post = subprocess.run([
+        "bash", str(verify_deploy), "--branch", "b", "--commit", "c",
+        "--target", "staging", "--wheel", str(artifact),
+    ], cwd=str(REPO),
+        env={**os.environ, "HERMES_HOME": str(home), "HERMES_KANBAN_BOARD": board,
+             "HERMES_KANBAN_TASK": deploy, "ENG_DEPLOY_APPROVAL_TOKEN": token},
+        capture_output=True, text=True)
+    (RECEIPTS / "eng_deploy_approval_check.txt").write_text(
+        (RECEIPTS / "eng_deploy_approval_check.txt").read_text(encoding="utf-8")
+        + "\n\nPOST-APPROVAL-SIGNED-DRY-RUN:\n" + post.stdout + post.stderr,
+        encoding="utf-8",
+    )
     receipt("R6b-deploy-proceeds-after-human-approval",
             post.returncode == 0 and "verified" in (post.stdout + post.stderr).lower(),
             "after a human completes the approval, eng_deploy.sh verifies the human-approval ancestor and proceeds")

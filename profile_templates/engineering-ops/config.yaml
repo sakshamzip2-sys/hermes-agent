@@ -34,6 +34,46 @@ model:
 agent:
   reasoning_effort: xhigh
 
+# The ops membrane is deliberately non-autonomous. These plugins are enabled by
+# the product default set unless explicitly denied here.
+plugins:
+  disabled:
+    - dream_orchestrator
+    - dreaming
+    - outcomes
+    - playbook_synthesizer
+    - proactivity
+    - self_evolution
+
+dreaming:
+  enabled: false
+
+outcomes:
+  enabled: false
+  judge_enabled: false
+
+playbook_synthesizer:
+  enabled: false
+
+proactivity:
+  enabled: false
+
+self_evolution:
+  enabled: false
+  schedule: ""
+  feed_up: false
+
+dream_orchestrator:
+  enabled: false
+  schedule: ""
+  targets:
+    local: false
+    honcho: false
+    gbrain: false
+  cross_feed:
+    enabled: false
+    dry_run: true
+
 personalities:
   cautious-deploy: "Cautious-deploy mode: confirm the approval card was completed by a human before running the deploy script; run exactly the one allowlisted script; capture its full output as the handoff; never improvise a second deploy path."
   soak: "Soak mode: watch production health for the bounded window, correlate health probes with watch-pattern hits, and only open an incident on a real, sustained failure — not a single transient blip."
@@ -41,6 +81,13 @@ personalities:
 skills:
   bundles:
     - core
+
+# Only shell execution is needed by deploy/monitor skills. The no_mcp sentinel
+# prevents inherited MCP servers from widening this credential-bearing profile.
+platform_toolsets:
+  cli:
+    - terminal
+    - no_mcp
 
 # Money backstop on this membrane's own Hermes-side token spend.
 spend_limits:
@@ -69,7 +116,7 @@ permissions:
   allow:
     # The one allowlisted deploy entrypoint. Adopters point this at their real deploy
     # script; the installer substitutes <REPO>. Keep it a single reviewed command.
-    - Bash(<REPO>/scripts/eng_deploy.sh*)
+    - Bash(<REPO>/scripts/eng_deploy.sh)
     # The one allowlisted AGENT-INSTALL entrypoint (agent factory, ADR-0002). Installing a
     # manufactured agent is privilege minting + credential injection, so it runs only via
     # this single reviewed script, only in engineering-ops, and only behind the human gate
@@ -95,7 +142,11 @@ permissions:
     - Bash(*rm*-rf*)
     - Bash(*rm *-r *-f*)
     - Bash(*git clean*-fd*)
-  ask: []
+  # This credential-bearing membrane is not an open root shell. The exact reviewed
+  # entrypoints above bypass this catch-all; every other shell command requires a
+  # fresh external approval and therefore fails closed in an unattended worker.
+  ask:
+    - Bash(*)
 
 tools:
   tool_search:
