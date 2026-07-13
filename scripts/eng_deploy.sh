@@ -17,6 +17,8 @@
 # Worker usage (exact, no model-authored arguments): eng_deploy.sh
 # Manual/test usage: eng_deploy.sh --branch <branch> --commit <sha> [--target <name>] [--wheel <path>] [--deploy-task <id>] [--approval-task <id>] [--execute]
 set -euo pipefail
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONINSPECT OPENSSL_CONF OPENSSL_MODULES
 
 ORIGINAL_ARGC=$#
 BRANCH=""
@@ -63,7 +65,7 @@ if [ ! -x "$PYTHON_BIN" ] || [ ! -f "$RELEASE_HELPER" ]; then
   echo "eng_deploy.sh: REFUSE - fixed deploy control plane is incomplete." >&2
   exit 77
 fi
-if ! CONTROL_COMMIT="$("$PYTHON_BIN" - "$CONTROL_ROOT" <<'PY'
+if ! CONTROL_COMMIT="$("$PYTHON_BIN" -I - "$CONTROL_ROOT" <<'PY'
 import hashlib
 import json
 import os
@@ -90,7 +92,12 @@ if (
     or any(character not in "0123456789abcdef" for character in commit)
 ):
     raise SystemExit(1)
-for name in ("eng_deploy.sh", "eng_deploy_release.py", "eng_release_manifest.py"):
+for name in (
+    "eng_deploy.sh",
+    "eng_deploy_release.py",
+    "eng_release_manifest.py",
+    "eng_deploy_sign_approval.py",
+):
     expected = manifest["files"].get(name)
     path = root / name
     metadata = path.lstat()
@@ -109,7 +116,7 @@ PY
 fi
 
 path_metadata() {
-  "$PYTHON_BIN" - "$1" <<'PY'
+  "$PYTHON_BIN" -I - "$1" <<'PY'
 import os
 import stat
 import sys
@@ -128,7 +135,7 @@ PY
 }
 
 hash_artifact() {
-  "$PYTHON_BIN" - "$1" <<'PY'
+  "$PYTHON_BIN" -I - "$1" <<'PY'
 import hashlib
 import os
 import stat
@@ -171,7 +178,7 @@ validate_artifact_path() {
     echo "eng_deploy.sh: unsafe artifact path (symlinks are not allowed): $WHEEL" >&2
     exit 64
   fi
-  canonical="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$WHEEL")"
+  canonical="$("$PYTHON_BIN" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$WHEEL")"
   if [ "$canonical" != "$WHEEL" ]; then
     echo "eng_deploy.sh: unsafe artifact path (must be canonical): $WHEEL" >&2
     exit 64
@@ -208,7 +215,7 @@ validate_release_material_path() {
     echo "eng_deploy.sh: unsafe $kind path (symlinks are not allowed): $path" >&2
     exit 64
   fi
-  canonical="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$path")"
+  canonical="$("$PYTHON_BIN" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$path")"
   if [ "$canonical" != "$path" ] || [ ! -f "$path" ]; then
     echo "eng_deploy.sh: unsafe or missing $kind path: $path" >&2
     exit 66
@@ -315,7 +322,7 @@ if [ "$ORIGINAL_ARGC" -eq 0 ] && [ -n "$DEPLOY_TASK" ]; then
     fi
     IFS= read -r APPROVAL_TOKEN < "$APPROVAL_TOKEN_FILE" || true
   fi
-  token_fields="$("$PYTHON_BIN" - 3<<<"$APPROVAL_TOKEN" <<'PY' 2>/dev/null || true
+  token_fields="$("$PYTHON_BIN" -I - 3<<<"$APPROVAL_TOKEN" <<'PY' 2>/dev/null || true
 import base64
 import json
 import os
@@ -452,11 +459,15 @@ fi
 # direct/manual calls pass --deploy-task. The approval must be a direct parent of that
 # deploy task. --approval-task narrows which parent is accepted; without it, exactly one
 # done+unassigned direct parent must exist.
-approved="$("$PYTHON_BIN" - "${APPROVAL_TASK}" "${DEPLOY_TASK}" <<'PY' 2>/dev/null || echo ERROR
+approved="$("$PYTHON_BIN" -I - "${APPROVAL_TASK}" "${DEPLOY_TASK}" \
+  "${HERMES_KANBAN_DB:-}" \
+  "${HERMES_KANBAN_HOME:-${HERMES_HOME:-$HOME/.hermes}}" \
+  "${HERMES_KANBAN_BOARD:-}" <<'PY' 2>/dev/null || echo ERROR
 import os
 import re
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 explicit = (sys.argv[1] if len(sys.argv) > 1 else "") or ""
@@ -464,16 +475,12 @@ deploy_task = (sys.argv[2] if len(sys.argv) > 2 else "") or ""
 if not deploy_task:
     print("NO_DEPLOY_TASK"); sys.exit(0)
 
-override = os.environ.get("HERMES_KANBAN_DB", "").strip()
+override = (sys.argv[3] if len(sys.argv) > 3 else "").strip()
 if override:
     db_path = Path(override)
 else:
-    root = Path(
-        os.environ.get("HERMES_KANBAN_HOME", "").strip()
-        or os.environ.get("HERMES_HOME", "").strip()
-        or Path.home() / ".hermes"
-    )
-    board = os.environ.get("HERMES_KANBAN_BOARD", "").strip()
+    root = Path((sys.argv[4] if len(sys.argv) > 4 else "").strip())
+    board = (sys.argv[5] if len(sys.argv) > 5 else "").strip()
     if not board:
         current = root / "kanban" / "current"
         try:
@@ -485,10 +492,23 @@ else:
     db_path = root / "kanban.db" if board == "default" else root / "kanban" / "boards" / board / "kanban.db"
 if not db_path.is_absolute() or db_path.is_symlink() or not db_path.is_file():
     print("ERROR"); sys.exit(0)
-try:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-except Exception:
+conn = None
+
+def open_connection():
+    candidate = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    candidate.row_factory = sqlite3.Row
+    candidate.execute("PRAGMA busy_timeout=5000")
+    return candidate
+
+for attempt in range(10):
+    try:
+        conn = open_connection()
+        break
+    except sqlite3.OperationalError:
+        if attempt == 9:
+            break
+        time.sleep(0.1)
+if conn is None:
     print("ERROR"); sys.exit(0)
 
 def has_completion_event(task_id):
@@ -509,12 +529,20 @@ def is_human_done(row):
     task_id = row["id"] or ""
     return status == "done" and not assignee and has_completion_event(task_id)
 
-try:
-    deploy = conn.execute(
-        "SELECT id, status, assignee FROM tasks WHERE id = ?", (deploy_task,)
-    ).fetchone()
-except Exception:
-    deploy = None
+deploy = None
+for attempt in range(10):
+    try:
+        deploy = conn.execute(
+            "SELECT id, status, assignee FROM tasks WHERE id = ?", (deploy_task,)
+        ).fetchone()
+        if deploy is not None:
+            break
+    except sqlite3.OperationalError:
+        pass
+    if attempt < 9:
+        conn.close()
+        time.sleep(0.1)
+        conn = open_connection()
 if deploy is None:
     print("NO_DEPLOY_TASK"); sys.exit(0)
 try:
@@ -566,7 +594,7 @@ case "$approved" in
     ;;
 esac
 
-signed_approval="$("$PYTHON_BIN" - "${APPROVAL_PUBLIC_KEY_FILE}" "${BRANCH}" "${COMMIT}" "${DEPLOY_TASK}" "${VERIFIED_APPROVAL_TASK}" "${TARGET}" "${ARTIFACT_BASENAME}" "${ARTIFACT_SHA256}" "${ARTIFACT_BOUND}" "${MANIFEST_BASENAME}" "${MANIFEST_SHA256}" "${SIGNATURE_BASENAME}" "${SIGNATURE_SHA256}" "${RELEASE_PUBLIC_KEY_SHA256}" 3<<<"$APPROVAL_TOKEN" <<'PY' 2>/dev/null || echo ERROR
+signed_approval="$("$PYTHON_BIN" -I - "${APPROVAL_PUBLIC_KEY_FILE}" "${BRANCH}" "${COMMIT}" "${DEPLOY_TASK}" "${VERIFIED_APPROVAL_TASK}" "${TARGET}" "${ARTIFACT_BASENAME}" "${ARTIFACT_SHA256}" "${ARTIFACT_BOUND}" "${MANIFEST_BASENAME}" "${MANIFEST_SHA256}" "${SIGNATURE_BASENAME}" "${SIGNATURE_SHA256}" "${RELEASE_PUBLIC_KEY_SHA256}" 3<<<"$APPROVAL_TOKEN" <<'PY' 2>/dev/null || echo ERROR
 import base64
 import json
 import os
@@ -767,7 +795,7 @@ case "$TARGET" in
     # Spend the exact signed token only after every preflight has passed and
     # immediately before the release transaction. The root-only noclobber ledger
     # prevents replay of both task-file and direct human tokens.
-    token_digest="$(printf '%s' "$APPROVAL_TOKEN" | "$PYTHON_BIN" -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+    token_digest="$(printf '%s' "$APPROVAL_TOKEN" | "$PYTHON_BIN" -I -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
     install -d -m 700 "$APPROVAL_USED_DIR"
     used_dir_meta="$(path_metadata "$APPROVAL_USED_DIR" 2>/dev/null || true)"
     read -r used_dir_uid used_dir_mode used_dir_kind <<< "$used_dir_meta"
@@ -784,7 +812,7 @@ case "$TARGET" in
     if [ -n "$APPROVAL_TOKEN_FILE" ]; then
       rm -f -- "$APPROVAL_TOKEN_FILE"
     fi
-    "$PYTHON_BIN" "$RELEASE_HELPER" activate \
+    "$PYTHON_BIN" -I "$RELEASE_HELPER" activate \
       --artifact "$WHEEL" \
       --artifact-sha256 "$ARTIFACT_SHA256" \
       --commit "$COMMIT" \

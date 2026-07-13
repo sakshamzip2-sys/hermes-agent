@@ -55,18 +55,25 @@ release.
 
 The release path has four distinct operator-controlled phases:
 
-1. **Prepare.** After human approval, `scripts/eng_deploy_release.py prepare` validates the
+1. **Prepare.** After human approval, the installed commit-bound
+   `/opt/opencomputer/deploy-control/eng_deploy_release.py prepare` validates the
    pinned commit and staged wheel, rebuilds the exact wheel for comparison, creates a fresh
    lock-bound environment directly at its final path, copies the commit-pinned launcher,
    verifier, and systemd drop-in, seals the release tree, and writes an unsigned canonical
    `manifest.json`. Preparation does not switch or restart the service.
-   Before preparation, `scripts/eng_deploy_control_install.py` atomically installs the exact
-   commit's versioned, root-owned, read-only deploy control bundle under `/opt/opencomputer`.
-   The worker allowlist points only at this fixed path, never a development worktree.
+   Before preparation, the operator extracts `scripts/eng_deploy_control_install.py` directly
+   from the reviewed Git object with `git show <sha>:<path>` and runs it with `python3 -I` and a
+   clean environment. The installer verifies its own bytes against that commit and atomically
+   installs the exact versioned, root-owned, read-only deploy and signing tools under
+   `/opt/opencomputer`. The worker allowlist points only at this fixed path, never a development
+   worktree.
 2. **Sign and stage.** A separate offline Ed25519 release key signs the exact canonical manifest.
+   Signers use the same self-verifying installer to create a signer-owned versioned control bundle
+   outside the candidate checkout; private keys are never passed to mutable repository scripts.
    The wheel, manifest, detached signature, and fixed release public key are staged through the
    operator-controlled release channel with strict ownership, mode, and path checks.
-3. **Approve v3.** `scripts/eng_deploy_sign_approval.py` verifies the manifest signature and its
+3. **Approve v3.** The installed commit-bound `eng_deploy_sign_approval.py` verifies the manifest
+   signature and its
    commit/wheel binding before minting a short-lived v3 approval token. The token binds both task
    ids, branch, commit, target, wheel digest, manifest digest, signature digest, and release-key
    fingerprint. The deploy card receives only a non-secret receipt and remains blocked until the
@@ -84,8 +91,9 @@ own Python. Caller-selected trust anchors and systemctl paths are refused.
 
 First deployment is supported when no current symlink or release controls exist. If activation
 fails, the activator restores the previous symlink when one existed, restores or removes the prior
-control files as appropriate, restarts the service, and requires recovery health. Rolling back an
-already healthy deployment is a new human-gated deployment, not an automatic post-success action.
+control files as appropriate, restarts the service, and requires the original systemd definition
+and pre-deploy health identity to recover. Rolling back an already healthy deployment is a new
+human-gated deployment, not an automatic post-success action.
 
 This architecture being present in the repository is not evidence that it has been activated in
 production. Production status requires a matching signed receipt, immutable ledger, commit-bound

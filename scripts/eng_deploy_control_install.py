@@ -17,10 +17,13 @@ from pathlib import Path
 
 DEFAULT_VERSIONS_ROOT = Path("/opt/opencomputer/deploy-controls")
 DEFAULT_CURRENT_LINK = Path("/opt/opencomputer/deploy-control")
+INSTALLER_SOURCE = "scripts/eng_deploy_control_install.py"
+GIT_BIN = Path("/usr/bin/git")
 CONTROL_FILES = {
     "eng_deploy.sh": ("scripts/eng_deploy.sh", 0o555),
     "eng_deploy_release.py": ("scripts/eng_deploy_release.py", 0o444),
     "eng_release_manifest.py": ("scripts/eng_release_manifest.py", 0o444),
+    "eng_deploy_sign_approval.py": ("scripts/eng_deploy_sign_approval.py", 0o444),
 }
 
 
@@ -30,13 +33,22 @@ def _run(args: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 def _git_bytes(repo: Path, commit: str, source: str) -> bytes:
     return _run(
-        ["git", "-C", os.fspath(repo), "show", f"{commit}:{source}"],
+        [os.fspath(GIT_BIN), "-C", os.fspath(repo), "show", f"{commit}:{source}"],
         capture_output=True,
     ).stdout
 
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _verify_running_installer(repo: Path, commit: str) -> None:
+    if not sys.flags.isolated:
+        raise ValueError("installer must run with isolated Python (-I)")
+    running = Path(__file__).resolve(strict=True).read_bytes()
+    committed = _git_bytes(repo, commit, INSTALLER_SOURCE)
+    if running != committed:
+        raise ValueError("running installer does not match the exact requested commit")
 
 
 def _atomic_symlink(target: Path, link: Path) -> None:
@@ -53,7 +65,13 @@ def install_control(
         raise ValueError("commit must be a full lowercase Git SHA")
     repo = repo.resolve(strict=True)
     observed = _run(
-        ["git", "-C", os.fspath(repo), "rev-parse", f"{commit}^{{commit}}"],
+        [
+            os.fspath(GIT_BIN),
+            "-C",
+            os.fspath(repo),
+            "rev-parse",
+            f"{commit}^{{commit}}",
+        ],
         capture_output=True,
         text=True,
     ).stdout.strip()
@@ -116,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     ):
         raise SystemExit("deploy-control: production installation requires root")
     try:
+        _verify_running_installer(args.repo.resolve(strict=True), args.commit)
         release = install_control(
             repo=args.repo,
             commit=args.commit,

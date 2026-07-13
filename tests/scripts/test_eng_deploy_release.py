@@ -224,9 +224,13 @@ def _activation_fixture(tmp_path: Path) -> tuple[argparse.Namespace, Path, dict[
 def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, monkeypatch) -> None:
     args, final_release, _ = _activation_fixture(tmp_path)
     commands: list[list[str]] = []
+    baseline = release._HealthIdentity("open-computer", "0.18.8", None)
     monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
     monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
     monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
+    monkeypatch.setattr(release, "_capture_health_identity", lambda _url: baseline)
     monkeypatch.setattr(
         release,
         "_run",
@@ -251,10 +255,22 @@ def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, mo
 
 def test_failed_first_activation_restores_original_controls(tmp_path: Path, monkeypatch) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
+    baseline = release._HealthIdentity("open-computer", "0.18.8", None)
     probe_results = iter((False, True))
+    probes: list[tuple[str | None, release._HealthIdentity | None]] = []
     monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
     monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
-    monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: next(probe_results))
+    monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
+    monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
+    monkeypatch.setattr(release, "_capture_health_identity", lambda _url: baseline)
+    monkeypatch.setattr(
+        release,
+        "_probe",
+        lambda _url, commit, **kwargs: probes.append(
+            (commit, kwargs.get("expected_identity"))
+        )
+        or next(probe_results),
+    )
     monkeypatch.setattr(
         release,
         "_run",
@@ -269,7 +285,32 @@ def test_failed_first_activation_restores_original_controls(tmp_path: Path, monk
     assert not (final_release / release.release_manifest.SIGNATURE_NAME).exists()
     for path, original in old_controls.items():
         assert path.read_bytes() == original
+    assert probes == [(args.commit, None), (None, baseline)]
     assert not list(args.ledger_root.glob("*.json")) if args.ledger_root.exists() else True
+
+
+def test_failed_first_activation_rejects_changed_systemd_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    args, _final_release, _old_controls = _activation_fixture(tmp_path)
+    service_identities = iter(("service-v1", "attacker-service"))
+    baseline = release._HealthIdentity("open-computer", "0.18.8", None)
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
+    monkeypatch.setattr(
+        release, "_service_identity", lambda *_args: next(service_identities)
+    )
+    monkeypatch.setattr(release, "_capture_health_identity", lambda _url: baseline)
+    monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        release,
+        "_run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0),
+    )
+
+    with pytest.raises(RuntimeError, match="systemd service identity did not recover"):
+        release._activate(args)
 
 
 def test_post_health_ledger_failure_rolls_back_to_previous_identity(
@@ -288,6 +329,8 @@ def test_post_health_ledger_failure_rolls_back_to_previous_identity(
     monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
     monkeypatch.setattr(release, "_release_commit", lambda _path: previous_commit)
     monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
+    monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
     monkeypatch.setattr(
         release,
         "_probe",

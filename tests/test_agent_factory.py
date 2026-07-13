@@ -131,12 +131,15 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
     manifest_helper = tmp_path / "eng_release_manifest.py"
     manifest_helper.write_text("# test manifest helper\n", encoding="utf-8")
     manifest_helper.chmod(0o444)
+    approval_signer = tmp_path / "eng_deploy_sign_approval.py"
+    approval_signer.write_text("# test approval signer\n", encoding="utf-8")
+    approval_signer.chmod(0o444)
     control_manifest = {
         "schema_version": 1,
         "git_commit": FULL_COMMIT,
         "files": {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (script, release_helper, manifest_helper)
+            for path in (script, release_helper, manifest_helper, approval_signer)
         },
     }
     manifest_path = tmp_path / "control-manifest.json"
@@ -723,6 +726,38 @@ def test_eng_deploy_source_has_no_skip_env_var():
         "the fail-open (skip-var AND worker-env) guard construction must be gone"
 
 
+def test_eng_deploy_isolates_privileged_python_from_hostile_cwd(tmp_path):
+    trust_root = tmp_path / "trust"
+    control_root = tmp_path / "control"
+    control_root.mkdir()
+    deploy_script = _deploy_script_with_trust_anchor(control_root, trust_root)
+    hostile = tmp_path / "candidate"
+    hostile.mkdir()
+    marker = tmp_path / "hostile-imported"
+    (hostile / "hashlib.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('loaded')\n"
+        "raise RuntimeError('hostile cwd import')\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.fspath(hostile),
+        "PYTHONSTARTUP": os.fspath(hostile / "hashlib.py"),
+        "OPENSSL_CONF": os.fspath(hostile / "openssl.cnf"),
+    }
+
+    result = subprocess.run(
+        ["bash", os.fspath(deploy_script), "--help"],
+        cwd=hostile,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+
+
 def test_eng_deploy_proceeds_with_explicit_approval_task(tmp_path):
     """A non-worker call WITH --deploy-task + direct-parent approval proceeds."""
     home = tmp_path / "home"; home.mkdir()
@@ -911,7 +946,7 @@ def test_eng_deploy_execute_maya_target_supports_local_vm_flow(tmp_path):
     assert "ssh " not in log_text
 
 
-def test_eng_deploy_rehashes_artifact_immediately_before_local_install(tmp_path):
+def test_eng_deploy_ignores_path_injected_artifact_mutator(tmp_path):
     home = tmp_path / "home"; home.mkdir()
     approval, deploy = _approved_deploy_board(home, "rehash")
     trust_root = tmp_path / "trust"
@@ -970,9 +1005,13 @@ def test_eng_deploy_rehashes_artifact_immediately_before_local_install(tmp_path)
         "--deploy-task", deploy, "--approval-task", approval,
     ], cwd=str(REPO), env=env, capture_output=True, text=True)
 
-    assert r.returncode == 78, f"{r.stdout}\n{r.stderr}"
-    assert "artifact changed" in (r.stdout + r.stderr).lower()
-    assert not log.exists() or "pip install" not in log.read_text(encoding="utf-8")
+    assert r.returncode == 0, f"{r.stdout}\n{r.stderr}"
+    assert wheel.read_bytes() == b"approved wheel bytes"
+    target_body = DEPLOY.read_text(encoding="utf-8").split('case "$TARGET" in', 1)[1]
+    assert target_body.index("verify_release_materials_unchanged") < target_body.index(
+        '"$PYTHON_BIN" -I "$RELEASE_HELPER" activate'
+    )
+    assert not log.exists() or "replacement bytes" not in log.read_text(encoding="utf-8")
 
 
 def test_eng_deploy_rejects_artifact_bound_field_mismatches(tmp_path):

@@ -246,13 +246,71 @@ finally:
     _run([os.fspath(python), "-c", code, commit])
 
 
-def _probe(url: str, commit: str | None, attempts: int = 6) -> bool:
+class _HealthIdentity(NamedTuple):
+    platform: str
+    version: str
+    git_commit: str | None
+
+
+def _read_health(url: str) -> tuple[int, dict[str, object]]:
+    with urllib.request.urlopen(url, timeout=10) as response:
+        return response.status, json.load(response)
+
+
+def _health_identity(payload: dict[str, object]) -> _HealthIdentity:
+    platform = payload.get("platform")
+    version = payload.get("version")
+    commit = payload.get("git_commit")
+    if not isinstance(platform, str) or not platform:
+        raise RuntimeError("health response has no platform identity")
+    if not isinstance(version, str) or not version:
+        raise RuntimeError("health response has no version identity")
+    if commit is not None and not isinstance(commit, str):
+        raise RuntimeError("health response has an invalid commit identity")
+    return _HealthIdentity(platform, version, commit)
+
+
+def _capture_health_identity(url: str) -> _HealthIdentity:
+    status, payload = _read_health(url)
+    if status != 200 or payload.get("status") != "ok":
+        raise RuntimeError("existing service health is not recoverable")
+    return _health_identity(payload)
+
+
+def _service_identity(systemctl: str, service: str) -> str:
+    _run([systemctl, "is-active", "--quiet", service])
+    return _run(
+        [
+            systemctl,
+            "show",
+            service,
+            "--property=FragmentPath",
+            "--property=DropInPaths",
+            "--property=ExecStart",
+            "--no-pager",
+        ],
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+def _probe(
+    url: str,
+    commit: str | None,
+    attempts: int = 6,
+    *,
+    expected_identity: _HealthIdentity | None = None,
+) -> bool:
     for attempt in range(attempts):
         try:
-            with urllib.request.urlopen(url, timeout=10) as response:
-                payload = json.load(response)
-            if response.status == 200 and payload.get("status") == "ok":
-                if commit is None or payload.get("git_commit") == commit:
+            status, payload = _read_health(url)
+            if status == 200 and payload.get("status") == "ok":
+                identity_matches = expected_identity is None or (
+                    _health_identity(payload) == expected_identity
+                )
+                if identity_matches and (
+                    commit is None or payload.get("git_commit") == commit
+                ):
                     return True
         except Exception:
             pass
@@ -638,6 +696,10 @@ def _activate(args: argparse.Namespace) -> int:
     with _deployment_lock(args.lock_path):
         previous = _optional_current_release(args.current_link, args.release_root)
         previous_commit = _release_commit(previous) if previous is not None else None
+        previous_service_identity = _service_identity(args.systemctl, args.service)
+        bootstrap_health_identity = (
+            _capture_health_identity(args.health_url) if previous is None else None
+        )
         previous_link_snapshot = _snapshot_link(args.previous_link)
         signature_install = final_release / release_manifest.SIGNATURE_NAME
         if signature_install.exists():
@@ -722,8 +784,18 @@ def _activate(args: argparse.Namespace) -> int:
                     _restore_file(path, snapshot)
                 _run([args.systemctl, "daemon-reload"])
                 _run([args.systemctl, "restart", args.service])
+                if (
+                    _service_identity(args.systemctl, args.service)
+                    != previous_service_identity
+                ):
+                    raise RuntimeError(
+                        "deploy failed and previous systemd service identity did not recover"
+                    )
                 if not _probe(
-                    args.health_url, previous_commit, attempts=args.health_attempts
+                    args.health_url,
+                    previous_commit,
+                    attempts=args.health_attempts,
+                    expected_identity=bootstrap_health_identity,
                 ):
                     raise RuntimeError(
                         "deploy failed and previous service identity did not recover"

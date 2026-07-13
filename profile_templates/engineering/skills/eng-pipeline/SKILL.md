@@ -185,26 +185,39 @@ step.
 1. Re-read the done, unassigned approval and eval receipt. Pin one full commit, branch,
    target, approval id, and deploy id. Refuse branch-tip aliases.
 2. On Maya, stage the exact candidate wheel as a canonical root-owned, non-symlink file
-   under `/root/deploy-artifacts`, mode `0444`. Run `scripts/eng_deploy_control_install.py
-   --repo <repo> --commit <full-sha>` to atomically install the exact commit's deploy
-   entrypoint, activator, and verifier at `/opt/opencomputer/deploy-control`. The model
-   cannot invoke this operator-only installer. Then run
-   `scripts/eng_deploy_release.py prepare` with its exact digest, repository, source Python,
-   runtime config paths, database-backup reference, and an explicit rollback-safety reason.
+   under `/root/deploy-artifacts`, mode `0444`. Extract the reviewed installer directly
+   from Git, never from the mutable worktree: `/usr/bin/git -C <repo> show
+   <full-sha>:scripts/eng_deploy_control_install.py >
+   /root/deploy-control-installer-<full-sha>.py`. Run it with a clean environment and
+   isolated Python: `env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/python3 -I
+   /root/deploy-control-installer-<full-sha>.py --repo <repo> --commit <full-sha>`.
+   It verifies its own bytes against that commit, then atomically installs the exact
+   commit's deploy entrypoint, activator, manifest tool, and approval signer at
+   `/opt/opencomputer/deploy-control`. The model cannot invoke this operator-only
+   installer. Then run `/usr/bin/python3 -I
+   /opt/opencomputer/deploy-control/eng_deploy_release.py prepare` with the exact digest,
+   repository, source Python, runtime config paths, database-backup reference, and an
+   explicit rollback-safety reason.
    Preparation uses a clean detached worktree, reproduces and compares the wheel, creates a
    fresh lock-bound environment directly at its final path, copies commit-pinned controls,
    seals the tree, and emits an unsigned canonical `manifest.json`. It must not switch the
    current symlink, restart the service, or claim deployment.
-3. Transfer the exact canonical manifest to the isolated signer. With a release-manifest
-   Ed25519 private key that is distinct from the deploy-approval key, run
-   `scripts/eng_release_manifest.py sign --manifest <manifest.json> --private-key
-   <release-key> --signature <artifact>.manifest.sig`. Verify the detached signature before
-   staging the unchanged manifest and signature as root-owned immutable release materials.
+3. On each isolated signer, extract that same installer from the reviewed Git object and
+   install it to a signer-owned version root and stable link outside the candidate checkout,
+   for example `--versions-root ~/.local/share/opencomputer/deploy-controls --current-link
+   ~/.local/share/opencomputer/deploy-control`. Use isolated Python and the clean environment
+   above. Transfer the exact canonical manifest to the release signer. With a release-manifest
+   Ed25519 private key that is distinct from the deploy-approval key, run `python3 -I
+   ~/.local/share/opencomputer/deploy-control/eng_release_manifest.py sign --manifest
+   <manifest.json> --private-key <release-key> --signature <artifact>.manifest.sig`.
+   Verify the detached signature before staging the unchanged manifest and signature as
+   root-owned immutable release materials.
    Install only the corresponding public key at the fixed trust anchor
    `/root/.hermes/release-manifest/public-key.pem`; never transfer the private key to Maya.
 4. On the isolated approval signer, mint a short-lived v3 token only after verifying the
    signed manifest and its exact commit/wheel binding:
-   `scripts/eng_deploy_sign_approval.py --private-key <approval-key> --branch <branch>
+   `python3 -I ~/.local/share/opencomputer/deploy-control/eng_deploy_sign_approval.py
+   --private-key <approval-key> --branch <branch>
    --commit <full-sha> --deploy-task <deploy-id> --approval-task <approval-id> --target
    maya-hermes-wheel --artifact <exact-wheel> --manifest <artifact>.manifest.json
    --manifest-signature <artifact>.manifest.sig --release-public-key <release-public-key>
