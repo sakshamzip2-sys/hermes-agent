@@ -21,23 +21,16 @@ claim in your handoff must trace to command output you ran yourself.
 ## Algorithm
 ### 0. Orient, resume-check, and baseline (before ANY edit)
 1. Read `SPEC.md` fully. Confirm `git rev-parse --abbrev-ref HEAD` == `feat/eng-<reqid>`.
-2. **Find the TRUE branch point — never assume HEAD is it.** This card runs with
-   `--max-retries 2`; a SIGKILLed attempt leaves its own `SPEC:`-trailer commits on the
-   branch, so re-baselining at HEAD would hide attempt-1's hunks from §6 self-review AND
-   feed eng-review a `--base` that skips them (they reach merge unreviewed). Walk HEAD
-   back past every commit whose body carries a `SPEC:` trailer:
-   ```
-   BASE=$(git rev-parse HEAD)
-   while git log -1 --format=%B "$BASE" | grep -q '^SPEC: '; do BASE=$(git rev-parse "$BASE^"); done
-   ```
-   Fallback if that is ambiguous (shallow/detached): `BASE=$(git merge-base "$(git
-   rev-parse --abbrev-ref origin/HEAD 2>/dev/null || echo origin/main)" HEAD)`.
-   **RESUME RULE:** if the tree is dirty OR HEAD already carries `SPEC:`-trailer commits,
-   you are RESUMING a killed attempt — set BASE to that pre-pipeline commit (NOT current
-   HEAD), read the existing commits' `[T<n>]` refs to see which slices already landed,
-   re-verify them against their slices, and continue from the first unbuilt slice.
-3. Capture the spec hash (an as-built cross-check, NOT the eval expected value — see §7.4):
-   `SPEC_SHA=$( (sha256sum SPEC.md 2>/dev/null || shasum -a 256 SPEC.md) | cut -c1-64 )`
+2. Capture the current spec hash: `SPEC_SHA=$( (sha256sum SPEC.md 2>/dev/null || shasum -a 256 SPEC.md) | cut -c1-64 )`.
+3. **Use the planner-pinned true branch point.** Read full `base_sha` and `spec_sha256`
+   from the plan handoff. BLOCK if either is absent, if the spec hash differs, if BASE is
+   not a commit, or if `git merge-base --is-ancestor "$BASE" HEAD` fails. Never derive BASE
+   by walking generic `SPEC:` trailers: older merged deliveries carry them too.
+   **RESUME RULE:** inspect only `git log "$BASE"..HEAD`. Every existing pipeline commit
+   in that range must carry `SPEC: ${SPEC_SHA:0:12}`; a different/missing trailer BLOCKS as
+   branch contamination. Re-verify matching `[T<n>]` slices and continue from the first
+   unbuilt slice. BASE remains the planner's pinned commit on every retry.
+   The local spec hash is an as-built cross-check, NOT the eval expected value (see §7.4).
 4. Run EVERY acceptance command at BASE, each wrapped in `timeout` (`timeout 300` per
    command, or one bounded combined run); record exit codes. Classify each:
    - EXPECTED-RED — fails because the feature doesn't exist yet.

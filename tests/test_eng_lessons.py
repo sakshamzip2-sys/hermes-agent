@@ -65,4 +65,9 @@ def test_append_rejects_poisoning_shapes(tmp_path: Path):
         "--source", "successful-delivery", "--path", "src/a.py", "--lesson", "line one\nline two",
     )
     assert control.returncode == 2
+    bidi = run(
+        store, "append", "--id", "bad4", "--commit", "b" * 40,
+        "--source", "successful-delivery", "--path", "src/a.py", "--lesson", "safe\u202etxt",
+    )
+    assert bidi.returncode == 2
     assert not store.exists()

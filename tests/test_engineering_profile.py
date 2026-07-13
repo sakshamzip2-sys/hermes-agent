@@ -381,6 +381,8 @@ def test_team_brains_close_reviewed_false_pass_paths():
     assert "at least 2 materially distinct approaches" in plan
     assert "local EVAL sandbox" in plan and "NO candidate tests" in plan
     assert "1-3 verified slice commits" in plan
+    assert "planner-pinned true branch point" in build
+    assert "older merged deliveries carry them too" in build
     assert "wired target, retained wheel path" in build and "version_stamp" in build
     assert "MUST NOT enumerate the board" in deploy
     assert "post a durable `PRE-DEPLOY RECORD`" in deploy

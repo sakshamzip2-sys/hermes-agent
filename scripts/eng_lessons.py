@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -22,10 +23,14 @@ COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
 
 
+def _has_control(value: str) -> bool:
+    return any(unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in value)
+
+
 def _clean_path(raw: str) -> str:
     value = raw.strip().replace("\\", "/")
     path = PurePosixPath(value)
-    if not value or path.is_absolute() or ".." in path.parts or any(ord(c) < 32 for c in value):
+    if not value or path.is_absolute() or ".." in path.parts or _has_control(value):
         raise ValueError(f"unsafe repository path: {raw!r}")
     normalized = str(path)
     if normalized in {".", ""}:
@@ -36,7 +41,7 @@ def _clean_path(raw: str) -> str:
 
 
 def _clean_lesson(raw: str) -> str:
-    if any(ord(c) < 32 for c in raw):
+    if _has_control(raw):
         raise ValueError("lesson contains control characters")
     value = " ".join(raw.split())
     if not value or len(value) > 240:
