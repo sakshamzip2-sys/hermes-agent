@@ -113,9 +113,12 @@ def test_concurrent_compressions_do_not_alias_sessions(tmp_path: Path) -> None:
     threads = [threading.Thread(target=run, args=(a,), name=f"session-{i}") for i, a in enumerate(agents)]
     for t in threads:
         t.start()
+    deadline = time.monotonic() + 60
     for t in threads:
-        t.join(timeout=15)
+        t.join(timeout=max(0, deadline - time.monotonic()))
 
+    still_running = [t.name for t in threads if t.is_alive()]
+    assert not still_running, f"Compression threads did not finish: {still_running}"
     assert not errors, f"Compression raised exceptions: {errors}"
 
     # Every agent must have rotated to a new, unique session_id.
