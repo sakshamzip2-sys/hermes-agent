@@ -30,6 +30,7 @@ engineering_publish = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(engineering_publish)
 
 Publisher = engineering_publish.Publisher
+UnsafeTarget = engineering_publish.UnsafeTarget
 run_transaction = engineering_publish.run_transaction
 SKILLS = engineering_publish.SKILLS
 DIRECTORIES = engineering_publish.DIRECTORIES
@@ -451,6 +452,115 @@ def test_two_profile_second_publish_failure_restores_prior_absence(
     assert _rollback_temps(operations) == []
 
 
+def test_two_profile_restore_failure_reports_incomplete_and_preserves_original(
+    tmp_path,
+    monkeypatch,
+    capfd,
+):
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    original = (engineering / "runtime" / "eng_eval").read_bytes()
+    real_move = Publisher._atomic_move
+    real_rename = engineering_publish.os.rename
+
+    def fail_second_profile(self, *args, **kwargs):
+        if self.profile_kind == "engineering-ops":
+            raise OSError(errno.EIO, "injected second-profile failure")
+        return real_move(self, *args, **kwargs)
+
+    def fail_engineering_restore(src, dst, *args, **kwargs):
+        if str(src).startswith(".eng_eval.rollback."):
+            raise OSError(errno.EIO, "injected rollback restore failure")
+        return real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", fail_second_profile)
+    monkeypatch.setattr(engineering_publish.os, "rename", fail_engineering_restore)
+
+    result = run_transaction((
+        Publisher(engineering, engineering_staging, with_config=True),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    ))
+
+    assert result == 1
+    error = capfd.readouterr().err
+    assert "recovery incomplete" in error
+    assert "rolled back to the pre-refresh state" not in error
+    slots = [Path(path) for path in _rollback_temps(engineering)]
+    matching = [path for path in slots if ".eng_eval.rollback." in path.name]
+    assert len(matching) == 1
+    assert matching[0].read_bytes() == original
+    assert (engineering / "runtime" / "eng_eval").read_bytes() == (
+        STAGED_SPEC["runtime/eng_eval"][0]
+    )
+
+    monkeypatch.undo()
+    retry = Publisher(
+        engineering,
+        engineering_staging,
+        with_config=True,
+    ).run()
+    assert retry == 1
+    assert matching[0].read_bytes() == original
+    assert (engineering / "runtime" / "eng_eval").read_bytes() == (
+        STAGED_SPEC["runtime/eng_eval"][0]
+    )
+
+
+def test_interrupt_between_pair_journal_snapshots_never_splits_profiles(
+    tmp_path,
+    monkeypatch,
+):
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+
+    engineering_before = _snapshot(engineering, exclude=(engineering_staging.name,))
+    operations_before = _snapshot(operations, exclude=(operations_staging.name,))
+    real_seal = Publisher._seal_commit
+    calls = {"count": 0}
+
+    def interrupt_between_former_seals(self):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise KeyboardInterrupt()
+        return real_seal(self)
+
+    monkeypatch.setattr(Publisher, "_seal_commit", interrupt_between_former_seals)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_transaction((
+            Publisher(engineering, engineering_staging, with_config=True),
+            Publisher(
+                operations,
+                operations_staging,
+                with_config=False,
+                profile_kind="engineering-ops",
+            ),
+        ))
+
+    assert calls["count"] == 2
+    assert _snapshot(engineering, exclude=(engineering_staging.name,)) == engineering_before
+    assert _snapshot(operations, exclude=(operations_staging.name,)) == operations_before
+
+
 # --------------------------------------------------------------------------- #
 # ancestor pinning (the P2 fix)
 # --------------------------------------------------------------------------- #
@@ -834,14 +944,8 @@ def test_stale_rollback_slot_restored_when_leaf_missing(tmp_path):
     assert _rollback_temps(dest) == [], "stale slot survived the sweep"
 
 
-def test_stale_rollback_slot_dropped_when_leaf_present(tmp_path):
-    """A redundant slot (leaf already present) is removed, leaf left untouched.
-
-    Reproduces the state a run interrupted *after* the staged move but *before*
-    its commit unlink would leave -- new content at the leaf and a superseded
-    operator original in the slot -- and proves the sweep drops the slot without
-    disturbing the published leaf.
-    """
+def test_stale_rollback_slot_with_leaf_present_fails_closed(tmp_path):
+    """An ambiguous target plus original backup preserves both and fails closed."""
     dest = tmp_path / "engineering"
     _seed_operator(dest)
     staging = _build_staging(dest)
@@ -853,12 +957,13 @@ def test_stale_rollback_slot_dropped_when_leaf_present(tmp_path):
 
     publisher = Publisher(dest, staging, with_config=True)
     try:
-        _drive_to_sweep(publisher)
+        with pytest.raises(UnsafeTarget):
+            _drive_to_sweep(publisher)
     finally:
         publisher.close()
 
-    assert leaf.read_bytes() == b"already-published\n", "present leaf must be untouched"
-    assert _rollback_temps(dest) == [], "redundant slot survived the sweep"
+    assert leaf.read_bytes() == b"already-published\n"
+    assert slot.read_bytes() == b"superseded operator\n"
 
 
 def test_stale_rollback_slot_recovered_on_next_full_run(tmp_path):

@@ -34,9 +34,11 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import os
 import stat
 import sys
+from typing import NamedTuple
 
 # Exact versioned surfaces owned by each explicit profile refresh. Files outside
 # these manifests remain operator-owned and are never touched by publication.
@@ -85,6 +87,7 @@ _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | _O_CLOEXEC
 _UNSAFE_DIR = "must be a real directory"
 _UNSAFE_FILE = "must be a regular file when present"
 _ROOT_MISSING = "must already exist as a real directory"
+_AMBIGUOUS_ROLLBACK = "has an ambiguous target and rollback backup"
 
 
 def _validate_profile_kind(profile_kind: str) -> str:
@@ -144,6 +147,27 @@ class PublishError(Exception):
     """A staged input was malformed or an internal invariant was violated."""
 
 
+class RecoveryError(PublishError):
+    """Rollback could not prove that the exact pre-refresh state was restored."""
+
+    def __init__(self, errors: list[str]) -> None:
+        super().__init__("; ".join(errors))
+        self.errors = tuple(errors)
+
+
+class _FileState(NamedTuple):
+    mode: int
+    digest: bytes
+
+
+class _JournalEntry(NamedTuple):
+    parent_fd: int
+    name: str
+    backup: str
+    original: _FileState | None
+    label: str
+
+
 class Publisher:
     """Publish staged control-plane files into ``dest`` with full ancestor pinning.
 
@@ -171,7 +195,7 @@ class Publisher:
         self._open_fds: list[int] = []
         # Rollback state, appended to as we mutate so a failure can be undone.
         self._created_dirs: list[tuple[int, str]] = []
-        self._journal: list[tuple[int, str, str | None]] = []
+        self._journal: list[_JournalEntry] = []
 
     # -- fd helpers --------------------------------------------------------
 
@@ -293,6 +317,40 @@ class Publisher:
             raise UnsafeTarget(label, _UNSAFE_FILE)
         return True
 
+    def _file_state(self, name: str, parent_fd: int, label: str) -> _FileState:
+        """Hash a pinned regular file and capture its permission bits."""
+        try:
+            fd = os.open(name, _FILE_FLAGS, dir_fd=parent_fd)
+        except OSError:
+            raise PublishError(f"could not inspect {label}") from None
+        try:
+            metadata = os.fstat(fd)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise PublishError(f"could not inspect {label}")
+            digest = hashlib.sha256()
+            while chunk := os.read(fd, 1024 * 1024):
+                digest.update(chunk)
+            return _FileState(stat.S_IMODE(metadata.st_mode), digest.digest())
+        finally:
+            os.close(fd)
+
+    def _verify_original(self, entry: _JournalEntry) -> None:
+        """Prove a rollback restored the prior file, including its mode."""
+        if entry.original is None:
+            try:
+                os.lstat(entry.name, dir_fd=entry.parent_fd)
+            except FileNotFoundError:
+                return
+            raise PublishError(f"{entry.label} was present before rollback completed")
+        if not self._require_regular_or_absent(
+            entry.name,
+            entry.parent_fd,
+            entry.label,
+        ):
+            raise PublishError(f"{entry.label} was missing after rollback")
+        if self._file_state(entry.name, entry.parent_fd, entry.label) != entry.original:
+            raise PublishError(f"{entry.label} did not match its pre-refresh state")
+
     def _atomic_move(self, src_fd: int, src_name: str, dst_fd: int, dst_name: str) -> None:
         """Atomically move a staged file onto its pinned destination handle.
 
@@ -301,24 +359,36 @@ class Publisher:
         """
         os.rename(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
 
+    def _create_absence_marker(self, name: str, parent_fd: int) -> None:
+        """Persist that a target did not exist before publication."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC
+        fd = os.open(name, flags, 0o600, dir_fd=parent_fd)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self._fsync_dir(parent_fd)
+
     def _sweep_stale_rollback_slots(self) -> None:
         """Recover from a previous interrupted run before publishing.
 
         A signal that lands between the backup rename and the publish rename can
         strand the operator's original file in a pid-scoped
-        ``.<name>.rollback.<oldpid>`` slot. On the next run: if the target leaf
-        is missing, the slot is atomically restored to it (a leaf is never
-        lost); otherwise the slot is redundant -- this run republishes the leaf
-        from the template anyway -- and is removed. Both operations go through
-        the pinned parent ``dir_fd``.
+        ``.<name>.rollback.<oldpid>`` slot. If the target is missing and there
+        is exactly one regular backup, it is restored. A target and backup
+        together are ambiguous: either commit cleanup or rollback was
+        interrupted, so both are preserved and publication fails closed.
         """
         for _src_rel, dest_rel in self.pubs:
             parent_rel, _, name = dest_rel.rpartition("/")
             parent_fd = self._dest_fds[parent_rel]
             prefix = f".{name}.rollback."
-            for entry in sorted(os.listdir(parent_fd)):
-                if not entry.startswith(prefix):
-                    continue
+            entries = sorted(
+                entry for entry in os.listdir(parent_fd) if entry.startswith(prefix)
+            )
+            if len(entries) > 1:
+                raise UnsafeTarget(dest_rel, _AMBIGUOUS_ROLLBACK)
+            for entry in entries:
                 try:
                     metadata = os.lstat(entry, dir_fd=parent_fd)
                 except FileNotFoundError:
@@ -327,6 +397,8 @@ class Publisher:
                     # A planted non-regular node under a rollback name is unsafe.
                     raise UnsafeTarget(dest_rel, _UNSAFE_FILE)
                 if self._require_regular_or_absent(name, parent_fd, dest_rel):
+                    raise UnsafeTarget(dest_rel, _AMBIGUOUS_ROLLBACK)
+                if entry.endswith(".absent"):
                     os.unlink(entry, dir_fd=parent_fd)
                 else:
                     os.rename(entry, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
@@ -355,11 +427,22 @@ class Publisher:
             # before mutating it (defence in depth against a swap after
             # validate_targets ran).
             target_exists = self._require_regular_or_absent(dst_name, dst_fd, dest_rel)
-            backup: str | None = None
+            original = (
+                self._file_state(dst_name, dst_fd, dest_rel)
+                if target_exists
+                else None
+            )
+            backup = f".{dst_name}.rollback.{pid}"
+            if not target_exists:
+                backup += ".absent"
+            entry = _JournalEntry(dst_fd, dst_name, backup, original, dest_rel)
+            # Journal before the first mutation. An interrupt immediately after
+            # this append is harmless: rollback verifies the untouched target.
+            self._journal.append(entry)
             if target_exists:
-                backup = f".{dst_name}.rollback.{pid}"
                 os.rename(dst_name, backup, src_dir_fd=dst_fd, dst_dir_fd=dst_fd)
-            self._journal.append((dst_fd, dst_name, backup))
+            else:
+                self._create_absence_marker(backup, dst_fd)
             self._atomic_move(src_fd, src_name, dst_fd, dst_name)
             self._fsync_file(dst_name, dst_fd)
             self._fsync_dir(dst_fd)
@@ -371,25 +454,23 @@ class Publisher:
         """Commit a successful publication by dropping its rollback slots."""
         journal = self._seal_commit()
         self._cleanup_commit(journal)
+        self._journal.clear()
 
-    def _seal_commit(self) -> list[tuple[int, str, str | None]]:
-        """Make the publication non-rollbackable without performing file I/O."""
-        journal = self._journal
-        self._journal = []
-        return journal
+    def _seal_commit(self) -> tuple[_JournalEntry, ...]:
+        """Snapshot rollback state without changing rollback capability."""
+        return tuple(self._journal)
 
-    def _cleanup_commit(self, journal: list[tuple[int, str, str | None]]) -> None:
+    def _cleanup_commit(self, journal: tuple[_JournalEntry, ...]) -> None:
         """Best-effort cleanup after the transaction's logical commit point."""
-        for dst_fd, _dst_name, backup in journal:
-            if backup is not None:
-                try:
-                    os.unlink(backup, dir_fd=dst_fd)
-                except OSError:
-                    # Publication is already committed. A surviving regular
-                    # rollback slot is safe and the next run's stale-slot sweep
-                    # removes it after confirming the published leaf exists.
-                    pass
-        for dst_fd in {entry[0] for entry in journal}:
+        for entry in journal:
+            try:
+                os.unlink(entry.backup, dir_fd=entry.parent_fd)
+            except OSError:
+                # Publication is already committed. A surviving regular
+                # rollback slot preserves the original. The next run fails
+                # closed until an operator resolves the ambiguous pair.
+                pass
+        for dst_fd in {entry.parent_fd for entry in journal}:
             self._fsync_dir(dst_fd)
 
     def prepare(self) -> None:
@@ -420,28 +501,51 @@ class Publisher:
             pass
 
     def rollback(self) -> None:
-        """Undo every completed mutation, restoring the exact pre-refresh tree."""
-        for dst_fd, dst_name, backup in reversed(self._journal):
-            if backup is not None:
-                # Atomically restore the operator file over any staged content.
-                try:
-                    os.rename(backup, dst_name, src_dir_fd=dst_fd, dst_dir_fd=dst_fd)
-                except OSError:
-                    pass
-            else:
-                try:
-                    os.unlink(dst_name, dir_fd=dst_fd)
-                except OSError:
-                    pass
-            self._fsync_dir(dst_fd)
-        self._journal.clear()
+        """Restore and verify the exact pre-refresh tree or raise RecoveryError."""
+        errors: list[str] = []
+        failed_entries: list[_JournalEntry] = []
+        for entry in reversed(self._journal):
+            try:
+                if entry.original is not None:
+                    backup_exists = self._require_regular_or_absent(
+                        entry.backup,
+                        entry.parent_fd,
+                        entry.label,
+                    )
+                    if backup_exists:
+                        os.rename(
+                            entry.backup,
+                            entry.name,
+                            src_dir_fd=entry.parent_fd,
+                            dst_dir_fd=entry.parent_fd,
+                        )
+                else:
+                    try:
+                        os.unlink(entry.name, dir_fd=entry.parent_fd)
+                    except FileNotFoundError:
+                        pass
+                    try:
+                        os.unlink(entry.backup, dir_fd=entry.parent_fd)
+                    except FileNotFoundError:
+                        pass
+                self._fsync_dir(entry.parent_fd)
+                self._verify_original(entry)
+            except (OSError, PublishError, UnsafeTarget) as exc:
+                errors.append(f"{entry.label}: {exc}")
+                failed_entries.append(entry)
+        self._journal = list(reversed(failed_entries))
+
+        failed_dirs: list[tuple[int, str]] = []
         for parent_fd, name in reversed(self._created_dirs):
             try:
                 os.rmdir(name, dir_fd=parent_fd)
-            except OSError:
-                pass
-            self._fsync_dir(parent_fd)
-        self._created_dirs.clear()
+                self._fsync_dir(parent_fd)
+            except OSError as exc:
+                errors.append(f"created directory {name}: {exc}")
+                failed_dirs.append((parent_fd, name))
+        self._created_dirs = list(reversed(failed_dirs))
+        if errors:
+            raise RecoveryError(errors)
 
     def close(self) -> None:
         for fd in self._open_fds:
@@ -468,43 +572,70 @@ def run_transaction(publishers: tuple[Publisher, ...]) -> int:
     """
     if not publishers:
         raise ValueError("at least one publisher is required")
+    committed = False
+
+    def recover() -> list[str]:
+        errors: list[str] = []
+        for publisher in reversed(publishers):
+            try:
+                publisher.rollback()
+            except RecoveryError as exc:
+                errors.extend(exc.errors)
+        return errors
+
+    def report_recovery_failure(errors: list[str]) -> None:
+        sys.stderr.write(
+            "error: failed to publish engineering control plane; "
+            f"recovery incomplete ({len(errors)} restore errors); "
+            "rollback state was preserved for operator recovery\n"
+        )
+
     try:
         for publisher in publishers:
             publisher.prepare()
         for publisher in publishers:
             publisher.publish(retain_rollback=True)
-        # The commit point itself is I/O-free: clear every rollback journal
-        # before cleanup starts so a cleanup error or interrupt cannot commit
-        # one profile while rolling the other back.
-        committed = tuple(
+        # Snapshot every journal while all publishers remain rollback-capable.
+        # The single assignment below is the coordinator-owned logical commit;
+        # after it, an interrupt must never roll back only part of the pair.
+        journals = tuple(
             (publisher, publisher._seal_commit()) for publisher in publishers
         )
-        for publisher, journal in committed:
+        committed = True
+        for publisher, journal in journals:
             publisher._cleanup_commit(journal)
+        for publisher in publishers:
+            publisher._journal.clear()
     except UnsafeTarget as exc:
-        for publisher in reversed(publishers):
-            publisher.rollback()
+        if committed:
+            raise
+        recovery_errors = recover()
+        if recovery_errors:
+            report_recovery_failure(recovery_errors)
+            return 1
         sys.stderr.write(
             "error: engineering control-plane destination is unsafe: "
             f"{exc.label} {exc.reason}\n"
         )
         return 1
     except (OSError, PublishError):
-        for publisher in reversed(publishers):
-            publisher.rollback()
+        if committed:
+            raise
+        recovery_errors = recover()
+        if recovery_errors:
+            report_recovery_failure(recovery_errors)
+            return 1
         sys.stderr.write(
             "error: failed to publish engineering control plane; "
             "rolled back to the pre-refresh state\n"
         )
         return 1
-    except BaseException:
-        # SIGINT (KeyboardInterrupt) / SystemExit must not strand a
-        # half-published tree or an orphaned rollback slot: undo every
-        # completed step, then let the interruption propagate. If a second
-        # signal aborts the rollback itself, the stale-slot sweep on the next
-        # run restores any leaf still sitting in a rollback slot.
-        for publisher in reversed(publishers):
-            publisher.rollback()
+    except BaseException as exc:
+        if committed:
+            raise
+        recovery_errors = recover()
+        if recovery_errors:
+            raise RecoveryError(recovery_errors) from exc
         raise
     finally:
         for publisher in publishers:
