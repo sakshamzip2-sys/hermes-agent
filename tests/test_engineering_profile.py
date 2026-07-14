@@ -840,7 +840,7 @@ def test_pipeline_requires_release_materials_before_explicit_deploy_unblock():
     assert "token_sha256=<64hex>" in procedures
     assert "now < exp <= now+600" in procedures
     assert "Approval alone never makes deploy ready" in procedures
-    assert "Never print or post the token or private material" in procedures
+    assert "Never print or post the token or private material" in " ".join(procedures.split())
     assert "Monitor-Receipt Delivery" in procedures
     assert "COORDINATOR MONITOR ATTESTATION" in procedures
     assert "monitor card remains sticky-blocked" in procedures.lower()
