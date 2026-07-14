@@ -203,7 +203,9 @@ def get_read_block_error(path: str) -> Optional[str]:
     ``"auth.json"`` would otherwise miss the denylist when the task's
     terminal cwd differs from the process cwd.
     """
-    resolved = Path(path).expanduser().resolve()
+    expanded = Path(path).expanduser()
+    requested_name = expanded.name.lower()
+    resolved = expanded.resolve()
 
     # Resolve BOTH the active HERMES_HOME (profile-aware) AND the global
     # OpenComputer root so credential stores at <root>/auth.json etc. are also
@@ -293,7 +295,10 @@ def get_read_block_error(path: str) -> Optional[str]:
     # .env contents — .env.example is the documented-shape substitute. The
     # terminal tool can still ``cat .env``; this is defense-in-depth, not a
     # boundary (see module docstring).
-    if resolved.name.lower() in _BLOCKED_PROJECT_ENV_BASENAMES:
+    if (
+        requested_name in _BLOCKED_PROJECT_ENV_BASENAMES
+        or resolved.name.lower() in _BLOCKED_PROJECT_ENV_BASENAMES
+    ):
         return (
             f"Access denied: {path} is a secret-bearing environment file "
             "and cannot be read to prevent credential leakage. "
