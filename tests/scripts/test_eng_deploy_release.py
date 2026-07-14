@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -45,6 +46,82 @@ def test_copy_rejects_writable_or_changed_artifact(tmp_path: Path) -> None:
     source.chmod(0o600)
     with pytest.raises(RuntimeError, match="changed while it was pinned"):
         release._copy_approved_artifact(source, tmp_path / "changed.whl", "0" * 64)
+
+
+def test_copy_removes_partial_destination_after_fsync_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "candidate.whl"
+    source.write_bytes(b"artifact")
+    source.chmod(0o400)
+    destination = tmp_path / "partial.whl"
+    monkeypatch.setattr(
+        release.os,
+        "fsync",
+        lambda _fd: (_ for _ in ()).throw(OSError("injected fsync failure")),
+    )
+
+    with pytest.raises(OSError, match="injected fsync failure"):
+        release._copy_approved_artifact(
+            source,
+            destination,
+            hashlib.sha256(source.read_bytes()).hexdigest(),
+        )
+
+    assert not destination.exists()
+
+
+def test_copy_preserves_preexisting_destination(tmp_path: Path) -> None:
+    source = tmp_path / "candidate.whl"
+    source.write_bytes(b"artifact")
+    source.chmod(0o400)
+    destination = tmp_path / "existing.whl"
+    destination.write_bytes(b"operator-owned")
+
+    with pytest.raises(FileExistsError):
+        release._copy_approved_artifact(
+            source,
+            destination,
+            hashlib.sha256(source.read_bytes()).hexdigest(),
+        )
+
+    assert destination.read_bytes() == b"operator-owned"
+
+
+def test_profile_payload_staging_is_hermetic_and_release_bound(tmp_path: Path) -> None:
+    release_root = tmp_path / "release"
+    operator_root = release_root / "operator-source"
+    operator_root.mkdir(parents=True)
+    release_python = release_root / "bin" / "python"
+    release_python.parent.mkdir()
+    release_python.write_text("python\n", encoding="utf-8")
+    release_python.chmod(0o500)
+    tools_root = tmp_path / "tools"
+    tools_root.mkdir()
+    executables: dict[str, Path] = {}
+    for name in release.DEFAULT_REVIEW_EXECUTABLES:
+        path = tools_root / name
+        path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        path.chmod(0o500)
+        executables[name] = path
+
+    payload = release._stage_profile_payload(
+        ROOT,
+        release_root,
+        operator_root,
+        release_python,
+        executables,
+    )
+
+    assert set(payload) == release.release_manifest.PROFILE_TREE_KEYS
+    runtime = release_root / "profile-control" / "engineering" / "runtime"
+    assert (runtime / "operator-root").read_text(encoding="utf-8") == (
+        f"{operator_root}\n"
+    )
+    metadata = json.loads((runtime / "review-runtime.json").read_text(encoding="utf-8"))
+    assert metadata["operator_root"] == str(operator_root)
+    assert metadata["python_executable"] == str(release_python)
+    assert "profile_roots" not in metadata
 
 
 def test_deployment_lock_is_exclusive_and_rejects_symlink(tmp_path: Path) -> None:
@@ -598,5 +675,16 @@ def test_prepare_builds_lock_bound_runtime_at_its_final_path(tmp_path: Path) -> 
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"},
     ).stdout.strip()
     assert observed_prefix == str(final_release)
+    operator_source = final_release / "operator-source"
+    assert subprocess.run(
+        ["git", "-C", str(operator_source), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip() == commit
+    runtime = final_release / "profile-control" / "engineering" / "runtime"
+    metadata = json.loads((runtime / "review-runtime.json").read_text(encoding="utf-8"))
+    assert metadata["operator_root"] == str(operator_source)
+    assert metadata["python_executable"] == str(python)
     assert (final_release / release.release_manifest.MANIFEST_NAME).is_file()
     assert not (final_release / release.release_manifest.SIGNATURE_NAME).exists()

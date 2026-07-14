@@ -123,7 +123,7 @@ write_engineering_review_metadata() {
 
   "$repo_python" - "$runtime_dir/review-runtime.json" "$repo_root" \
     "$git_executable" "$claude_executable" "$bwrap_executable" \
-    "$ssh_executable" "$scp_executable" <<'PY'
+    "$ssh_executable" "$scp_executable" "$repo_python" <<'PY'
 import json
 import os
 import re
@@ -157,12 +157,31 @@ def trusted_executable(raw: str) -> str:
     return os.fspath(path)
 
 
+def trusted_python(raw: str) -> str:
+    path = Path(raw)
+    if not path.is_absolute() or path.parent.is_symlink():
+        raise ValueError
+    link = path.lstat()
+    parent = path.parent.stat()
+    if (
+        not (stat.S_ISLNK(link.st_mode) or stat.S_ISREG(link.st_mode))
+        or link.st_uid not in {0, os.geteuid()}
+        or not stat.S_ISDIR(parent.st_mode)
+        or parent.st_uid not in {0, os.geteuid()}
+        or parent.st_mode & 0o022
+    ):
+        raise ValueError
+    trusted_executable(os.fspath(path.resolve(strict=True)))
+    return os.fspath(path)
+
+
 metadata_path = Path(sys.argv[1]).resolve()
 temporary = metadata_path.with_name(f".{metadata_path.name}.{os.getpid()}.tmp")
 try:
     payload = {
         "schema_version": 1,
         "operator_root": os.fspath(Path(sys.argv[2]).resolve(strict=True)),
+        "python_executable": trusted_python(sys.argv[8]),
         "git_executable": trusted_executable(sys.argv[3]),
         "claude_executable": trusted_executable(sys.argv[4]),
         "bwrap_executable": trusted_executable(sys.argv[5]),

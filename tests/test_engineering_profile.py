@@ -1781,6 +1781,7 @@ def test_explicit_refresh_updates_both_profiles_and_preserves_operator_files(tmp
         (engineering / "runtime" / "review-runtime.json").read_text(encoding="utf-8")
     )
     assert review_runtime["operator_root"] == str(REPO)
+    assert review_runtime["python_executable"] == str(REPO / ".venv" / "bin" / "python")
     assert "operator_setting: preserved" in engineering_config.read_text(encoding="utf-8")
     assert operations_config_before.read_bytes() == expected_operations_config
 

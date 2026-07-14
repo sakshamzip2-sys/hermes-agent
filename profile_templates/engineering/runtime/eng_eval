@@ -14,6 +14,7 @@ METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
 METADATA_KEYS = {
     "schema_version",
     "operator_root",
+    "python_executable",
     "git_executable",
     "claude_executable",
     "bwrap_executable",
@@ -192,7 +193,10 @@ try:
         fail()
 
     runner = operator_root / "scripts" / "eng_eval.py"
-    python = operator_root / ".venv" / "bin" / "python"
+    python_value = payload.get("python_executable")
+    if not isinstance(python_value, str):
+        fail()
+    python = Path(python_value)
     if (
         runner.resolve(strict=True) != runner
         or not regular_file(runner)

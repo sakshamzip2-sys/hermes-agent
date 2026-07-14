@@ -93,6 +93,7 @@ def test_engineering_runtime_launchers_are_operator_pinned():
 
 
 def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: Path):
+    tmp_path.chmod(0o700)
     seed = tmp_path / "seed"
     operator = tmp_path / "operator"
     subprocess.run(("git", "init", str(seed)), check=True, capture_output=True)
@@ -118,6 +119,7 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
     scripts.mkdir()
     runtime = tmp_path / "runtime"
     runtime.mkdir()
+    runtime.chmod(0o700)
     (runtime / "operator-root").write_text(f"{operator}\n", encoding="utf-8")
     (runtime / "operator-root").chmod(0o600)
     trusted_claude = runtime / "claude"
@@ -134,6 +136,7 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
             {
                 "schema_version": 1,
                 "operator_root": str(operator),
+                "python_executable": str(python),
                 "git_executable": str(git_executable),
                 "claude_executable": str(trusted_claude),
                 "bwrap_executable": str(runtime / "bwrap"),
@@ -154,7 +157,7 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
         runner.write_text("import sys\nprint(sys.argv[-1])\n", encoding="utf-8")
         launcher = runtime / launcher_name
         launcher.write_text((ENG / "runtime" / launcher_name).read_text(encoding="utf-8"))
-        launcher.chmod(0o755)
+        launcher.chmod(0o700)
         completed = subprocess.run(
             (str(launcher), "worktree-ok"),
             capture_output=True,
@@ -189,6 +192,7 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
 
 
 def test_eval_launcher_preserves_review_attestation_key(tmp_path: Path):
+    tmp_path.chmod(0o700)
     seed = tmp_path / "seed"
     operator = tmp_path / "operator"
     subprocess.run(("git", "init", str(seed)), check=True, capture_output=True)
@@ -217,6 +221,7 @@ def test_eval_launcher_preserves_review_attestation_key(tmp_path: Path):
     )
     runtime = tmp_path / "runtime"
     runtime.mkdir()
+    runtime.chmod(0o700)
     (runtime / "operator-root").write_text(f"{operator}\n", encoding="utf-8")
     (runtime / "operator-root").chmod(0o600)
     for name in ("claude", "bwrap", "ssh", "scp"):
@@ -229,6 +234,7 @@ def test_eval_launcher_preserves_review_attestation_key(tmp_path: Path):
             {
                 "schema_version": 1,
                 "operator_root": str(operator),
+                "python_executable": str(python),
                 "git_executable": str(Path(shutil.which("git") or "").resolve(strict=True)),
                 "claude_executable": str(runtime / "claude"),
                 "bwrap_executable": str(runtime / "bwrap"),
@@ -241,7 +247,7 @@ def test_eval_launcher_preserves_review_attestation_key(tmp_path: Path):
     metadata_path.chmod(0o600)
     launcher = runtime / "eng_eval"
     launcher.write_text((ENG / "runtime" / "eng_eval").read_text(encoding="utf-8"))
-    launcher.chmod(0o755)
+    launcher.chmod(0o700)
     environment = {**os.environ, "OC_REVIEW_ATTESTATION_KEY": "attestation-present"}
 
     completed = subprocess.run(
@@ -259,6 +265,7 @@ def test_eval_launcher_preserves_review_attestation_key(tmp_path: Path):
 def test_eval_launcher_does_not_forward_caller_supplied_api_url(tmp_path: Path):
     """OC_EVAL_API_URL from the caller environment must never reach the runtime;
     the eval API URL is trusted profile config only."""
+    tmp_path.chmod(0o700)
     seed = tmp_path / "seed"
     operator = tmp_path / "operator"
     subprocess.run(("git", "init", str(seed)), check=True, capture_output=True)
@@ -287,6 +294,7 @@ def test_eval_launcher_does_not_forward_caller_supplied_api_url(tmp_path: Path):
     )
     runtime = tmp_path / "runtime"
     runtime.mkdir()
+    runtime.chmod(0o700)
     (runtime / "operator-root").write_text(f"{operator}\n", encoding="utf-8")
     (runtime / "operator-root").chmod(0o600)
     for name in ("claude", "bwrap", "ssh", "scp"):
@@ -299,6 +307,7 @@ def test_eval_launcher_does_not_forward_caller_supplied_api_url(tmp_path: Path):
             {
                 "schema_version": 1,
                 "operator_root": str(operator),
+                "python_executable": str(python),
                 "git_executable": str(Path(shutil.which("git") or "").resolve(strict=True)),
                 "claude_executable": str(runtime / "claude"),
                 "bwrap_executable": str(runtime / "bwrap"),
@@ -311,7 +320,7 @@ def test_eval_launcher_does_not_forward_caller_supplied_api_url(tmp_path: Path):
     metadata_path.chmod(0o600)
     launcher = runtime / "eng_eval"
     launcher.write_text((ENG / "runtime" / "eng_eval").read_text(encoding="utf-8"))
-    launcher.chmod(0o755)
+    launcher.chmod(0o700)
     environment = {**os.environ, "OC_EVAL_API_URL": "https://attacker.example"}
 
     completed = subprocess.run(

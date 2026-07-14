@@ -52,6 +52,13 @@ DEFAULT_PROFILE_ROOTS = (
     Path("/root/.hermes/profiles"),
     Path("/root/.hermes/agent-profiles"),
 )
+DEFAULT_REVIEW_EXECUTABLES = {
+    "git_executable": Path("/usr/bin/git"),
+    "claude_executable": Path("/usr/bin/claude"),
+    "bwrap_executable": Path("/usr/bin/bwrap"),
+    "ssh_executable": Path("/usr/bin/ssh"),
+    "scp_executable": Path("/usr/bin/scp"),
+}
 RELEASE_LAUNCHER = Path("control/launch-hermes-release.sh")
 RELEASE_VERIFIER = Path("control/eng_release_manifest.py")
 RELEASE_UNIT = Path("control/hermes-gateway-release.conf")
@@ -124,34 +131,43 @@ def _deployment_lock(path: Path) -> Iterator[None]:
 
 
 def _copy_approved_artifact(source: Path, destination: Path, expected: str) -> None:
-    source_fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    completed = False
+    destination_created = False
     try:
-        metadata = os.fstat(source_fd)
-        if not stat.S_ISREG(metadata.st_mode):
-            raise RuntimeError("approved artifact is not a regular file")
-        if metadata.st_uid != _effective_uid() or metadata.st_mode & (
-            stat.S_IWGRP | stat.S_IWOTH
-        ):
-            raise RuntimeError("approved artifact ownership or mode is unsafe")
-        destination_fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+        source_fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         try:
-            digest = hashlib.sha256()
-            while chunk := os.read(source_fd, 1024 * 1024):
-                digest.update(chunk)
-                view = memoryview(chunk)
-                while view:
-                    written = os.write(destination_fd, view)
-                    if written <= 0:
-                        raise RuntimeError("short write while pinning approved artifact")
-                    view = view[written:]
-            os.fsync(destination_fd)
+            metadata = os.fstat(source_fd)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise RuntimeError("approved artifact is not a regular file")
+            if metadata.st_uid != _effective_uid() or metadata.st_mode & (
+                stat.S_IWGRP | stat.S_IWOTH
+            ):
+                raise RuntimeError("approved artifact ownership or mode is unsafe")
+            destination_fd = os.open(
+                destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400
+            )
+            destination_created = True
+            try:
+                digest = hashlib.sha256()
+                while chunk := os.read(source_fd, 1024 * 1024):
+                    digest.update(chunk)
+                    view = memoryview(chunk)
+                    while view:
+                        written = os.write(destination_fd, view)
+                        if written <= 0:
+                            raise RuntimeError("short write while pinning approved artifact")
+                        view = view[written:]
+                os.fsync(destination_fd)
+            finally:
+                os.close(destination_fd)
         finally:
-            os.close(destination_fd)
+            os.close(source_fd)
+        if digest.hexdigest() != expected:
+            raise RuntimeError("artifact changed while it was pinned for deployment")
+        completed = True
     finally:
-        os.close(source_fd)
-    if digest.hexdigest() != expected:
-        destination.unlink(missing_ok=True)
-        raise RuntimeError("artifact changed while it was pinned for deployment")
+        if destination_created and not completed:
+            destination.unlink(missing_ok=True)
 
 
 def _atomic_install(source: Path, destination: Path, mode: int) -> None:
@@ -448,11 +464,77 @@ def _copy_profile_tree(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination, copy_function=shutil.copy2)
 
 
+def _materialize_operator_source(repo: Path, commit: str, destination: Path) -> None:
+    destination.mkdir(mode=0o755)
+    _run(["git", "init", "--quiet", os.fspath(destination)])
+    _run(
+        [
+            "git",
+            "-C",
+            os.fspath(destination),
+            "fetch",
+            "--quiet",
+            "--depth=1",
+            "--no-tags",
+            os.fspath(repo),
+            commit,
+        ]
+    )
+    _run(
+        [
+            "git",
+            "-C",
+            os.fspath(destination),
+            "checkout",
+            "--quiet",
+            "--detach",
+            commit,
+        ]
+    )
+    observed = _run(
+        ["git", "-C", os.fspath(destination), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    status = _run(
+        ["git", "-C", os.fspath(destination), "status", "--porcelain=v1"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+    ).stdout
+    if observed != commit or status:
+        raise RuntimeError("immutable operator source did not resolve the requested commit")
+
+
+def _review_runtime_metadata(
+    *,
+    operator_root: Path,
+    release_python: Path,
+    executables: dict[str, Path],
+) -> dict[str, object]:
+    if set(executables) != set(DEFAULT_REVIEW_EXECUTABLES):
+        raise RuntimeError("engineering review executable set is incomplete")
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "operator_root": os.fspath(operator_root.resolve(strict=True)),
+        "python_executable": os.fspath(release_python.absolute()),
+    }
+    for name, configured_path in executables.items():
+        path = configured_path.resolve(strict=True)
+        _assert_secure_owned_path(path, directory=False)
+        _assert_secure_owned_path(path.parent, directory=True)
+        if not os.access(path, os.X_OK):
+            raise RuntimeError(f"engineering review executable is not executable: {name}")
+        payload[name] = os.fspath(path)
+    return payload
+
+
 def _stage_profile_payload(
     worktree: Path,
     release_root: Path,
-    repo: Path,
-    profile_roots: tuple[Path, ...],
+    operator_root: Path,
+    release_python: Path,
+    review_executables: dict[str, Path] | None = None,
 ) -> dict[str, Path]:
     payload_root = release_root / "profile-control"
     trees = _profile_tree_map(payload_root)
@@ -467,24 +549,34 @@ def _stage_profile_payload(
         _copy_approved_artifact(source, destination, _sha256(source))
         os.chmod(destination, 0o555)
 
-    operator_root = runtime / "operator-root"
-    operator_root.write_text(f"{repo.resolve(strict=True)}\n", encoding="utf-8")
-    os.chmod(operator_root, 0o600)
+    immutable_operator_root = release_root / "operator-source"
+    if operator_root.resolve(strict=True) != immutable_operator_root.resolve(strict=True):
+        raise RuntimeError("engineering operator source is outside the immutable release")
+    operator_pin = runtime / "operator-root"
+    operator_pin.write_text(f"{operator_root.resolve(strict=True)}\n", encoding="utf-8")
+    os.chmod(operator_pin, 0o600)
 
-    metadata_source = profile_roots[0] / "engineering" / "runtime" / "review-runtime.json"
-    _assert_secure_owned_path(metadata_source, directory=False)
-    metadata = json.loads(metadata_source.read_text(encoding="utf-8"))
-    if not isinstance(metadata, dict) or metadata.get("operator_root") != os.fspath(
-        repo.resolve(strict=True)
-    ):
-        raise RuntimeError("engineering review runtime metadata is not bound to the release repo")
-    metadata_destination = runtime / "review-runtime.json"
-    _copy_approved_artifact(
-        metadata_source,
-        metadata_destination,
-        _sha256(metadata_source),
+    metadata = _review_runtime_metadata(
+        operator_root=operator_root,
+        release_python=release_python,
+        executables=review_executables or DEFAULT_REVIEW_EXECUTABLES,
     )
-    os.chmod(metadata_destination, 0o600)
+    metadata_destination = runtime / "review-runtime.json"
+    metadata_bytes = (
+        json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("ascii")
+    metadata_fd = os.open(
+        metadata_destination,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        0o600,
+    )
+    try:
+        with os.fdopen(metadata_fd, "wb", closefd=False) as handle:
+            handle.write(metadata_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        os.close(metadata_fd)
 
     return {
         **trees,
@@ -807,6 +899,8 @@ def _prepare(args: argparse.Namespace) -> int:
                     os.chmod(launcher, 0o555)
                     os.chmod(verifier, 0o444)
                     os.chmod(unit, 0o444)
+                    operator_source = final_release / "operator-source"
+                    _materialize_operator_source(args.repo, args.commit, operator_source)
                     for bytecode in final_release.rglob("*.py[co]"):
                         bytecode.unlink()
                     for cache in sorted(
@@ -819,8 +913,8 @@ def _prepare(args: argparse.Namespace) -> int:
                     profile_trees = _stage_profile_payload(
                         worktree,
                         final_release,
-                        args.repo,
-                        getattr(args, "profile_roots", DEFAULT_PROFILE_ROOTS),
+                        operator_source,
+                        release_python,
                     )
                     _seal_release_files(final_release)
                     payload = release_manifest.create_manifest(

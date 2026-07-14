@@ -43,6 +43,7 @@ _RUNTIME_METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
 _RUNTIME_METADATA_KEYS = {
     "schema_version",
     "operator_root",
+    "python_executable",
     "git_executable",
     "claude_executable",
     "bwrap_executable",
@@ -175,7 +176,6 @@ def _load_operator_runtime() -> ReviewRuntime:
     if (
         operator_root.is_symlink()
         or canonical_operator_root != operator_root
-        or canonical_operator_root != REPO_ROOT.resolve()
     ):
         raise ValueError("engineering operator root is not the pinned checkout")
     operator_metadata = operator_root.stat()
