@@ -35,6 +35,9 @@ APPROVAL_PUBLIC_KEY_FILE="/root/.hermes/deploy-approval/public-key.pem"
 RELEASE_PUBLIC_KEY_FILE="/root/.hermes/release-manifest/public-key.pem"
 APPROVAL_TOKEN_DIR="/root/.hermes/deploy-approval/tokens"
 APPROVAL_USED_DIR="/root/.hermes/deploy-approval/used"
+APPROVAL_DB_TRUST_ROOT="/root"
+APPROVAL_DB_ROOT="/root/.hermes/kanban/boards"
+PRODUCTION_UID=0
 APPROVAL_TOKEN_FILE=""
 ARTIFACT_ROOT="/root/deploy-artifacts"
 ARTIFACT_BASENAME=""
@@ -462,10 +465,15 @@ fi
 approved="$("$PYTHON_BIN" -I - "${APPROVAL_TASK}" "${DEPLOY_TASK}" \
   "${HERMES_KANBAN_DB:-}" \
   "${HERMES_KANBAN_HOME:-${HERMES_HOME:-$HOME/.hermes}}" \
-  "${HERMES_KANBAN_BOARD:-}" <<'PY' 2>/dev/null || echo ERROR
+  "${HERMES_KANBAN_BOARD:-}" \
+  "${NO_MODEL_ARGUMENTS}" \
+  "${APPROVAL_DB_TRUST_ROOT}" \
+  "${APPROVAL_DB_ROOT}" \
+  "${PRODUCTION_UID}" <<'PY' 2>/dev/null || echo ERROR
 import os
 import re
 import sqlite3
+import stat
 import sys
 import time
 from pathlib import Path
@@ -476,11 +484,48 @@ if not deploy_task:
     print("NO_DEPLOY_TASK"); sys.exit(0)
 
 override = (sys.argv[3] if len(sys.argv) > 3 else "").strip()
-if override:
+board = (sys.argv[5] if len(sys.argv) > 5 else "").strip()
+production = (sys.argv[6] if len(sys.argv) > 6 else "") == "1"
+if production:
+    trust_root = Path(sys.argv[7])
+    boards_root = Path(sys.argv[8])
+    expected_uid = int(sys.argv[9])
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", board):
+        print("UNSAFE_APPROVAL_DB"); sys.exit(0)
+    expected_db = boards_root / board / "kanban.db"
+    if override and override != str(expected_db):
+        print("UNSAFE_APPROVAL_DB"); sys.exit(0)
+    db_path = expected_db
+    try:
+        if (
+            not trust_root.is_absolute()
+            or boards_root != trust_root / ".hermes" / "kanban" / "boards"
+            or db_path.resolve(strict=True) != db_path
+        ):
+            raise ValueError
+        db_path.relative_to(trust_root)
+        paths = [trust_root]
+        current = trust_root
+        for component in db_path.relative_to(trust_root).parts:
+            current /= component
+            paths.append(current)
+        for path in paths:
+            metadata = path.lstat()
+            is_db = path == db_path
+            if (
+                stat.S_ISLNK(metadata.st_mode)
+                or metadata.st_uid != expected_uid
+                or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                or (is_db and not stat.S_ISREG(metadata.st_mode))
+                or (not is_db and not stat.S_ISDIR(metadata.st_mode))
+            ):
+                raise ValueError
+    except (OSError, ValueError):
+        print("UNSAFE_APPROVAL_DB"); sys.exit(0)
+elif override:
     db_path = Path(override)
 else:
     root = Path((sys.argv[4] if len(sys.argv) > 4 else "").strip())
-    board = (sys.argv[5] if len(sys.argv) > 5 else "").strip()
     if not board:
         current = root / "kanban" / "current"
         try:

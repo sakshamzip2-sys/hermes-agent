@@ -1636,6 +1636,12 @@ def test_installer_picks_up_both_profiles(tmp_path):
         assert (target / "engineering" / "skills" / name / "SKILL.md").is_file(), f"engineering skill {name} not copied"
     for name in OPS_STAGE_SKILLS:
         assert (target / "engineering-ops" / "skills" / name / "SKILL.md").is_file(), f"ops skill {name} not copied"
+    for relpath in (
+        "skills/eng-pipeline/references/operator-procedures.md",
+        "skills/eng-review/references/checklist.md",
+        "skills/eng-eval/references/checklist.md",
+    ):
+        assert (target / "engineering" / relpath).is_file(), f"engineering reference {relpath} not copied"
     # The <REPO> placeholders in config.yaml were resolved to an absolute path.
     eng_cfg = (target / "engineering" / "config.yaml").read_text(encoding="utf-8")
     assert "<REPO>" not in eng_cfg, "installer must substitute <REPO> in engineering/config.yaml"

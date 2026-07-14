@@ -1,6 +1,6 @@
 ---
 name: eng-monitor
-description: "Engineering pipeline MONITOR stage: evaluate an authenticated, bounded outside-monitor receipt without requiring an open production shell."
+description: "Grade authenticated engineering deployment evidence."
 version: 1.3.0
 author: OpenComputer
 license: MIT
@@ -11,7 +11,7 @@ metadata:
     related_skills: [eng-pipeline, eng-deploy, eng-incident]
 ---
 
-# eng-monitor - authenticated receipt-driven monitoring
+# Eng Monitor Skill
 
 You are the MONITOR worker in `engineering-ops`. You evaluate already-captured evidence;
 you do not improvise probes or shell commands. The card starts sticky-BLOCKED. A trusted
@@ -31,6 +31,15 @@ The card uses one evidence mode:
 If the pair is absent, BLOCK with `MISSING_REVIEWED_MONITOR_RECEIPT`. Never replace it
 with model-authored terminal commands.
 
+## When to Use
+Use only for the sticky-blocked monitor card after a verified deployment.
+## Prerequisites
+Require the signed receipt, coordinator attestation, parent deploy, and expected commit.
+## How to Run
+Use Kanban read/comment operations and receipt verification; do not probe production ad hoc.
+## Quick Reference
+Authenticate, bind, grade cadence and health, attribute failures, then close or escalate.
+## Procedure
 ### A0. Load the exact receipt pair
 
 Use injected context and kanban read/comment/block tools only. Require exactly one receipt
@@ -153,7 +162,9 @@ SKIPPED: <NO-SIGNAL and unavailable checks | none>
 INCIDENT: requested <sanitized symptom> | opened <verified id> | n/a
 ```
 
-## Rules
+## Pitfalls
+Never invent probes, accept an unsigned receipt, expose raw logs, or open incidents without cause.
+## Verification
 
 1. No arbitrary unattended shell commands.
 2. Separate authenticated provenance, identity, task, and time binding are mandatory.

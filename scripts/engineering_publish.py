@@ -48,10 +48,13 @@ DIRECTORIES = (
     "runtime",
     "skills",
     "skills/eng-pipeline",
+    "skills/eng-pipeline/references",
     "skills/eng-review",
+    "skills/eng-review/references",
     "skills/eng-review/workflows",
     "skills/eng-security",
     "skills/eng-eval",
+    "skills/eng-eval/references",
 )
 
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -83,6 +86,17 @@ def _publications(with_config: bool) -> tuple[tuple[str, str], ...]:
     ]
     pubs.extend(
         (f"skills/{skill}/SKILL.md", f"skills/{skill}/SKILL.md") for skill in SKILLS
+    )
+    pubs.extend(
+        (
+            f"references/{skill}/{name}",
+            f"skills/{skill}/references/{name}",
+        )
+        for skill, name in (
+            ("eng-pipeline", "operator-procedures.md"),
+            ("eng-review", "checklist.md"),
+            ("eng-eval", "checklist.md"),
+        )
     )
     if with_config:
         pubs.append(("config.yaml", "config.yaml"))

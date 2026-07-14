@@ -22,10 +22,11 @@ import hashlib
 import json
 import os
 import pwd
-import time
 import re
+import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import yaml
@@ -114,6 +115,15 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
     ).replace(
         "/root/.hermes/release-manifest/public-key.pem",
         str(trust_root / "release-manifest" / "public-key.pem"),
+    ).replace(
+        'APPROVAL_DB_TRUST_ROOT="/root"',
+        f'APPROVAL_DB_TRUST_ROOT="{tmp_path}"',
+    ).replace(
+        'APPROVAL_DB_ROOT="/root/.hermes/kanban/boards"',
+        f'APPROVAL_DB_ROOT="{tmp_path / ".hermes" / "kanban" / "boards"}"',
+    ).replace(
+        "PRODUCTION_UID=0",
+        f"PRODUCTION_UID={os.geteuid()}",
     )
     artifact_root = tmp_path / "deploy-artifacts"
     artifact_root.mkdir(exist_ok=True)
@@ -1084,7 +1094,7 @@ def test_eng_deploy_rejects_unsafe_artifact_basename_and_path(tmp_path):
 
 
 def test_eng_deploy_no_argument_worker_mode_executes_only_signed_artifact(tmp_path):
-    home = tmp_path / "home"; home.mkdir()
+    home = tmp_path / ".hermes"; home.mkdir()
     approval, deploy = _approved_deploy_board(home, "no-arguments")
     trust_root = tmp_path / "trust"
     deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
@@ -1129,6 +1139,7 @@ def test_eng_deploy_no_argument_worker_mode_executes_only_signed_artifact(tmp_pa
         **os.environ,
         "HERMES_HOME": str(home),
         "HERMES_KANBAN_BOARD": "no-arguments",
+        "HERMES_KANBAN_DB": str(home / "kanban" / "boards" / "no-arguments" / "kanban.db"),
         "HERMES_KANBAN_TASK": deploy,
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
         "ENG_DEPLOY_MAYA_HOST": "local",
@@ -1149,8 +1160,42 @@ def test_eng_deploy_no_argument_worker_mode_executes_only_signed_artifact(tmp_pa
     assert f"--commit {FULL_COMMIT}" in r.stdout
 
 
+def test_eng_deploy_no_argument_worker_mode_rejects_caller_selected_approval_db(tmp_path):
+    home = tmp_path / ".hermes"; home.mkdir()
+    approval, deploy = _approved_deploy_board(home, "canonical-board")
+    trust_root = tmp_path / "trust"
+    deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
+    wheel = tmp_path / "deploy-artifacts" / "candidate.whl"
+    wheel.write_bytes(b"approved wheel bytes")
+
+    canonical_db = home / "kanban" / "boards" / "canonical-board" / "kanban.db"
+    forged_db = tmp_path / "caller-selected" / "kanban.db"
+    forged_db.parent.mkdir()
+    with sqlite3.connect(canonical_db) as source, sqlite3.connect(forged_db) as destination:
+        source.backup(destination)
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        "HERMES_KANBAN_BOARD": "canonical-board",
+        "HERMES_KANBAN_DB": str(forged_db),
+        "HERMES_KANBAN_TASK": deploy,
+        **_signed_deploy_approval_env(
+            "b", FULL_COMMIT, deploy, approval, target="maya-hermes-wheel",
+            artifact=wheel, trust_root=trust_root,
+        ),
+    }
+
+    result = subprocess.run(
+        ["bash", str(deploy_script)], cwd=str(REPO), env=env,
+        capture_output=True, text=True,
+    )
+
+    assert result.returncode == 77, f"{result.stdout}\n{result.stderr}"
+    assert "UNSAFE_APPROVAL_DB" in result.stderr
+
+
 def test_eng_deploy_spends_signed_token_exactly_once(tmp_path):
-    home = tmp_path / "home"; home.mkdir()
+    home = tmp_path / ".hermes"; home.mkdir()
     approval, deploy = _approved_deploy_board(home, "replay")
     trust_root = tmp_path / "trust"
     deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)

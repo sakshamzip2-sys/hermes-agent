@@ -45,6 +45,9 @@ STAGED_SPEC = {
     "skills/eng-review/SKILL.md": (b"staged eng-review\n", 0o644),
     "skills/eng-security/SKILL.md": (b"staged eng-security\n", 0o644),
     "skills/eng-eval/SKILL.md": (b"staged eng-eval\n", 0o644),
+    "skills/eng-pipeline/references/operator-procedures.md": (b"staged operator procedures\n", 0o644),
+    "skills/eng-review/references/checklist.md": (b"staged review checklist\n", 0o644),
+    "skills/eng-eval/references/checklist.md": (b"staged eval checklist\n", 0o644),
     "config.yaml": (b"model: staged\n", 0o640),
 }
 
@@ -96,6 +99,14 @@ def _seed_operator(dest: Path, with_dirs: bool = True, with_config: bool = True)
         skill_dir = dest / "skills" / skill
         skill_dir.mkdir(parents=True, exist_ok=True)
         _write(skill_dir / "SKILL.md", f"OPERATOR {skill}\n".encode(), 0o644)
+    for relpath in (
+        "skills/eng-pipeline/references/operator-procedures.md",
+        "skills/eng-review/references/checklist.md",
+        "skills/eng-eval/references/checklist.md",
+    ):
+        target = dest / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _write(target, f"OPERATOR {target.name}\n".encode(), 0o644)
     # An operator-owned skill outside the refresh manifest must survive untouched.
     operator_skill = dest / "skills" / "eng-plan"
     operator_skill.mkdir(parents=True, exist_ok=True)

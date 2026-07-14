@@ -1,6 +1,6 @@
 ---
 name: eng-build
-description: "Engineering pipeline BUILD stage: implement SPEC.md in editor-only model sessions, without candidate-controlled command execution on the credential-bearing host. Dynamic verification is delegated to the networkless evaluator."
+description: "Implement an approved engineering specification."
 version: 1.3.0
 author: OpenComputer
 license: MIT
@@ -10,7 +10,7 @@ metadata:
     tags: [Engineering, Build, Executor, Claude, Pipeline]
     related_skills: [eng-pipeline, eng-plan, eng-review, eng-security, eng-eval, claude-code]
 ---
-# eng-build — the BUILD stage (small-batch executor)
+# Eng Build Skill
 You are the EXECUTOR worker. Your parent is the plan card; its handoff names `SPEC.md`
 and the branch. Implement exactly that spec, in the smallest reviewable batches the spec
 allows, and hand off EVIDENCE — never claims. You were spawned with `--goal`, so your
@@ -24,7 +24,15 @@ commands, package/build hooks, or candidate-controlled scripts here. `env -i`, a
 or a disposable worktree is NOT isolation. Inventory dynamic commands and delegate them
 to the operator-controlled, networkless bubblewrap evaluator in `eng-eval`; if that path
 is unavailable, report NOT EXECUTED and BLOCK rather than host-run or fall back.
-## Algorithm
+## When to Use
+Use only for a build card with an approved parent specification.
+## Prerequisites
+Require `SPEC.md`, its hash, the pinned base SHA, and the assigned branch.
+## How to Run
+Use native file tools for edits and `terminal` only for the trusted launchers named here.
+## Quick Reference
+Implement small slices; delegate dynamic checks; preserve evidence and credential isolation.
+## Procedure
 ### 0. Orient, resume-check, and baseline (before ANY edit)
 1. Read `SPEC.md` fully. Confirm `git rev-parse --abbrev-ref HEAD` == `feat/eng-<reqid>`.
 2. Capture the current spec hash: `SPEC_SHA=$( (sha256sum SPEC.md 2>/dev/null || shasum -a 256 SPEC.md) | cut -c1-64 )`.
@@ -57,7 +65,7 @@ is unavailable, report NOT EXECUTED and BLOCK rather than host-run or fall back.
    Run `git worktree remove --force "$BASELINE_WT"` and `rm -rf "$BASELINE_ROOT"`.
    Cleanup failure BLOCKS. Never run `uv sync`, install hooks, or dependency scripts from
    the candidate; the downstream evaluator owns dynamic environment setup and execution.
-7. Sanity-check spec vs repo: does each APPROACH file exist? (`ls`/`grep` each.)
+7. Sanity-check spec vs repo: use native file inspection to confirm each APPROACH file exists.
    - Mechanical drift (file renamed/moved, minor signature difference): proceed against
      the REAL path and record it in DEVIATIONS — never blind-create the spec's stale path.
    - Approach invalid (target module/architecture absent; an acceptance command can never
@@ -171,7 +179,8 @@ Fix rule: a finding fixable in ≤2 small edits → fix, repeat static inspectio
 - No history rewriting, ever: review diffs `$BASE...HEAD`, so rewriting risks losing
   inspected states for zero gain.
 - Never claim dynamic green; never commit files you did not inspect.
-## Executor failure
+## Pitfalls
+### Executor failure
 There is no shell-capable fallback on this host. If the editor-only invocation cannot run,
 BLOCK with its raw error. A coordinator may retry only after provisioning an externally
 isolated, credential-free, networkless editing/execution environment.
@@ -204,7 +213,8 @@ residual_risks: [...], fix_loop_iterations: N, trunk_behind_ahead: "<b>/<a>"}`. 
 and `commit` are FULL 40-char SHAs. `spec_sha256` is computed by THIS worker before any
 edit — an as-built integrity cross-check, NEVER the eval-stage expected value (that must
 come from the plan/review attestation chain).
-## Rules (invariants — none may be traded away)
+## Verification
+Treat these invariants as the final completion checklist.
 1. **Implement the spec, nothing more** — drive-bys are reverted (by git state) or
    reported, never shipped; lockfile churn for a spec'd dependency is the sole exception,
    kept and documented.

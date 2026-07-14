@@ -1,6 +1,6 @@
 ---
 name: eng-deploy
-description: "Engineering pipeline DEPLOY stage: run the single zero-argument production deploy entrypoint only after human approval, signed immutable release preparation, a v3 release-materials receipt, and explicit operator unblock."
+description: "Activate one approved immutable engineering release."
 version: 1.3.0
 author: OpenComputer
 license: MIT
@@ -11,7 +11,7 @@ metadata:
     related_skills: [eng-pipeline, eng-monitor, eng-incident]
 ---
 
-# eng-deploy - fixed-entrypoint deployment
+# Eng Deploy Skill
 
 You are the DEPLOY worker in `engineering-ops`. This membrane holds production
 credentials but is not an open shell. Your only unattended terminal command is the
@@ -28,6 +28,15 @@ separate release-manifest key, staged the signed materials, and posted a non-sec
 receipt. Preparation does not activate or restart the service.
 As part of preparation, the operator rebuilds the wheel from the signed commit offline
 and refuses the release unless the rebuilt wheel digest matches the staged artifact.
+
+## When to Use
+Use only for the sticky-blocked deploy card after human approval and release staging.
+## Prerequisites
+Require the direct approval parent, v3 receipt, token, immutable release, and fixed controls.
+## How to Run
+Invoke the one zero-argument entrypoint through `terminal`; run nothing else unattended.
+## Quick Reference
+Verify context, record pre-state, execute once, and report commit-bound health and ledger.
 
 The zero-argument entrypoint resolves all material basenames only under
 `/root/deploy-artifacts`, rehashes them, re-checks the canonical Kanban human gate and v3
@@ -50,7 +59,8 @@ Two independent release events happened before dispatch:
 Approval alone is insufficient. A worker cannot complete the approval or unblock this
 card: both shell forms and `kanban_unblock` are denied in agent membranes.
 
-## D0. Context-only preflight
+## Procedure
+### D0. Context-only preflight
 
 Use injected card/parent context and kanban read/comment/block tools only. You MUST NOT enumerate the board or use terminal to reconstruct missing facts.
 
@@ -135,7 +145,9 @@ NOT VERIFIED: <items and reasons | none>
 The monitor card receives this handoff. Do not perform a soak here and do not claim
 continuous monitoring.
 
-## Rules
+## Pitfalls
+Never add arguments, improvise shell commands, reuse a token, or self-approve.
+## Verification
 
 1. **No model arguments**: the deploy command is exactly zero arguments.
 2. **No open shell**: every other terminal command remains external-approval gated.

@@ -132,6 +132,20 @@ result({"a": a, "b": b})
     assert {log["message"] for log in db.list_logs(out.run_id)} >= {"starting"}
 
 
+def test_agent_profile_name_reaches_runner(flow_db):
+    seen_profiles = []
+
+    def capture_profile(spec: AgentSpec) -> AgentResult:
+        seen_profiles.append((spec.extra or {}).get("profile_name"))
+        return AgentResult(text="ok", ok=True)
+
+    src = 'result(agent("profile task", profile_name="engineering"))\n'
+    out = run_flow(source=src, agent_runner=capture_profile)
+
+    assert out.status == "completed", out.error
+    assert seen_profiles == ["engineering"]
+
+
 def test_parallel_fanout(flow_db):
     src = """
 results = parallel([(lambda i=i: agent(f"task {i}")) for i in range(5)])
@@ -288,15 +302,17 @@ def test_parallel_is_actually_concurrent(flow_db):
     assert active["max"] <= 4, "parallel() exceeded the concurrency cap"
 
 
-def test_cache_key_includes_cwd_and_max_iterations():
+def test_cache_key_includes_cwd_profile_and_max_iterations():
     from plugins.oc_flow.runtime import _sha
 
     base = _sha(AgentSpec(prompt="p"))
     with_cwd = _sha(AgentSpec(prompt="p", extra={"cwd": "/tmp/wt1"}))
+    with_profile_a = _sha(AgentSpec(prompt="p", extra={"profile_name": "engineering"}))
+    with_profile_b = _sha(AgentSpec(prompt="p", extra={"profile_name": "research"}))
     with_iter = _sha(AgentSpec(prompt="p", max_iterations=99))
-    # Specs that differ only by cwd or max_iterations must hash differently,
-    # or resume could serve one agent's result to a materially different one.
-    assert len({base, with_cwd, with_iter}) == 3
+    # Specs that differ only by cwd, profile, or max_iterations must hash
+    # differently, or resume could cross an isolation boundary.
+    assert len({base, with_cwd, with_profile_a, with_profile_b, with_iter}) == 5
 
 
 def test_resume_serves_latest_value_per_spec(flow_db):

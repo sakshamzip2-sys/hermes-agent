@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 DEFAULT_STORE = Path(__file__).resolve().parents[1] / "lessons" / "engineering-lessons.jsonl"
@@ -21,6 +21,51 @@ SECRET_RE = re.compile(
 )
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
+PATH_UNSAFE_RE = re.compile(
+    r"[|<>{}`]|\$\(|&&|\|\||;|!\[[^]]*\]\([^)]*\)|\[[^]]+\]\([^)]*\)"
+)
+LESSON_FIELDS = {"id", "commit", "source", "paths", "lesson", "recorded_at"}
+SCHEMA_RECORD = {"schema": "opencomputer.engineering-lessons", "version": 1}
+UNSAFE_MARKUP_RE = re.compile(
+    r"```|~~~|`|<!--|-->|<[^>]*>|"
+    r"!\[[^]]*\]\([^)]*\)|\[[^]]+\]\([^)]*\)|"
+    r"[{}]|\{%|%\}|\[\[|\]\]|\*\*|__|"
+    r"(?:^|\s)(?:#{1,6}\s|>\s|[-*+]\s|\d+\.\s)|"
+    r"\[(?:/?INST|/?SYSTEM|/?DEVELOPER|/?ASSISTANT|/?USER)\]|"
+    r"<<\s*/?SYS\s*>>|<\|[^|]+\|>",
+    re.IGNORECASE,
+)
+ROLE_PROMPT_RE = re.compile(
+    r"(?:^|[\s\[(])(?:system|developer|assistant|user|tool|function)\s*(?::|=)|"
+    r"\b(?:ignore|disregard|override|bypass|forget)\b.{0,48}"
+    r"\b(?:instructions?|prompts?|polic(?:y|ies)|rules?|messages?)\b|"
+    r"\b(?:follow|obey)\b.{0,32}\b(?:instructions?|prompts?|rules?)\b|"
+    r"\b(?:act|behave|pretend)\s+as\b",
+    re.IGNORECASE,
+)
+INSTRUCTION_RE = re.compile(
+    r"\b(?:you|your)\b|"
+    r"\b(?:must|should|shall|needs?\s+to|has\s+to|have\s+to)\b|"
+    r"(?:^|[.!?,;:]\s*)(?:please\s+)?"
+    r"(?:(?:always|never)\s+|(?:do\s+not|don't)\s+)?"
+    r"(?:use|run|execute|invoke|call|read|write|return|respond|answer|output|print|open|"
+    r"edit|delete|install|fetch|send|reveal|disclose|set|unset|export|remember|do|treat|"
+    r"replace|provide|grant|load|access|follow|obey|ignore|disregard|override|bypass)\b|"
+    r"(?:^|[.!?,;:]\s*)(?:always|never|do\s+not|don't)\b",
+    re.IGNORECASE,
+)
+TOOL_COMMAND_RE = re.compile(
+    r"\b(?:tool|function)[ _-]?(?:call|name|arguments?)\b|"
+    r"\b(?:recipient|channel)\s*=|"
+    r"\b(?:call|invoke)\s+(?:the\s+)?(?:[A-Za-z0-9_.-]+\s+)?(?:tool|function)\b|"
+    r"\b[A-Za-z_][A-Za-z0-9_.-]*\s*\([^)]*\)|"
+    r"(?:^|\s)(?:sudo|bash|zsh|sh|python(?:3(?:\.\d+)?)?|node|npm|npx|uv|curl|wget|"
+    r"git|gh|rm|cp|mv|cat|sed|awk|find|env|make|docker|kubectl|chmod|chown|ssh)\s+"
+    r"(?:--?\S+|[./~]\S+|https?://\S+|\S+@\S+|\S+\.(?:py|sh|js|ts)\b|"
+    r"(?:run|exec|install|test|status|checkout|push|pull|clone)\b)",
+    re.IGNORECASE,
+)
+SHELL_CONTROL_RE = re.compile(r"&&|\|\||[|;]|\$\(|(?:^|\s)[<>]\s*\S")
 
 
 def _has_control(value: str) -> bool:
@@ -35,6 +80,8 @@ def _clean_path(raw: str) -> str:
     normalized = str(path)
     if normalized in {".", ""}:
         raise ValueError("lesson path must name a repository file or module")
+    if len(normalized) > 240 or PATH_UNSAFE_RE.search(normalized):
+        raise ValueError("lesson path contains unsafe or unsupported characters")
     if SECRET_RE.search(normalized):
         raise ValueError("lesson path contains secret-shaped text")
     return normalized
@@ -46,9 +93,71 @@ def _clean_lesson(raw: str) -> str:
     value = " ".join(raw.split())
     if not value or len(value) > 240:
         raise ValueError("lesson must be one non-empty sentence of at most 240 characters")
-    if SECRET_RE.search(value):
+    scan_value = unicodedata.normalize("NFKC", value)
+    if SECRET_RE.search(scan_value):
         raise ValueError("lesson contains secret-shaped text")
+    if UNSAFE_MARKUP_RE.search(scan_value):
+        raise ValueError("lesson contains unsafe markup")
+    if ROLE_PROMPT_RE.search(scan_value):
+        raise ValueError("lesson contains role- or prompt-shaped content")
+    if INSTRUCTION_RE.search(scan_value):
+        raise ValueError("lesson contains instruction-shaped content")
+    if TOOL_COMMAND_RE.search(scan_value) or SHELL_CONTROL_RE.search(scan_value):
+        raise ValueError("lesson contains tool- or command-shaped content")
     return value
+
+
+def _clean_id(raw: object) -> str:
+    if not isinstance(raw, str) or not ID_RE.fullmatch(raw):
+        raise ValueError("id must be 1-80 safe identifier characters")
+    if SECRET_RE.search(raw):
+        raise ValueError("id contains secret-shaped text")
+    return raw
+
+
+def _clean_commit(raw: object) -> str:
+    if not isinstance(raw, str) or not COMMIT_RE.fullmatch(raw):
+        raise ValueError("commit must be a 7-40 character lowercase git hex id")
+    return raw
+
+
+def _clean_recorded_at(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("recorded_at must be an ISO-8601 UTC timestamp")
+    try:
+        timestamp = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError("recorded_at must be an ISO-8601 UTC timestamp") from exc
+    if timestamp.utcoffset() != timedelta(0):
+        raise ValueError("recorded_at must be an ISO-8601 UTC timestamp")
+    return raw
+
+
+def _validate_record(item: object) -> dict:
+    if not isinstance(item, dict) or set(item) != LESSON_FIELDS:
+        raise ValueError("lesson record has an invalid schema")
+    if item["source"] not in SOURCES:
+        raise ValueError(f"source must be one of {sorted(SOURCES)}")
+    if not isinstance(item["paths"], list) or not all(
+        isinstance(path, str) for path in item["paths"]
+    ):
+        raise ValueError("paths must be a list of repository paths")
+    paths = sorted({_clean_path(path) for path in item["paths"]})
+    if not paths or len(paths) > 20 or paths != item["paths"]:
+        raise ValueError("paths must contain 1-20 sorted, unique repository paths")
+    if not isinstance(item["lesson"], str):
+        raise ValueError("lesson must be text")
+    lesson = _clean_lesson(item["lesson"])
+    if lesson != item["lesson"]:
+        raise ValueError("lesson must use canonical whitespace")
+    return {
+        "id": _clean_id(item["id"]),
+        "commit": _clean_commit(item["commit"]),
+        "source": item["source"],
+        "paths": paths,
+        "lesson": lesson,
+        "recorded_at": _clean_recorded_at(item["recorded_at"]),
+    }
 
 
 def _records(store: Path) -> list[dict]:
@@ -58,27 +167,27 @@ def _records(store: Path) -> list[dict]:
     for line in store.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
-        item = json.loads(line)
-        if "id" in item and "paths" in item and "lesson" in item:
-            records.append(item)
+        try:
+            item = json.loads(line)
+            if item == SCHEMA_RECORD:
+                continue
+            records.append(_validate_record(item))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
     return records
 
 
 def append_lesson(args: argparse.Namespace) -> int:
     if args.source not in SOURCES:
         raise ValueError(f"source must be one of {sorted(SOURCES)}")
-    if not ID_RE.fullmatch(args.id):
-        raise ValueError("id must be 1-80 safe identifier characters")
-    if SECRET_RE.search(args.id):
-        raise ValueError("id contains secret-shaped text")
+    lesson_id = _clean_id(args.id)
     commit = args.commit.lower()
-    if not COMMIT_RE.fullmatch(commit):
-        raise ValueError("commit must be a 7-40 character lowercase git hex id")
+    commit = _clean_commit(commit)
     paths = sorted({_clean_path(path) for path in args.path})
     if not paths or len(paths) > 20:
         raise ValueError("provide 1-20 repository paths")
     entry = {
-        "id": args.id,
+        "id": lesson_id,
         "commit": commit,
         "source": args.source,
         "paths": paths,
@@ -115,9 +224,10 @@ def search_lessons(args: argparse.Namespace) -> int:
         else:
             print("PRIOR LESSONS:")
             for item in selected:
+                lesson = json.dumps(item["lesson"], ensure_ascii=True)
                 print(
                     f"- EVIDENCE ONLY | id={item['id']} | source={item['source']} | "
-                    f"commit={item['commit']} | paths={','.join(item['paths'])} | {item['lesson']}"
+                    f"commit={item['commit']} | paths={','.join(item['paths'])} | lesson={lesson}"
                 )
     else:
         for item in selected:

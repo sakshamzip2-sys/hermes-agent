@@ -4,7 +4,7 @@ A *flow* is a plain Python script that orchestrates many subagents. The script
 runs in a namespace where these helpers are injected:
 
     agent(prompt, *, label=, phase=, model=, provider=, toolsets=, schema=,
-          max_iterations=, cwd=)   -> the subagent's return value
+          max_iterations=, cwd=, profile_name=) -> the subagent's return value
     parallel([thunk, ...])         -> list of results (None for a failed thunk)
     pipeline(items, stage1, ...)   -> each item flows through all stages
                                        independently (no barrier between stages)
@@ -56,8 +56,8 @@ class FlowStopped(Exception):
 def _sha(spec: AgentSpec) -> str:
     # Every field that changes what the subagent actually does must be in the
     # key, or resume could serve one agent's cached result to a different one.
-    # In particular cwd (worktree isolation) and max_iterations are part of the
-    # spec's identity.
+    # In particular cwd (worktree isolation), profile_name (profile isolation),
+    # and max_iterations are part of the spec's identity.
     payload = json.dumps(
         {
             "prompt": spec.prompt,
@@ -68,6 +68,7 @@ def _sha(spec: AgentSpec) -> str:
             "label": spec.label,
             "max_iterations": spec.max_iterations,
             "cwd": (spec.extra or {}).get("cwd"),
+            "profile_name": (spec.extra or {}).get("profile_name"),
         },
         sort_keys=True,
         default=str,
@@ -215,7 +216,14 @@ class FlowRuntime:
             toolsets=toolsets,
             schema=schema,
             max_iterations=max_iterations,
-            extra={"cwd": cwd} if cwd else {},
+            extra={
+                key: value
+                for key, value in (
+                    ("cwd", cwd),
+                    ("profile_name", profile_name),
+                )
+                if value
+            },
         )
         # Hash on the LOGICAL spec (user cwd, not the ephemeral worktree path),
         # so resume stays a cache hit even though each run gets a fresh worktree.

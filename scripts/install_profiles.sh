@@ -219,8 +219,12 @@ checks = [
     ("optional_dir", dest / "skills", "skills"),
     ("optional_dir", dest / "skills" / "eng-pipeline", "skills/eng-pipeline"),
     ("optional_file", dest / "skills" / "eng-pipeline" / "SKILL.md", "skills/eng-pipeline/SKILL.md"),
+    ("optional_dir", dest / "skills" / "eng-pipeline" / "references", "skills/eng-pipeline/references"),
+    ("optional_file", dest / "skills" / "eng-pipeline" / "references" / "operator-procedures.md", "skills/eng-pipeline/references/operator-procedures.md"),
     ("optional_dir", dest / "skills" / "eng-review", "skills/eng-review"),
     ("optional_file", dest / "skills" / "eng-review" / "SKILL.md", "skills/eng-review/SKILL.md"),
+    ("optional_dir", dest / "skills" / "eng-review" / "references", "skills/eng-review/references"),
+    ("optional_file", dest / "skills" / "eng-review" / "references" / "checklist.md", "skills/eng-review/references/checklist.md"),
     ("optional_dir", dest / "skills" / "eng-review" / "workflows", "skills/eng-review/workflows"),
     (
         "optional_file",
@@ -231,6 +235,8 @@ checks = [
     ("optional_file", dest / "skills" / "eng-security" / "SKILL.md", "skills/eng-security/SKILL.md"),
     ("optional_dir", dest / "skills" / "eng-eval", "skills/eng-eval"),
     ("optional_file", dest / "skills" / "eng-eval" / "SKILL.md", "skills/eng-eval/SKILL.md"),
+    ("optional_dir", dest / "skills" / "eng-eval" / "references", "skills/eng-eval/references"),
+    ("optional_file", dest / "skills" / "eng-eval" / "references" / "checklist.md", "skills/eng-eval/references/checklist.md"),
 ]
 
 
@@ -594,12 +600,18 @@ refresh_engineering_control_plane() {
   dest=$1
   runtime_source="$templates_dir/engineering/runtime"
   workflow_source="$templates_dir/engineering/skills/eng-review/workflows/engineering-review.js"
+  pipeline_reference="$templates_dir/engineering/skills/eng-pipeline/references/operator-procedures.md"
+  review_reference="$templates_dir/engineering/skills/eng-review/references/checklist.md"
+  eval_reference="$templates_dir/engineering/skills/eng-eval/references/checklist.md"
   stage_skills="eng-pipeline eng-review eng-security eng-eval"
 
   for source in \
     "$runtime_source/eng_review_workflow" \
     "$runtime_source/eng_eval" \
-    "$workflow_source"
+    "$workflow_source" \
+    "$pipeline_reference" \
+    "$review_reference" \
+    "$eval_reference"
   do
     if [ ! -f "$source" ] || [ -L "$source" ]; then
       echo "error: trusted engineering control-plane source is unavailable" >&2
@@ -619,10 +631,15 @@ refresh_engineering_control_plane() {
   staging=$(mktemp -d "$dest/.engineering-control-plane.XXXXXX") || return 1
   (
     trap 'rm -rf "$staging"' 0 1 2 3 15
-    mkdir -p "$staging/runtime" "$staging/workflows" "$staging/skills"
+    mkdir -p "$staging/runtime" "$staging/workflows" "$staging/skills" \
+      "$staging/references/eng-pipeline" "$staging/references/eng-review" \
+      "$staging/references/eng-eval"
     cp "$runtime_source/eng_review_workflow" "$staging/runtime/eng_review_workflow"
     cp "$runtime_source/eng_eval" "$staging/runtime/eng_eval"
     cp "$workflow_source" "$staging/workflows/engineering-review.js"
+    cp "$pipeline_reference" "$staging/references/eng-pipeline/operator-procedures.md"
+    cp "$review_reference" "$staging/references/eng-review/checklist.md"
+    cp "$eval_reference" "$staging/references/eng-eval/checklist.md"
     for skill in $stage_skills
     do
       mkdir -p "$staging/skills/$skill"
