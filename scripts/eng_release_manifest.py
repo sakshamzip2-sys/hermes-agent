@@ -21,7 +21,7 @@ SIGNATURE_NAME = "manifest.sig"
 TREE_ALGORITHM = "sha256-path-type-mode-content-v1"
 EXCLUDED_TREE_PATHS = frozenset({MANIFEST_NAME, SIGNATURE_NAME})
 OPENSSL = Path("/usr/bin/openssl")
-PROFILE_TREE_KEYS = frozenset(
+PROFILE_SKILL_TREE_KEYS = frozenset(
     {
         *(f"engineering/skills/{name}" for name in (
             "eng-pipeline",
@@ -38,6 +38,15 @@ PROFILE_TREE_KEYS = frozenset(
         )),
     }
 )
+PROFILE_RUNTIME_FILE_KEYS = frozenset(
+    {
+        "engineering/runtime/eng_review_workflow",
+        "engineering/runtime/eng_eval",
+        "engineering/runtime/operator-root",
+        "engineering/runtime/review-runtime.json",
+    }
+)
+PROFILE_TREE_KEYS = PROFILE_SKILL_TREE_KEYS | PROFILE_RUNTIME_FILE_KEYS
 
 
 class ManifestError(RuntimeError):

@@ -5731,6 +5731,13 @@ class APIServerAdapter(BasePlatformAdapter):
         persona_id = data.get("persona_id")
         persona_name = (data.get("persona_name") or "").strip()
         system_prompt = (data.get("system_prompt") or "").strip()
+        from plugins.oc_agents.worker import is_protected_profile_name
+
+        if persona_name and is_protected_profile_name(persona_name):
+            return web.json_response(
+                {"error": "protected operational personas cannot be launched from this endpoint"},
+                status=403,
+            )
         meta: dict = {}
         if persona_id is not None or persona_name:
             meta["persona_id"] = persona_id

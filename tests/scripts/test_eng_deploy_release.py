@@ -135,10 +135,15 @@ def _write_keypair(tmp_path: Path) -> tuple[Path, Path]:
 def _profile_trees(release_root: Path, content: str) -> dict[str, Path]:
     trees: dict[str, Path] = {}
     for relative in release.release_manifest.PROFILE_TREE_KEYS:
-        tree = release_root / "profile-control" / relative
-        tree.mkdir(parents=True)
-        (tree / "SKILL.md").write_text(f"{content} {relative}\n", encoding="utf-8")
-        trees[relative] = tree
+        path = release_root / "profile-control" / relative
+        if relative in release.release_manifest.PROFILE_RUNTIME_FILE_KEYS:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{content} {relative}\n", encoding="utf-8")
+            path.chmod(0o555 if path.name in {"eng_review_workflow", "eng_eval"} else 0o444)
+        else:
+            path.mkdir(parents=True)
+            (path / "SKILL.md").write_text(f"{content} {relative}\n", encoding="utf-8")
+        trees[relative] = path
     return trees
 
 
@@ -153,6 +158,12 @@ def _live_profile_roots(tmp_path: Path) -> tuple[Path, ...]:
                     f"old {profile}/skills/{skill}\n",
                     encoding="utf-8",
                 )
+        runtime = root / "engineering" / "runtime"
+        runtime.mkdir(parents=True)
+        for name in ("eng_review_workflow", "eng_eval", "operator-root", "review-runtime.json"):
+            path = runtime / name
+            path.write_text(f"old engineering/runtime/{name}\n", encoding="utf-8")
+            path.chmod(0o555 if name in {"eng_review_workflow", "eng_eval"} else 0o600)
     return roots
 
 
@@ -256,6 +267,41 @@ def _assert_profile_trees(args: argparse.Namespace, prefix: str) -> None:
                     encoding="utf-8"
                 )
                 assert text == f"{prefix} {profile}/skills/{skill}\n"
+        for name in ("eng_review_workflow", "eng_eval", "operator-root", "review-runtime.json"):
+            path = root / "engineering" / "runtime" / name
+            assert path.read_text(encoding="utf-8") == f"{prefix} engineering/runtime/{name}\n"
+            expected_mode = 0o555 if name in {"eng_review_workflow", "eng_eval"} else 0o600
+            assert path.stat().st_mode & 0o777 == expected_mode
+
+
+def test_profile_prepare_failure_cleans_partial_staging(tmp_path: Path, monkeypatch) -> None:
+    payload = tmp_path / "payload"
+    _profile_trees(payload.parent, "new")
+    payload = payload.parent / "profile-control"
+    roots = _live_profile_roots(tmp_path / "live")
+    transaction = release._ProfileTreeTransaction(payload, roots)
+    real_copy = release._copy_profile_tree
+    calls = 0
+
+    def fail_during_second_copy(source: Path, destination: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            destination.mkdir()
+            (destination / "partial").write_text("partial\n", encoding="utf-8")
+            raise OSError("injected staging failure")
+        real_copy(source, destination)
+
+    monkeypatch.setattr(release, "_copy_profile_tree", fail_during_second_copy)
+
+    with pytest.raises(OSError, match="injected staging failure"):
+        transaction.prepare()
+    assert transaction.rollback() == []
+    assert not list((tmp_path / "live").rglob("*.staged.*"))
+    for root in roots:
+        assert (
+            root / "engineering" / "skills" / "eng-pipeline" / "SKILL.md"
+        ).read_text(encoding="utf-8").startswith("old ")
 
 
 def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, monkeypatch) -> None:
@@ -289,6 +335,37 @@ def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, mo
     ledgers = list(args.ledger_root.glob("*.json"))
     assert len(ledgers) == 1
     _assert_profile_trees(args, "new")
+
+
+def test_profile_backup_cleanup_failure_does_not_roll_back_healthy_release(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    args, final_release, _ = _activation_fixture(tmp_path)
+    baseline = release._HealthIdentity("open-computer", "0.18.8", None)
+    real_rmtree = release.shutil.rmtree
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
+    monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
+    monkeypatch.setattr(release, "_capture_health_identity", lambda _url: baseline)
+    monkeypatch.setattr(
+        release,
+        "_run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0),
+    )
+
+    def fail_backup_cleanup(path: Path, *args, **kwargs) -> None:
+        if ".rollback." in Path(path).name:
+            raise OSError("injected backup cleanup failure")
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(release.shutil, "rmtree", fail_backup_cleanup)
+
+    assert release._activate(args) == 0
+    assert args.current_link.resolve() == final_release
+    _assert_profile_trees(args, "new")
+    assert "profile transaction cleanup failed" in capsys.readouterr().err
 
 
 def test_failed_first_activation_restores_original_controls(tmp_path: Path, monkeypatch) -> None:
@@ -350,6 +427,44 @@ def test_failed_first_activation_rejects_changed_systemd_identity(
 
     with pytest.raises(RuntimeError, match="systemd service identity did not recover"):
         release._activate(args)
+
+
+def test_profile_rollback_error_does_not_skip_service_recovery(
+    tmp_path: Path, monkeypatch
+) -> None:
+    args, _final_release, _old_controls = _activation_fixture(tmp_path)
+    baseline = release._HealthIdentity("open-computer", "0.18.8", None)
+    probe_results = iter((False, True))
+    commands: list[list[str]] = []
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
+    monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
+    monkeypatch.setattr(release, "_capture_health_identity", lambda _url: baseline)
+    monkeypatch.setattr(
+        release,
+        "_probe",
+        lambda *_args, **_kwargs: next(probe_results),
+    )
+    monkeypatch.setattr(
+        release,
+        "_run",
+        lambda command, **_kwargs: commands.append(command)
+        or subprocess.CompletedProcess(command, 0),
+    )
+    monkeypatch.setattr(
+        release._ProfileTreeTransaction,
+        "rollback",
+        lambda _self: ["injected profile restore failure"],
+    )
+
+    with pytest.raises(RuntimeError, match="recovery was incomplete"):
+        release._activate(args)
+
+    assert commands[-2:] == [
+        ["/usr/bin/systemctl", "daemon-reload"],
+        ["/usr/bin/systemctl", "restart", "hermes-gateway.service"],
+    ]
 
 
 def test_post_health_ledger_failure_rolls_back_to_previous_identity(

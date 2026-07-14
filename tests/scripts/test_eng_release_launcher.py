@@ -82,10 +82,14 @@ def test_launcher_verifies_before_exec_and_refuses_tampered_runtime(tmp_path: Pa
     )
     profile_trees: dict[str, Path] = {}
     for relative in manifest.PROFILE_TREE_KEYS:
-        tree = release / "profile-control" / relative
-        tree.mkdir(parents=True)
-        (tree / "SKILL.md").write_text(f"{relative}\n", encoding="utf-8")
-        profile_trees[relative] = tree
+        path = release / "profile-control" / relative
+        if relative in manifest.PROFILE_RUNTIME_FILE_KEYS:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{relative}\n", encoding="utf-8")
+        else:
+            path.mkdir(parents=True)
+            (path / "SKILL.md").write_text(f"{relative}\n", encoding="utf-8")
+        profile_trees[relative] = path
     for path in release.rglob("*"):
         if path.is_file() and not path.is_symlink():
             path.chmod(0o555 if path.stat().st_mode & 0o111 else 0o444)

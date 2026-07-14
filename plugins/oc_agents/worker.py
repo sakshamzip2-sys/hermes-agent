@@ -22,16 +22,31 @@ from typing import Any, Dict, List, Optional
 from . import db
 
 
+PROTECTED_PROFILE_NAMES = frozenset({"engineering", "engineering-ops", "security"})
+
+
+def normalize_persona_profile_name(value: object) -> str:
+    return str(value or "").strip().lower().replace(" ", "-")
+
+
+def is_protected_profile_name(value: object) -> bool:
+    return normalize_persona_profile_name(value) in PROTECTED_PROFILE_NAMES
+
+
 def _infer_profile_name(meta: Dict[str, Any] | None) -> Optional[str]:
     if not isinstance(meta, dict):
         return None
     explicit = str(meta.get("profile_name") or "").strip()
     if explicit:
         return explicit
-    label = str(meta.get("persona_name") or "").strip().lower()
+    label = normalize_persona_profile_name(meta.get("persona_name"))
     if not label:
         return None
-    return label.replace(" ", "-")
+    if label in PROTECTED_PROFILE_NAMES:
+        raise RuntimeError(
+            f"persona-derived selection of protected profile {label!r} is forbidden"
+        )
+    return label
 
 
 def _activate_profile_home(profile_name: str) -> str:
@@ -312,7 +327,15 @@ def run_worker(session_id: str) -> int:
         _meta = json.loads(row.get("meta") or "null")
     except Exception:
         _meta = None
-    _profile_name = _infer_profile_name(_meta)
+    try:
+        _profile_name = _infer_profile_name(_meta)
+    except Exception as exc:  # noqa: BLE001 -- profile metadata is untrusted
+        db.finish_session(
+            session_id,
+            db.STATE_FAILED,
+            error=f"profile selection failed: {type(exc).__name__}: {exc}",
+        )
+        return 1
     if _profile_name:
         try:
             _activate_profile_home(_profile_name)

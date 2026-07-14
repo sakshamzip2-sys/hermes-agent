@@ -56,10 +56,14 @@ def _prepared_release(tmp_path: Path) -> tuple[Path, Path, Path]:
 def _profile_trees(release: Path) -> dict[str, Path]:
     trees: dict[str, Path] = {}
     for relative in manifest.PROFILE_TREE_KEYS:
-        tree = release / "profile-control" / relative
-        tree.mkdir(parents=True)
-        (tree / "SKILL.md").write_text(f"{relative}\n", encoding="utf-8")
-        trees[relative] = tree
+        path = release / "profile-control" / relative
+        if relative in manifest.PROFILE_RUNTIME_FILE_KEYS:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{relative}\n", encoding="utf-8")
+        else:
+            path.mkdir(parents=True)
+            (path / "SKILL.md").write_text(f"{relative}\n", encoding="utf-8")
+        trees[relative] = path
     return trees
 
 

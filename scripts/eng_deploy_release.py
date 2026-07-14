@@ -448,26 +448,123 @@ def _copy_profile_tree(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination, copy_function=shutil.copy2)
 
 
-def _stage_profile_payload(worktree: Path, release_root: Path) -> dict[str, Path]:
+def _stage_profile_payload(
+    worktree: Path,
+    release_root: Path,
+    repo: Path,
+    profile_roots: tuple[Path, ...],
+) -> dict[str, Path]:
     payload_root = release_root / "profile-control"
     trees = _profile_tree_map(payload_root)
     for relative, destination in trees.items():
         source = worktree / "profile_templates" / relative
         _copy_profile_tree(source, destination)
-    return trees
+    runtime = payload_root / "engineering" / "runtime"
+    runtime.mkdir(parents=True)
+    for name in ("eng_review_workflow", "eng_eval"):
+        source = worktree / "profile_templates" / "engineering" / "runtime" / name
+        destination = runtime / name
+        _copy_approved_artifact(source, destination, _sha256(source))
+        os.chmod(destination, 0o555)
+
+    operator_root = runtime / "operator-root"
+    operator_root.write_text(f"{repo.resolve(strict=True)}\n", encoding="utf-8")
+    os.chmod(operator_root, 0o600)
+
+    metadata_source = profile_roots[0] / "engineering" / "runtime" / "review-runtime.json"
+    _assert_secure_owned_path(metadata_source, directory=False)
+    metadata = json.loads(metadata_source.read_text(encoding="utf-8"))
+    if not isinstance(metadata, dict) or metadata.get("operator_root") != os.fspath(
+        repo.resolve(strict=True)
+    ):
+        raise RuntimeError("engineering review runtime metadata is not bound to the release repo")
+    metadata_destination = runtime / "review-runtime.json"
+    _copy_approved_artifact(
+        metadata_source,
+        metadata_destination,
+        _sha256(metadata_source),
+    )
+    os.chmod(metadata_destination, 0o600)
+
+    return {
+        **trees,
+        **{
+            f"engineering/runtime/{name}": runtime / name
+            for name in (
+                "eng_review_workflow",
+                "eng_eval",
+                "operator-root",
+                "review-runtime.json",
+            )
+        },
+    }
+
+
+class _ProfilePathTransaction:
+    def __init__(
+        self,
+        *,
+        target: Path,
+        staged: Path,
+        backup: Path,
+        directory: bool,
+        original_digest: str | None,
+        original_mode: int | None,
+    ) -> None:
+        self.target = target
+        self.staged = staged
+        self.backup = backup
+        self.directory = directory
+        self.original_digest = original_digest
+        self.original_mode = original_mode
+        self.backup_moved = False
+        self.target_published = False
 
 
 class _ProfileTreeTransaction:
-    """Publish exact stage-skill trees with rollback through the health check."""
+    """Publish the signed profile payload with verified, best-effort rollback."""
 
     def __init__(self, payload_root: Path, profile_roots: tuple[Path, ...]) -> None:
         self.payload_root = payload_root
         self.profile_roots = profile_roots
-        self._prepared: list[tuple[Path, Path, Path | None]] = []
-        self._published: list[tuple[Path, Path | None]] = []
+        self._prepared: list[_ProfilePathTransaction] = []
+
+    @staticmethod
+    def _state(path: Path, *, directory: bool) -> tuple[str, int]:
+        metadata = _assert_secure_owned_path(path, directory=directory)
+        return release_manifest.path_sha256(path), stat.S_IMODE(metadata.st_mode)
+
+    def _prepare_path(self, source: Path, target: Path, *, directory: bool, mode: int) -> None:
+        _assert_secure_owned_path(source, directory=directory)
+        try:
+            original_digest, original_mode = self._state(target, directory=directory)
+        except FileNotFoundError:
+            original_digest = None
+            original_mode = None
+
+        pid = os.getpid()
+        staged = target.with_name(f".{target.name}.staged.{pid}")
+        backup = target.with_name(f".{target.name}.rollback.{pid}")
+        for temporary in (staged, backup):
+            if temporary.exists() or temporary.is_symlink():
+                raise RuntimeError(f"stale profile transaction path exists: {temporary}")
+        item = _ProfilePathTransaction(
+            target=target,
+            staged=staged,
+            backup=backup,
+            directory=directory,
+            original_digest=original_digest,
+            original_mode=original_mode,
+        )
+        # Register before copying so a partial copy is always rollback-visible.
+        self._prepared.append(item)
+        if directory:
+            _copy_profile_tree(source, staged)
+        else:
+            _copy_approved_artifact(source, staged, _sha256(source))
+            os.chmod(staged, mode)
 
     def prepare(self) -> None:
-        pid = os.getpid()
         for root in self.profile_roots:
             _assert_secure_owned_path(root, directory=True)
             for profile, skills in PROFILE_SKILLS.items():
@@ -477,60 +574,110 @@ class _ProfileTreeTransaction:
                 _assert_secure_owned_path(skills_root, directory=True)
                 for skill in skills:
                     source = self.payload_root / profile / "skills" / skill
-                    _assert_secure_owned_path(source, directory=True)
                     target = skills_root / skill
-                    try:
-                        metadata = target.lstat()
-                    except FileNotFoundError:
-                        backup = None
-                    else:
-                        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
-                            raise RuntimeError(f"unsafe controlled profile tree: {target}")
-                        backup = skills_root / f".{skill}.rollback.{pid}"
-                        if backup.exists() or backup.is_symlink():
-                            raise RuntimeError(f"stale profile rollback path exists: {backup}")
-                    staged = skills_root / f".{skill}.staged.{pid}"
-                    if staged.exists() or staged.is_symlink():
-                        raise RuntimeError(f"stale profile staging path exists: {staged}")
-                    _copy_profile_tree(source, staged)
-                    self._prepared.append((target, staged, backup))
+                    self._prepare_path(source, target, directory=True, mode=0o555)
+
+            runtime_root = root / "engineering" / "runtime"
+            _assert_secure_owned_path(runtime_root, directory=True)
+            for name, mode in (
+                ("eng_review_workflow", 0o555),
+                ("eng_eval", 0o555),
+                ("operator-root", 0o600),
+                ("review-runtime.json", 0o600),
+            ):
+                self._prepare_path(
+                    self.payload_root / "engineering" / "runtime" / name,
+                    runtime_root / name,
+                    directory=False,
+                    mode=mode,
+                )
 
     def publish(self) -> None:
-        for target, staged, backup in self._prepared:
-            if backup is not None:
-                os.rename(target, backup)
+        for item in self._prepared:
+            if item.original_digest is not None:
+                os.rename(item.target, item.backup)
+                item.backup_moved = True
             try:
-                os.rename(staged, target)
+                os.rename(item.staged, item.target)
+                item.target_published = True
             except BaseException:
-                if backup is not None:
-                    os.rename(backup, target)
+                if item.backup_moved:
+                    os.rename(item.backup, item.target)
+                    item.backup_moved = False
                 raise
-            self._published.append((target, backup))
-            self._fsync(target.parent)
+            self._fsync(item.target.parent)
 
-    def commit(self) -> None:
-        for target, backup in self._published:
-            if backup is not None:
-                shutil.rmtree(backup, ignore_errors=True)
-            with contextlib.suppress(OSError):
-                self._fsync(target.parent)
-        self._published.clear()
-        self._prepared.clear()
+    def commit(self) -> list[str]:
+        # Clearing the journal is the logical commit point. Cleanup that follows
+        # must never trigger a service rollback after profile rollback state has
+        # already been partially discarded.
+        items = self._prepared
+        self._prepared = []
+        errors: list[str] = []
+        for item in items:
+            if item.backup_moved:
+                try:
+                    if item.directory:
+                        shutil.rmtree(item.backup)
+                    else:
+                        item.backup.unlink(missing_ok=True)
+                except BaseException as exc:
+                    errors.append(
+                        f"remove committed profile backup {item.backup}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+            try:
+                self._fsync(item.target.parent)
+            except BaseException as exc:
+                errors.append(
+                    f"fsync committed profile parent {item.target.parent}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+        return errors
 
-    def rollback(self) -> None:
-        published_targets = {target for target, _backup in self._published}
-        for target, backup in reversed(self._published):
-            shutil.rmtree(target, ignore_errors=True)
-            if backup is not None:
-                os.rename(backup, target)
-            self._fsync(target.parent)
-        for target, staged, backup in self._prepared:
-            if target not in published_targets:
-                shutil.rmtree(staged, ignore_errors=True)
-                if backup is not None and backup.exists() and not target.exists():
-                    os.rename(backup, target)
-        self._published.clear()
-        self._prepared.clear()
+    def rollback(self) -> list[str]:
+        errors: list[str] = []
+
+        def attempt(label: str, action) -> None:
+            try:
+                action()
+            except BaseException as exc:  # recovery must continue after every failure
+                errors.append(f"{label}: {type(exc).__name__}: {exc}")
+
+        for item in reversed(self._prepared):
+            if item.target_published:
+                if item.directory:
+                    attempt(f"remove candidate {item.target}", lambda p=item.target: shutil.rmtree(p))
+                else:
+                    attempt(f"remove candidate {item.target}", item.target.unlink)
+            if item.backup_moved:
+                attempt(
+                    f"restore profile path {item.target}",
+                    lambda src=item.backup, dst=item.target: os.rename(src, dst),
+                )
+            if item.staged.exists() or item.staged.is_symlink():
+                if item.directory:
+                    attempt(f"remove staged {item.staged}", lambda p=item.staged: shutil.rmtree(p))
+                else:
+                    attempt(f"remove staged {item.staged}", item.staged.unlink)
+            attempt(f"fsync profile parent {item.target.parent}", lambda p=item.target.parent: self._fsync(p))
+
+        for item in self._prepared:
+            try:
+                if item.original_digest is None:
+                    if item.target.exists() or item.target.is_symlink():
+                        raise RuntimeError("path should be absent")
+                else:
+                    digest, mode = self._state(item.target, directory=item.directory)
+                    if digest != item.original_digest or mode != item.original_mode:
+                        raise RuntimeError("restored digest or mode differs from pre-deploy state")
+            except BaseException as exc:
+                errors.append(
+                    f"verify restored profile path {item.target}: {type(exc).__name__}: {exc}"
+                )
+        if not errors:
+            self._prepared.clear()
+        return errors
 
     @staticmethod
     def _fsync(path: Path) -> None:
@@ -669,7 +816,12 @@ def _prepare(args: argparse.Namespace) -> int:
                     ):
                         with contextlib.suppress(OSError):
                             cache.rmdir()
-                    profile_trees = _stage_profile_payload(worktree, final_release)
+                    profile_trees = _stage_profile_payload(
+                        worktree,
+                        final_release,
+                        args.repo,
+                        getattr(args, "profile_roots", DEFAULT_PROFILE_ROOTS),
+                    )
                     _seal_release_files(final_release)
                     payload = release_manifest.create_manifest(
                         release=final_release,
@@ -907,37 +1059,87 @@ def _activate(args: argparse.Namespace) -> int:
                     "health_url": args.health_url,
                 }
                 _write_ledger(ledger_path, ledger_payload)
-                profile_transaction.commit()
-            except BaseException:
-                profile_transaction.rollback()
+                for cleanup_error in profile_transaction.commit():
+                    print(
+                        f"release: WARNING: profile transaction cleanup failed: {cleanup_error}",
+                        file=sys.stderr,
+                    )
+            except BaseException as deploy_error:
+                recovery_errors = profile_transaction.rollback()
+
+                def recover(label: str, action) -> None:
+                    try:
+                        action()
+                    except BaseException as exc:  # every recovery step must be attempted
+                        recovery_errors.append(f"{label}: {type(exc).__name__}: {exc}")
+
                 if previous is None:
-                    args.current_link.unlink(missing_ok=True)
+                    recover(
+                        "remove current release link",
+                        lambda: args.current_link.unlink(missing_ok=True),
+                    )
                 else:
-                    _atomic_symlink(previous, args.current_link)
-                _restore_link(args.previous_link, previous_link_snapshot)
-                ledger_path.unlink(missing_ok=True)
+                    recover(
+                        "restore current release link",
+                        lambda: _atomic_symlink(previous, args.current_link),
+                    )
+                recover(
+                    "restore previous release link",
+                    lambda: _restore_link(args.previous_link, previous_link_snapshot),
+                )
+                recover(
+                    "remove deployment ledger",
+                    lambda: ledger_path.unlink(missing_ok=True),
+                )
                 for path, snapshot in controls.items():
-                    _restore_file(path, snapshot)
-                _run([args.systemctl, "daemon-reload"])
-                _run([args.systemctl, "restart", args.service])
-                if (
-                    _service_identity(args.systemctl, args.service)
-                    != previous_service_identity
-                ):
-                    raise RuntimeError(
-                        "deploy failed and previous systemd service identity did not recover"
+                    recover(
+                        f"restore release control {path}",
+                        lambda p=path, s=snapshot: _restore_file(p, s),
                     )
-                if not _probe(
-                    args.health_url,
-                    previous_commit,
-                    attempts=args.health_attempts,
-                    expected_identity=bootstrap_health_identity,
-                ):
-                    raise RuntimeError(
-                        "deploy failed and previous service identity did not recover"
+                recover(
+                    "reload restored systemd configuration",
+                    lambda: _run([args.systemctl, "daemon-reload"]),
+                )
+                recover(
+                    "restart restored service",
+                    lambda: _run([args.systemctl, "restart", args.service]),
+                )
+                try:
+                    if (
+                        _service_identity(args.systemctl, args.service)
+                        != previous_service_identity
+                    ):
+                        recovery_errors.append(
+                            "systemd service identity did not recover"
+                        )
+                except BaseException as exc:
+                    recovery_errors.append(
+                        f"verify systemd recovery: {type(exc).__name__}: {exc}"
                     )
-                os.chmod(final_release, 0o755)
-                signature_install.unlink(missing_ok=True)
+                try:
+                    if not _probe(
+                        args.health_url,
+                        previous_commit,
+                        attempts=args.health_attempts,
+                        expected_identity=bootstrap_health_identity,
+                    ):
+                        recovery_errors.append(
+                            "previous service health identity did not recover"
+                        )
+                except BaseException as exc:
+                    recovery_errors.append(
+                        f"verify service recovery: {type(exc).__name__}: {exc}"
+                    )
+                recover("unseal failed release", lambda: os.chmod(final_release, 0o755))
+                recover(
+                    "remove failed release signature",
+                    lambda: signature_install.unlink(missing_ok=True),
+                )
+                if recovery_errors:
+                    raise RuntimeError(
+                        "deploy failed and recovery was incomplete: "
+                        + "; ".join(recovery_errors)
+                    ) from deploy_error
                 raise
         try:
             protected = (previous,) if previous is not None else ()
