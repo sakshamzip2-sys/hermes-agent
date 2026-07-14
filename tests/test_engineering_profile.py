@@ -86,6 +86,24 @@ def _frontmatter(md_text: str) -> dict:
     return yaml.safe_load(fm)
 
 
+def _tree_snapshot(root: Path) -> dict[str, tuple[str, int, bytes | None]]:
+    """Capture file content, type, and mode so rollback comparisons are exact."""
+    snapshot = {}
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root).as_posix()
+        metadata = path.lstat()
+        mode = stat.S_IMODE(metadata.st_mode)
+        if stat.S_ISDIR(metadata.st_mode):
+            snapshot[relative] = ("dir", mode, None)
+        elif stat.S_ISREG(metadata.st_mode):
+            snapshot[relative] = ("file", mode, path.read_bytes())
+        elif stat.S_ISLNK(metadata.st_mode):
+            snapshot[relative] = ("link", mode, os.readlink(path).encode())
+        else:
+            snapshot[relative] = ("other", mode, None)
+    return snapshot
+
+
 def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
@@ -1773,3 +1791,80 @@ def test_explicit_refresh_updates_both_profiles_and_preserves_operator_files(tmp
         assert (profile / "operator-notes.md").read_text(encoding="utf-8") == (
             "OPERATOR NOTES\n"
         )
+
+
+def test_explicit_refresh_second_profile_io_failure_rolls_back_both(tmp_path):
+    script = REPO / "scripts" / "install_profiles.sh"
+    target = tmp_path / "profiles"
+    trusted_tools = tmp_path / "trusted-tools"
+    trusted_tools.mkdir(mode=0o700)
+    for name in ("git", "claude", "bwrap", "ssh", "scp"):
+        executable = trusted_tools / name
+        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        executable.chmod(0o755)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path / "fake_home"),
+        "OC_ENGINEERING_ALLOW_PATH_TOOLCHAIN": "1",
+        "PATH": f"{trusted_tools}{os.pathsep}{os.environ['PATH']}",
+    }
+    installed = subprocess.run(
+        ["sh", str(script), str(target)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert installed.returncode == 0, installed.stderr
+
+    engineering = target / "engineering"
+    operations = target / "engineering-ops"
+    (engineering / "skills" / "eng-plan" / "SKILL.md").write_bytes(b"old plan\n")
+    (operations / "skills" / "eng-monitor" / "SKILL.md").unlink()
+    engineering_before = _tree_snapshot(engineering)
+    operations_before = _tree_snapshot(operations)
+
+    # Python imports sitecustomize from PYTHONPATH. Limit the fault to the
+    # publisher process and fail its seventh SKILL.md staging move: the six
+    # engineering skills have then published, and engineering-ops is starting.
+    injection = tmp_path / "injection"
+    injection.mkdir()
+    (injection / "sitecustomize.py").write_text(
+        """import os
+import sys
+
+if sys.argv and sys.argv[0].endswith("engineering_publish.py"):
+    _real_rename = os.rename
+    _skill_moves = 0
+
+    def _injected_rename(src, dst, *args, **kwargs):
+        global _skill_moves
+        if src == "SKILL.md" and dst == "SKILL.md":
+            _skill_moves += 1
+            if _skill_moves == 7:
+                raise OSError(5, "injected operations publication failure")
+        return _real_rename(src, dst, *args, **kwargs)
+
+    os.rename = _injected_rename
+""",
+        encoding="utf-8",
+    )
+    env["PYTHONPATH"] = str(injection)
+
+    refreshed = subprocess.run(
+        [
+            "sh",
+            str(script),
+            "--refresh-engineering-control-plane",
+            str(target),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert refreshed.returncode != 0
+    assert "rolled back to the pre-refresh state" in refreshed.stderr
+    assert _tree_snapshot(engineering) == engineering_before
+    assert _tree_snapshot(operations) == operations_before
+    assert not list(engineering.glob(".engineering-control-plane.*"))
+    assert not list(operations.glob(".engineering-control-plane.*"))

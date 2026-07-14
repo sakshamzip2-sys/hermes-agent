@@ -30,6 +30,7 @@ engineering_publish = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(engineering_publish)
 
 Publisher = engineering_publish.Publisher
+run_transaction = engineering_publish.run_transaction
 SKILLS = engineering_publish.SKILLS
 DIRECTORIES = engineering_publish.DIRECTORIES
 OPS_SKILLS = engineering_publish.PROFILE_SKILLS["engineering-ops"]
@@ -323,6 +324,131 @@ def test_engineering_ops_failure_rolls_back_every_skill(
     assert calls["n"] == fail_step
     assert _snapshot(dest, exclude=(staging.name,)) == before
     assert _rollback_temps(dest) == []
+
+
+def test_two_profile_transaction_commits_only_after_both_publish(tmp_path):
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+
+    result = run_transaction((
+        Publisher(engineering, engineering_staging, with_config=True),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    ))
+
+    assert result == 0
+    _assert_published(engineering)
+    for _source, destination in engineering_publish._publications(False, "engineering-ops"):
+        assert (operations / destination).read_bytes() == STAGED_SPEC[destination][0]
+    assert _rollback_temps(engineering) == []
+    assert _rollback_temps(operations) == []
+
+
+def test_two_profile_second_publish_failure_restores_existing_bytes(
+    tmp_path,
+    monkeypatch,
+):
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_before = _snapshot(engineering)
+    operations_before = _snapshot(operations)
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    real_move = Publisher._atomic_move
+    ops_calls = {"n": 0}
+
+    def fail_second_profile(self, *args, **kwargs):
+        if self.profile_kind == "engineering-ops":
+            ops_calls["n"] += 1
+            if ops_calls["n"] == 2:
+                raise OSError(errno.EIO, "injected second-profile failure")
+        return real_move(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", fail_second_profile)
+
+    result = run_transaction((
+        Publisher(engineering, engineering_staging, with_config=True),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    ))
+
+    assert result == 1
+    assert ops_calls["n"] == 2
+    assert _snapshot(engineering, exclude=(engineering_staging.name,)) == engineering_before
+    assert _snapshot(operations, exclude=(operations_staging.name,)) == operations_before
+    assert _rollback_temps(engineering) == []
+    assert _rollback_temps(operations) == []
+
+
+def test_two_profile_second_publish_failure_restores_prior_absence(
+    tmp_path,
+    monkeypatch,
+):
+    engineering = _seed_operator(
+        tmp_path / "engineering",
+        with_dirs=False,
+        with_config=False,
+    )
+    operations = tmp_path / "engineering-ops"
+    operations.mkdir()
+    _write(operations / "SOUL.md", b"operator ops soul\n", 0o644)
+    engineering_before = _snapshot(engineering)
+    operations_before = _snapshot(operations)
+    engineering_staging = _build_staging(
+        engineering,
+        name=".eng-staging",
+        with_config=False,
+    )
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    real_move = Publisher._atomic_move
+
+    def fail_operations(self, *args, **kwargs):
+        if self.profile_kind == "engineering-ops":
+            raise OSError(errno.EIO, "injected second-profile failure")
+        return real_move(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", fail_operations)
+
+    result = run_transaction((
+        Publisher(engineering, engineering_staging, with_config=False),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    ))
+
+    assert result == 1
+    assert _snapshot(engineering, exclude=(engineering_staging.name,)) == engineering_before
+    assert _snapshot(operations, exclude=(operations_staging.name,)) == operations_before
+    assert _rollback_temps(engineering) == []
+    assert _rollback_temps(operations) == []
 
 
 # --------------------------------------------------------------------------- #

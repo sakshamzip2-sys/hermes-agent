@@ -656,9 +656,10 @@ validate_profile_control_plane_sources() {
   fi
 }
 
-refresh_profile_control_plane() {
+stage_profile_control_plane() {
   profile_kind=$1
   dest=$2
+  staging=$3
   case "$profile_kind" in
     engineering)
       stage_skills="eng-pipeline eng-plan eng-build eng-review eng-security eng-eval"
@@ -668,50 +669,31 @@ refresh_profile_control_plane() {
       ;;
   esac
 
-  staging=$(mktemp -d "$dest/.engineering-control-plane.XXXXXX") || return 1
-  (
-    trap 'rm -rf "$staging"' 0 1 2 3 15
-    mkdir -p "$staging/skills"
-    for skill in $stage_skills
-    do
-      mkdir -p "$staging/skills/$skill"
-      cp "$templates_dir/$profile_kind/skills/$skill/SKILL.md" "$staging/skills/$skill/SKILL.md"
-    done
-    config_flag=
-    if [ "$profile_kind" = "engineering" ]; then
-      mkdir -p "$staging/runtime" "$staging/workflows" \
-        "$staging/references/eng-pipeline" "$staging/references/eng-review" \
-        "$staging/references/eng-eval"
-      cp "$templates_dir/engineering/runtime/eng_review_workflow" "$staging/runtime/eng_review_workflow"
-      cp "$templates_dir/engineering/runtime/eng_eval" "$staging/runtime/eng_eval"
-      cp "$templates_dir/engineering/skills/eng-review/workflows/engineering-review.js" "$staging/workflows/engineering-review.js"
-      cp "$templates_dir/engineering/skills/eng-pipeline/references/operator-procedures.md" "$staging/references/eng-pipeline/operator-procedures.md"
-      cp "$templates_dir/engineering/skills/eng-review/references/checklist.md" "$staging/references/eng-review/checklist.md"
-      cp "$templates_dir/engineering/skills/eng-eval/references/checklist.md" "$staging/references/eng-eval/checklist.md"
-      printf '%s\n' "$repo_root" > "$staging/runtime/operator-root"
-      chmod 755 "$staging/runtime/eng_review_workflow" "$staging/runtime/eng_eval"
-      chmod 600 "$staging/runtime/operator-root"
-      write_engineering_review_metadata "$staging/runtime"
-      if [ -f "$dest/config.yaml" ]; then
-        cp -p "$dest/config.yaml" "$staging/config.yaml"
-        migrate_engineering_eval_config "$staging/config.yaml" "$templates_dir/engineering/config.yaml"
-        config_flag=--with-config
-      fi
+  mkdir -p "$staging/skills"
+  for skill in $stage_skills
+  do
+    mkdir -p "$staging/skills/$skill"
+    cp "$templates_dir/$profile_kind/skills/$skill/SKILL.md" "$staging/skills/$skill/SKILL.md"
+  done
+  if [ "$profile_kind" = "engineering" ]; then
+    mkdir -p "$staging/runtime" "$staging/workflows" \
+      "$staging/references/eng-pipeline" "$staging/references/eng-review" \
+      "$staging/references/eng-eval"
+    cp "$templates_dir/engineering/runtime/eng_review_workflow" "$staging/runtime/eng_review_workflow"
+    cp "$templates_dir/engineering/runtime/eng_eval" "$staging/runtime/eng_eval"
+    cp "$templates_dir/engineering/skills/eng-review/workflows/engineering-review.js" "$staging/workflows/engineering-review.js"
+    cp "$templates_dir/engineering/skills/eng-pipeline/references/operator-procedures.md" "$staging/references/eng-pipeline/operator-procedures.md"
+    cp "$templates_dir/engineering/skills/eng-review/references/checklist.md" "$staging/references/eng-review/checklist.md"
+    cp "$templates_dir/engineering/skills/eng-eval/references/checklist.md" "$staging/references/eng-eval/checklist.md"
+    printf '%s\n' "$repo_root" > "$staging/runtime/operator-root"
+    chmod 755 "$staging/runtime/eng_review_workflow" "$staging/runtime/eng_eval"
+    chmod 600 "$staging/runtime/operator-root"
+    write_engineering_review_metadata "$staging/runtime"
+    if [ -f "$dest/config.yaml" ]; then
+      cp -p "$dest/config.yaml" "$staging/config.yaml"
+      migrate_engineering_eval_config "$staging/config.yaml" "$templates_dir/engineering/config.yaml"
     fi
-
-    # Publish transactionally. engineering_publish.py pins every ancestor from
-    # the trusted profile root to each leaf with openat/O_NOFOLLOW traversal (no
-    # ancestor symlink, planted or swapped mid-run, can redirect a write), stages
-    # each existing operator file into a rollback slot, atomically renames the new
-    # content into place, fsyncs files and parent dirs, and rolls every completed
-    # step back to the exact pre-refresh tree on any failure. It is the single
-    # authority for symlink-safe, no-partial-mutation publication.
-    "$repo_python" "$repo_root/scripts/engineering_publish.py" \
-      "$dest" "$staging" --profile-kind "$profile_kind" $config_flag || exit 1
-
-    trap - 0 1 2 3 15
-    rm -rf "$staging"
-  )
+  fi
 }
 
 preflight_repo_venv || exit 1
@@ -721,8 +703,31 @@ if [ "$refresh_engineering" -eq 1 ]; then
   validate_profile_control_plane_sources engineering-ops
   preflight_engineering_control_plane_target "$target/engineering" engineering
   preflight_engineering_control_plane_target "$target/engineering-ops" engineering-ops
-  refresh_profile_control_plane engineering "$target/engineering"
-  refresh_profile_control_plane engineering-ops "$target/engineering-ops"
+
+  engineering_staging=
+  operations_staging=
+  trap 'rm -rf "$engineering_staging" "$operations_staging"' 0 1 2 3 15
+  engineering_staging=$(mktemp -d "$target/engineering/.engineering-control-plane.XXXXXX")
+  operations_staging=$(mktemp -d "$target/engineering-ops/.engineering-control-plane.XXXXXX")
+  stage_profile_control_plane engineering "$target/engineering" "$engineering_staging"
+  stage_profile_control_plane engineering-ops "$target/engineering-ops" "$operations_staging"
+
+  config_flag=
+  if [ -f "$engineering_staging/config.yaml" ]; then
+    config_flag=--with-config
+  fi
+
+  # Publish both profiles under one coordinator. Both staging trees and both
+  # destinations are pinned and validated before the first leaf is replaced;
+  # rollback state is retained for both profiles until both publications pass.
+  "$repo_python" "$repo_root/scripts/engineering_publish.py" \
+    "$target/engineering" "$engineering_staging" \
+    --profile-kind engineering $config_flag \
+    --paired-ops-dest "$target/engineering-ops" \
+    --paired-ops-staging "$operations_staging"
+
+  trap - 0 1 2 3 15
+  rm -rf "$engineering_staging" "$operations_staging"
   echo "refreshed engineering and engineering-ops control planes"
   exit 0
 fi

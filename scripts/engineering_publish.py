@@ -332,8 +332,13 @@ class Publisher:
                     os.rename(entry, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 self._fsync_dir(parent_fd)
 
-    def publish(self) -> None:
-        """Publish every staged file transactionally, then commit."""
+    def publish(self, *, retain_rollback: bool = False) -> None:
+        """Publish every staged file, optionally retaining rollback state.
+
+        Single-profile callers keep the historical behaviour and commit before
+        returning. A multi-profile coordinator passes ``retain_rollback=True``
+        so no profile discards its backups until every profile has published.
+        """
         pid = os.getpid()
         self._sweep_stale_rollback_slots()
         for src_rel, dest_rel in self.pubs:
@@ -359,16 +364,39 @@ class Publisher:
             self._fsync_file(dst_name, dst_fd)
             self._fsync_dir(dst_fd)
 
-        # Commit: drop the rollback slots and durably record the new dir entries.
-        for dst_fd, _dst_name, backup in self._journal:
+        if not retain_rollback:
+            self.commit()
+
+    def commit(self) -> None:
+        """Commit a successful publication by dropping its rollback slots."""
+        journal = self._seal_commit()
+        self._cleanup_commit(journal)
+
+    def _seal_commit(self) -> list[tuple[int, str, str | None]]:
+        """Make the publication non-rollbackable without performing file I/O."""
+        journal = self._journal
+        self._journal = []
+        return journal
+
+    def _cleanup_commit(self, journal: list[tuple[int, str, str | None]]) -> None:
+        """Best-effort cleanup after the transaction's logical commit point."""
+        for dst_fd, _dst_name, backup in journal:
             if backup is not None:
                 try:
                     os.unlink(backup, dir_fd=dst_fd)
-                except FileNotFoundError:
+                except OSError:
+                    # Publication is already committed. A surviving regular
+                    # rollback slot is safe and the next run's stale-slot sweep
+                    # removes it after confirming the published leaf exists.
                     pass
-        for dst_fd in {entry[0] for entry in self._journal}:
+        for dst_fd in {entry[0] for entry in journal}:
             self._fsync_dir(dst_fd)
-        self._journal.clear()
+
+    def prepare(self) -> None:
+        """Pin and validate all destination and staging paths before publishing."""
+        self.open_roots()
+        self.ensure_dirs()
+        self.validate_targets()
 
     # -- durability + rollback --------------------------------------------
 
@@ -427,36 +455,61 @@ class Publisher:
 
     def run(self) -> int:
         """Execute all phases, printing a stable error and rolling back on failure."""
-        try:
-            self.open_roots()
-            self.ensure_dirs()
-            self.validate_targets()
-            self.publish()
-        except UnsafeTarget as exc:
-            self.rollback()
-            sys.stderr.write(
-                "error: engineering control-plane destination is unsafe: "
-                f"{exc.label} {exc.reason}\n"
-            )
-            return 1
-        except (OSError, PublishError):
-            self.rollback()
-            sys.stderr.write(
-                "error: failed to publish engineering control plane; "
-                "rolled back to the pre-refresh state\n"
-            )
-            return 1
-        except BaseException:
-            # SIGINT (KeyboardInterrupt) / SystemExit must not strand a
-            # half-published tree or an orphaned rollback slot: undo every
-            # completed step, then let the interruption propagate. If a second
-            # signal aborts the rollback itself, the stale-slot sweep on the
-            # next run restores any leaf still sitting in a rollback slot.
-            self.rollback()
-            raise
-        finally:
-            self.close()
-        return 0
+        return run_transaction((self,))
+
+
+def run_transaction(publishers: tuple[Publisher, ...]) -> int:
+    """Publish one or more profiles as one rollback unit.
+
+    All profiles are opened and validated before the first publication. Each
+    publication retains its rollback slots until every publication succeeds;
+    only then are all journals committed. Failure rolls every profile back,
+    including directories and leaves that were absent before the transaction.
+    """
+    if not publishers:
+        raise ValueError("at least one publisher is required")
+    try:
+        for publisher in publishers:
+            publisher.prepare()
+        for publisher in publishers:
+            publisher.publish(retain_rollback=True)
+        # The commit point itself is I/O-free: clear every rollback journal
+        # before cleanup starts so a cleanup error or interrupt cannot commit
+        # one profile while rolling the other back.
+        committed = tuple(
+            (publisher, publisher._seal_commit()) for publisher in publishers
+        )
+        for publisher, journal in committed:
+            publisher._cleanup_commit(journal)
+    except UnsafeTarget as exc:
+        for publisher in reversed(publishers):
+            publisher.rollback()
+        sys.stderr.write(
+            "error: engineering control-plane destination is unsafe: "
+            f"{exc.label} {exc.reason}\n"
+        )
+        return 1
+    except (OSError, PublishError):
+        for publisher in reversed(publishers):
+            publisher.rollback()
+        sys.stderr.write(
+            "error: failed to publish engineering control plane; "
+            "rolled back to the pre-refresh state\n"
+        )
+        return 1
+    except BaseException:
+        # SIGINT (KeyboardInterrupt) / SystemExit must not strand a
+        # half-published tree or an orphaned rollback slot: undo every
+        # completed step, then let the interruption propagate. If a second
+        # signal aborts the rollback itself, the stale-slot sweep on the next
+        # run restores any leaf still sitting in a rollback slot.
+        for publisher in reversed(publishers):
+            publisher.rollback()
+        raise
+    finally:
+        for publisher in publishers:
+            publisher.close()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -476,13 +529,35 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="also publish the migrated config.yaml",
     )
+    parser.add_argument(
+        "--paired-ops-dest",
+        help="trusted engineering-ops profile root for a two-profile transaction",
+    )
+    parser.add_argument(
+        "--paired-ops-staging",
+        help="engineering-ops staging directory for a two-profile transaction",
+    )
     args = parser.parse_args(argv)
-    return Publisher(
+    publisher = Publisher(
         args.dest,
         args.staging,
         args.with_config,
         profile_kind=args.profile_kind,
-    ).run()
+    )
+    paired = (args.paired_ops_dest, args.paired_ops_staging)
+    if any(paired):
+        if not all(paired):
+            parser.error("both --paired-ops-dest and --paired-ops-staging are required")
+        if args.profile_kind != "engineering":
+            parser.error("paired publication requires --profile-kind engineering")
+        operations = Publisher(
+            args.paired_ops_dest,
+            args.paired_ops_staging,
+            False,
+            profile_kind="engineering-ops",
+        )
+        return run_transaction((publisher, operations))
+    return publisher.run()
 
 
 if __name__ == "__main__":
