@@ -53,6 +53,16 @@ def _prepared_release(tmp_path: Path) -> tuple[Path, Path, Path]:
     return release, wheel, config
 
 
+def _profile_trees(release: Path) -> dict[str, Path]:
+    trees: dict[str, Path] = {}
+    for relative in manifest.PROFILE_TREE_KEYS:
+        tree = release / "profile-control" / relative
+        tree.mkdir(parents=True)
+        (tree / "SKILL.md").write_text(f"{relative}\n", encoding="utf-8")
+        trees[relative] = tree
+    return trees
+
+
 def test_signed_manifest_verifies_and_tree_tampering_fails_closed(tmp_path: Path) -> None:
     release, wheel, config = _prepared_release(tmp_path)
     launcher = tmp_path / "launcher.sh"
@@ -72,6 +82,7 @@ def test_signed_manifest_verifies_and_tree_tampering_fails_closed(tmp_path: Path
         verifier=verifier,
         unit=unit,
         runtime_configs=[config],
+        profile_trees=_profile_trees(release),
         python_version="3.11.15",
         rollback_safe=True,
         rollback_reason="test release",
@@ -129,6 +140,7 @@ def test_manifest_binds_external_python_symlink_target(tmp_path: Path) -> None:
         verifier=verifier,
         unit=unit,
         runtime_configs=[config],
+        profile_trees=_profile_trees(release),
         python_version="3.11.15",
         rollback_safe=True,
         rollback_reason="external interpreter test",
@@ -171,6 +183,7 @@ def test_manifest_rejects_noncanonical_json_and_changed_runtime_config(tmp_path:
         verifier=verifier,
         unit=unit,
         runtime_configs=[config],
+        profile_trees=_profile_trees(release),
         python_version="3.11.15",
         rollback_safe=False,
         rollback_reason="schema test",
@@ -232,6 +245,7 @@ def test_v3_approval_signer_verifies_release_signature_and_binding(tmp_path: Pat
         verifier=verifier,
         unit=unit,
         runtime_configs=[config],
+        profile_trees=_profile_trees(release),
         python_version="3.11.15",
         rollback_safe=True,
         rollback_reason="signer test",

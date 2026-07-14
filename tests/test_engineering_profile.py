@@ -1655,3 +1655,121 @@ def test_installer_picks_up_both_profiles(tmp_path):
     assert "<REPO>" not in eng_cfg, "installer must substitute <REPO> in engineering/config.yaml"
     ops_cfg = (target / "engineering-ops" / "config.yaml").read_text(encoding="utf-8")
     assert "<REPO>" not in ops_cfg, "installer must substitute <REPO> in engineering-ops/config.yaml"
+
+
+def test_explicit_refresh_updates_both_profiles_and_preserves_operator_files(tmp_path):
+    script = REPO / "scripts" / "install_profiles.sh"
+    target = tmp_path / "profiles"
+    trusted_tools = tmp_path / "trusted-tools"
+    trusted_tools.mkdir(mode=0o700)
+    for name in ("git", "claude", "bwrap", "ssh", "scp"):
+        executable = trusted_tools / name
+        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        executable.chmod(0o755)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path / "fake_home"),
+        "OC_ENGINEERING_ALLOW_PATH_TOOLCHAIN": "1",
+        "PATH": f"{trusted_tools}{os.pathsep}{os.environ['PATH']}",
+    }
+    installed = subprocess.run(
+        ["sh", str(script), str(target)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert installed.returncode == 0, installed.stderr
+
+    engineering = target / "engineering"
+    operations = target / "engineering-ops"
+    for profile, skills in (
+        (engineering, ENG_STAGE_SKILLS),
+        (operations, OPS_STAGE_SKILLS),
+    ):
+        for skill in skills:
+            (profile / "skills" / skill / "SKILL.md").write_text(
+                f"STALE {skill}\n",
+                encoding="utf-8",
+            )
+        custom_skill = profile / "skills" / "operator-custom" / "SKILL.md"
+        custom_skill.parent.mkdir(parents=True)
+        custom_skill.write_text("OPERATOR CUSTOM SKILL\n", encoding="utf-8")
+        (profile / "operator-notes.md").write_text(
+            "OPERATOR NOTES\n",
+            encoding="utf-8",
+        )
+
+    controlled_engineering_files = (
+        "runtime/eng_review_workflow",
+        "runtime/eng_eval",
+        "skills/eng-review/workflows/engineering-review.js",
+        "skills/eng-pipeline/references/operator-procedures.md",
+        "skills/eng-review/references/checklist.md",
+        "skills/eng-eval/references/checklist.md",
+    )
+    for relpath in controlled_engineering_files:
+        (engineering / relpath).write_text("STALE CONTROL\n", encoding="utf-8")
+    (engineering / "runtime" / "operator-root").write_text(
+        "/stale/operator/root\n",
+        encoding="utf-8",
+    )
+    (engineering / "runtime" / "review-runtime.json").write_text(
+        '{"stale":true}\n',
+        encoding="utf-8",
+    )
+
+    engineering_config = engineering / "config.yaml"
+    engineering_config.write_text(
+        engineering_config.read_text(encoding="utf-8") + "\noperator_setting: preserved\n",
+        encoding="utf-8",
+    )
+    operations_config_before = operations / "config.yaml"
+    operations_config_before.write_text(
+        operations_config_before.read_text(encoding="utf-8")
+        + "\noperator_setting: preserved\n",
+        encoding="utf-8",
+    )
+    expected_operations_config = operations_config_before.read_bytes()
+
+    refreshed = subprocess.run(
+        [
+            "sh",
+            str(script),
+            "--refresh-engineering-control-plane",
+            str(target),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert refreshed.returncode == 0, refreshed.stderr
+    assert "refreshed engineering and engineering-ops control planes" in refreshed.stdout
+
+    for skill in ENG_STAGE_SKILLS:
+        assert (engineering / "skills" / skill / "SKILL.md").read_bytes() == (
+            ENG / "skills" / skill / "SKILL.md"
+        ).read_bytes()
+    for skill in OPS_STAGE_SKILLS:
+        assert (operations / "skills" / skill / "SKILL.md").read_bytes() == (
+            OPS / "skills" / skill / "SKILL.md"
+        ).read_bytes()
+    for relpath in controlled_engineering_files:
+        assert (engineering / relpath).read_bytes() == (ENG / relpath).read_bytes()
+
+    assert (engineering / "runtime" / "operator-root").read_text(encoding="utf-8") == (
+        f"{REPO}\n"
+    )
+    review_runtime = json.loads(
+        (engineering / "runtime" / "review-runtime.json").read_text(encoding="utf-8")
+    )
+    assert review_runtime["operator_root"] == str(REPO)
+    assert "operator_setting: preserved" in engineering_config.read_text(encoding="utf-8")
+    assert operations_config_before.read_bytes() == expected_operations_config
+
+    for profile in (engineering, operations):
+        assert (profile / "skills" / "operator-custom" / "SKILL.md").read_text(
+            encoding="utf-8"
+        ) == "OPERATOR CUSTOM SKILL\n"
+        assert (profile / "operator-notes.md").read_text(encoding="utf-8") == (
+            "OPERATOR NOTES\n"
+        )

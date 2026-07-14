@@ -32,6 +32,7 @@ _spec.loader.exec_module(engineering_publish)
 Publisher = engineering_publish.Publisher
 SKILLS = engineering_publish.SKILLS
 DIRECTORIES = engineering_publish.DIRECTORIES
+OPS_SKILLS = engineering_publish.PROFILE_SKILLS["engineering-ops"]
 
 # Canonical staged content/mode per destination-relative leaf. _build_staging
 # writes exactly this, and the success assertions read it back.
@@ -42,12 +43,17 @@ STAGED_SPEC = {
     "runtime/review-runtime.json": (b'{"staged":1}\n', 0o600),
     "skills/eng-review/workflows/engineering-review.js": (b"staged workflow\n", 0o644),
     "skills/eng-pipeline/SKILL.md": (b"staged eng-pipeline\n", 0o644),
+    "skills/eng-plan/SKILL.md": (b"staged eng-plan\n", 0o644),
+    "skills/eng-build/SKILL.md": (b"staged eng-build\n", 0o644),
     "skills/eng-review/SKILL.md": (b"staged eng-review\n", 0o644),
     "skills/eng-security/SKILL.md": (b"staged eng-security\n", 0o644),
     "skills/eng-eval/SKILL.md": (b"staged eng-eval\n", 0o644),
     "skills/eng-pipeline/references/operator-procedures.md": (b"staged operator procedures\n", 0o644),
     "skills/eng-review/references/checklist.md": (b"staged review checklist\n", 0o644),
     "skills/eng-eval/references/checklist.md": (b"staged eval checklist\n", 0o644),
+    "skills/eng-deploy/SKILL.md": (b"staged eng-deploy\n", 0o644),
+    "skills/eng-monitor/SKILL.md": (b"staged eng-monitor\n", 0o644),
+    "skills/eng-incident/SKILL.md": (b"staged eng-incident\n", 0o644),
     "config.yaml": (b"model: staged\n", 0o640),
 }
 
@@ -66,11 +72,11 @@ def _write(path: Path, data: bytes, mode: int) -> None:
 
 
 def _build_staging(dest: Path, name: str = ".engineering-control-plane.test",
-                   with_config: bool = True) -> Path:
+                   with_config: bool = True, profile_kind: str = "engineering") -> Path:
     """Create a staging tree mirroring what install_profiles.sh stages."""
     staging = dest / name
     staging.mkdir(parents=True)
-    for src_rel, dest_rel in engineering_publish._publications(with_config):
+    for src_rel, dest_rel in engineering_publish._publications(with_config, profile_kind):
         content, mode = STAGED_SPEC[dest_rel]
         target = staging / src_rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -108,9 +114,25 @@ def _seed_operator(dest: Path, with_dirs: bool = True, with_config: bool = True)
         target.parent.mkdir(parents=True, exist_ok=True)
         _write(target, f"OPERATOR {target.name}\n".encode(), 0o644)
     # An operator-owned skill outside the refresh manifest must survive untouched.
-    operator_skill = dest / "skills" / "eng-plan"
+    operator_skill = dest / "skills" / "operator-custom"
     operator_skill.mkdir(parents=True, exist_ok=True)
-    _write(operator_skill / "SKILL.md", b"OPERATOR eng-plan (owned)\n", 0o644)
+    _write(operator_skill / "SKILL.md", b"OPERATOR custom skill\n", 0o644)
+    _write(dest / "operator-notes.md", b"OPERATOR notes\n", 0o600)
+    return dest
+
+
+def _seed_ops_operator(dest: Path) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    _write(dest / "SOUL.md", b"operator ops soul\n", 0o644)
+    _write(dest / "config.yaml", b"model: operator ops\n", 0o640)
+    for skill in OPS_SKILLS:
+        skill_dir = dest / "skills" / skill
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        _write(skill_dir / "SKILL.md", f"OPERATOR {skill}\n".encode(), 0o644)
+    custom = dest / "skills" / "operator-custom"
+    custom.mkdir(parents=True)
+    _write(custom / "SKILL.md", b"OPERATOR ops custom skill\n", 0o644)
+    _write(dest / "operator-notes.md", b"OPERATOR ops notes\n", 0o600)
     return dest
 
 
@@ -157,9 +179,15 @@ def _assert_published(dest: Path, with_config: bool = True) -> None:
 
 def _assert_operator_preserved(dest: Path) -> None:
     assert (dest / "SOUL.md").read_bytes() == b"operator soul\n"
-    assert (dest / "skills" / "eng-plan" / "SKILL.md").read_bytes() == (
-        b"OPERATOR eng-plan (owned)\n"
-    )
+    assert (dest / "skills" / "operator-custom" / "SKILL.md").read_bytes() == b"OPERATOR custom skill\n"
+    assert (dest / "operator-notes.md").read_bytes() == b"OPERATOR notes\n"
+
+
+def _assert_ops_operator_preserved(dest: Path) -> None:
+    assert (dest / "SOUL.md").read_bytes() == b"operator ops soul\n"
+    assert (dest / "config.yaml").read_bytes() == b"model: operator ops\n"
+    assert (dest / "skills" / "operator-custom" / "SKILL.md").read_bytes() == b"OPERATOR ops custom skill\n"
+    assert (dest / "operator-notes.md").read_bytes() == b"OPERATOR ops notes\n"
 
 
 # --------------------------------------------------------------------------- #
@@ -217,6 +245,84 @@ def test_no_live_profile_paths_referenced(tmp_path):
     publisher = Publisher(dest, _build_staging(dest), with_config=True)
     assert str(tmp_path) in publisher.dest
     assert str(tmp_path) in publisher.staging
+
+
+def test_profile_manifests_cover_every_stage_skill():
+    engineering_destinations = {
+        destination for _source, destination in engineering_publish._publications(False, "engineering")
+    }
+    ops_destinations = {
+        destination for _source, destination in engineering_publish._publications(False, "engineering-ops")
+    }
+
+    assert {
+        f"skills/{skill}/SKILL.md" for skill in engineering_publish.PROFILE_SKILLS["engineering"]
+    }.issubset(engineering_destinations)
+    assert {
+        f"skills/{skill}/SKILL.md" for skill in engineering_publish.PROFILE_SKILLS["engineering-ops"]
+    } == ops_destinations
+
+
+def test_engineering_ops_publishes_all_and_preserves_operator_files(tmp_path):
+    dest = _seed_ops_operator(tmp_path / "engineering-ops")
+    staging = _build_staging(
+        dest,
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+
+    result = Publisher(
+        dest,
+        staging,
+        with_config=False,
+        profile_kind="engineering-ops",
+    ).run()
+
+    assert result == 0
+    for _source, destination in engineering_publish._publications(False, "engineering-ops"):
+        content, mode = STAGED_SPEC[destination]
+        target = dest / destination
+        assert target.read_bytes() == content
+        assert stat.S_IMODE(target.lstat().st_mode) == mode
+    _assert_ops_operator_preserved(dest)
+    assert _rollback_temps(dest) == []
+
+
+@pytest.mark.parametrize("fail_step", range(1, len(OPS_SKILLS) + 1))
+def test_engineering_ops_failure_rolls_back_every_skill(
+    tmp_path,
+    monkeypatch,
+    fail_step,
+):
+    dest = _seed_ops_operator(tmp_path / "engineering-ops")
+    before = _snapshot(dest)
+    staging = _build_staging(
+        dest,
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    real_move = Publisher._atomic_move
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == fail_step:
+            raise OSError(errno.EIO, "injected ops move failure")
+        return real_move(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", flaky)
+
+    result = Publisher(
+        dest,
+        staging,
+        with_config=False,
+        profile_kind="engineering-ops",
+    ).run()
+
+    assert result == 1
+    assert calls["n"] == fail_step
+    assert _snapshot(dest, exclude=(staging.name,)) == before
+    assert _rollback_temps(dest) == []
 
 
 # --------------------------------------------------------------------------- #

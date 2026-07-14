@@ -30,6 +30,7 @@ def test_versioned_review_workflow_has_bounded_adversarial_fanout():
     assert "pipeline(" in text
     assert text.count("agent(") >= 3
     assert "MAX_CHANGED_FILES" in text
+    assert "const MAX_CHANGED_FILES = 96" in text
     assert "FILE_BATCH_SIZE" in text
     assert "REVIEW_JOBS" in text
     assert "FILE_BATCHES.map" in text

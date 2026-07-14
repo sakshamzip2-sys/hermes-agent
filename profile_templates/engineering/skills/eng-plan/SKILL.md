@@ -186,7 +186,7 @@ Use native read/search tools and only the bounded model and test launchers named
       signals, and for any STATEFUL change the revert-compatibility window (additive-only /
       dual-read / backfill-irreversible) AND whether the down path is exercised by a criterion
       or declared untestable-because-X.
-   11. OUT OF SCOPE (final section; review greps for it).
+   11. OUT OF SCOPE (final section; review checks for it).
    Then `shasum -a 256 SPEC.md` -> SPEC_SHA256.
 
 10. **Handoff (complete the card).** Post `plan: total_cost_usd=<x> spec_sha256=<SPEC_SHA256>`

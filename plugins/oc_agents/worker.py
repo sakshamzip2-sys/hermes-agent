@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from typing import Any, Dict, List, Optional
@@ -31,6 +32,33 @@ def _infer_profile_name(meta: Dict[str, Any] | None) -> Optional[str]:
     if not label:
         return None
     return label.replace(" ", "-")
+
+
+def _activate_profile_home(profile_name: str) -> str:
+    """Validate and activate an untrusted profile name for this worker."""
+    from hermes_cli.profiles import (
+        get_profile_dir,
+        normalize_profile_name,
+        validate_profile_name,
+    )
+
+    canonical_name = normalize_profile_name(profile_name)
+    validate_profile_name(canonical_name)
+    profile_dir = get_profile_dir(canonical_name)
+
+    try:
+        profile_stat = profile_dir.lstat()
+    except OSError as exc:
+        raise RuntimeError(
+            f"requested profile {canonical_name!r} is unavailable: {exc}"
+        ) from exc
+    if not stat.S_ISDIR(profile_stat.st_mode):
+        raise RuntimeError(
+            f"requested profile {canonical_name!r} is not a real, non-symlink directory"
+        )
+
+    os.environ["HERMES_HOME"] = str(profile_dir)
+    return canonical_name
 
 
 def _bg_clarify_callback(question: str, choices=None) -> str:
@@ -287,10 +315,14 @@ def run_worker(session_id: str) -> int:
     _profile_name = _infer_profile_name(_meta)
     if _profile_name:
         try:
-            from hermes_cli.profiles import get_profile_dir
-            os.environ[HERMES_HOME] = str(get_profile_dir(_profile_name))
-        except Exception:
-            pass
+            _activate_profile_home(_profile_name)
+        except Exception as exc:  # noqa: BLE001 -- profile metadata is untrusted
+            db.finish_session(
+                session_id,
+                db.STATE_FAILED,
+                error=f"profile selection failed: {type(exc).__name__}: {exc}",
+            )
+            return 1
 
     db.set_pid(session_id, os.getpid())
     log_path = row.get("log_path") or str(db.logs_dir() / f"{session_id}.log")

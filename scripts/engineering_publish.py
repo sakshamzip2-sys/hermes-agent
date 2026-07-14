@@ -38,24 +38,45 @@ import os
 import stat
 import sys
 
-# The exact skill set the engineering control-plane refresh owns. Kept in sync
-# with scripts/install_profiles.sh (``stage_skills``) and the installer tests.
-SKILLS = ("eng-pipeline", "eng-review", "eng-security", "eng-eval")
+# Exact versioned surfaces owned by each explicit profile refresh. Files outside
+# these manifests remain operator-owned and are never touched by publication.
+PROFILE_SKILLS = {
+    "engineering": (
+        "eng-pipeline",
+        "eng-plan",
+        "eng-build",
+        "eng-review",
+        "eng-security",
+        "eng-eval",
+    ),
+    "engineering-ops": ("eng-deploy", "eng-monitor", "eng-incident"),
+}
 
-# Directory tree that must exist under the trusted profile root, listed parents
-# first so every ancestor is validated (and its dir_fd cached) before any child.
-DIRECTORIES = (
-    "runtime",
-    "skills",
-    "skills/eng-pipeline",
-    "skills/eng-pipeline/references",
-    "skills/eng-review",
-    "skills/eng-review/references",
-    "skills/eng-review/workflows",
-    "skills/eng-security",
-    "skills/eng-eval",
-    "skills/eng-eval/references",
+_ENGINEERING_STATIC_PUBLICATIONS = (
+    ("runtime/eng_review_workflow", "runtime/eng_review_workflow"),
+    ("runtime/eng_eval", "runtime/eng_eval"),
+    ("runtime/operator-root", "runtime/operator-root"),
+    ("runtime/review-runtime.json", "runtime/review-runtime.json"),
+    (
+        "workflows/engineering-review.js",
+        "skills/eng-review/workflows/engineering-review.js",
+    ),
+    (
+        "references/eng-pipeline/operator-procedures.md",
+        "skills/eng-pipeline/references/operator-procedures.md",
+    ),
+    (
+        "references/eng-review/checklist.md",
+        "skills/eng-review/references/checklist.md",
+    ),
+    (
+        "references/eng-eval/checklist.md",
+        "skills/eng-eval/references/checklist.md",
+    ),
 )
+
+# Compatibility aliases for callers that inspect the engineering manifest.
+SKILLS = PROFILE_SKILLS["engineering"]
 
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC
@@ -64,43 +85,50 @@ _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | _O_CLOEXEC
 _UNSAFE_DIR = "must be a real directory"
 _UNSAFE_FILE = "must be a regular file when present"
 _ROOT_MISSING = "must already exist as a real directory"
-_ROOT_LABEL = "engineering profile directory"
 
 
-def _publications(with_config: bool) -> tuple[tuple[str, str], ...]:
+def _validate_profile_kind(profile_kind: str) -> str:
+    if profile_kind not in PROFILE_SKILLS:
+        raise ValueError(f"unsupported profile kind: {profile_kind}")
+    return profile_kind
+
+
+def _publications(
+    with_config: bool,
+    profile_kind: str = "engineering",
+) -> tuple[tuple[str, str], ...]:
     """Return ``(staging_relpath, dest_relpath)`` pairs in publication order.
 
     The staging tree groups the workflow under ``workflows/`` while the
     destination nests it under ``skills/eng-review/workflows/``; every other
     leaf keeps the same relative path in both trees.
     """
-    pubs = [
-        ("runtime/eng_review_workflow", "runtime/eng_review_workflow"),
-        ("runtime/eng_eval", "runtime/eng_eval"),
-        ("runtime/operator-root", "runtime/operator-root"),
-        ("runtime/review-runtime.json", "runtime/review-runtime.json"),
-        (
-            "workflows/engineering-review.js",
-            "skills/eng-review/workflows/engineering-review.js",
-        ),
-    ]
+    profile_kind = _validate_profile_kind(profile_kind)
+    if with_config and profile_kind != "engineering":
+        raise ValueError("config publication is supported only for engineering")
+
+    pubs = list(_ENGINEERING_STATIC_PUBLICATIONS if profile_kind == "engineering" else ())
     pubs.extend(
-        (f"skills/{skill}/SKILL.md", f"skills/{skill}/SKILL.md") for skill in SKILLS
-    )
-    pubs.extend(
-        (
-            f"references/{skill}/{name}",
-            f"skills/{skill}/references/{name}",
-        )
-        for skill, name in (
-            ("eng-pipeline", "operator-procedures.md"),
-            ("eng-review", "checklist.md"),
-            ("eng-eval", "checklist.md"),
-        )
+        (f"skills/{skill}/SKILL.md", f"skills/{skill}/SKILL.md")
+        for skill in PROFILE_SKILLS[profile_kind]
     )
     if with_config:
         pubs.append(("config.yaml", "config.yaml"))
     return tuple(pubs)
+
+
+def _directories(profile_kind: str = "engineering") -> tuple[str, ...]:
+    """Return every destination ancestor, parents before children."""
+    directories: set[str] = set()
+    for _source, destination in _publications(False, profile_kind):
+        parent = destination.rpartition("/")[0]
+        while parent:
+            directories.add(parent)
+            parent = parent.rpartition("/")[0]
+    return tuple(sorted(directories, key=lambda value: (value.count("/"), value)))
+
+
+DIRECTORIES = _directories("engineering")
 
 
 class UnsafeTarget(Exception):
@@ -125,11 +153,19 @@ class Publisher:
     validation and publication to prove that fd pinning defeats the swap.
     """
 
-    def __init__(self, dest: str | os.PathLike[str], staging: str | os.PathLike[str],
-                 with_config: bool) -> None:
+    def __init__(
+        self,
+        dest: str | os.PathLike[str],
+        staging: str | os.PathLike[str],
+        with_config: bool,
+        profile_kind: str = "engineering",
+    ) -> None:
         self.dest = os.fspath(dest)
         self.staging = os.fspath(staging)
-        self.pubs = _publications(with_config)
+        self.profile_kind = _validate_profile_kind(profile_kind)
+        self.root_label = f"{self.profile_kind} profile directory"
+        self.pubs = _publications(with_config, self.profile_kind)
+        self.directories = _directories(self.profile_kind)
         self._dest_fds: dict[str, int] = {}
         self._staging_fds: dict[str, int] = {}
         self._open_fds: list[int] = []
@@ -193,12 +229,12 @@ class Publisher:
         try:
             dest_fd = os.open(self.dest, _DIR_FLAGS)
         except FileNotFoundError:
-            raise UnsafeTarget(_ROOT_LABEL, _ROOT_MISSING) from None
+            raise UnsafeTarget(self.root_label, _ROOT_MISSING) from None
         except OSError:
-            raise UnsafeTarget(_ROOT_LABEL, _UNSAFE_DIR) from None
+            raise UnsafeTarget(self.root_label, _UNSAFE_DIR) from None
         if not stat.S_ISDIR(os.fstat(dest_fd).st_mode):
             os.close(dest_fd)
-            raise UnsafeTarget(_ROOT_LABEL, _UNSAFE_DIR)
+            raise UnsafeTarget(self.root_label, _UNSAFE_DIR)
         self._track(dest_fd)
         self._dest_fds[""] = dest_fd
 
@@ -222,7 +258,7 @@ class Publisher:
         the only unvalidated component at each step is the leaf name; a symlink
         planted at any depth is caught when that depth's own entry is processed.
         """
-        for relpath in DIRECTORIES:
+        for relpath in self.directories:
             parent_rel, _, name = relpath.rpartition("/")
             parent_fd = self._dest_fds[parent_rel]
             try:
@@ -430,12 +466,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("dest", help="trusted engineering profile root")
     parser.add_argument("staging", help="staging directory holding validated outputs")
     parser.add_argument(
+        "--profile-kind",
+        choices=tuple(PROFILE_SKILLS),
+        default="engineering",
+        help="controlled profile manifest to publish",
+    )
+    parser.add_argument(
         "--with-config",
         action="store_true",
         help="also publish the migrated config.yaml",
     )
     args = parser.parse_args(argv)
-    return Publisher(args.dest, args.staging, args.with_config).run()
+    return Publisher(
+        args.dest,
+        args.staging,
+        args.with_config,
+        profile_kind=args.profile_kind,
+    ).run()
 
 
 if __name__ == "__main__":

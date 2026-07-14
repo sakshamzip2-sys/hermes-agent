@@ -154,11 +154,11 @@ cheaper:
 5. **Untrusted input (this product ships an AI agent):** any path where model output or
    user text reaches shell, file paths, URLs, eval, SQL, or tool arguments is an injection
    surface. In-scope → fix now; out-of-scope → FLAG for eng-security in the handoff.
-6. **Leftovers:** debug prints, commented-out code, new TODOs, stray files, secrets —
-   `git diff $BASE...HEAD | grep -inE 'api[_-]?key|secret|token|password'` — scrub each
+6. **Leftovers:** debug prints, commented-out code, new TODOs, stray files, and secrets.
+   Use native search over added lines for `api[_-]?key|secret|token|password`; scrub each
    hit, OR record in SELF-REVIEW why it is a non-secret (a variable/param NAME, not a
    literal value). This repo handles keys everywhere; do not mangle legitimate code just
-   to silence the grep.
+   to silence a legitimate match.
 7. **Boundaries:** off-by-one, empty input, None, unicode on every new
    index/slice/loop arithmetic.
 Fix rule: a finding fixable in ≤2 small edits → fix, repeat static inspection, commit

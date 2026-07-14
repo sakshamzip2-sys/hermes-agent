@@ -21,6 +21,23 @@ SIGNATURE_NAME = "manifest.sig"
 TREE_ALGORITHM = "sha256-path-type-mode-content-v1"
 EXCLUDED_TREE_PATHS = frozenset({MANIFEST_NAME, SIGNATURE_NAME})
 OPENSSL = Path("/usr/bin/openssl")
+PROFILE_TREE_KEYS = frozenset(
+    {
+        *(f"engineering/skills/{name}" for name in (
+            "eng-pipeline",
+            "eng-plan",
+            "eng-build",
+            "eng-review",
+            "eng-security",
+            "eng-eval",
+        )),
+        *(f"engineering-ops/skills/{name}" for name in (
+            "eng-deploy",
+            "eng-monitor",
+            "eng-incident",
+        )),
+    }
+)
 
 
 class ManifestError(RuntimeError):
@@ -240,6 +257,14 @@ def _validate_payload(payload: dict[str, Any]) -> None:
             raise ManifestError("manifest runtime config path must be absolute")
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ManifestError("manifest runtime config digest is invalid")
+    profile_trees = payload.get("profile_tree_digests")
+    if not isinstance(profile_trees, dict) or set(profile_trees) != PROFILE_TREE_KEYS:
+        raise ManifestError("manifest profile tree set is incomplete")
+    for relative, digest in profile_trees.items():
+        if not isinstance(relative, str) or relative.startswith("/") or ".." in Path(relative).parts:
+            raise ManifestError("manifest profile tree path is invalid")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ManifestError("manifest profile tree digest is invalid")
 
 
 def create_manifest(
@@ -252,6 +277,7 @@ def create_manifest(
     verifier: Path,
     unit: Path,
     runtime_configs: list[Path],
+    profile_trees: dict[str, Path],
     python_version: str,
     rollback_safe: bool,
     rollback_reason: str,
@@ -260,6 +286,8 @@ def create_manifest(
 ) -> dict[str, Any]:
     if not runtime_configs:
         raise ManifestError("at least one runtime config is required")
+    if set(profile_trees) != PROFILE_TREE_KEYS:
+        raise ManifestError("all controlled profile trees are required")
     payload: dict[str, Any] = {
         "schema_version": 1,
         "release_tag": release_tag,
@@ -271,6 +299,10 @@ def create_manifest(
         "runtime_config_digests": {
             os.fspath(path.resolve(strict=True)): path_sha256(path)
             for path in sorted(runtime_configs, key=lambda item: os.fsencode(item))
+        },
+        "profile_tree_digests": {
+            relative: path_sha256(profile_trees[relative])
+            for relative in sorted(profile_trees)
         },
         "launcher_sha256": sha256_file(launcher),
         "verifier_sha256": sha256_file(verifier),
@@ -327,6 +359,14 @@ def verify_release(
             raise ManifestError(f"runtime config is unavailable: {config_name}") from exc
         if actual != expected:
             raise ManifestError(f"runtime config digest mismatch: {config_name}")
+    for relative, expected in payload["profile_tree_digests"].items():
+        profile_tree = release / "profile-control" / relative
+        try:
+            actual = path_sha256(profile_tree)
+        except (OSError, ManifestError) as exc:
+            raise ManifestError(f"profile tree is unavailable: {relative}") from exc
+        if actual != expected:
+            raise ManifestError(f"profile tree digest mismatch: {relative}")
     return payload
 
 

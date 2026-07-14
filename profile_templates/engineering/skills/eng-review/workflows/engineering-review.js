@@ -9,7 +9,8 @@ export const meta = {
   ],
 }
 
-const MAX_CHANGED_FILES = 32
+// The deterministic wrapper shards this bounded set into eight-file review jobs.
+const MAX_CHANGED_FILES = 96
 const FILE_BATCH_SIZE = 8
 const MAX_FINDINGS_PER_LENS = 3
 const EXPECTED_MANIFEST_JSON = "__OC_REVIEW_MANIFEST_JSON__"

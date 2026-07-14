@@ -132,6 +132,30 @@ def _write_keypair(tmp_path: Path) -> tuple[Path, Path]:
     return private_key, public_key
 
 
+def _profile_trees(release_root: Path, content: str) -> dict[str, Path]:
+    trees: dict[str, Path] = {}
+    for relative in release.release_manifest.PROFILE_TREE_KEYS:
+        tree = release_root / "profile-control" / relative
+        tree.mkdir(parents=True)
+        (tree / "SKILL.md").write_text(f"{content} {relative}\n", encoding="utf-8")
+        trees[relative] = tree
+    return trees
+
+
+def _live_profile_roots(tmp_path: Path) -> tuple[Path, ...]:
+    roots = (tmp_path / "profiles", tmp_path / "agent-profiles")
+    for root in roots:
+        for profile, skills in release.PROFILE_SKILLS.items():
+            for skill in skills:
+                tree = root / profile / "skills" / skill
+                tree.mkdir(parents=True)
+                (tree / "SKILL.md").write_text(
+                    f"old {profile}/skills/{skill}\n",
+                    encoding="utf-8",
+                )
+    return roots
+
+
 def _activation_fixture(tmp_path: Path) -> tuple[argparse.Namespace, Path, dict[Path, bytes]]:
     commit = "c" * 40
     artifact = tmp_path / "candidate.whl"
@@ -161,6 +185,7 @@ def _activation_fixture(tmp_path: Path) -> tuple[argparse.Namespace, Path, dict[
     verifier_template.chmod(0o444)
     unit_template.chmod(0o444)
     private_key, public_key = _write_keypair(tmp_path)
+    profile_trees = _profile_trees(final_release, "new")
     payload = release.release_manifest.create_manifest(
         release=final_release,
         release_tag=final_release.name,
@@ -170,6 +195,7 @@ def _activation_fixture(tmp_path: Path) -> tuple[argparse.Namespace, Path, dict[
         verifier=verifier_template,
         unit=unit_template,
         runtime_configs=[config],
+        profile_trees=profile_trees,
         python_version="3.11.15",
         rollback_safe=True,
         rollback_reason="transaction test",
@@ -217,8 +243,19 @@ def _activation_fixture(tmp_path: Path) -> tuple[argparse.Namespace, Path, dict[
         ledger_root=tmp_path / "ledger",
         systemctl="/usr/bin/systemctl",
         health_attempts=1,
+        profile_roots=_live_profile_roots(tmp_path),
     )
     return args, final_release, old_controls
+
+
+def _assert_profile_trees(args: argparse.Namespace, prefix: str) -> None:
+    for root in args.profile_roots:
+        for profile, skills in release.PROFILE_SKILLS.items():
+            for skill in skills:
+                text = (root / profile / "skills" / skill / "SKILL.md").read_text(
+                    encoding="utf-8"
+                )
+                assert text == f"{prefix} {profile}/skills/{skill}\n"
 
 
 def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, monkeypatch) -> None:
@@ -251,6 +288,7 @@ def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, mo
     ]
     ledgers = list(args.ledger_root.glob("*.json"))
     assert len(ledgers) == 1
+    _assert_profile_trees(args, "new")
 
 
 def test_failed_first_activation_restores_original_controls(tmp_path: Path, monkeypatch) -> None:
@@ -285,6 +323,7 @@ def test_failed_first_activation_restores_original_controls(tmp_path: Path, monk
     assert not (final_release / release.release_manifest.SIGNATURE_NAME).exists()
     for path, original in old_controls.items():
         assert path.read_bytes() == original
+    _assert_profile_trees(args, "old")
     assert probes == [(args.commit, None), (None, baseline)]
     assert not list(args.ledger_root.glob("*.json")) if args.ledger_root.exists() else True
 
@@ -356,6 +395,7 @@ def test_post_health_ledger_failure_rolls_back_to_previous_identity(
     assert not (final_release / release.release_manifest.SIGNATURE_NAME).exists()
     for path, original in old_controls.items():
         assert path.read_bytes() == original
+    _assert_profile_trees(args, "old")
 
 
 @pytest.mark.integration

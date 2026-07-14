@@ -48,9 +48,24 @@ DEFAULT_PUBLIC_KEY = Path("/root/.hermes/release-manifest/public-key.pem")
 DEFAULT_LEDGER_ROOT = Path("/var/lib/opencomputer/deploy-ledger")
 DEFAULT_LOCK = Path("/run/lock/opencomputer-hermes-deploy.lock")
 DEFAULT_UV_BIN = Path("/root/.local/uv-runner/bin/uv")
+DEFAULT_PROFILE_ROOTS = (
+    Path("/root/.hermes/profiles"),
+    Path("/root/.hermes/agent-profiles"),
+)
 RELEASE_LAUNCHER = Path("control/launch-hermes-release.sh")
 RELEASE_VERIFIER = Path("control/eng_release_manifest.py")
 RELEASE_UNIT = Path("control/hermes-gateway-release.conf")
+PROFILE_SKILLS = {
+    "engineering": (
+        "eng-pipeline",
+        "eng-plan",
+        "eng-build",
+        "eng-review",
+        "eng-security",
+        "eng-eval",
+    ),
+    "engineering-ops": ("eng-deploy", "eng-monitor", "eng-incident"),
+}
 
 
 def _effective_uid() -> int:
@@ -415,6 +430,117 @@ def _seal_release_directories(root: Path) -> None:
         os.chmod(directory, 0o555)
 
 
+def _profile_tree_map(root: Path) -> dict[str, Path]:
+    return {
+        f"{profile}/skills/{skill}": root / profile / "skills" / skill
+        for profile, skills in PROFILE_SKILLS.items()
+        for skill in skills
+    }
+
+
+def _copy_profile_tree(source: Path, destination: Path) -> None:
+    for path in (source, *source.rglob("*")):
+        metadata = path.lstat()
+        if stat.S_ISLNK(metadata.st_mode) or not (
+            stat.S_ISDIR(metadata.st_mode) or stat.S_ISREG(metadata.st_mode)
+        ):
+            raise RuntimeError(f"unsupported profile payload entry: {path}")
+    shutil.copytree(source, destination, copy_function=shutil.copy2)
+
+
+def _stage_profile_payload(worktree: Path, release_root: Path) -> dict[str, Path]:
+    payload_root = release_root / "profile-control"
+    trees = _profile_tree_map(payload_root)
+    for relative, destination in trees.items():
+        source = worktree / "profile_templates" / relative
+        _copy_profile_tree(source, destination)
+    return trees
+
+
+class _ProfileTreeTransaction:
+    """Publish exact stage-skill trees with rollback through the health check."""
+
+    def __init__(self, payload_root: Path, profile_roots: tuple[Path, ...]) -> None:
+        self.payload_root = payload_root
+        self.profile_roots = profile_roots
+        self._prepared: list[tuple[Path, Path, Path | None]] = []
+        self._published: list[tuple[Path, Path | None]] = []
+
+    def prepare(self) -> None:
+        pid = os.getpid()
+        for root in self.profile_roots:
+            _assert_secure_owned_path(root, directory=True)
+            for profile, skills in PROFILE_SKILLS.items():
+                profile_root = root / profile
+                skills_root = profile_root / "skills"
+                _assert_secure_owned_path(profile_root, directory=True)
+                _assert_secure_owned_path(skills_root, directory=True)
+                for skill in skills:
+                    source = self.payload_root / profile / "skills" / skill
+                    _assert_secure_owned_path(source, directory=True)
+                    target = skills_root / skill
+                    try:
+                        metadata = target.lstat()
+                    except FileNotFoundError:
+                        backup = None
+                    else:
+                        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+                            raise RuntimeError(f"unsafe controlled profile tree: {target}")
+                        backup = skills_root / f".{skill}.rollback.{pid}"
+                        if backup.exists() or backup.is_symlink():
+                            raise RuntimeError(f"stale profile rollback path exists: {backup}")
+                    staged = skills_root / f".{skill}.staged.{pid}"
+                    if staged.exists() or staged.is_symlink():
+                        raise RuntimeError(f"stale profile staging path exists: {staged}")
+                    _copy_profile_tree(source, staged)
+                    self._prepared.append((target, staged, backup))
+
+    def publish(self) -> None:
+        for target, staged, backup in self._prepared:
+            if backup is not None:
+                os.rename(target, backup)
+            try:
+                os.rename(staged, target)
+            except BaseException:
+                if backup is not None:
+                    os.rename(backup, target)
+                raise
+            self._published.append((target, backup))
+            self._fsync(target.parent)
+
+    def commit(self) -> None:
+        for target, backup in self._published:
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                self._fsync(target.parent)
+        self._published.clear()
+        self._prepared.clear()
+
+    def rollback(self) -> None:
+        published_targets = {target for target, _backup in self._published}
+        for target, backup in reversed(self._published):
+            shutil.rmtree(target, ignore_errors=True)
+            if backup is not None:
+                os.rename(backup, target)
+            self._fsync(target.parent)
+        for target, staged, backup in self._prepared:
+            if target not in published_targets:
+                shutil.rmtree(staged, ignore_errors=True)
+                if backup is not None and backup.exists() and not target.exists():
+                    os.rename(backup, target)
+        self._published.clear()
+        self._prepared.clear()
+
+    @staticmethod
+    def _fsync(path: Path) -> None:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def _python_version(python: Path) -> str:
     return _run(
         [os.fspath(python), "-c", "import platform; print(platform.python_version())"],
@@ -543,6 +669,7 @@ def _prepare(args: argparse.Namespace) -> int:
                     ):
                         with contextlib.suppress(OSError):
                             cache.rmdir()
+                    profile_trees = _stage_profile_payload(worktree, final_release)
                     _seal_release_files(final_release)
                     payload = release_manifest.create_manifest(
                         release=final_release,
@@ -553,6 +680,7 @@ def _prepare(args: argparse.Namespace) -> int:
                         verifier=verifier,
                         unit=unit,
                         runtime_configs=runtime_configs,
+                        profile_trees=profile_trees,
                         python_version=_python_version(release_python),
                         rollback_safe=args.rollback_safe,
                         rollback_reason=args.rollback_reason,
@@ -712,6 +840,10 @@ def _activate(args: argparse.Namespace) -> int:
             args.verifier_install: _snapshot_file(args.verifier_install),
             args.unit_install: _snapshot_file(args.unit_install),
         }
+        profile_transaction = _ProfileTreeTransaction(
+            final_release / "profile-control",
+            getattr(args, "profile_roots", DEFAULT_PROFILE_ROOTS),
+        )
         with tempfile.TemporaryDirectory(prefix=".verify-", dir=args.release_root) as verify_dir:
             verify_root = Path(verify_dir)
             pinned_manifest = verify_root / release_manifest.MANIFEST_NAME
@@ -747,6 +879,8 @@ def _activate(args: argparse.Namespace) -> int:
                     verifier=args.verifier_install,
                     unit=args.unit_install,
                 )
+                profile_transaction.prepare()
+                profile_transaction.publish()
                 _seal_release_directories(final_release)
                 _run([args.systemctl, "daemon-reload"])
                 _atomic_symlink(final_release, args.current_link)
@@ -773,7 +907,9 @@ def _activate(args: argparse.Namespace) -> int:
                     "health_url": args.health_url,
                 }
                 _write_ledger(ledger_path, ledger_payload)
+                profile_transaction.commit()
             except BaseException:
+                profile_transaction.rollback()
                 if previous is None:
                     args.current_link.unlink(missing_ok=True)
                 else:

@@ -209,6 +209,155 @@ def test_worker_handles_build_failure(agents_db, monkeypatch, tmp_path):
     assert "provider down" in (s["error"] or "")
 
 
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"profile_name": "Engineering"},
+        {"persona_name": "Engineering"},
+    ],
+)
+def test_worker_activates_requested_profile_before_agent_build(
+    agents_db, monkeypatch, tmp_path, meta
+):
+    from hermes_cli import profiles
+
+    root = tmp_path / "hermes"
+    profile_dir = root / "profiles" / "engineering"
+    profile_dir.mkdir(parents=True)
+    inherited_home = tmp_path / "inherited"
+    inherited_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(inherited_home))
+    monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: root)
+
+    seen = {}
+
+    def capture_profile(_row):
+        seen["hermes_home"] = os.environ.get("HERMES_HOME")
+        return worker._FakeAgent()
+
+    monkeypatch.setattr(worker, "_build_headless_agent", capture_profile)
+    sid = db.new_session_id()
+    db.create_session(
+        session_id=sid,
+        prompt="x",
+        log_path=str(tmp_path / "worker.log"),
+        meta=meta,
+    )
+
+    assert worker.run_worker(sid) == 0
+    assert seen["hermes_home"] == str(profile_dir)
+    assert db.get_session(sid)["status"] == db.STATE_COMPLETED
+
+
+@pytest.mark.parametrize("profile_name", ["../engineering", "root"])
+def test_worker_rejects_invalid_or_reserved_profile_before_agent_build(
+    agents_db, monkeypatch, tmp_path, profile_name
+):
+    build_called = False
+
+    def capture_build(_row):
+        nonlocal build_called
+        build_called = True
+        return worker._FakeAgent()
+
+    monkeypatch.setattr(worker, "_build_headless_agent", capture_build)
+    sid = db.new_session_id()
+    db.create_session(
+        session_id=sid,
+        prompt="x",
+        log_path=str(tmp_path / "worker.log"),
+        meta={"profile_name": profile_name},
+    )
+
+    assert worker.run_worker(sid) == 1
+    session = db.get_session(sid)
+    assert session["status"] == db.STATE_FAILED
+    assert "profile selection failed" in (session["error"] or "")
+    assert build_called is False
+
+
+def test_worker_rejects_missing_profile_before_agent_build(
+    agents_db, monkeypatch, tmp_path
+):
+    from hermes_cli import profiles
+
+    root = tmp_path / "hermes"
+    root.mkdir()
+    monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: root)
+    monkeypatch.setattr(
+        worker,
+        "_build_headless_agent",
+        lambda _row: pytest.fail("agent build must not run for a missing profile"),
+    )
+    sid = db.new_session_id()
+    db.create_session(
+        session_id=sid,
+        prompt="x",
+        log_path=str(tmp_path / "worker.log"),
+        meta={"profile_name": "missing"},
+    )
+
+    assert worker.run_worker(sid) == 1
+    session = db.get_session(sid)
+    assert session["status"] == db.STATE_FAILED
+    assert "requested profile 'missing' is unavailable" in (session["error"] or "")
+
+
+def test_worker_rejects_symlink_profile_before_agent_build(
+    agents_db, monkeypatch, tmp_path
+):
+    from hermes_cli import profiles
+
+    root = tmp_path / "hermes"
+    profiles_root = root / "profiles"
+    profiles_root.mkdir(parents=True)
+    real_profile = tmp_path / "real-profile"
+    real_profile.mkdir()
+    (profiles_root / "engineering").symlink_to(real_profile, target_is_directory=True)
+    monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: root)
+    monkeypatch.setattr(
+        worker,
+        "_build_headless_agent",
+        lambda _row: pytest.fail("agent build must not run for a symlink profile"),
+    )
+    sid = db.new_session_id()
+    db.create_session(
+        session_id=sid,
+        prompt="x",
+        log_path=str(tmp_path / "worker.log"),
+        meta={"profile_name": "engineering"},
+    )
+
+    assert worker.run_worker(sid) == 1
+    session = db.get_session(sid)
+    assert session["status"] == db.STATE_FAILED
+    assert "not a real, non-symlink directory" in (session["error"] or "")
+
+
+def test_worker_without_profile_metadata_preserves_inherited_home(
+    agents_db, monkeypatch, tmp_path
+):
+    inherited_home = tmp_path / "inherited"
+    inherited_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(inherited_home))
+    seen = {}
+
+    def capture_home(_row):
+        seen["hermes_home"] = os.environ.get("HERMES_HOME")
+        return worker._FakeAgent()
+
+    monkeypatch.setattr(worker, "_build_headless_agent", capture_home)
+    sid = db.new_session_id()
+    db.create_session(
+        session_id=sid,
+        prompt="x",
+        log_path=str(tmp_path / "worker.log"),
+    )
+
+    assert worker.run_worker(sid) == 0
+    assert seen["hermes_home"] == str(inherited_home)
+
+
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #

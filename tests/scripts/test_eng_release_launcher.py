@@ -80,6 +80,12 @@ def test_launcher_verifies_before_exec_and_refuses_tampered_runtime(tmp_path: Pa
             format=serialization.PublicFormat.SubjectPublicKeyInfo,
         )
     )
+    profile_trees: dict[str, Path] = {}
+    for relative in manifest.PROFILE_TREE_KEYS:
+        tree = release / "profile-control" / relative
+        tree.mkdir(parents=True)
+        (tree / "SKILL.md").write_text(f"{relative}\n", encoding="utf-8")
+        profile_trees[relative] = tree
     for path in release.rglob("*"):
         if path.is_file() and not path.is_symlink():
             path.chmod(0o555 if path.stat().st_mode & 0o111 else 0o444)
@@ -92,6 +98,7 @@ def test_launcher_verifies_before_exec_and_refuses_tampered_runtime(tmp_path: Pa
         verifier=verifier,
         unit=unit,
         runtime_configs=[config],
+        profile_trees=profile_trees,
         python_version="3.11.15",
         rollback_safe=True,
         rollback_reason="launcher test",

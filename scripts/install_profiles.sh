@@ -6,7 +6,7 @@
 # `hermes profile create` and never mutates any live shared config. It is
 # idempotent and non-destructive: a normal re-run leaves an installed profile
 # exactly as it is. The explicit engineering control-plane refresh replaces
-# only its versioned launchers, runtime metadata, and review workflow.
+# only the versioned engineering and engineering-ops control-plane manifests.
 #
 # Usage:
 #   scripts/install_profiles.sh [target_dir]
@@ -201,43 +201,62 @@ seed_engineering_review_metadata() {
 
 preflight_engineering_control_plane_target() {
   dest=$1
-  "$repo_python" - "$dest" <<'PY'
+  profile_kind=$2
+  "$repo_python" - "$dest" "$profile_kind" <<'PY'
 import stat
 import sys
 from pathlib import Path
 
 dest = Path(sys.argv[1])
+profile_kind = sys.argv[2]
+profile_skills = {
+    "engineering": (
+        "eng-pipeline",
+        "eng-plan",
+        "eng-build",
+        "eng-review",
+        "eng-security",
+        "eng-eval",
+    ),
+    "engineering-ops": ("eng-deploy", "eng-monitor", "eng-incident"),
+}
+if profile_kind not in profile_skills:
+    print("error: unsupported engineering profile kind", file=sys.stderr)
+    raise SystemExit(1)
+
 checks = [
-    ("required_dir", dest, "engineering profile directory"),
+    ("required_dir", dest, f"{profile_kind} profile directory"),
     ("required_file", dest / "SOUL.md", "SOUL.md"),
     ("optional_file", dest / "config.yaml", "config.yaml"),
-    ("optional_dir", dest / "runtime", "runtime"),
-    ("optional_file", dest / "runtime" / "eng_review_workflow", "runtime/eng_review_workflow"),
-    ("optional_file", dest / "runtime" / "eng_eval", "runtime/eng_eval"),
-    ("optional_file", dest / "runtime" / "operator-root", "runtime/operator-root"),
-    ("optional_file", dest / "runtime" / "review-runtime.json", "runtime/review-runtime.json"),
     ("optional_dir", dest / "skills", "skills"),
-    ("optional_dir", dest / "skills" / "eng-pipeline", "skills/eng-pipeline"),
-    ("optional_file", dest / "skills" / "eng-pipeline" / "SKILL.md", "skills/eng-pipeline/SKILL.md"),
-    ("optional_dir", dest / "skills" / "eng-pipeline" / "references", "skills/eng-pipeline/references"),
-    ("optional_file", dest / "skills" / "eng-pipeline" / "references" / "operator-procedures.md", "skills/eng-pipeline/references/operator-procedures.md"),
-    ("optional_dir", dest / "skills" / "eng-review", "skills/eng-review"),
-    ("optional_file", dest / "skills" / "eng-review" / "SKILL.md", "skills/eng-review/SKILL.md"),
-    ("optional_dir", dest / "skills" / "eng-review" / "references", "skills/eng-review/references"),
-    ("optional_file", dest / "skills" / "eng-review" / "references" / "checklist.md", "skills/eng-review/references/checklist.md"),
-    ("optional_dir", dest / "skills" / "eng-review" / "workflows", "skills/eng-review/workflows"),
-    (
-        "optional_file",
-        dest / "skills" / "eng-review" / "workflows" / "engineering-review.js",
-        "skills/eng-review/workflows/engineering-review.js",
-    ),
-    ("optional_dir", dest / "skills" / "eng-security", "skills/eng-security"),
-    ("optional_file", dest / "skills" / "eng-security" / "SKILL.md", "skills/eng-security/SKILL.md"),
-    ("optional_dir", dest / "skills" / "eng-eval", "skills/eng-eval"),
-    ("optional_file", dest / "skills" / "eng-eval" / "SKILL.md", "skills/eng-eval/SKILL.md"),
-    ("optional_dir", dest / "skills" / "eng-eval" / "references", "skills/eng-eval/references"),
-    ("optional_file", dest / "skills" / "eng-eval" / "references" / "checklist.md", "skills/eng-eval/references/checklist.md"),
 ]
+for skill in profile_skills[profile_kind]:
+    skill_dir = dest / "skills" / skill
+    checks.extend(
+        (
+            ("optional_dir", skill_dir, f"skills/{skill}"),
+            ("optional_file", skill_dir / "SKILL.md", f"skills/{skill}/SKILL.md"),
+        )
+    )
+
+if profile_kind == "engineering":
+    checks.extend(
+        (
+            ("optional_dir", dest / "runtime", "runtime"),
+            ("optional_file", dest / "runtime" / "eng_review_workflow", "runtime/eng_review_workflow"),
+            ("optional_file", dest / "runtime" / "eng_eval", "runtime/eng_eval"),
+            ("optional_file", dest / "runtime" / "operator-root", "runtime/operator-root"),
+            ("optional_file", dest / "runtime" / "review-runtime.json", "runtime/review-runtime.json"),
+            ("optional_dir", dest / "skills" / "eng-pipeline" / "references", "skills/eng-pipeline/references"),
+            ("optional_file", dest / "skills" / "eng-pipeline" / "references" / "operator-procedures.md", "skills/eng-pipeline/references/operator-procedures.md"),
+            ("optional_dir", dest / "skills" / "eng-review" / "references", "skills/eng-review/references"),
+            ("optional_file", dest / "skills" / "eng-review" / "references" / "checklist.md", "skills/eng-review/references/checklist.md"),
+            ("optional_dir", dest / "skills" / "eng-review" / "workflows", "skills/eng-review/workflows"),
+            ("optional_file", dest / "skills" / "eng-review" / "workflows" / "engineering-review.js", "skills/eng-review/workflows/engineering-review.js"),
+            ("optional_dir", dest / "skills" / "eng-eval" / "references", "skills/eng-eval/references"),
+            ("optional_file", dest / "skills" / "eng-eval" / "references" / "checklist.md", "skills/eng-eval/references/checklist.md"),
+        )
+    )
 
 
 def fail(label: str, requirement: str) -> None:
@@ -596,64 +615,88 @@ finally:
 PY
 }
 
-refresh_engineering_control_plane() {
-  dest=$1
-  runtime_source="$templates_dir/engineering/runtime"
-  workflow_source="$templates_dir/engineering/skills/eng-review/workflows/engineering-review.js"
-  pipeline_reference="$templates_dir/engineering/skills/eng-pipeline/references/operator-procedures.md"
-  review_reference="$templates_dir/engineering/skills/eng-review/references/checklist.md"
-  eval_reference="$templates_dir/engineering/skills/eng-eval/references/checklist.md"
-  stage_skills="eng-pipeline eng-review eng-security eng-eval"
-
-  for source in \
-    "$runtime_source/eng_review_workflow" \
-    "$runtime_source/eng_eval" \
-    "$workflow_source" \
-    "$pipeline_reference" \
-    "$review_reference" \
-    "$eval_reference"
-  do
-    if [ ! -f "$source" ] || [ -L "$source" ]; then
-      echo "error: trusted engineering control-plane source is unavailable" >&2
+validate_profile_control_plane_sources() {
+  profile_kind=$1
+  case "$profile_kind" in
+    engineering)
+      stage_skills="eng-pipeline eng-plan eng-build eng-review eng-security eng-eval"
+      ;;
+    engineering-ops)
+      stage_skills="eng-deploy eng-monitor eng-incident"
+      ;;
+    *)
+      echo "error: unsupported engineering profile kind" >&2
       return 1
-    fi
-  done
+      ;;
+  esac
+
   for skill in $stage_skills
   do
-    source="$templates_dir/engineering/skills/$skill/SKILL.md"
+    source="$templates_dir/$profile_kind/skills/$skill/SKILL.md"
     if [ ! -f "$source" ] || [ -L "$source" ]; then
       echo "error: trusted engineering skill source is unavailable" >&2
       return 1
     fi
   done
-  preflight_engineering_control_plane_target "$dest" || return 1
+
+  if [ "$profile_kind" = "engineering" ]; then
+    for source in \
+      "$templates_dir/engineering/runtime/eng_review_workflow" \
+      "$templates_dir/engineering/runtime/eng_eval" \
+      "$templates_dir/engineering/skills/eng-review/workflows/engineering-review.js" \
+      "$templates_dir/engineering/skills/eng-pipeline/references/operator-procedures.md" \
+      "$templates_dir/engineering/skills/eng-review/references/checklist.md" \
+      "$templates_dir/engineering/skills/eng-eval/references/checklist.md"
+    do
+      if [ ! -f "$source" ] || [ -L "$source" ]; then
+        echo "error: trusted engineering control-plane source is unavailable" >&2
+        return 1
+      fi
+    done
+  fi
+}
+
+refresh_profile_control_plane() {
+  profile_kind=$1
+  dest=$2
+  case "$profile_kind" in
+    engineering)
+      stage_skills="eng-pipeline eng-plan eng-build eng-review eng-security eng-eval"
+      ;;
+    engineering-ops)
+      stage_skills="eng-deploy eng-monitor eng-incident"
+      ;;
+  esac
 
   staging=$(mktemp -d "$dest/.engineering-control-plane.XXXXXX") || return 1
   (
     trap 'rm -rf "$staging"' 0 1 2 3 15
-    mkdir -p "$staging/runtime" "$staging/workflows" "$staging/skills" \
-      "$staging/references/eng-pipeline" "$staging/references/eng-review" \
-      "$staging/references/eng-eval"
-    cp "$runtime_source/eng_review_workflow" "$staging/runtime/eng_review_workflow"
-    cp "$runtime_source/eng_eval" "$staging/runtime/eng_eval"
-    cp "$workflow_source" "$staging/workflows/engineering-review.js"
-    cp "$pipeline_reference" "$staging/references/eng-pipeline/operator-procedures.md"
-    cp "$review_reference" "$staging/references/eng-review/checklist.md"
-    cp "$eval_reference" "$staging/references/eng-eval/checklist.md"
+    mkdir -p "$staging/skills"
     for skill in $stage_skills
     do
       mkdir -p "$staging/skills/$skill"
-      cp "$templates_dir/engineering/skills/$skill/SKILL.md" "$staging/skills/$skill/SKILL.md"
+      cp "$templates_dir/$profile_kind/skills/$skill/SKILL.md" "$staging/skills/$skill/SKILL.md"
     done
-    printf '%s\n' "$repo_root" > "$staging/runtime/operator-root"
-    chmod 755 "$staging/runtime/eng_review_workflow" "$staging/runtime/eng_eval"
-    chmod 600 "$staging/runtime/operator-root"
-    write_engineering_review_metadata "$staging/runtime"
     config_flag=
-    if [ -f "$dest/config.yaml" ]; then
-      cp -p "$dest/config.yaml" "$staging/config.yaml"
-      migrate_engineering_eval_config "$staging/config.yaml" "$templates_dir/engineering/config.yaml"
-      config_flag=--with-config
+    if [ "$profile_kind" = "engineering" ]; then
+      mkdir -p "$staging/runtime" "$staging/workflows" \
+        "$staging/references/eng-pipeline" "$staging/references/eng-review" \
+        "$staging/references/eng-eval"
+      cp "$templates_dir/engineering/runtime/eng_review_workflow" "$staging/runtime/eng_review_workflow"
+      cp "$templates_dir/engineering/runtime/eng_eval" "$staging/runtime/eng_eval"
+      cp "$templates_dir/engineering/skills/eng-review/workflows/engineering-review.js" "$staging/workflows/engineering-review.js"
+      cp "$templates_dir/engineering/skills/eng-pipeline/references/operator-procedures.md" "$staging/references/eng-pipeline/operator-procedures.md"
+      cp "$templates_dir/engineering/skills/eng-review/references/checklist.md" "$staging/references/eng-review/checklist.md"
+      cp "$templates_dir/engineering/skills/eng-eval/references/checklist.md" "$staging/references/eng-eval/checklist.md"
+      printf '%s\n' "$repo_root" > "$staging/runtime/operator-root"
+      chmod 755 "$staging/runtime/eng_review_workflow" "$staging/runtime/eng_eval"
+      chmod 600 "$staging/runtime/operator-root"
+      write_engineering_review_metadata "$staging/runtime"
+      if [ -f "$dest/config.yaml" ]; then
+        cp -p "$dest/config.yaml" "$staging/config.yaml"
+        migrate_engineering_eval_config "$staging/config.yaml" "$templates_dir/engineering/config.yaml"
+        config_flag=--with-config
+      fi
     fi
 
     # Publish transactionally. engineering_publish.py pins every ancestor from
@@ -664,7 +707,7 @@ refresh_engineering_control_plane() {
     # step back to the exact pre-refresh tree on any failure. It is the single
     # authority for symlink-safe, no-partial-mutation publication.
     "$repo_python" "$repo_root/scripts/engineering_publish.py" \
-      "$dest" "$staging" $config_flag || exit 1
+      "$dest" "$staging" --profile-kind "$profile_kind" $config_flag || exit 1
 
     trap - 0 1 2 3 15
     rm -rf "$staging"
@@ -674,8 +717,13 @@ refresh_engineering_control_plane() {
 preflight_repo_venv || exit 1
 
 if [ "$refresh_engineering" -eq 1 ]; then
-  refresh_engineering_control_plane "$target/engineering"
-  echo "refreshed engineering control plane"
+  validate_profile_control_plane_sources engineering
+  validate_profile_control_plane_sources engineering-ops
+  preflight_engineering_control_plane_target "$target/engineering" engineering
+  preflight_engineering_control_plane_target "$target/engineering-ops" engineering-ops
+  refresh_profile_control_plane engineering "$target/engineering"
+  refresh_profile_control_plane engineering-ops "$target/engineering-ops"
+  echo "refreshed engineering and engineering-ops control planes"
   exit 0
 fi
 

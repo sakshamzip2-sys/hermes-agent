@@ -70,7 +70,7 @@ plan -> build -> review -> security -> eval -> deploy-approval -> deploy-execute
    warns if the claude/codex worker CLIs are missing).
 2. **Confirm the workers exist.** `claude --version` and `claude auth status`;
    `codex --version` and `codex login status`. Confirm the `engineering-ops` profile is
-   installed (`oc profile list` or `ls ~/.hermes/profiles/engineering-ops`) — it holds
+   installed (`oc profile list`) — it holds
    deploy. If a worker CLI is missing, report it; do not silently skip a stage.
 3. **Pin the target repo path** and the feature branch name `feat/eng-<reqid>`.
 
