@@ -16,8 +16,11 @@ import errno
 import importlib.util
 import os
 import shutil
+import signal
 import socket
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -32,9 +35,69 @@ _spec.loader.exec_module(engineering_publish)
 Publisher = engineering_publish.Publisher
 UnsafeTarget = engineering_publish.UnsafeTarget
 run_transaction = engineering_publish.run_transaction
+DurableTransaction = engineering_publish._DurableTransaction
 SKILLS = engineering_publish.SKILLS
 DIRECTORIES = engineering_publish.DIRECTORIES
 OPS_SKILLS = engineering_publish.PROFILE_SKILLS["engineering-ops"]
+
+CRASH_DRIVER = r"""
+import importlib.util
+import os
+import signal
+import sys
+
+module_path, phase, engineering, engineering_staging, operations, operations_staging = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("engineering_publish_crash", module_path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+if phase == "after-first-profile":
+    real_publish = module.Publisher.publish
+    def crash_after_first_profile(self, *args, **kwargs):
+        result = real_publish(self, *args, **kwargs)
+        if self.profile_kind == "engineering":
+            os._exit(71)
+        return result
+    module.Publisher.publish = crash_after_first_profile
+elif phase == "before-commit":
+    def crash_before_commit(self):
+        os._exit(72)
+    module._DurableTransaction.mark_committed = crash_before_commit
+elif phase == "after-commit":
+    real_mark_committed = module._DurableTransaction.mark_committed
+    def crash_after_commit(self):
+        result = real_mark_committed(self)
+        os.kill(os.getpid(), signal.SIGKILL)
+        return result
+    module._DurableTransaction.mark_committed = crash_after_commit
+elif phase == "during-recovery":
+    real_rename = module.os.rename
+    def crash_during_recovery(src, dst, *args, **kwargs):
+        result = real_rename(src, dst, *args, **kwargs)
+        if str(src).startswith(".") and ".rollback." in str(src):
+            os._exit(73)
+        return result
+    module.os.rename = crash_during_recovery
+elif phase == "during-absence-recovery":
+    real_unlink = module.os.unlink
+    def crash_during_absence_recovery(path, *args, **kwargs):
+        result = real_unlink(path, *args, **kwargs)
+        if ".rollback." in str(path):
+            os._exit(74)
+        return result
+    module.os.unlink = crash_during_absence_recovery
+
+publishers = (
+    module.Publisher(engineering, engineering_staging, with_config=True),
+    module.Publisher(
+        operations,
+        operations_staging,
+        with_config=False,
+        profile_kind="engineering-ops",
+    ),
+)
+raise SystemExit(module.run_transaction(publishers))
+"""
 
 # Canonical staged content/mode per destination-relative leaf. _build_staging
 # writes exactly this, and the success assertions read it back.
@@ -170,6 +233,40 @@ def _rollback_temps(root: Path) -> list[str]:
     return found
 
 
+def _transaction_debris(parent: Path) -> list[Path]:
+    return [
+        path
+        for path in parent.rglob("*")
+        if ".rollback." in path.name
+        or path.name.startswith(".engineering-publish.transaction")
+    ]
+
+
+def _run_pair_process(
+    phase: str,
+    engineering: Path,
+    engineering_staging: Path,
+    operations: Path,
+    operations_staging: Path,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            CRASH_DRIVER,
+            str(MODULE_PATH),
+            phase,
+            str(engineering),
+            str(engineering_staging),
+            str(operations),
+            str(operations_staging),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
 def _assert_published(dest: Path, with_config: bool = True) -> None:
     for _src_rel, dest_rel in engineering_publish._publications(with_config):
         content, mode = STAGED_SPEC[dest_rel]
@@ -190,6 +287,17 @@ def _assert_ops_operator_preserved(dest: Path) -> None:
     assert (dest / "config.yaml").read_bytes() == b"model: operator ops\n"
     assert (dest / "skills" / "operator-custom" / "SKILL.md").read_bytes() == b"OPERATOR ops custom skill\n"
     assert (dest / "operator-notes.md").read_bytes() == b"OPERATOR ops notes\n"
+
+
+def _assert_ops_published(dest: Path) -> None:
+    for _source, destination in engineering_publish._publications(
+        False,
+        "engineering-ops",
+    ):
+        content, mode = STAGED_SPEC[destination]
+        target = dest / destination
+        assert target.read_bytes() == content
+        assert stat.S_IMODE(target.stat().st_mode) == mode
 
 
 # --------------------------------------------------------------------------- #
@@ -452,7 +560,7 @@ def test_two_profile_second_publish_failure_restores_prior_absence(
     assert _rollback_temps(operations) == []
 
 
-def test_two_profile_restore_failure_reports_incomplete_and_preserves_original(
+def test_two_profile_restore_failure_preserves_durable_recovery_state(
     tmp_path,
     monkeypatch,
     capfd,
@@ -501,24 +609,29 @@ def test_two_profile_restore_failure_reports_incomplete_and_preserves_original(
     matching = [path for path in slots if ".eng_eval.rollback." in path.name]
     assert len(matching) == 1
     assert matching[0].read_bytes() == original
-    assert (engineering / "runtime" / "eng_eval").read_bytes() == (
+    assert not (engineering / "runtime" / "eng_eval").exists()
+    assert (engineering_staging / "runtime" / "eng_eval").read_bytes() == (
         STAGED_SPEC["runtime/eng_eval"][0]
     )
+    assert (tmp_path / ".engineering-publish.transaction.json").is_file()
 
     monkeypatch.undo()
-    retry = Publisher(
-        engineering,
-        engineering_staging,
-        with_config=True,
-    ).run()
-    assert retry == 1
-    assert matching[0].read_bytes() == original
-    assert (engineering / "runtime" / "eng_eval").read_bytes() == (
-        STAGED_SPEC["runtime/eng_eval"][0]
-    )
+    retry = run_transaction((
+        Publisher(engineering, engineering_staging, with_config=True),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    ))
+    assert retry == 0
+    _assert_published(engineering)
+    _assert_ops_published(operations)
+    assert _transaction_debris(tmp_path) == []
 
 
-def test_interrupt_between_pair_journal_snapshots_never_splits_profiles(
+def test_interrupt_before_durable_commit_restores_both_profiles(
     tmp_path,
     monkeypatch,
 ):
@@ -534,16 +647,10 @@ def test_interrupt_between_pair_journal_snapshots_never_splits_profiles(
 
     engineering_before = _snapshot(engineering, exclude=(engineering_staging.name,))
     operations_before = _snapshot(operations, exclude=(operations_staging.name,))
-    real_seal = Publisher._seal_commit
-    calls = {"count": 0}
+    def interrupt_before_commit(self):
+        raise KeyboardInterrupt()
 
-    def interrupt_between_former_seals(self):
-        calls["count"] += 1
-        if calls["count"] == 2:
-            raise KeyboardInterrupt()
-        return real_seal(self)
-
-    monkeypatch.setattr(Publisher, "_seal_commit", interrupt_between_former_seals)
+    monkeypatch.setattr(DurableTransaction, "mark_committed", interrupt_before_commit)
 
     with pytest.raises(KeyboardInterrupt):
         run_transaction((
@@ -556,9 +663,191 @@ def test_interrupt_between_pair_journal_snapshots_never_splits_profiles(
             ),
         ))
 
-    assert calls["count"] == 2
     assert _snapshot(engineering, exclude=(engineering_staging.name,)) == engineering_before
     assert _snapshot(operations, exclude=(operations_staging.name,)) == operations_before
+    assert _transaction_debris(tmp_path) == []
+
+
+def _paired_crash_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    return engineering, engineering_staging, operations, operations_staging
+
+
+def test_sigkill_after_first_profile_and_again_during_recovery_is_idempotent(
+    tmp_path,
+):
+    pair = _paired_crash_fixture(tmp_path)
+
+    first = _run_pair_process("after-first-profile", *pair)
+    assert first.returncode == 71
+    assert (tmp_path / ".engineering-publish.transaction.json").is_file()
+
+    recovery_crash = _run_pair_process("during-recovery", *pair)
+    assert recovery_crash.returncode == 73
+    assert (tmp_path / ".engineering-publish.transaction.json").is_file()
+
+    recovered = _run_pair_process("normal", *pair)
+    assert recovered.returncode == 0, recovered.stderr
+    _assert_published(pair[0])
+    _assert_ops_published(pair[2])
+    assert _transaction_debris(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("phase", "crash_returncode"),
+    (
+        ("before-commit", 72),
+        ("after-commit", -signal.SIGKILL),
+    ),
+)
+def test_crash_around_durable_commit_recovers_coherent_new_pair(
+    tmp_path,
+    phase,
+    crash_returncode,
+):
+    pair = _paired_crash_fixture(tmp_path)
+
+    crashed = _run_pair_process(phase, *pair)
+    assert crashed.returncode == crash_returncode
+    assert (tmp_path / ".engineering-publish.transaction.json").is_file()
+
+    recovered = _run_pair_process("normal", *pair)
+    assert recovered.returncode == 0, recovered.stderr
+    _assert_published(pair[0])
+    _assert_ops_published(pair[2])
+    assert _transaction_debris(tmp_path) == []
+
+
+def test_absent_files_and_directories_recover_idempotently_after_process_exit(
+    tmp_path,
+):
+    engineering = _seed_operator(
+        tmp_path / "engineering",
+        with_dirs=False,
+        with_config=False,
+    )
+    operations = tmp_path / "engineering-ops"
+    operations.mkdir()
+    _write(operations / "SOUL.md", b"operator ops soul\n", 0o644)
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    pair = (engineering, engineering_staging, operations, operations_staging)
+
+    crashed = _run_pair_process("before-commit", *pair)
+    assert crashed.returncode == 72
+    recovery_crash = _run_pair_process("during-absence-recovery", *pair)
+    assert recovery_crash.returncode == 74
+
+    recovered = _run_pair_process("normal", *pair)
+    assert recovered.returncode == 0, recovered.stderr
+    _assert_published(engineering)
+    _assert_ops_published(operations)
+    assert _transaction_debris(tmp_path) == []
+
+
+def test_symlink_transaction_journal_is_rejected_without_deletion(tmp_path):
+    pair = _paired_crash_fixture(tmp_path)
+    crashed = _run_pair_process("after-first-profile", *pair)
+    assert crashed.returncode == 71
+    journal = tmp_path / ".engineering-publish.transaction.json"
+    attacker = tmp_path / "attacker-journal"
+    attacker.write_text("not a journal")
+    journal.unlink()
+    journal.symlink_to(attacker)
+    before = _snapshot(tmp_path)
+
+    retry = _run_pair_process("normal", *pair)
+
+    assert retry.returncode == 1
+    assert str(tmp_path) not in retry.stderr
+    assert journal.is_symlink()
+    assert _snapshot(tmp_path) == before
+
+
+def test_non_regular_transaction_backup_is_rejected_without_deletion(tmp_path):
+    pair = _paired_crash_fixture(tmp_path)
+    crashed = _run_pair_process("after-first-profile", *pair)
+    assert crashed.returncode == 71
+    backups = [
+        path for path in tmp_path.rglob("*") if ".rollback." in path.name
+    ]
+    assert backups
+    poisoned = backups[0]
+    poisoned.unlink()
+    os.mkfifo(poisoned)
+    before = _snapshot(tmp_path)
+
+    retry = _run_pair_process("normal", *pair)
+
+    assert retry.returncode == 1
+    assert "recovery incomplete" in retry.stderr
+    assert str(tmp_path) not in retry.stderr
+    assert stat.S_ISFIFO(poisoned.lstat().st_mode)
+    assert _snapshot(tmp_path) == before
+
+
+def test_hardlinked_transaction_backup_is_rejected_without_deletion(tmp_path):
+    pair = _paired_crash_fixture(tmp_path)
+    crashed = _run_pair_process("after-first-profile", *pair)
+    assert crashed.returncode == 71
+    poisoned = next(
+        path for path in tmp_path.rglob("*") if ".rollback." in path.name
+    )
+    alias = tmp_path / "attacker-backup-alias"
+    os.link(poisoned, alias)
+    before = _snapshot(tmp_path)
+
+    retry = _run_pair_process("normal", *pair)
+
+    assert retry.returncode == 1
+    assert "recovery incomplete" in retry.stderr
+    assert poisoned.stat().st_nlink == 2
+    assert _snapshot(tmp_path) == before
+
+
+def test_replaced_profile_root_does_not_redirect_journal_recovery(tmp_path):
+    pair = _paired_crash_fixture(tmp_path)
+    crashed = _run_pair_process("before-commit", *pair)
+    assert crashed.returncode == 72
+    displaced = tmp_path / "displaced-operations"
+    pair[2].rename(displaced)
+    replacement = _seed_ops_operator(pair[2])
+    before = _snapshot(replacement)
+
+    retry = _run_pair_process("normal", *pair)
+
+    assert retry.returncode == 1
+    assert str(tmp_path) not in retry.stderr
+    assert _snapshot(replacement) == before
+    assert (tmp_path / ".engineering-publish.transaction.json").is_file()
+
+
+def test_writable_profiles_parent_is_rejected_before_journal_creation(tmp_path):
+    dest = _seed_operator(tmp_path / "engineering")
+    staging = _build_staging(dest)
+    before = _snapshot(dest, exclude=(staging.name,))
+    os.chmod(tmp_path, 0o777)
+    try:
+        result = Publisher(dest, staging, with_config=True).run()
+    finally:
+        os.chmod(tmp_path, 0o700)
+
+    assert result == 1
+    assert _snapshot(dest, exclude=(staging.name,)) == before
+    assert _transaction_debris(tmp_path) == []
 
 
 # --------------------------------------------------------------------------- #

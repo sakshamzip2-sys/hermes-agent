@@ -12,13 +12,13 @@ redirect a write outside the validated tree. Dangling symlinks, resolving
 symlinks, FIFOs, sockets, devices, and regular-file/directory type confusion at
 any depth all fail closed before any mutation.
 
-Publication is transactional. Directories are created only as needed (and are
-removed again on rollback), each existing operator file is moved aside into a
-rollback slot, the staged copy is atomically renamed into place, and any failure
-at any step rolls every completed step back to the exact pre-refresh state. On
-success the rollback slots are dropped and the touched directories are fsynced.
-Reruns are idempotent: a clean rerun republishes the same content and leaves no
-temp files behind.
+Publication is transactional and crash recoverable. Before the first live-tree
+mutation, a mode-0600 journal under the common trusted profiles parent records
+the pinned profile/staging identities, fixed manifests, directory absence, and
+old/staged file digests and modes. Atomic journal replacement is the durable
+commit point. A pre-commit restart restores both the staged inputs and exact old
+profile trees; a post-commit restart verifies the exact new trees and removes
+validated backups. Recovery is idempotent and fails closed on ambiguous state.
 
 POSIX only. ``os.replace()`` does not accept ``dir_fd`` arguments on macOS, so
 ``os.rename()`` -- which atomically overwrites an existing regular-file
@@ -35,9 +35,13 @@ from __future__ import annotations
 import argparse
 import errno
 import hashlib
+import json
 import os
+import re
+import secrets
 import stat
 import sys
+from typing import Any
 from typing import NamedTuple
 
 # Exact versioned surfaces owned by each explicit profile refresh. Files outside
@@ -88,6 +92,12 @@ _UNSAFE_DIR = "must be a real directory"
 _UNSAFE_FILE = "must be a regular file when present"
 _ROOT_MISSING = "must already exist as a real directory"
 _AMBIGUOUS_ROLLBACK = "has an ambiguous target and rollback backup"
+_UNSAFE_TRANSACTION = "transaction state is unsafe or does not match this refresh"
+_JOURNAL_NAME = ".engineering-publish.transaction.json"
+_JOURNAL_TEMP_NAME = ".engineering-publish.transaction.new"
+_JOURNAL_VERSION = 1
+_MAX_JOURNAL_BYTES = 1024 * 1024
+_TXID_RE = re.compile(r"[0-9a-f]{32}\Z")
 
 
 def _validate_profile_kind(profile_kind: str) -> str:
@@ -168,6 +178,30 @@ class _JournalEntry(NamedTuple):
     label: str
 
 
+def _state_record(state: _FileState | None) -> dict[str, int | str] | None:
+    if state is None:
+        return None
+    return {"mode": state.mode, "sha256": state.digest.hex()}
+
+
+def _record_state(value: object) -> _FileState | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"mode", "sha256"}:
+        raise PublishError(_UNSAFE_TRANSACTION)
+    mode = value["mode"]
+    digest = value["sha256"]
+    if (
+        not isinstance(mode, int)
+        or isinstance(mode, bool)
+        or not 0 <= mode <= 0o7777
+        or not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise PublishError(_UNSAFE_TRANSACTION)
+    return _FileState(mode, bytes.fromhex(digest))
+
+
 class Publisher:
     """Publish staged control-plane files into ``dest`` with full ancestor pinning.
 
@@ -196,6 +230,8 @@ class Publisher:
         # Rollback state, appended to as we mutate so a failure can be undone.
         self._created_dirs: list[tuple[int, str]] = []
         self._journal: list[_JournalEntry] = []
+        self._original_dirs: dict[str, int | None] = {}
+        self._durable_entries: dict[str, dict[str, Any]] | None = None
 
     # -- fd helpers --------------------------------------------------------
 
@@ -250,6 +286,10 @@ class Publisher:
 
     def open_roots(self) -> None:
         """Pin the trusted profile root and the staging root under it."""
+        dest_absolute = os.path.abspath(self.dest)
+        staging_absolute = os.path.abspath(self.staging)
+        if os.path.dirname(staging_absolute) != dest_absolute:
+            raise PublishError("staging directory must be inside the profile root")
         try:
             dest_fd = os.open(self.dest, _DIR_FLAGS)
         except FileNotFoundError:
@@ -275,6 +315,23 @@ class Publisher:
         self._track(staging_fd)
         self._staging_fds[""] = staging_fd
 
+    def inspect_dirs(self) -> None:
+        """Pin existing destination ancestors without creating anything."""
+        self._original_dirs.clear()
+        for relpath in self.directories:
+            parent_rel, _, name = relpath.rpartition("/")
+            parent_fd = self._dest_fds.get(parent_rel)
+            if parent_fd is None:
+                self._original_dirs[relpath] = None
+                continue
+            try:
+                fd = self._open_child_dir(name, parent_fd, relpath)
+            except FileNotFoundError:
+                self._original_dirs[relpath] = None
+                continue
+            self._dest_fds[relpath] = fd
+            self._original_dirs[relpath] = stat.S_IMODE(os.fstat(fd).st_mode)
+
     def ensure_dirs(self) -> None:
         """Ensure every directory in :data:`DIRECTORIES`, pinning each ancestor.
 
@@ -283,6 +340,9 @@ class Publisher:
         planted at any depth is caught when that depth's own entry is processed.
         """
         for relpath in self.directories:
+            if relpath in self._dest_fds:
+                continue
+            created = False
             parent_rel, _, name = relpath.rpartition("/")
             parent_fd = self._dest_fds[parent_rel]
             try:
@@ -293,6 +353,7 @@ class Publisher:
                 except FileExistsError:
                     pass  # raced with a concurrent create; re-open + validate.
                 else:
+                    created = True
                     self._created_dirs.append((parent_fd, name))
                     # Durably record the new entry in its parent directory.
                     self._fsync_dir(parent_fd)
@@ -300,6 +361,9 @@ class Publisher:
                     fd = self._open_child_dir(name, parent_fd, relpath)
                 except FileNotFoundError:
                     raise UnsafeTarget(relpath, _UNSAFE_DIR) from None
+            if created:
+                os.fchmod(fd, 0o755)
+                self._fsync_dir(fd)
             self._dest_fds[relpath] = fd
 
     def validate_targets(self) -> None:
@@ -359,11 +423,18 @@ class Publisher:
         """
         os.rename(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
 
-    def _create_absence_marker(self, name: str, parent_fd: int) -> None:
+    def _create_absence_marker(
+        self,
+        name: str,
+        parent_fd: int,
+        marker: bytes = b"",
+    ) -> None:
         """Persist that a target did not exist before publication."""
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC
         fd = os.open(name, flags, 0o600, dir_fd=parent_fd)
         try:
+            if marker:
+                os.write(fd, marker)
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -381,7 +452,9 @@ class Publisher:
         """
         for _src_rel, dest_rel in self.pubs:
             parent_rel, _, name = dest_rel.rpartition("/")
-            parent_fd = self._dest_fds[parent_rel]
+            parent_fd = self._dest_fds.get(parent_rel)
+            if parent_fd is None:
+                continue
             prefix = f".{name}.rollback."
             entries = sorted(
                 entry for entry in os.listdir(parent_fd) if entry.startswith(prefix)
@@ -412,7 +485,8 @@ class Publisher:
         so no profile discards its backups until every profile has published.
         """
         pid = os.getpid()
-        self._sweep_stale_rollback_slots()
+        if self._durable_entries is None:
+            self._sweep_stale_rollback_slots()
         for src_rel, dest_rel in self.pubs:
             src_parent_rel, _, src_name = src_rel.rpartition("/")
             src_fd = self._staging_dir_fd(src_parent_rel)
@@ -427,14 +501,28 @@ class Publisher:
             # before mutating it (defence in depth against a swap after
             # validate_targets ran).
             target_exists = self._require_regular_or_absent(dst_name, dst_fd, dest_rel)
-            original = (
-                self._file_state(dst_name, dst_fd, dest_rel)
-                if target_exists
+            original = self._file_state(dst_name, dst_fd, dest_rel) if target_exists else None
+            durable = (
+                self._durable_entries.get(dest_rel)
+                if self._durable_entries is not None
                 else None
             )
-            backup = f".{dst_name}.rollback.{pid}"
-            if not target_exists:
-                backup += ".absent"
+            marker = b""
+            if durable is not None:
+                expected_original = _record_state(durable["original"])
+                expected_staged = _record_state(durable["staged"])
+                if original != expected_original:
+                    raise PublishError(_UNSAFE_TRANSACTION)
+                if self._file_state(src_name, src_fd, src_rel) != expected_staged:
+                    raise PublishError(_UNSAFE_TRANSACTION)
+                backup = durable["backup"]
+                marker = durable["marker"].encode("ascii")
+                if self._require_regular_or_absent(backup, dst_fd, dest_rel):
+                    raise UnsafeTarget(dest_rel, _AMBIGUOUS_ROLLBACK)
+            else:
+                backup = f".{dst_name}.rollback.{pid}"
+                if not target_exists:
+                    backup += ".absent"
             entry = _JournalEntry(dst_fd, dst_name, backup, original, dest_rel)
             # Journal before the first mutation. An interrupt immediately after
             # this append is harmless: rollback verifies the untouched target.
@@ -442,7 +530,7 @@ class Publisher:
             if target_exists:
                 os.rename(dst_name, backup, src_dir_fd=dst_fd, dst_dir_fd=dst_fd)
             else:
-                self._create_absence_marker(backup, dst_fd)
+                self._create_absence_marker(backup, dst_fd, marker)
             self._atomic_move(src_fd, src_name, dst_fd, dst_name)
             self._fsync_file(dst_name, dst_fd)
             self._fsync_dir(dst_fd)
@@ -485,11 +573,14 @@ class Publisher:
         try:
             fd = os.open(name, _FILE_FLAGS, dir_fd=parent_fd)
         except OSError:
+            if self._durable_entries is not None:
+                raise
             return
         try:
             os.fsync(fd)
         except OSError:
-            pass
+            if self._durable_entries is not None:
+                raise
         finally:
             os.close(fd)
 
@@ -497,8 +588,8 @@ class Publisher:
         try:
             os.fsync(fd)
         except OSError:
-            # Directory fsync is unsupported on some filesystems (best effort).
-            pass
+            if self._durable_entries is not None:
+                raise
 
     def rollback(self) -> None:
         """Restore and verify the exact pre-refresh tree or raise RecoveryError."""
@@ -556,90 +647,674 @@ class Publisher:
         self._open_fds.clear()
         self._dest_fds.clear()
         self._staging_fds.clear()
+        self._original_dirs.clear()
 
     def run(self) -> int:
         """Execute all phases, printing a stable error and rolling back on failure."""
         return run_transaction((self,))
 
 
-def run_transaction(publishers: tuple[Publisher, ...]) -> int:
-    """Publish one or more profiles as one rollback unit.
+class _DurableTransaction:
+    """Crash-recoverable coordinator journal anchored in the profiles parent."""
 
-    All profiles are opened and validated before the first publication. Each
-    publication retains its rollback slots until every publication succeeds;
-    only then are all journals committed. Failure rolls every profile back,
-    including directories and leaves that were absent before the transaction.
-    """
+    def __init__(self, publishers: tuple[Publisher, ...]) -> None:
+        parents = {os.path.dirname(os.path.abspath(item.dest)) for item in publishers}
+        if len(parents) != 1:
+            raise PublishError("profile destinations must share a trusted parent")
+        self.publishers = publishers
+        self.parent_path = parents.pop()
+        try:
+            self.parent_fd = os.open(self.parent_path, _DIR_FLAGS)
+        except OSError:
+            raise PublishError(_UNSAFE_TRANSACTION) from None
+        metadata = os.fstat(self.parent_fd)
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_mode & 0o022
+            or (os.geteuid() != 0 and metadata.st_uid != os.geteuid())
+        ):
+            os.close(self.parent_fd)
+            raise PublishError(_UNSAFE_TRANSACTION)
+        self.parent_identity = (metadata.st_dev, metadata.st_ino)
+        self.parent_owner = metadata.st_uid
+        self.journal: dict[str, Any] | None = None
+
+    def close(self) -> None:
+        try:
+            os.close(self.parent_fd)
+        except OSError:
+            pass
+
+    def _controlled_owner(self, uid: int) -> bool:
+        return uid in {0, self.parent_owner, os.geteuid()}
+
+    def _validate_controlled_dir(self, metadata: os.stat_result) -> None:
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_mode & 0o022
+            or not self._controlled_owner(metadata.st_uid)
+        ):
+            raise PublishError(_UNSAFE_TRANSACTION)
+
+    def _validate_controlled_file(self, metadata: os.stat_result) -> None:
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or not self._controlled_owner(metadata.st_uid)
+        ):
+            raise PublishError(_UNSAFE_TRANSACTION)
+
+    def _read_file(self, name: str) -> dict[str, Any] | None:
+        try:
+            before = os.lstat(name, dir_fd=self.parent_fd)
+        except FileNotFoundError:
+            return None
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+            or before.st_mode & 0o077
+            or before.st_uid not in {0, self.parent_owner, os.geteuid()}
+        ):
+            raise PublishError(_UNSAFE_TRANSACTION)
+        try:
+            fd = os.open(name, _FILE_FLAGS, dir_fd=self.parent_fd)
+        except OSError:
+            raise PublishError(_UNSAFE_TRANSACTION) from None
+        try:
+            current = os.fstat(fd)
+            if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):
+                raise PublishError(_UNSAFE_TRANSACTION)
+            chunks = bytearray()
+            while chunk := os.read(fd, 64 * 1024):
+                chunks.extend(chunk)
+                if len(chunks) > _MAX_JOURNAL_BYTES:
+                    raise PublishError(_UNSAFE_TRANSACTION)
+        finally:
+            os.close(fd)
+        try:
+            value = json.loads(chunks)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise PublishError(_UNSAFE_TRANSACTION) from None
+        if not isinstance(value, dict):
+            raise PublishError(_UNSAFE_TRANSACTION)
+        return value
+
+    def _write(self, journal: dict[str, Any]) -> None:
+        payload = json.dumps(
+            journal,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(payload) > _MAX_JOURNAL_BYTES:
+            raise PublishError(_UNSAFE_TRANSACTION)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC
+        try:
+            fd = os.open(_JOURNAL_TEMP_NAME, flags, 0o600, dir_fd=self.parent_fd)
+        except OSError:
+            raise PublishError(_UNSAFE_TRANSACTION) from None
+        try:
+            offset = 0
+            while offset < len(payload):
+                offset += os.write(fd, payload[offset:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(
+            _JOURNAL_TEMP_NAME,
+            _JOURNAL_NAME,
+            src_dir_fd=self.parent_fd,
+            dst_dir_fd=self.parent_fd,
+        )
+        self.journal = journal
+        os.fsync(self.parent_fd)
+
+    def _profile_static(self, publisher: Publisher) -> tuple[str, os.stat_result, str, os.stat_result]:
+        destination = os.path.basename(os.path.abspath(publisher.dest))
+        staging = os.path.basename(os.path.abspath(publisher.staging))
+        if destination in {"", ".", ".."} or staging in {"", ".", ".."}:
+            raise PublishError(_UNSAFE_TRANSACTION)
+        root_meta = os.fstat(publisher._dest_fds[""])
+        staging_meta = os.fstat(publisher._staging_fds[""])
+        self._validate_controlled_dir(root_meta)
+        self._validate_controlled_dir(staging_meta)
+        try:
+            linked = os.stat(destination, dir_fd=self.parent_fd, follow_symlinks=False)
+        except OSError:
+            raise PublishError(_UNSAFE_TRANSACTION) from None
+        if (
+            not stat.S_ISDIR(linked.st_mode)
+            or (linked.st_dev, linked.st_ino) != (root_meta.st_dev, root_meta.st_ino)
+        ):
+            raise PublishError(_UNSAFE_TRANSACTION)
+        return destination, root_meta, staging, staging_meta
+
+    def build(self) -> dict[str, Any]:
+        transaction_id = secrets.token_hex(16)
+        profiles: list[dict[str, Any]] = []
+        for profile_index, publisher in enumerate(self.publishers):
+            destination, root_meta, staging, staging_meta = self._profile_static(publisher)
+            directories = [
+                {"path": relpath, "original_mode": publisher._original_dirs[relpath]}
+                for relpath in publisher.directories
+            ]
+            publications: list[dict[str, Any]] = []
+            for entry_index, (src_rel, dest_rel) in enumerate(publisher.pubs):
+                src_parent_rel, _, src_name = src_rel.rpartition("/")
+                src_fd = publisher._staging_dir_fd(src_parent_rel)
+                if not publisher._require_regular_or_absent(src_name, src_fd, src_rel):
+                    raise PublishError("staged publication is missing")
+                self._validate_controlled_file(os.lstat(src_name, dir_fd=src_fd))
+                staged = publisher._file_state(src_name, src_fd, src_rel)
+
+                dst_parent_rel, _, dst_name = dest_rel.rpartition("/")
+                dst_fd = publisher._dest_fds.get(dst_parent_rel)
+                original = None
+                if dst_fd is not None and publisher._require_regular_or_absent(
+                    dst_name,
+                    dst_fd,
+                    dest_rel,
+                ):
+                    self._validate_controlled_file(os.lstat(dst_name, dir_fd=dst_fd))
+                    original = publisher._file_state(dst_name, dst_fd, dest_rel)
+                backup = (
+                    f".{dst_name}.rollback.{transaction_id}."
+                    f"{profile_index}.{entry_index}"
+                )
+                marker = f"{transaction_id}:{profile_index}:{entry_index}\n"
+                if original is None:
+                    backup += ".absent"
+                publications.append(
+                    {
+                        "source": src_rel,
+                        "destination": dest_rel,
+                        "backup": backup,
+                        "marker": marker,
+                        "original": _state_record(original),
+                        "staged": _state_record(staged),
+                    }
+                )
+            profiles.append(
+                {
+                    "kind": publisher.profile_kind,
+                    "destination": destination,
+                    "destination_dev": root_meta.st_dev,
+                    "destination_ino": root_meta.st_ino,
+                    "staging": staging,
+                    "staging_dev": staging_meta.st_dev,
+                    "staging_ino": staging_meta.st_ino,
+                    "directories": directories,
+                    "publications": publications,
+                }
+            )
+        journal = {
+            "version": _JOURNAL_VERSION,
+            "transaction_id": transaction_id,
+            "phase": "publishing",
+            "parent_dev": self.parent_identity[0],
+            "parent_ino": self.parent_identity[1],
+            "profiles": profiles,
+        }
+        self.validate(journal)
+        return journal
+
+    def validate(self, journal: dict[str, Any]) -> None:
+        if set(journal) != {
+            "version",
+            "transaction_id",
+            "phase",
+            "parent_dev",
+            "parent_ino",
+            "profiles",
+        }:
+            raise PublishError(_UNSAFE_TRANSACTION)
+        transaction_id = journal["transaction_id"]
+        if (
+            type(journal["version"]) is not int
+            or journal["version"] != _JOURNAL_VERSION
+            or not isinstance(transaction_id, str)
+            or _TXID_RE.fullmatch(transaction_id) is None
+            or not isinstance(journal["phase"], str)
+            or journal["phase"] not in {"publishing", "committed"}
+            or type(journal["parent_dev"]) is not int
+            or type(journal["parent_ino"]) is not int
+            or (journal["parent_dev"], journal["parent_ino"]) != self.parent_identity
+            or not isinstance(journal["profiles"], list)
+            or len(journal["profiles"]) != len(self.publishers)
+        ):
+            raise PublishError(_UNSAFE_TRANSACTION)
+
+        for profile_index, (publisher, profile) in enumerate(
+            zip(self.publishers, journal["profiles"], strict=True)
+        ):
+            if not isinstance(profile, dict) or set(profile) != {
+                "kind",
+                "destination",
+                "destination_dev",
+                "destination_ino",
+                "staging",
+                "staging_dev",
+                "staging_ino",
+                "directories",
+                "publications",
+            }:
+                raise PublishError(_UNSAFE_TRANSACTION)
+            destination, root_meta, staging, staging_meta = self._profile_static(publisher)
+            for src_rel, _dest_rel in publisher.pubs:
+                publisher._staging_dir_fd(src_rel.rpartition("/")[0])
+            for fd in {*publisher._dest_fds.values(), *publisher._staging_fds.values()}:
+                self._validate_controlled_dir(os.fstat(fd))
+            if (
+                profile["kind"] != publisher.profile_kind
+                or profile["destination"] != destination
+                or type(profile["destination_dev"]) is not int
+                or type(profile["destination_ino"]) is not int
+                or (profile["destination_dev"], profile["destination_ino"])
+                != (root_meta.st_dev, root_meta.st_ino)
+                or profile["staging"] != staging
+                or type(profile["staging_dev"]) is not int
+                or type(profile["staging_ino"]) is not int
+                or (profile["staging_dev"], profile["staging_ino"])
+                != (staging_meta.st_dev, staging_meta.st_ino)
+                or not isinstance(profile["directories"], list)
+                or len(profile["directories"]) != len(publisher.directories)
+                or not isinstance(profile["publications"], list)
+                or len(profile["publications"]) != len(publisher.pubs)
+            ):
+                raise PublishError(_UNSAFE_TRANSACTION)
+            for relpath, directory in zip(
+                publisher.directories,
+                profile["directories"],
+                strict=True,
+            ):
+                if (
+                    not isinstance(directory, dict)
+                    or set(directory) != {"path", "original_mode"}
+                    or directory["path"] != relpath
+                    or (
+                        directory["original_mode"] is not None
+                        and (
+                            not isinstance(directory["original_mode"], int)
+                            or isinstance(directory["original_mode"], bool)
+                            or not 0 <= directory["original_mode"] <= 0o7777
+                        )
+                    )
+                ):
+                    raise PublishError(_UNSAFE_TRANSACTION)
+            for entry_index, ((src_rel, dest_rel), entry) in enumerate(
+                zip(publisher.pubs, profile["publications"], strict=True)
+            ):
+                dst_name = dest_rel.rpartition("/")[2]
+                original = _record_state(entry.get("original") if isinstance(entry, dict) else object())
+                expected_backup = (
+                    f".{dst_name}.rollback.{transaction_id}."
+                    f"{profile_index}.{entry_index}"
+                )
+                if original is None:
+                    expected_backup += ".absent"
+                if (
+                    not isinstance(entry, dict)
+                    or set(entry) != {
+                        "source",
+                        "destination",
+                        "backup",
+                        "marker",
+                        "original",
+                        "staged",
+                    }
+                    or entry["source"] != src_rel
+                    or entry["destination"] != dest_rel
+                    or entry["backup"] != expected_backup
+                    or entry["marker"] != f"{transaction_id}:{profile_index}:{entry_index}\n"
+                    or _record_state(entry["staged"]) is None
+                ):
+                    raise PublishError(_UNSAFE_TRANSACTION)
+
+    def load(self) -> dict[str, Any] | None:
+        current = self._read_file(_JOURNAL_NAME)
+        pending = self._read_file(_JOURNAL_TEMP_NAME)
+        if current is None and pending is None:
+            return None
+        if current is None:
+            self.validate(pending)
+            os.rename(
+                _JOURNAL_TEMP_NAME,
+                _JOURNAL_NAME,
+                src_dir_fd=self.parent_fd,
+                dst_dir_fd=self.parent_fd,
+            )
+            os.fsync(self.parent_fd)
+            current = pending
+        else:
+            self.validate(current)
+            if pending is not None:
+                self.validate(pending)
+                if (
+                    pending["transaction_id"] != current["transaction_id"]
+                    or pending["profiles"] != current["profiles"]
+                ):
+                    raise PublishError(_UNSAFE_TRANSACTION)
+        self.journal = current
+        return current
+
+    def bind(self, journal: dict[str, Any]) -> None:
+        self.validate(journal)
+        for publisher, profile in zip(
+            self.publishers,
+            journal["profiles"],
+            strict=True,
+        ):
+            publisher._durable_entries = {
+                entry["destination"]: entry for entry in profile["publications"]
+            }
+
+    def _present_state(
+        self,
+        publisher: Publisher,
+        name: str,
+        parent_fd: int | None,
+        label: str,
+    ) -> _FileState | None:
+        if parent_fd is None:
+            return None
+        if not publisher._require_regular_or_absent(name, parent_fd, label):
+            return None
+        return publisher._file_state(name, parent_fd, label)
+
+    def _backup_state(
+        self,
+        publisher: Publisher,
+        name: str,
+        parent_fd: int | None,
+        label: str,
+    ) -> _FileState | None:
+        if parent_fd is None:
+            return None
+        try:
+            metadata = os.lstat(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return None
+        try:
+            self._validate_controlled_file(metadata)
+        except PublishError:
+            raise UnsafeTarget(label, _UNSAFE_FILE) from None
+        return publisher._file_state(name, parent_fd, label)
+
+    def _remove_journal_files(self) -> None:
+        pending = self._read_file(_JOURNAL_TEMP_NAME)
+        if pending is not None:
+            self.validate(pending)
+            if self.journal is None or (
+                pending["transaction_id"] != self.journal["transaction_id"]
+                or pending["profiles"] != self.journal["profiles"]
+            ):
+                raise PublishError(_UNSAFE_TRANSACTION)
+            os.unlink(_JOURNAL_TEMP_NAME, dir_fd=self.parent_fd)
+            os.fsync(self.parent_fd)
+        current = self._read_file(_JOURNAL_NAME)
+        if current is None or self.journal is None:
+            raise PublishError(_UNSAFE_TRANSACTION)
+        self.validate(current)
+        if current != self.journal:
+            raise PublishError(_UNSAFE_TRANSACTION)
+        os.unlink(_JOURNAL_NAME, dir_fd=self.parent_fd)
+        os.fsync(self.parent_fd)
+        self.journal = None
+
+    def recover_precommit(self, journal: dict[str, Any]) -> None:
+        self.bind(journal)
+        for publisher, profile in reversed(
+            tuple(zip(self.publishers, journal["profiles"], strict=True))
+        ):
+            for entry in reversed(profile["publications"]):
+                src_rel = entry["source"]
+                dest_rel = entry["destination"]
+                src_parent_rel, _, src_name = src_rel.rpartition("/")
+                dst_parent_rel, _, dst_name = dest_rel.rpartition("/")
+                src_fd = publisher._staging_dir_fd(src_parent_rel)
+                dst_fd = publisher._dest_fds.get(dst_parent_rel)
+                staged = _record_state(entry["staged"])
+                original = _record_state(entry["original"])
+                source_state = self._present_state(publisher, src_name, src_fd, src_rel)
+                target_state = self._present_state(publisher, dst_name, dst_fd, dest_rel)
+                backup_state = self._backup_state(
+                    publisher,
+                    entry["backup"],
+                    dst_fd,
+                    dest_rel,
+                )
+
+                if backup_state is None:
+                    if source_state != staged or target_state != original:
+                        raise PublishError(_UNSAFE_TRANSACTION)
+                    continue
+
+                expected_backup = original
+                if original is None:
+                    marker = entry["marker"].encode("ascii")
+                    expected_backup = _FileState(0o600, hashlib.sha256(marker).digest())
+                if backup_state != expected_backup or dst_fd is None:
+                    raise PublishError(_UNSAFE_TRANSACTION)
+                if source_state is None:
+                    if target_state != staged:
+                        raise PublishError(_UNSAFE_TRANSACTION)
+                    os.rename(
+                        dst_name,
+                        src_name,
+                        src_dir_fd=dst_fd,
+                        dst_dir_fd=src_fd,
+                    )
+                    publisher._fsync_dir(dst_fd)
+                    publisher._fsync_dir(src_fd)
+                elif source_state != staged or target_state is not None:
+                    raise PublishError(_UNSAFE_TRANSACTION)
+
+                if original is None:
+                    os.unlink(entry["backup"], dir_fd=dst_fd)
+                else:
+                    os.rename(
+                        entry["backup"],
+                        dst_name,
+                        src_dir_fd=dst_fd,
+                        dst_dir_fd=dst_fd,
+                    )
+                publisher._fsync_dir(dst_fd)
+
+            directory_records = dict(
+                (item["path"], item["original_mode"])
+                for item in profile["directories"]
+            )
+            for relpath in reversed(publisher.directories):
+                original_mode = directory_records[relpath]
+                parent_rel, _, name = relpath.rpartition("/")
+                parent_fd = publisher._dest_fds.get(parent_rel)
+                current_fd = publisher._dest_fds.get(relpath)
+                if original_mode is None:
+                    if current_fd is None:
+                        continue
+                    if parent_fd is None:
+                        raise PublishError(_UNSAFE_TRANSACTION)
+                    try:
+                        os.rmdir(name, dir_fd=parent_fd)
+                    except OSError:
+                        raise PublishError(_UNSAFE_TRANSACTION) from None
+                    publisher._fsync_dir(parent_fd)
+                elif (
+                    current_fd is None
+                    or stat.S_IMODE(os.fstat(current_fd).st_mode) != original_mode
+                ):
+                    raise PublishError(_UNSAFE_TRANSACTION)
+        self._remove_journal_files()
+
+    def recover_committed(self, journal: dict[str, Any]) -> None:
+        self.bind(journal)
+        for publisher, profile in zip(
+            self.publishers,
+            journal["profiles"],
+            strict=True,
+        ):
+            for directory in profile["directories"]:
+                current_fd = publisher._dest_fds.get(directory["path"])
+                expected_mode = directory["original_mode"]
+                if expected_mode is None:
+                    expected_mode = 0o755
+                if (
+                    current_fd is None
+                    or stat.S_IMODE(os.fstat(current_fd).st_mode) != expected_mode
+                ):
+                    raise PublishError(_UNSAFE_TRANSACTION)
+            for entry in profile["publications"]:
+                src_rel = entry["source"]
+                dest_rel = entry["destination"]
+                src_parent_rel, _, src_name = src_rel.rpartition("/")
+                dst_parent_rel, _, dst_name = dest_rel.rpartition("/")
+                src_fd = publisher._staging_dir_fd(src_parent_rel)
+                dst_fd = publisher._dest_fds.get(dst_parent_rel)
+                staged = _record_state(entry["staged"])
+                original = _record_state(entry["original"])
+                if (
+                    self._present_state(publisher, src_name, src_fd, src_rel) is not None
+                    or self._present_state(publisher, dst_name, dst_fd, dest_rel) != staged
+                    or dst_fd is None
+                ):
+                    raise PublishError(_UNSAFE_TRANSACTION)
+                backup_state = self._backup_state(
+                    publisher,
+                    entry["backup"],
+                    dst_fd,
+                    dest_rel,
+                )
+                if backup_state is not None:
+                    expected_backup = original
+                    if original is None:
+                        marker = entry["marker"].encode("ascii")
+                        expected_backup = _FileState(
+                            0o600,
+                            hashlib.sha256(marker).digest(),
+                        )
+                    if backup_state != expected_backup:
+                        raise PublishError(_UNSAFE_TRANSACTION)
+                    os.unlink(entry["backup"], dir_fd=dst_fd)
+                    publisher._fsync_dir(dst_fd)
+        self._remove_journal_files()
+
+    def mark_committed(self) -> dict[str, Any]:
+        if self.journal is None:
+            raise PublishError(_UNSAFE_TRANSACTION)
+        committed = dict(self.journal)
+        committed["phase"] = "committed"
+        self._write(committed)
+        return committed
+
+
+def run_transaction(publishers: tuple[Publisher, ...]) -> int:
+    """Publish profiles with a durable, common-parent transaction journal."""
     if not publishers:
         raise ValueError("at least one publisher is required")
+    transaction: _DurableTransaction | None = None
+    journal: dict[str, Any] | None = None
     committed = False
 
-    def recover() -> list[str]:
-        errors: list[str] = []
-        for publisher in reversed(publishers):
-            try:
-                publisher.rollback()
-            except RecoveryError as exc:
-                errors.extend(exc.errors)
-        return errors
-
-    def report_recovery_failure(errors: list[str]) -> None:
-        sys.stderr.write(
-            "error: failed to publish engineering control plane; "
-            f"recovery incomplete ({len(errors)} restore errors); "
-            "rollback state was preserved for operator recovery\n"
+    def commit_may_be_durable() -> bool:
+        return committed or bool(
+            transaction is not None
+            and transaction.journal is not None
+            and transaction.journal.get("phase") == "committed"
         )
 
     try:
+        transaction = _DurableTransaction(publishers)
         for publisher in publishers:
-            publisher.prepare()
+            publisher.open_roots()
+            publisher.inspect_dirs()
+
+        existing = transaction.load()
+        if existing is not None:
+            journal = existing
+            if existing["phase"] == "committed":
+                transaction.recover_committed(existing)
+                return 0
+            transaction.recover_precommit(existing)
+            journal = None
+            for publisher in publishers:
+                publisher.close()
+                publisher.open_roots()
+                publisher.inspect_dirs()
+
+        # Recover only the former pid-scoped format before creating a new
+        # journal. Durable transaction backups are handled exclusively above.
+        for publisher in publishers:
+            publisher._sweep_stale_rollback_slots()
+        for publisher in publishers:
+            publisher.close()
+            publisher.open_roots()
+            publisher.inspect_dirs()
+
+        journal = transaction.build()
+        transaction._write(journal)
+        transaction.bind(journal)
+        for publisher in publishers:
+            publisher.ensure_dirs()
+            publisher.validate_targets()
         for publisher in publishers:
             publisher.publish(retain_rollback=True)
-        # Snapshot every journal while all publishers remain rollback-capable.
-        # The single assignment below is the coordinator-owned logical commit;
-        # after it, an interrupt must never roll back only part of the pair.
-        journals = tuple(
-            (publisher, publisher._seal_commit()) for publisher in publishers
-        )
+        journal = transaction.mark_committed()
         committed = True
-        for publisher, journal in journals:
-            publisher._cleanup_commit(journal)
-        for publisher in publishers:
-            publisher._journal.clear()
+        transaction.recover_committed(journal)
     except UnsafeTarget as exc:
-        if committed:
-            raise
-        recovery_errors = recover()
-        if recovery_errors:
-            report_recovery_failure(recovery_errors)
+        if commit_may_be_durable():
+            sys.stderr.write(
+                "error: engineering control-plane transaction committed; "
+                "cleanup requires operator recovery\n"
+            )
             return 1
+        if transaction is not None and journal is not None:
+            try:
+                transaction.recover_precommit(journal)
+            except (OSError, PublishError, UnsafeTarget):
+                sys.stderr.write(
+                    "error: failed to publish engineering control plane; "
+                    "recovery incomplete; rollback state was preserved for operator recovery\n"
+                )
+                return 1
         sys.stderr.write(
             "error: engineering control-plane destination is unsafe: "
             f"{exc.label} {exc.reason}\n"
         )
         return 1
     except (OSError, PublishError):
-        if committed:
-            raise
-        recovery_errors = recover()
-        if recovery_errors:
-            report_recovery_failure(recovery_errors)
+        if commit_may_be_durable():
+            sys.stderr.write(
+                "error: engineering control-plane transaction committed; "
+                "cleanup requires operator recovery\n"
+            )
             return 1
+        if transaction is not None and journal is not None:
+            try:
+                transaction.recover_precommit(journal)
+            except (OSError, PublishError, UnsafeTarget):
+                sys.stderr.write(
+                    "error: failed to publish engineering control plane; "
+                    "recovery incomplete; rollback state was preserved for operator recovery\n"
+                )
+                return 1
         sys.stderr.write(
             "error: failed to publish engineering control plane; "
             "rolled back to the pre-refresh state\n"
         )
         return 1
     except BaseException as exc:
-        if committed:
+        if commit_may_be_durable() or transaction is None or journal is None:
             raise
-        recovery_errors = recover()
-        if recovery_errors:
-            raise RecoveryError(recovery_errors) from exc
+        try:
+            transaction.recover_precommit(journal)
+        except (OSError, PublishError, UnsafeTarget) as recovery_exc:
+            raise RecoveryError(["durable transaction recovery failed"]) from recovery_exc
         raise
     finally:
         for publisher in publishers:
             publisher.close()
+        if transaction is not None:
+            transaction.close()
     return 0
 
 
