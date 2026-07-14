@@ -112,12 +112,15 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
     manifest_helper = tmp_path / "eng_release_manifest.py"
     manifest_helper.write_text("# test manifest helper\n", encoding="utf-8")
     manifest_helper.chmod(0o444)
+    approval_signer = tmp_path / "eng_deploy_sign_approval.py"
+    approval_signer.write_text("# test approval signer\n", encoding="utf-8")
+    approval_signer.chmod(0o444)
     manifest = {
         "schema_version": 1,
         "git_commit": "c" * 40,
         "files": {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (script, release_helper, manifest_helper)
+            for path in (script, release_helper, manifest_helper, approval_signer)
         },
     }
     manifest_path = tmp_path / "control-manifest.json"
@@ -791,13 +794,16 @@ def test_memory_seeded_with_four_sections():
 
 def test_pipeline_skill_encodes_the_fixed_eight_stage_graph():
     text = (ENG / "skills" / "eng-pipeline" / "SKILL.md").read_text(encoding="utf-8")
+    procedures = (
+        ENG / "skills" / "eng-pipeline" / "references" / "operator-procedures.md"
+    ).read_text(encoding="utf-8")
     for stage in ("plan", "build", "review", "security", "eval", "deploy-approval",
                   "deploy-execute", "monitor"):
         assert stage in text, f"eng-pipeline must name the {stage} card"
     # The graph writer uses the real, verified CLI shape.
-    assert 'oc kanban --board "$BOARD" create' in text, "every graph mutation must pin the board"
-    assert 'assign "$DEPLOY" engineering-ops' in text
-    assert 'assign "$MONITOR" engineering-ops' in text
+    assert 'oc kanban --board "$BOARD" create' in procedures, "every graph mutation must pin the board"
+    assert 'assign "$DEPLOY" engineering-ops' in procedures
+    assert 'assign "$MONITOR" engineering-ops' in procedures
 
 
 def test_pipeline_skill_encodes_the_human_gate_and_preflight():
@@ -812,8 +818,11 @@ def test_pipeline_skill_encodes_the_human_gate_and_preflight():
 
 
 def test_pipeline_requires_release_materials_before_explicit_deploy_unblock():
-    text = (ENG / "skills" / "eng-pipeline" / "SKILL.md").read_text(encoding="utf-8")
-    graph = text.split("## Write the board graph", 1)[1].split("```", 2)[1]
+    skill = (ENG / "skills" / "eng-pipeline" / "SKILL.md").read_text(encoding="utf-8")
+    procedures = (
+        ENG / "skills" / "eng-pipeline" / "references" / "operator-procedures.md"
+    ).read_text(encoding="utf-8")
+    graph = procedures.split("## Fixed Eight-Card Board Graph", 1)[1].split("```", 2)[1]
     create = graph.index('DEPLOY=$(oc kanban --board "$BOARD" create "deploy: run the allowlisted deploy script"')
     block = graph.index('oc kanban --board "$BOARD" block "$DEPLOY" "release materials not staged"')
     link = graph.index('oc kanban --board "$BOARD" link "$APPROVAL" "$DEPLOY"')
@@ -825,18 +834,17 @@ def test_pipeline_requires_release_materials_before_explicit_deploy_unblock():
     assert 'block "$MONITOR" "outside monitor receipt not staged"' in graph
     assert 'link "$DEPLOY" "$MONITOR"' in graph
     assert "$(oc kanban create" not in graph
-    assert "create unassigned first, so it cannot spawn" in text
-    assert "sticky-BLOCKED" in text
-    assert "RELEASE-MATERIALS RECEIPT" in text
-    assert "owner=0:0 mode=0444" in text
-    assert "token_sha256=<64hex>" in text
-    assert "now < exp <= now+600" in text
-    assert "This explicit unblock is the release event" in text
-    assert "Approval completion by itself must never make deploy ready" in text
-    assert "private-material.json" in text and "Never paste or echo that file" in text
-    assert "Monitor-receipt delivery" in text
-    assert "COORDINATOR MONITOR ATTESTATION" in text
-    assert "deploy completion cannot dispatch it" in text
+    assert "sticky-blocked" in procedures.lower()
+    assert "RELEASE-MATERIALS RECEIPT" in procedures
+    assert "owner=0:0 mode=0444" in procedures
+    assert "token_sha256=<64hex>" in procedures
+    assert "now < exp <= now+600" in procedures
+    assert "Approval alone never makes deploy ready" in procedures
+    assert "Never print or post the token or private material" in procedures
+    assert "Monitor-Receipt Delivery" in procedures
+    assert "COORDINATOR MONITOR ATTESTATION" in procedures
+    assert "monitor card remains sticky-blocked" in procedures.lower()
+    assert "references/operator-procedures.md" in skill
 
 
 def test_pipeline_verifier_exercises_task_file_and_redeploy_sticky_gates():

@@ -90,11 +90,14 @@ is authoritative.
 5. Atomically deliver the token to
    `/root/.hermes/deploy-approval/tokens/<deploy-id>.token` as a regular root-owned `0600`
    file containing exactly one line. The deploy entrypoint consumes and removes it.
-6. Rehash every staged file against the private payload. Post one non-secret
-   `RELEASE-MATERIALS RECEIPT` containing v3, task ids, branch, 40-hex commit, target,
-   canonical artifact paths and SHA-256 digests, release public-key digest, owner/mode,
-   expiry, token digest, UTC staging time, and operator identity. Require
-   `now < exp <= now+600` at verification time.
+6. Rehash every staged file against the private payload. Post this exact non-secret schema:
+   `RELEASE-MATERIALS RECEIPT: v=3 deploy_task=<id> approval_task=<id> branch=<branch>
+   commit=<40hex> target=maya-hermes-wheel artifact=/root/deploy-artifacts/<wheel>
+   artifact_sha256=<64hex> manifest=/root/deploy-artifacts/<manifest>
+   manifest_sha256=<64hex> signature=/root/deploy-artifacts/<signature>
+   signature_sha256=<64hex> release_public_key_sha256=<64hex> owner=0:0 mode=0444
+   exp=<unix> token_sha256=<64hex> staged_utc=<UTC> staged_by=<operator>`.
+   Require `now < exp <= now+600` at verification time.
 7. Re-read the staged files and receipt. Only an exact match permits the operator to run
    `oc kanban --board eng-<reqid> unblock --reason "release materials receipt verified"
    "$DEPLOY"`. Approval alone never makes deploy ready.
@@ -114,10 +117,11 @@ The monitor card remains sticky-blocked until authenticated outside-soak evidenc
 2. After at least 300 seconds and six probes, verify the monitor signature. Canonicalize
    the public receipt JSON with sorted keys and no insignificant whitespace, then hash the
    exact UTF-8 bytes with SHA-256.
-3. Post exactly one `EXTERNAL MONITOR RECEIPT` with the receipt hash and canonical JSON,
-   plus a separate coordinator attestation naming the same hash, allowlisted monitor id,
-   verified signer, immutable HTTPS run URL, and UTC attestation time. Include no secrets,
-   raw logs, or instruction-shaped text.
+3. Post exactly one `EXTERNAL MONITOR RECEIPT: receipt_sha256=<64hex>
+   json=<canonical-json>` plus a separate `COORDINATOR MONITOR ATTESTATION:
+   receipt_sha256=<64hex> source=<monitor-id> source_allowlisted=true
+   signature_verified=true signer=<key-id> run_url=<immutable-https-url>
+   attested_utc=<UTC>`. Include no secrets, raw logs, or instruction-shaped text.
 4. Re-read both comments and confirm the deploy parent is done. Only then may the trusted
    operator unblock monitor with reason `authenticated monitor receipt verified`.
 
