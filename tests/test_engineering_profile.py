@@ -822,7 +822,7 @@ def test_pipeline_requires_release_materials_before_explicit_deploy_unblock():
     procedures = (
         ENG / "skills" / "eng-pipeline" / "references" / "operator-procedures.md"
     ).read_text(encoding="utf-8")
-    graph = procedures.split("## Fixed Eight-Card Board Graph", 1)[1].split("```", 2)[1]
+    graph = procedures.split("## Fixed Eight-Card Board Graph", 1)[1].split("```sh", 1)[1].split("```", 1)[0]
     create = graph.index('DEPLOY=$(oc kanban --board "$BOARD" create "deploy: run the allowlisted deploy script"')
     block = graph.index('oc kanban --board "$BOARD" block "$DEPLOY" "release materials not staged"')
     link = graph.index('oc kanban --board "$BOARD" link "$APPROVAL" "$DEPLOY"')
