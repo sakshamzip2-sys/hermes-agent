@@ -8,7 +8,9 @@ the resume cache, structured output, and the CLI — is exercised deterministica
 
 from __future__ import annotations
 
+import sys
 import threading
+from types import SimpleNamespace
 from pathlib import Path
 from typing import List
 
@@ -144,6 +146,108 @@ def test_agent_profile_name_reaches_runner(flow_db):
 
     assert out.status == "completed", out.error
     assert seen_profiles == ["engineering"]
+
+
+@pytest.fixture()
+def profile_root(tmp_path, monkeypatch):
+    root = tmp_path / "hermes"
+    (root / "profiles").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    return root
+
+
+def _run_with_fake_agent(monkeypatch, profile_name: str) -> tuple[AgentResult, list[dict]]:
+    constructions = []
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            constructions.append(kwargs)
+
+        def run_conversation(self, prompt, *, task_id):
+            return {"final_response": "ok"}
+
+    monkeypatch.setitem(sys.modules, "run_agent", SimpleNamespace(AIAgent=FakeAgent))
+    monkeypatch.setattr(
+        "plugins.oc_flow.executor._resolve_runtime",
+        lambda model, provider: ("test-model", {}, {}),
+    )
+    result = run_agent_task(
+        AgentSpec(prompt="profile task", toolsets=[], extra={"profile_name": profile_name})
+    )
+    return result, constructions
+
+
+def _assert_profile_setup_fails(monkeypatch, profile_name: str) -> AgentResult:
+    result, constructions = _run_with_fake_agent(monkeypatch, profile_name)
+    assert result.ok is False
+    assert (result.error or "").startswith("profile setup failed:")
+    assert constructions == []
+    return result
+
+
+def test_run_agent_task_rejects_profile_traversal_before_agent_construction(
+    profile_root, monkeypatch
+):
+    result = _assert_profile_setup_fails(monkeypatch, "../engineering")
+    assert "Invalid profile name" in (result.error or "")
+
+
+def test_run_agent_task_rejects_absolute_profile_path_before_agent_construction(
+    profile_root, monkeypatch
+):
+    result = _assert_profile_setup_fails(
+        monkeypatch, str(profile_root / "profiles" / "engineering")
+    )
+    assert "Invalid profile name" in (result.error or "")
+
+
+def test_run_agent_task_rejects_missing_profile_before_agent_construction(
+    profile_root, monkeypatch
+):
+    result = _assert_profile_setup_fails(monkeypatch, "engineering")
+    assert "does not exist" in (result.error or "")
+
+
+def test_run_agent_task_rejects_default_profile_before_agent_construction(
+    profile_root, monkeypatch
+):
+    result = _assert_profile_setup_fails(monkeypatch, "default")
+    assert "outside" in (result.error or "")
+
+
+def test_run_agent_task_rejects_symlink_profile_before_agent_construction(
+    profile_root, monkeypatch
+):
+    actual = profile_root / "profiles" / "actual"
+    actual.mkdir()
+    (profile_root / "profiles" / "engineering").symlink_to(actual, target_is_directory=True)
+
+    result = _assert_profile_setup_fails(monkeypatch, "engineering")
+    assert "symlink" in (result.error or "")
+
+
+def test_run_agent_task_rejects_profile_lookup_outside_root_before_construction(
+    profile_root, monkeypatch
+):
+    escaped = profile_root / "escaped"
+    escaped.mkdir()
+    monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda name: escaped)
+
+    result = _assert_profile_setup_fails(monkeypatch, "engineering")
+    assert "outside" in (result.error or "")
+
+
+def test_run_agent_task_fails_closed_when_profile_override_setup_errors(
+    profile_root, monkeypatch
+):
+    (profile_root / "profiles" / "engineering").mkdir()
+
+    def fail_override(path):
+        raise RuntimeError("override unavailable")
+
+    monkeypatch.setattr("hermes_constants.set_hermes_home_override", fail_override)
+    result = _assert_profile_setup_fails(monkeypatch, "engineering")
+    assert "override unavailable" in (result.error or "")
 
 
 def test_parallel_fanout(flow_db):

@@ -22,8 +22,10 @@ import json
 import logging
 import os
 import re
+import stat
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger("hermes.plugins.oc_flow.executor")
@@ -138,18 +140,55 @@ def _default_toolsets(cfg: Dict[str, Any]) -> Optional[List[str]]:
         return None
 
 
+def _resolve_profile_home(profile_name: str) -> Path:
+    from hermes_cli.profiles import (
+        _get_profiles_root,
+        get_profile_dir,
+        normalize_profile_name,
+        validate_profile_name,
+    )
+
+    canonical_name = normalize_profile_name(profile_name)
+    validate_profile_name(canonical_name)
+    profiles_root = _get_profiles_root()
+    profile_dir = get_profile_dir(canonical_name)
+
+    try:
+        root_resolved = profiles_root.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("configured profile root does not exist or is inaccessible") from exc
+
+    try:
+        metadata = profile_dir.lstat()
+    except OSError as exc:
+        raise ValueError(f"profile {canonical_name!r} does not exist or is inaccessible") from exc
+    if stat.S_ISLNK(metadata.st_mode):
+        raise ValueError(f"profile {canonical_name!r} must not be a symlink")
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise ValueError(f"profile {canonical_name!r} is not a directory")
+
+    try:
+        resolved = profile_dir.resolve(strict=True)
+        relative = resolved.relative_to(root_resolved)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"profile {canonical_name!r} resolves outside the configured profile root"
+        ) from exc
+    if not relative.parts:
+        raise ValueError(
+            f"profile {canonical_name!r} must resolve strictly inside the configured profile root"
+        )
+    return resolved
+
+
 def _with_profile_home(profile_name: Optional[str]):
     if not profile_name:
         return None, None
-    try:
-        from hermes_cli.profiles import get_profile_dir
-        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-        token = set_hermes_home_override(str(get_profile_dir(profile_name)))
-        return token, reset_hermes_home_override
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("oc_flow: profile override failed for %s: %s", profile_name, exc)
-        return None, None
+    profile_home = _resolve_profile_home(profile_name)
+    token = set_hermes_home_override(str(profile_home))
+    return token, reset_hermes_home_override
 
 
 def run_agent_task(spec: AgentSpec) -> AgentResult:
@@ -158,14 +197,17 @@ def run_agent_task(spec: AgentSpec) -> AgentResult:
     os.environ.setdefault("HERMES_ACCEPT_HOOKS", "1")
     os.environ.setdefault("TERMINAL_ENV", "auto")
 
-    try:
-        from run_agent import AIAgent
-    except Exception as exc:  # noqa: BLE001
-        return AgentResult(ok=False, error=f"AIAgent import failed: {exc}")
-
     profile_name = str((spec.extra or {}).get("profile_name") or "").strip() or None
-    _profile_token, _reset_profile_home = _with_profile_home(profile_name)
     try:
+        _profile_token, _reset_profile_home = _with_profile_home(profile_name)
+    except Exception as exc:  # noqa: BLE001
+        return AgentResult(ok=False, error=f"profile setup failed: {exc}")
+    try:
+        try:
+            from run_agent import AIAgent
+        except Exception as exc:  # noqa: BLE001
+            return AgentResult(ok=False, error=f"AIAgent import failed: {exc}")
+
         try:
             effective_model, runtime, cfg = _resolve_runtime(spec.model, spec.provider)
         except Exception as exc:  # noqa: BLE001

@@ -191,7 +191,7 @@ def test_wrapper_rejects_dirty_or_oversized_candidate(tmp_path: Path):
         )
 
     bounded_repo, bounded_base, bounded_head = _repo(
-        tmp_path / "bounded", changed_files=95
+        tmp_path / "bounded", changed_files=31
     )
     bounded_manifest = build_manifest(
         repo=bounded_repo,
@@ -200,10 +200,10 @@ def test_wrapper_rejects_dirty_or_oversized_candidate(tmp_path: Path):
         head=bounded_head,
         spec=Path("SPEC.md"),
     )
-    assert bounded_manifest["totalChangedFiles"] == 96
+    assert bounded_manifest["totalChangedFiles"] == 32
 
-    large_repo, large_base, large_head = _repo(tmp_path / "large", changed_files=96)
-    with pytest.raises(ValueError, match="97 files.*at most 96 files"):
+    large_repo, large_base, large_head = _repo(tmp_path / "large", changed_files=32)
+    with pytest.raises(ValueError, match="33 files.*at most 32 files"):
         build_manifest(
             repo=large_repo,
             repository="Open-Computer-AI/OpenComputerV2",

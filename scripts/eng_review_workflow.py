@@ -30,9 +30,7 @@ from plugins.oc_orchestrator.evaluation.core import ReviewContext  # noqa: E402
 
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-# Reviews are sharded into eight-file batches. Twelve batches keeps large,
-# explicitly retained release candidates reviewable without making the bound open-ended.
-_MAX_CHANGED_FILES = 96
+_MAX_CHANGED_FILES = 32
 _FILE_BATCH_SIZE = 8
 _EVALUATION_SUITE = "opencomputer.engineering"
 _CLAUDE_TOOLS = {"Workflow", "Read", "Glob", "Grep", "Bash"}
