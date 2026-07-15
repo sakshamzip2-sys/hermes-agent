@@ -665,6 +665,26 @@ def _write_receipt(receipt: Any, destination: Path) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_WORKFLOW_BUDGETS = {"review": 4.0, "security": 5.0}
+_MAX_WORKFLOW_TIMEOUT = 600
+
+
+def _validated_workflow_limits(
+    kind: str, requested_budget: float | None, requested_timeout: int
+) -> tuple[float, int]:
+    budget_limit = _WORKFLOW_BUDGETS[kind]
+    budget = budget_limit if requested_budget is None else requested_budget
+    if not 0 < budget <= budget_limit:
+        raise ValueError(
+            f"{kind} workflow budget must be between 0 and {budget_limit:g} USD"
+        )
+    if not 0 < requested_timeout <= _MAX_WORKFLOW_TIMEOUT:
+        raise ValueError(
+            f"{kind} workflow timeout must be between 1 and {_MAX_WORKFLOW_TIMEOUT} seconds"
+        )
+    return budget, requested_timeout
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True)
@@ -689,9 +709,9 @@ def main() -> int:
             spec=args.spec,
             git_executable=runtime.git_executable,
         )
-        budget = args.max_budget_usd or (4.0 if args.kind == "review" else 5.0)
-        if not 0 < budget <= 10:
-            raise ValueError("review workflow budget must be between 0 and 10 USD")
+        budget, workflow_timeout = _validated_workflow_limits(
+            args.kind, args.max_budget_usd, args.timeout
+        )
         attestation_key = os.environ.get("OC_REVIEW_ATTESTATION_KEY")
         if not attestation_key:
             raise ValueError("OC_REVIEW_ATTESTATION_KEY is required")
@@ -769,7 +789,7 @@ def main() -> int:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=args.timeout,
+                timeout=workflow_timeout,
                 check=False,
             )
             if completed.returncode != 0:

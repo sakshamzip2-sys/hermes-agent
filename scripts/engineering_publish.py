@@ -671,10 +671,11 @@ class _DurableTransaction:
         except OSError:
             raise PublishError(_UNSAFE_TRANSACTION) from None
         metadata = os.fstat(self.parent_fd)
+        expected_owner = 0 if os.geteuid() == 0 else os.geteuid()
         if (
             not stat.S_ISDIR(metadata.st_mode)
             or metadata.st_mode & 0o022
-            or (os.geteuid() != 0 and metadata.st_uid != os.geteuid())
+            or metadata.st_uid != expected_owner
         ):
             os.close(self.parent_fd)
             raise PublishError(_UNSAFE_TRANSACTION)

@@ -836,6 +836,10 @@ class PlatformSshBundleHost:
         return value.rstrip("/")
 
     def _write_operator_archive(self, destination: Path) -> None:
+        git_environment = {
+            key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+        }
+        git_environment["GIT_NO_REPLACE_OBJECTS"] = "1"
         status = subprocess.run(
             (
                 self.git_executable,
@@ -847,6 +851,7 @@ class PlatformSshBundleHost:
             ),
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env=git_environment,
             timeout=30,
             check=False,
         )
@@ -868,6 +873,7 @@ class PlatformSshBundleHost:
             ),
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env=git_environment,
             text=True,
             timeout=120,
             check=False,

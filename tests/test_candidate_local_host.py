@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -209,6 +210,29 @@ def test_local_host_uses_pinned_git_when_path_is_untrusted(
     lease = host.acquire(request)
     assert host._observed[lease.id].commit_sha == request.candidate.commit_sha
     assert host.release(lease).confirmed_absent is True
+
+
+def test_local_operator_snapshot_ignores_git_replace_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    operator = _operator_repo(tmp_path / "operator")
+    approved = _run("git", "rev-parse", "HEAD", cwd=operator)
+    (operator / "pyproject.toml").write_text(
+        "[project]\nname = \"substituted\"\n", encoding="utf-8"
+    )
+    _run("git", "commit", "-qam", "substituted", cwd=operator)
+    substituted = _run("git", "rev-parse", "HEAD", cwd=operator)
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    clean_env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    subprocess.run(
+        ("git", "checkout", "--detach", approved), cwd=operator, env=clean_env, check=True
+    )
+    subprocess.run(("git", "replace", approved, substituted), cwd=operator, check=True)
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "attacker-controlled-git-dir"))
+
+    snapshot = local_host._build_operator_snapshot(operator, git_executable="git")
+
+    assert "substituted" not in (snapshot.root / "pyproject.toml").read_text(encoding="utf-8")
 
 
 def test_local_host_rejects_tampered_artifact_before_creating_a_lease(tmp_path: Path):

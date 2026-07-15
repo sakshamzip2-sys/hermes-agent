@@ -30,6 +30,7 @@ Why content-addressed resume:
 from __future__ import annotations
 
 import ast
+from contextvars import copy_context
 import hashlib
 import json
 import logging
@@ -329,7 +330,10 @@ class FlowRuntime:
 
         workers = min(self._max_concurrency, len(thunks))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ocflow") as pool:
-            futures = [pool.submit(_wrap, i, fn) for i, fn in enumerate(thunks)]
+            futures = [
+                pool.submit(copy_context().run, _wrap, i, fn)
+                for i, fn in enumerate(thunks)
+            ]
             for f in futures:
                 f.result()
         return results
@@ -362,7 +366,10 @@ class FlowRuntime:
         workers = min(self._max_concurrency, len(items))
         results: List[Any] = [None] * len(items)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ocflow-pl") as pool:
-            futures = {pool.submit(_run_chain, i, it): i for i, it in enumerate(items)}
+            futures = {
+                pool.submit(copy_context().run, _run_chain, i, it): i
+                for i, it in enumerate(items)
+            }
             for f, i in futures.items():
                 results[i] = f.result()
         return results

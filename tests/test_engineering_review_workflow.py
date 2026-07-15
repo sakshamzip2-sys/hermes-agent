@@ -10,6 +10,7 @@ import pytest
 
 from scripts.eng_review_workflow import (
     _claude_failure_detail,
+    _validated_workflow_limits,
     build_manifest,
     parse_workflow_trace,
     render_workflow,
@@ -348,6 +349,29 @@ def test_wrapper_has_no_public_workflow_override():
 
     assert completed.returncode == 0, completed.stderr
     assert "--workflow" not in completed.stdout
+
+
+@pytest.mark.parametrize(
+    ("kind", "budget"),
+    (("review", 4.0), ("security", 5.0)),
+)
+def test_workflow_limits_accept_documented_caps(kind: str, budget: float):
+    assert _validated_workflow_limits(kind, None, 600) == (budget, 600)
+    assert _validated_workflow_limits(kind, budget, 600) == (budget, 600)
+
+
+@pytest.mark.parametrize(
+    ("kind", "budget", "timeout"),
+    (
+        ("review", 4.01, 600),
+        ("security", 5.01, 600),
+        ("review", 4.0, 601),
+        ("security", 5.0, 0),
+    ),
+)
+def test_workflow_limits_reject_caller_expansion(kind: str, budget: float, timeout: int):
+    with pytest.raises(ValueError, match="workflow (budget|timeout)"):
+        _validated_workflow_limits(kind, budget, timeout)
 
 
 # --- Regression coverage: location-independent receipt context + model binding -

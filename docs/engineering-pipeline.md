@@ -85,8 +85,9 @@ The release path has four distinct operator-controlled phases:
    `eng_deploy_release.py activate`. Activation verifies the signed tree, atomically installs the
    root launcher/verifier/unit control, switches the current symlink, restarts the gateway, and
    requires commit-bound health before writing an immutable deployment ledger. The task token file
-   is retained until activation succeeds. An exact retry may resume the same incomplete binding;
-   after success, the durable completion record makes that token a refused replay.
+   remains available only while a durable activation intent, journal, or ledger proves an exact
+   incomplete binding; a clean failure consumes it. An exact retry may resume the same incomplete
+   binding; after success, the durable completion record makes that token a refused replay.
 
 The root launcher verifies the manifest signature, complete release-tree digest, runtime config
 digests, and installed control-file digests on every service start before executing the release's

@@ -38,11 +38,12 @@ import io
 import itertools
 import json
 import os
+import signal
 import sqlite3
 import stat
-import time
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1871,8 +1872,9 @@ def test_deploy_shell_retains_token_and_resumes_only_the_same_binding(tmp_path):
     assert first.returncode == 42, first.stdout + first.stderr
     assert Path(fixture["token_file"]).is_file()
     used_records = list(Path(fixture["used_root"]).iterdir())
-    assert len(used_records) == 1
-    assert used_records[0].stat().st_mode & 0o777 == 0o600
+    assert len(used_records) == 2
+    assert any(path.name.endswith(".intent") for path in used_records)
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in used_records)
 
     mismatch = subprocess.run(
         command,
@@ -1881,8 +1883,8 @@ def test_deploy_shell_retains_token_and_resumes_only_the_same_binding(tmp_path):
         capture_output=True,
         text=True,
     )
-    assert mismatch.returncode == 77
-    assert "different deployment" in mismatch.stderr
+    assert mismatch.returncode == 64
+    assert "cannot override the fixed approved service" in mismatch.stderr
     assert Path(fixture["token_file"]).is_file()
     assert (Path(fixture["control_root"]) / "helper-attempts").read_text() == "1"
 
@@ -1893,6 +1895,93 @@ def test_deploy_shell_retains_token_and_resumes_only_the_same_binding(tmp_path):
     assert "resuming exact previously authorized activation" in resumed.stdout
     assert not Path(fixture["token_file"]).exists()
     assert (Path(fixture["control_root"]) / "helper-attempts").read_text() == "2"
+
+
+@pytest.mark.parametrize(
+    "health_url",
+    [
+        "http://localhost:8642@attacker.example/health",
+        "http://127.0.0.1:8642@attacker.example/health",
+        "http://attacker.example:8642/health",
+    ],
+)
+def test_deploy_shell_refuses_health_endpoint_overrides_before_spend(
+    tmp_path, health_url
+):
+    fixture = _deploy_execute_fixture(tmp_path)
+    result = subprocess.run(
+        ["bash", str(fixture["script"])],
+        cwd=str(REPO),
+        env={
+            **os.environ,
+            "HERMES_HOME": str(fixture["home"]),
+            "HERMES_KANBAN_BOARD": str(fixture["board"]),
+            "HERMES_KANBAN_TASK": str(fixture["deploy"]),
+            "ENG_DEPLOY_MAYA_HEALTH_URL": health_url,
+        },
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 64, result.stdout + result.stderr
+    assert "cannot override the fixed approved endpoint" in result.stderr
+    assert Path(fixture["token_file"]).is_file()
+    assert not Path(fixture["used_root"]).exists()
+    assert not (Path(fixture["control_root"]) / "helper-attempts").exists()
+
+
+def test_deploy_shell_recovers_crash_between_token_spend_and_helper(tmp_path):
+    fixture = _deploy_execute_fixture(tmp_path)
+    script = Path(fixture["script"])
+    control_root = Path(fixture["control_root"])
+    control_manifest_path = control_root / "control-manifest.json"
+    original = script.read_text(encoding="utf-8")
+    boundary = '    set +e\n    "$PYTHON_BIN" -I "$RELEASE_HELPER" activate \\\n'
+    assert original.count(boundary) == 1
+
+    def install_script(text):
+        script.write_text(text, encoding="utf-8")
+        script.chmod(0o755)
+        control_manifest_path.chmod(0o600)
+        manifest = json.loads(control_manifest_path.read_text(encoding="ascii"))
+        manifest["files"][script.name] = hashlib.sha256(script.read_bytes()).hexdigest()
+        control_manifest_path.write_text(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="ascii",
+        )
+        control_manifest_path.chmod(0o444)
+
+    install_script(original.replace(boundary, '    kill -KILL "$$"\n' + boundary))
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(fixture["home"]),
+        "HERMES_KANBAN_BOARD": str(fixture["board"]),
+        "HERMES_KANBAN_TASK": str(fixture["deploy"]),
+    }
+    crashed = subprocess.run(
+        ["bash", str(script)], cwd=str(REPO), env=env, capture_output=True, text=True
+    )
+    assert crashed.returncode == -signal.SIGKILL, crashed.stdout + crashed.stderr
+    assert not (control_root / "helper-attempts").exists()
+    records = list(Path(fixture["used_root"]).iterdir())
+    assert len(records) == 2
+    assert any(path.name.endswith(".intent") for path in records)
+
+    install_script(original)
+    resumed = subprocess.run(
+        ["bash", str(script)], cwd=str(REPO), env=env, capture_output=True, text=True
+    )
+    assert resumed.returncode == 42, resumed.stdout + resumed.stderr
+    assert "resuming exact previously authorized activation" in resumed.stdout
+    assert (control_root / "helper-attempts").read_text() == "1"
+    assert Path(fixture["token_file"]).is_file()
+
+    completed = subprocess.run(
+        ["bash", str(script)], cwd=str(REPO), env=env, capture_output=True, text=True
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert (control_root / "helper-attempts").read_text() == "2"
+    assert not Path(fixture["token_file"]).exists()
 
 
 def test_deploy_shell_refuses_completed_token_replay(tmp_path):

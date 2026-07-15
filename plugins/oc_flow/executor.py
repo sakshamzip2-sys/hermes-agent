@@ -183,12 +183,12 @@ def _resolve_profile_home(profile_name: str) -> Path:
 
 def _with_profile_home(profile_name: Optional[str]):
     if not profile_name:
-        return None, None
+        return None, None, None
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     profile_home = _resolve_profile_home(profile_name)
     token = set_hermes_home_override(str(profile_home))
-    return token, reset_hermes_home_override
+    return profile_home, token, reset_hermes_home_override
 
 
 def run_agent_task(spec: AgentSpec) -> AgentResult:
@@ -199,10 +199,17 @@ def run_agent_task(spec: AgentSpec) -> AgentResult:
 
     profile_name = str((spec.extra or {}).get("profile_name") or "").strip() or None
     try:
-        _profile_token, _reset_profile_home = _with_profile_home(profile_name)
+        profile_home, _profile_token, _reset_profile_home = _with_profile_home(profile_name)
     except Exception as exc:  # noqa: BLE001
         return AgentResult(ok=False, error=f"profile setup failed: {exc}")
     try:
+        scoped_home = profile_home
+        if scoped_home is None:
+            from hermes_constants import get_hermes_home_override
+
+            ambient_home = get_hermes_home_override()
+            scoped_home = Path(ambient_home) if ambient_home else None
+
         try:
             from run_agent import AIAgent
         except Exception as exc:  # noqa: BLE001
@@ -234,8 +241,18 @@ def run_agent_task(spec: AgentSpec) -> AgentResult:
             session_db = None
             try:
                 from hermes_state import SessionDB
-                session_db = SessionDB()
-            except Exception:
+
+                session_db = (
+                    SessionDB(db_path=scoped_home / "state.db")
+                    if scoped_home is not None
+                    else SessionDB()
+                )
+            except Exception as exc:
+                if scoped_home is not None:
+                    return AgentResult(
+                        ok=False,
+                        error=f"profile session database setup failed: {exc}",
+                    )
                 session_db = None
 
             agent_kwargs: Dict[str, Any] = {

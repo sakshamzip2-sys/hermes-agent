@@ -82,6 +82,12 @@ _CANDIDATE_PYTEST = (
 _TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test)\.py$")
 
 
+def _git_environment() -> dict[str, str]:
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return environment
+
+
 @dataclass(frozen=True)
 class _OperatorSnapshot:
     root: Path
@@ -111,6 +117,7 @@ def _build_operator_snapshot(source: Path, *, git_executable: str) -> _OperatorS
         (git_executable, "-C", os.fspath(source), "status", "--porcelain=v1", "-z"),
         stdin=subprocess.DEVNULL,
         capture_output=True,
+        env=_git_environment(),
         timeout=120,
         check=False,
     )
@@ -122,6 +129,7 @@ def _build_operator_snapshot(source: Path, *, git_executable: str) -> _OperatorS
         (git_executable, "-C", os.fspath(source), "rev-parse", "HEAD", "HEAD^{tree}"),
         stdin=subprocess.DEVNULL,
         capture_output=True,
+        env=_git_environment(),
         text=True,
         timeout=60,
         check=False,
@@ -155,6 +163,7 @@ def _build_operator_snapshot(source: Path, *, git_executable: str) -> _OperatorS
                 ),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
+                env=_git_environment(),
                 timeout=300,
                 check=False,
             )
@@ -364,6 +373,7 @@ class LocalBundleHost:
                 (self._git_executable, "clone", "--no-checkout", str(bundle_copy), str(checkout)),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
+                env=_git_environment(),
                 text=True,
                 timeout=120,
                 check=False,
@@ -375,6 +385,7 @@ class LocalBundleHost:
                 cwd=checkout,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
+                env=_git_environment(),
                 text=True,
                 timeout=60,
                 check=False,
@@ -575,6 +586,7 @@ class LocalBundleHost:
             ),
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env=_git_environment(),
             timeout=60,
             check=False,
         )
@@ -632,6 +644,7 @@ class LocalBundleHost:
                 cwd=checkout,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
+                env=_git_environment(),
                 text=True,
                 timeout=30,
                 check=False,
@@ -648,6 +661,7 @@ class LocalBundleHost:
             cwd=checkout,
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env=_git_environment(),
             text=True,
             timeout=30,
             check=False,

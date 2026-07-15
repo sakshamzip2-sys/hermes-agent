@@ -54,8 +54,8 @@ TOKEN_RELEASE_PUBLIC_KEY_SHA256=""
 ARTIFACT_BOUND=0
 NO_MODEL_ARGUMENTS=0
 MAYA_HOST="${ENG_DEPLOY_MAYA_HOST:-local}"
-MAYA_SERVICE="${ENG_DEPLOY_MAYA_SERVICE:-hermes-gateway.service}"
-MAYA_HEALTH_URL="${ENG_DEPLOY_MAYA_HEALTH_URL:-http://127.0.0.1:8642/health}"
+MAYA_SERVICE="hermes-gateway.service"
+MAYA_HEALTH_URL="http://127.0.0.1:8642/health"
 CONTROL_ROOT="/opt/opencomputer/deploy-control"
 DEPLOY_LEDGER_ROOT="/var/lib/opencomputer/deploy-ledger"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -828,19 +828,25 @@ case "$TARGET" in
       echo "eng_deploy.sh: remote/self-SSH deploy is disabled; run the ops membrane on Maya." >&2
       exit 64
     fi
+    if [ -n "${ENG_DEPLOY_MAYA_SERVICE:-}" ] \
+       && [ "$ENG_DEPLOY_MAYA_SERVICE" != "$MAYA_SERVICE" ]; then
+      echo "eng_deploy.sh: ENG_DEPLOY_MAYA_SERVICE cannot override the fixed approved service." >&2
+      exit 64
+    fi
+    if [ -n "${ENG_DEPLOY_MAYA_HEALTH_URL:-}" ] \
+       && [ "$ENG_DEPLOY_MAYA_HEALTH_URL" != "$MAYA_HEALTH_URL" ]; then
+      echo "eng_deploy.sh: ENG_DEPLOY_MAYA_HEALTH_URL cannot override the fixed approved endpoint." >&2
+      exit 64
+    fi
     case "$MAYA_SERVICE" in
       (*[!A-Za-z0-9_.@:-]* | "" | -*) echo "eng_deploy.sh: invalid ENG_DEPLOY_MAYA_SERVICE: $MAYA_SERVICE" >&2; exit 64 ;;
-    esac
-    case "$MAYA_HEALTH_URL" in
-      (http://127.0.0.1:* | http://localhost:* | http://[::1]*) ;;
-      (*) echo "eng_deploy.sh: ENG_DEPLOY_MAYA_HEALTH_URL must be loopback HTTP, got: $MAYA_HEALTH_URL" >&2; exit 64 ;;
     esac
     [ -f "$RELEASE_HELPER" ] || { echo "eng_deploy.sh: release helper is missing." >&2; exit 70; }
     echo "eng_deploy.sh: starting atomic local release service=$MAYA_SERVICE target=$TARGET"
     verify_release_materials_unchanged
-    # Spend the exact signed token only after every preflight has passed and
-    # immediately before the release transaction. A matching record may resume the
-    # same crash-stopped activation; every other replay remains refused.
+    # Persist an exact activation intent before spending the token. This closes the
+    # crash window between the replay write and helper startup while keeping every
+    # different binding and every completed token fail-closed.
     token_digest="$(printf '%s' "$APPROVAL_TOKEN" | "$PYTHON_BIN" -I -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
     install -d -m 700 "$APPROVAL_USED_DIR"
     used_dir_meta="$(path_metadata "$APPROVAL_USED_DIR" 2>/dev/null || true)"
@@ -884,7 +890,7 @@ action, directory, path, token_digest = sys.argv[1:]
 expected = (os.fdopen(3, "r", encoding="ascii").read().rstrip("\n") + "\n").encode("ascii")
 directory_stat = os.lstat(directory)
 if (
-    action not in {"check", "complete"}
+    action not in {"check", "complete", "abandon"}
     or not stat.S_ISDIR(directory_stat.st_mode)
     or directory_stat.st_uid != os.geteuid()
     or directory_stat.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
@@ -894,6 +900,7 @@ if (
 ):
     raise SystemExit(1)
 completed_path = f"{path}.completed"
+intent_path = f"{path}.intent"
 
 def read_exact(candidate):
     fd = os.open(candidate, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -954,25 +961,45 @@ record_existed = os.path.lexists(path)
 if action == "check":
     if not record_existed and os.path.lexists(completed_path):
         raise SystemExit(1)
+    if not record_existed:
+        ensure_exact(intent_path)
     ensure_exact(path)
     if os.path.lexists(completed_path):
         ensure_exact(completed_path)
         print("COMPLETED")
+    elif os.path.lexists(intent_path):
+        ensure_exact(intent_path)
+        print("MATCH_INTENT" if record_existed else "CREATED")
     else:
-        print("MATCH" if record_existed else "CREATED")
-else:
+        print("MATCH")
+elif action == "complete":
     if not record_existed:
         raise SystemExit(1)
     ensure_exact(path)
     ensure_exact(completed_path)
+    if os.path.lexists(intent_path):
+        read_exact(intent_path)
+        os.unlink(intent_path)
+        fsync_directory()
     print("COMPLETED")
+else:
+    if not record_existed or os.path.lexists(completed_path):
+        raise SystemExit(1)
+    ensure_exact(path)
+    if os.path.lexists(intent_path):
+        read_exact(intent_path)
+        os.unlink(intent_path)
+        fsync_directory()
+    print("ABANDONED")
 PY
     }
     used_record_status="$(replay_record_status check)" || {
       echo "eng_deploy.sh: REFUSE - approval token replay record is unsafe or bound to a different deployment." >&2
       exit 77
     }
-    if [ "$used_record_status" != "MATCH" ] && [ "$used_record_status" != "CREATED" ]; then
+    if [ "$used_record_status" != "MATCH" ] \
+       && [ "$used_record_status" != "MATCH_INTENT" ] \
+       && [ "$used_record_status" != "CREATED" ]; then
       if [ "$used_record_status" != "COMPLETED" ]; then
         echo "eng_deploy.sh: REFUSE - approval token replay record status is invalid." >&2
         exit 77
@@ -1063,6 +1090,14 @@ PY
       rm -f -- "$APPROVAL_TOKEN_FILE"
     }
     if [ "$used_record_status" = "COMPLETED" ]; then
+      completion_status="$(replay_record_status complete)" || {
+        echo "eng_deploy.sh: REFUSE - completed activation record or intent is unsafe." >&2
+        exit 77
+      }
+      if [ "$completion_status" != "COMPLETED" ]; then
+        echo "eng_deploy.sh: REFUSE - completed activation record is invalid." >&2
+        exit 77
+      fi
       if [ -z "$APPROVAL_TOKEN_FILE" ]; then
         echo "eng_deploy.sh: REFUSE - this signed approval token is already spent; it already completed its one-use deployment." >&2
         exit 77
@@ -1072,21 +1107,27 @@ PY
       echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=local service=$MAYA_SERVICE ts=$STAMP)"
       exit 0
     fi
-    if [ "$used_record_status" != "CREATED" ] && [ "$used_record_status" != "MATCH" ]; then
+    if [ "$used_record_status" != "CREATED" ] \
+       && [ "$used_record_status" != "MATCH" ] \
+       && [ "$used_record_status" != "MATCH_INTENT" ]; then
       echo "eng_deploy.sh: REFUSE - approval token replay record status is invalid." >&2
       exit 77
     fi
-    if [ "$used_record_status" = "MATCH" ]; then
+    if [ "$used_record_status" = "MATCH" ] \
+       || [ "$used_record_status" = "MATCH_INTENT" ]; then
       recovery_state="$(activation_recovery_state)" || {
         echo "eng_deploy.sh: REFUSE - activation recovery state is unsafe." >&2
         exit 77
       }
-      if [ "$recovery_state" = "NONE" ]; then
+      if [ "$recovery_state" = "NONE" ] \
+         && [ "$used_record_status" != "MATCH_INTENT" ]; then
         remove_task_token
         echo "eng_deploy.sh: REFUSE - spent token has no resumable activation journal or ledger." >&2
         exit 77
       fi
-      if [ "$recovery_state" != "IN_PROGRESS" ] && [ "$recovery_state" != "COMPLETED" ]; then
+      if [ "$recovery_state" != "NONE" ] \
+         && [ "$recovery_state" != "IN_PROGRESS" ] \
+         && [ "$recovery_state" != "COMPLETED" ]; then
         echo "eng_deploy.sh: REFUSE - activation recovery state is invalid." >&2
         exit 77
       fi
@@ -1108,6 +1149,11 @@ PY
     if [ "$helper_status" -ne 0 ]; then
       recovery_state="$(activation_recovery_state)" || recovery_state=UNSAFE
       if [ "$recovery_state" = "NONE" ]; then
+        abandon_status="$(replay_record_status abandon)" || abandon_status=UNSAFE
+        if [ "$abandon_status" != "ABANDONED" ]; then
+          echo "eng_deploy.sh: REFUSE - failed activation intent could not be closed." >&2
+          exit 77
+        fi
         remove_task_token
       fi
       exit "$helper_status"

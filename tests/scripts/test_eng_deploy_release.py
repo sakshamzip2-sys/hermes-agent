@@ -23,6 +23,101 @@ release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8642/health",
+        "http://localhost:8642/health",
+        "http://[::1]:8642/health",
+    ],
+)
+def test_health_url_accepts_only_exact_loopback_targets(url: str) -> None:
+    release._validate_health_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost:8642@attacker.example/health",
+        "http://127.0.0.1:8642@attacker.example/health",
+        "http://attacker.example:8642/health",
+        "https://127.0.0.1:8642/health",
+        "http://127.0.0.1:9999/health",
+        "http://127.0.0.1:8642/not-health",
+        "http://127.0.0.1:8642/health?redirect=1",
+        "http://127.0.0.1:8642/health#fragment",
+    ],
+)
+def test_health_url_rejects_userinfo_off_host_and_non_exact_targets(url: str) -> None:
+    with pytest.raises(SystemExit, match="exact loopback HTTP"):
+        release._validate_health_url(url)
+
+
+def test_health_reader_uses_fixed_no_proxy_opener(monkeypatch) -> None:
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b'{"status":"ok"}'
+
+    calls = []
+
+    class Opener:
+        def open(self, url, *, timeout):
+            calls.append((url, timeout))
+            return Response()
+
+    monkeypatch.setattr(release, "_NO_PROXY_OPENER", Opener())
+    monkeypatch.setenv("HTTP_PROXY", "http://attacker.example:8080")
+
+    assert release._read_health("http://127.0.0.1:8642/health") == (
+        200,
+        {"status": "ok"},
+    )
+    assert calls == [("http://127.0.0.1:8642/health", 10)]
+
+
+def test_release_worktree_ignores_replace_refs_and_inherited_git_env(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*arguments: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", *arguments],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    git("init", "--quiet")
+    git("config", "user.email", "release-test@example.invalid")
+    git("config", "user.name", "Release Test")
+    payload = repo / "payload.txt"
+    payload.write_text("approved\n", encoding="ascii")
+    git("add", "payload.txt")
+    git("commit", "--quiet", "-m", "approved")
+    approved = git("rev-parse", "HEAD").stdout.strip()
+    payload.write_text("substituted\n", encoding="ascii")
+    git("commit", "--quiet", "-am", "replacement")
+    replacement = git("rev-parse", "HEAD").stdout.strip()
+    git("replace", approved, replacement)
+    assert git("show", f"{approved}:payload.txt").stdout == "substituted\n"
+
+    monkeypatch.setenv("GIT_DIR", os.fspath(tmp_path / "attacker-git-dir"))
+    monkeypatch.setenv("GIT_WORK_TREE", os.fspath(tmp_path / "attacker-work-tree"))
+    with release._commit_worktree(repo, approved, tmp_path / "worktree-parent") as worktree:
+        assert (worktree / "payload.txt").read_text(encoding="ascii") == "approved\n"
+
+
 def test_copy_pins_exact_digest_and_read_only_mode(tmp_path: Path) -> None:
     source = tmp_path / "candidate.whl"
     source.write_bytes(b"approved artifact")

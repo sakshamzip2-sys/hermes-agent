@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -792,6 +794,49 @@ def test_remote_operator_archive_refuses_dirty_operator_checkout(tmp_path: Path)
 
     with pytest.raises(RuntimeError, match="operator harness checkout must be clean"):
         host._write_operator_archive(tmp_path / "operator.tar")
+
+
+def test_remote_operator_archive_ignores_git_replace_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    operator = _clean_operator_repo(tmp_path)
+    approved = subprocess.run(
+        ("git", "rev-parse", "HEAD"),
+        cwd=operator,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    (operator / "pyproject.toml").write_text(
+        "[project]\nname = \"substituted\"\n", encoding="utf-8"
+    )
+    subprocess.run(("git", "commit", "-qam", "substituted"), cwd=operator, check=True)
+    substituted = subprocess.run(
+        ("git", "rev-parse", "HEAD"),
+        cwd=operator,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    clean_env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    subprocess.run(
+        ("git", "checkout", "--detach", approved), cwd=operator, env=clean_env, check=True
+    )
+    subprocess.run(("git", "replace", approved, substituted), cwd=operator, check=True)
+    host_root = tmp_path / "host"
+    host_root.mkdir()
+    host, _request_value = _host(host_root)
+    host.operator_root = operator
+    archive = tmp_path / "operator.tar"
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "attacker-controlled-git-dir"))
+
+    host._write_operator_archive(archive)
+
+    with tarfile.open(archive, "r:") as tar:
+        project = tar.extractfile("pyproject.toml")
+        assert project is not None
+        assert b"substituted" not in project.read()
 
 
 def test_remote_http_409_blocks_evaluation_without_any_delete(

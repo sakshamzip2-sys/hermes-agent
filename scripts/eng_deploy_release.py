@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from urllib.parse import urlsplit
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Iterator, NamedTuple
@@ -59,6 +60,11 @@ DEFAULT_REVIEW_EXECUTABLES = {
     "ssh_executable": Path("/usr/bin/ssh"),
     "scp_executable": Path("/usr/bin/scp"),
 }
+GIT_BIN = Path("/usr/bin/git")
+ALLOWED_HEALTH_HOSTS = {"127.0.0.1", "localhost", "::1"}
+HEALTH_PORT = 8642
+HEALTH_PATH = "/health"
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 RELEASE_LAUNCHER = Path("control/launch-hermes-release.sh")
 RELEASE_VERIFIER = Path("control/eng_release_manifest.py")
 RELEASE_UNIT = Path("control/hermes-gateway-release.conf")
@@ -84,6 +90,20 @@ def _effective_uid() -> int:
 
 def _run(args: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(args, check=True, stdin=subprocess.DEVNULL, **kwargs)
+
+
+def _git_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update({"GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0"})
+    return env
+
+
+def _run_git(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+    if "env" in kwargs:
+        raise TypeError("Git trust-boundary environment is fixed")
+    return _run(
+        [os.fspath(GIT_BIN), "--no-replace-objects", *args], env=_git_env(), **kwargs
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -196,28 +216,28 @@ def _atomic_install(
 @contextlib.contextmanager
 def _commit_worktree(repo: Path, commit: str, parent: Path) -> Iterator[Path]:
     worktree = parent / "source"
-    _run(["git", "-C", os.fspath(repo), "cat-file", "-e", f"{commit}^{{commit}}"])
-    _run(
-        ["git", "-C", os.fspath(repo), "worktree", "add", "--detach", os.fspath(worktree), commit]
+    _run_git(["-C", os.fspath(repo), "cat-file", "-e", f"{commit}^{{commit}}"])
+    _run_git(
+        ["-C", os.fspath(repo), "worktree", "add", "--detach", os.fspath(worktree), commit]
     )
     try:
-        observed = _run(
-            ["git", "-C", os.fspath(worktree), "rev-parse", "HEAD"],
+        observed = _run_git(
+            ["-C", os.fspath(worktree), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
         ).stdout.strip()
         if observed != commit:
             raise RuntimeError("detached release worktree did not resolve the requested commit")
-        if _run(
-            ["git", "-C", os.fspath(worktree), "status", "--porcelain"],
+        if _run_git(
+            ["-C", os.fspath(worktree), "status", "--porcelain"],
             capture_output=True,
             text=True,
         ).stdout:
             raise RuntimeError("detached release worktree is not clean")
         yield worktree
     finally:
-        _run(
-            ["git", "-C", os.fspath(repo), "worktree", "remove", "--force", os.fspath(worktree)],
+        _run_git(
+            ["-C", os.fspath(repo), "worktree", "remove", "--force", os.fspath(worktree)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -227,8 +247,8 @@ def _build_from_worktree(
     worktree: Path, source_venv: Path, uv_bin: Path, output: Path
 ) -> Path:
     output.mkdir(mode=0o700)
-    epoch = _run(
-        ["git", "-C", os.fspath(worktree), "show", "-s", "--format=%ct", "HEAD"],
+    epoch = _run_git(
+        ["-C", os.fspath(worktree), "show", "-s", "--format=%ct", "HEAD"],
         capture_output=True,
         text=True,
     ).stdout.strip()
@@ -290,7 +310,7 @@ class _HealthIdentity(NamedTuple):
 
 
 def _read_health(url: str) -> tuple[int, dict[str, object]]:
-    with urllib.request.urlopen(url, timeout=10) as response:
+    with _NO_PROXY_OPENER.open(url, timeout=10) as response:
         return response.status, json.load(response)
 
 
@@ -354,6 +374,25 @@ def _probe(
         if attempt + 1 < attempts:
             time.sleep(10)
     return False
+
+
+def _validate_health_url(url: str) -> None:
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise SystemExit("release: health URL must be exact loopback HTTP") from exc
+    if (
+        parsed.scheme != "http"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.hostname not in ALLOWED_HEALTH_HOSTS
+        or port != HEALTH_PORT
+        or parsed.path != HEALTH_PATH
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise SystemExit("release: health URL must be exact loopback HTTP")
 
 
 def _atomic_symlink(target: Path, link: Path) -> None:
@@ -477,10 +516,9 @@ def _copy_profile_tree(source: Path, destination: Path) -> None:
 
 def _materialize_operator_source(repo: Path, commit: str, destination: Path) -> None:
     destination.mkdir(mode=0o755)
-    _run(["git", "init", "--quiet", os.fspath(destination)])
-    _run(
+    _run_git(["init", "--quiet", os.fspath(destination)])
+    _run_git(
         [
-            "git",
             "-C",
             os.fspath(destination),
             "fetch",
@@ -491,9 +529,8 @@ def _materialize_operator_source(repo: Path, commit: str, destination: Path) -> 
             commit,
         ]
     )
-    _run(
+    _run_git(
         [
-            "git",
             "-C",
             os.fspath(destination),
             "checkout",
@@ -502,16 +539,15 @@ def _materialize_operator_source(repo: Path, commit: str, destination: Path) -> 
             commit,
         ]
     )
-    observed = _run(
-        ["git", "-C", os.fspath(destination), "rev-parse", "HEAD"],
+    observed = _run_git(
+        ["-C", os.fspath(destination), "rev-parse", "HEAD"],
         capture_output=True,
         text=True,
     ).stdout.strip()
-    status = _run(
-        ["git", "-C", os.fspath(destination), "status", "--porcelain=v1"],
+    status = _run_git(
+        ["-C", os.fspath(destination), "status", "--porcelain=v1"],
         capture_output=True,
         text=True,
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
     ).stdout
     if observed != commit or status:
         raise RuntimeError("immutable operator source did not resolve the requested commit")
@@ -2045,8 +2081,7 @@ def _activate(args: argparse.Namespace) -> int:
             raise SystemExit(f"release: {name} digest must be lowercase SHA-256")
     if not re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", args.service):
         raise SystemExit("release: unsafe systemd service name")
-    if not args.health_url.startswith(("http://127.0.0.1:", "http://localhost:")):
-        raise SystemExit("release: health URL must be loopback HTTP")
+    _validate_health_url(args.health_url)
     for path in (
         args.signature,
         args.public_key,

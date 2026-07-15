@@ -668,6 +668,38 @@ def test_interrupt_before_durable_commit_restores_both_profiles(
     assert _transaction_debris(tmp_path) == []
 
 
+def test_root_transaction_rejects_non_root_owned_profiles_parent(tmp_path, monkeypatch):
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    publishers = (
+        Publisher(engineering, engineering_staging, with_config=True),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    )
+    parent_metadata = list(tmp_path.stat())
+    parent_metadata[4] = 65534
+    monkeypatch.setattr(engineering_publish.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        engineering_publish.os,
+        "fstat",
+        lambda _fd: os.stat_result(parent_metadata),
+    )
+
+    with pytest.raises(engineering_publish.PublishError, match="transaction state is unsafe"):
+        DurableTransaction(publishers)
+
+
 def _paired_crash_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     engineering = _seed_operator(tmp_path / "engineering")
     operations = _seed_ops_operator(tmp_path / "engineering-ops")
