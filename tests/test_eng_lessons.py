@@ -51,6 +51,22 @@ def test_postmortem_lesson_compounds_only_for_matching_path(tmp_path: Path):
     assert negative_spec.stdout == "PRIOR LESSONS: none\n"
 
 
+def test_postmortem_lesson_does_not_match_an_unrelated_file_in_same_directory(
+    tmp_path: Path,
+):
+    store = tmp_path / "lessons.jsonl"
+    seeded = run(
+        store, "append", "--id", "DEPLOY-FIXTURE-1", "--commit", "d" * 40,
+        "--source", "resolved-incident", "--path", "scripts/eng_deploy.sh",
+        "--lesson", "The activation ledger preserved the approved release after interruption.",
+    )
+    assert seeded.returncode == 0, seeded.stderr
+
+    unrelated = run(store, "search", "--path", "scripts/foo.py", "--limit", "5")
+    assert unrelated.returncode == 0, unrelated.stderr
+    assert unrelated.stdout == ""
+
+
 @pytest.mark.parametrize(
     ("lesson", "error"),
     [

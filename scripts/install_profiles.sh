@@ -723,13 +723,112 @@ if [ "$refresh_engineering" -eq 1 ]; then
   preflight_engineering_control_plane_target "$target/engineering" engineering
   preflight_engineering_control_plane_target "$target/engineering-ops" engineering-ops
 
-  engineering_staging=
-  operations_staging=
-  trap 'rm -rf "$engineering_staging" "$operations_staging"' 0 1 2 3 15
-  engineering_staging=$(mktemp -d "$target/engineering/.engineering-control-plane.XXXXXX")
-  operations_staging=$(mktemp -d "$target/engineering-ops/.engineering-control-plane.XXXXXX")
-  stage_profile_control_plane engineering "$target/engineering" "$engineering_staging"
-  stage_profile_control_plane engineering-ops "$target/engineering-ops" "$operations_staging"
+  # Hold one trusted-parent lock from before staging until after cleanup. The
+  # inherited descriptor is also validated by engineering_publish.py, so direct
+  # publisher calls and the real wrapper share the same serialization boundary.
+  if [ -z "${OC_ENGINEERING_REFRESH_LOCK_FD:-}" ]; then
+    exec "$repo_python" -I - "$target" "$0" <<'PY'
+import fcntl
+import os
+import stat
+import sys
+
+parent, script = sys.argv[1:]
+parent_fd = os.open(
+    parent,
+    os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+)
+try:
+    parent_stat = os.fstat(parent_fd)
+    if (
+        not stat.S_ISDIR(parent_stat.st_mode)
+        or parent_stat.st_uid not in {0, os.geteuid()}
+        or parent_stat.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        raise OSError("unsafe profiles parent")
+    fd = os.open(
+        ".engineering-publish.lock",
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+        dir_fd=parent_fd,
+    )
+    linked = os.lstat(".engineering-publish.lock", dir_fd=parent_fd)
+    opened = os.fstat(fd)
+    if (
+        not stat.S_ISREG(linked.st_mode)
+        or linked.st_nlink != 1
+        or (linked.st_dev, linked.st_ino) != (opened.st_dev, opened.st_ino)
+        or linked.st_uid not in {0, os.geteuid()}
+        or stat.S_IMODE(linked.st_mode) != 0o600
+    ):
+        raise OSError("unsafe refresh lock")
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    inherited_fd = fcntl.fcntl(fd, fcntl.F_DUPFD, 200)
+    os.close(fd)
+    fd = inherited_fd
+    os.set_inheritable(fd, True)
+finally:
+    os.close(parent_fd)
+environment = dict(os.environ)
+environment["OC_ENGINEERING_REFRESH_LOCK_FD"] = str(fd)
+os.execve(
+    "/bin/sh",
+    ["/bin/sh", script, "--refresh-engineering-control-plane", parent],
+    environment,
+)
+PY
+  else
+    "$repo_python" -I - "$target" "$OC_ENGINEERING_REFRESH_LOCK_FD" <<'PY'
+import fcntl
+import os
+import stat
+import sys
+
+parent, raw_fd = sys.argv[1:]
+fd = int(raw_fd)
+parent_fd = os.open(
+    parent,
+    os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+)
+try:
+    linked = os.lstat(".engineering-publish.lock", dir_fd=parent_fd)
+    opened = os.fstat(fd)
+    if (
+        not stat.S_ISREG(linked.st_mode)
+        or linked.st_nlink != 1
+        or (linked.st_dev, linked.st_ino) != (opened.st_dev, opened.st_ino)
+        or linked.st_uid not in {0, os.geteuid()}
+        or stat.S_IMODE(linked.st_mode) != 0o600
+    ):
+        raise OSError("unsafe inherited refresh lock")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+finally:
+    os.close(parent_fd)
+PY
+  fi
+
+  engineering_staging="$target/engineering/.engineering-control-plane.staging"
+  operations_staging="$target/engineering-ops/.engineering-control-plane.staging"
+  transaction_journal="$target/.engineering-publish.transaction.json"
+  cleanup_engineering_staging() {
+    if [ -e "$transaction_journal" ] || [ -L "$transaction_journal" ]; then
+      return
+    fi
+    rm -rf "$engineering_staging" "$operations_staging"
+  }
+  trap cleanup_engineering_staging 0 1 2 3 15
+  if [ -e "$transaction_journal" ] || [ -L "$transaction_journal" ]; then
+    if [ ! -d "$engineering_staging" ] || [ -L "$engineering_staging" ] \
+       || [ ! -d "$operations_staging" ] || [ -L "$operations_staging" ]; then
+      echo "error: durable engineering refresh staging is missing or unsafe" >&2
+      exit 1
+    fi
+  else
+    rm -rf "$engineering_staging" "$operations_staging"
+    mkdir -m 700 "$engineering_staging" "$operations_staging"
+    stage_profile_control_plane engineering "$target/engineering" "$engineering_staging"
+    stage_profile_control_plane engineering-ops "$target/engineering-ops" "$operations_staging"
+  fi
 
   config_flag=
   if [ -f "$engineering_staging/config.yaml" ]; then

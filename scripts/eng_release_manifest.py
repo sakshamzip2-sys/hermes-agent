@@ -18,7 +18,7 @@ from typing import Any
 
 MANIFEST_NAME = "manifest.json"
 SIGNATURE_NAME = "manifest.sig"
-TREE_ALGORITHM = "sha256-path-type-mode-content-v1"
+TREE_ALGORITHM = "sha256-path-type-mode-content-v2"
 EXCLUDED_TREE_PATHS = frozenset({MANIFEST_NAME, SIGNATURE_NAME})
 OPENSSL = Path("/usr/bin/openssl")
 PROFILE_SKILL_TREE_KEYS = frozenset(
@@ -65,6 +65,30 @@ def _tree_records(root: Path) -> list[bytes]:
     root = root.resolve(strict=True)
     records: list[bytes] = []
 
+    def symlink_content(path: Path) -> bytes:
+        raw_target = os.fsencode(os.readlink(path))
+        try:
+            resolved = path.resolve(strict=True)
+            target_metadata = resolved.lstat()
+        except (OSError, RuntimeError):
+            raise ManifestError(f"release symlink target is unavailable: {path}") from None
+        if stat.S_ISREG(target_metadata.st_mode):
+            target_kind = b"file"
+            target_digest = sha256_file(resolved).encode("ascii")
+        elif stat.S_ISDIR(target_metadata.st_mode) and resolved.is_relative_to(root):
+            target_kind = b"internal-directory"
+            target_digest = b""
+        else:
+            raise ManifestError(f"release symlink target is unsafe: {path}")
+        target_path = (
+            resolved.relative_to(root).as_posix().encode("utf-8")
+            if resolved.is_relative_to(root)
+            else os.fsencode(resolved)
+        )
+        target_mode = f"{stat.S_IMODE(target_metadata.st_mode):04o}".encode("ascii")
+        fields = (raw_target, target_path, target_kind, target_mode, target_digest)
+        return b"".join(len(field).to_bytes(8, "big") + field for field in fields)
+
     def visit(path: Path, relative: Path) -> None:
         metadata = path.lstat()
         relative_text = relative.as_posix()
@@ -80,7 +104,7 @@ def _tree_records(root: Path) -> list[bytes]:
             content = sha256_file(path).encode("ascii")
             kind = b"file"
         elif stat.S_ISLNK(metadata.st_mode):
-            content = os.fsencode(os.readlink(path))
+            content = symlink_content(path)
             kind = b"symlink"
         else:
             raise ManifestError(f"unsupported release tree entry: {relative_text}")
@@ -390,11 +414,39 @@ def assert_secure_runtime_paths(
     unit: Path,
 ) -> None:
     expected_uid = os.geteuid()
+    release_root = release.resolve(strict=True)
     for path in (release, *release.rglob("*")):
         metadata = path.lstat()
         if metadata.st_uid != expected_uid:
             raise ManifestError(f"release entry has unsafe owner: {path}")
-        if not stat.S_ISLNK(metadata.st_mode) and metadata.st_mode & 0o222:
+        if stat.S_ISLNK(metadata.st_mode):
+            try:
+                resolved = path.resolve(strict=True)
+                target = resolved.lstat()
+            except (OSError, RuntimeError):
+                raise ManifestError(f"release symlink target is unavailable: {path}") from None
+            if not resolved.is_relative_to(release_root):
+                if (
+                    not stat.S_ISREG(target.st_mode)
+                    or target.st_uid != expected_uid
+                    or target.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                ):
+                    raise ManifestError(f"external release symlink target is unsafe: {path}")
+                current = resolved.parent
+                while True:
+                    ancestor = current.lstat()
+                    if (
+                        not stat.S_ISDIR(ancestor.st_mode)
+                        or ancestor.st_uid != expected_uid
+                        or ancestor.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                    ):
+                        raise ManifestError(
+                            f"external release symlink ancestor is unsafe: {path}"
+                        )
+                    if current == current.parent:
+                        break
+                    current = current.parent
+        elif metadata.st_mode & 0o222:
             raise ManifestError(f"release entry is writable: {path}")
     for path in (manifest_path, signature_path, public_key_path, launcher, verifier, unit):
         metadata = path.lstat()

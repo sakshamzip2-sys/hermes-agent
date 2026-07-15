@@ -157,8 +157,8 @@ def test_manifest_binds_external_python_symlink_target(tmp_path: Path) -> None:
     manifest.sign_manifest(manifest_path, signature_path, private_key)
 
     runtime_target.write_bytes(b"python-runtime-v2")
-    assert manifest.tree_sha256(release) == payload["tree_sha256"]
-    with pytest.raises(manifest.ManifestError, match="Python executable digest mismatch"):
+    assert manifest.tree_sha256(release) != payload["tree_sha256"]
+    with pytest.raises(manifest.ManifestError, match="release tree digest mismatch"):
         manifest.verify_release(
             release=release,
             manifest_path=manifest_path,
@@ -168,6 +168,29 @@ def test_manifest_binds_external_python_symlink_target(tmp_path: Path) -> None:
             verifier=verifier,
             unit=unit,
         )
+
+
+def test_manifest_binds_every_external_symlink_target(tmp_path: Path) -> None:
+    release, _wheel, _config = _prepared_release(tmp_path)
+    external = tmp_path / "external-tool"
+    external.write_bytes(b"tool-v1")
+    link = release / "bin" / "external-tool"
+    link.symlink_to(external)
+
+    before = manifest.tree_sha256(release)
+    external.write_bytes(b"tool-v2")
+
+    assert manifest.tree_sha256(release) != before
+
+
+def test_manifest_rejects_external_directory_symlink(tmp_path: Path) -> None:
+    release, _wheel, _config = _prepared_release(tmp_path)
+    external = tmp_path / "external-directory"
+    external.mkdir()
+    (release / "external-directory").symlink_to(external, target_is_directory=True)
+
+    with pytest.raises(manifest.ManifestError, match="symlink target is unsafe"):
+        manifest.tree_sha256(release)
 
 
 def test_manifest_rejects_noncanonical_json_and_changed_runtime_config(tmp_path: Path) -> None:

@@ -206,6 +206,7 @@ def _deploy_execute_fixture(tmp_path: Path) -> dict[str, object]:
     artifact_root = tmp_path / "artifacts"
     token_root = tmp_path / "approval" / "tokens"
     used_root = tmp_path / "approval" / "used"
+    ledger_root = tmp_path / "deploy-ledger"
     trust_root = tmp_path / "trust-root"
     home = trust_root / ".hermes"
     for directory in (control_root, artifact_root, token_root, home):
@@ -251,14 +252,30 @@ except Exception:
 
     helper = control_root / "eng_deploy_release.py"
     helper.write_text(
-        """from pathlib import Path
+        f"""import os
+from pathlib import Path
 import sys
 
 attempts = Path(__file__).with_name("helper-attempts")
 count = int(attempts.read_text() if attempts.exists() else "0") + 1
 attempts.write_text(str(count))
-if count == 1:
+arguments = sys.argv[1:]
+commit = arguments[arguments.index("--commit") + 1]
+artifact_sha256 = arguments[arguments.index("--artifact-sha256") + 1]
+release = f"{{commit}}-{{artifact_sha256[:16]}}"
+ledger_root = Path({str(ledger_root)!r})
+if os.environ.get("FAKE_HELPER_CLEAN_FAIL") == "1":
     raise SystemExit(42)
+if count == 1:
+    ledger_root.mkdir(mode=0o700)
+    journal = ledger_root / f".{{release}}.activation.json"
+    journal.write_text("{{}}\\n", encoding="ascii")
+    journal.chmod(0o600)
+    raise SystemExit(42)
+ledger_root.joinpath(f".{{release}}.activation.json").unlink(missing_ok=True)
+ledger = ledger_root / f"{{release}}.json"
+ledger.write_text("{{}}\\n", encoding="ascii")
+ledger.chmod(0o444)
 Path(__file__).with_name("helper-args").write_text("\\n".join(sys.argv[1:]))
 """,
         encoding="utf-8",
@@ -280,6 +297,7 @@ Path(__file__).with_name("helper-args").write_text("\\n".join(sys.argv[1:]))
         "/root/.hermes/deploy-approval/tokens": str(token_root),
         "/root/.hermes/deploy-approval/used": str(used_root),
         "/root/deploy-artifacts": str(artifact_root),
+        "/var/lib/opencomputer/deploy-ledger": str(ledger_root),
         "/usr/bin/openssl": str(openssl),
         'APPROVAL_DB_TRUST_ROOT="/root"': f'APPROVAL_DB_TRUST_ROOT="{trust_root}"',
         'APPROVAL_DB_ROOT="/root/.hermes/kanban/boards"': (
@@ -1901,6 +1919,38 @@ def test_deploy_shell_refuses_completed_token_replay(tmp_path):
     assert (Path(fixture["control_root"]) / "helper-attempts").read_text() == "2"
 
 
+def test_deploy_shell_does_not_retry_clean_failed_activation(tmp_path):
+    fixture = _deploy_execute_fixture(tmp_path)
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(fixture["home"]),
+        "HERMES_KANBAN_BOARD": str(fixture["board"]),
+        "HERMES_KANBAN_TASK": str(fixture["deploy"]),
+        "FAKE_HELPER_CLEAN_FAIL": "1",
+    }
+    command = ["bash", str(fixture["script"])]
+
+    failed = subprocess.run(
+        command, cwd=str(REPO), env=env, capture_output=True, text=True
+    )
+    assert failed.returncode == 42, failed.stdout + failed.stderr
+    assert not Path(fixture["token_file"]).exists()
+
+    replay = subprocess.run(
+        command,
+        cwd=str(REPO),
+        env={
+            **env,
+            "ENG_DEPLOY_APPROVAL_TOKEN": str(fixture["token"]),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert replay.returncode == 77, replay.stdout + replay.stderr
+    assert "no resumable activation journal or ledger" in replay.stderr
+    assert (Path(fixture["control_root"]) / "helper-attempts").read_text() == "1"
+
+
 def test_deploy_shell_cleans_retained_token_after_completed_activation(tmp_path):
     fixture = _deploy_execute_fixture(tmp_path)
     env = {
@@ -2154,3 +2204,166 @@ if sys.argv and sys.argv[0].endswith("engineering_publish.py"):
     assert _tree_snapshot(operations) == operations_before
     assert not list(engineering.glob(".engineering-control-plane.*"))
     assert not list(operations.glob(".engineering-control-plane.*"))
+
+
+def _installed_refresh_target(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    script = REPO / "scripts" / "install_profiles.sh"
+    target = tmp_path / "profiles"
+    trusted_tools = tmp_path / "trusted-tools"
+    trusted_tools.mkdir(mode=0o700)
+    for name in ("git", "claude", "bwrap", "ssh", "scp"):
+        executable = trusted_tools / name
+        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        executable.chmod(0o755)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path / "fake_home"),
+        "OC_ENGINEERING_ALLOW_PATH_TOOLCHAIN": "1",
+        "PATH": f"{trusted_tools}{os.pathsep}{os.environ['PATH']}",
+    }
+    installed = subprocess.run(
+        ["sh", str(script), str(target)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert installed.returncode == 0, installed.stderr
+    return target, env
+
+
+def test_refresh_wrapper_recovers_after_publisher_process_death(tmp_path):
+    script = REPO / "scripts" / "install_profiles.sh"
+    target, env = _installed_refresh_target(tmp_path)
+    engineering = target / "engineering"
+    operations = target / "engineering-ops"
+    (engineering / "skills" / "eng-plan" / "SKILL.md").write_text(
+        "old plan\n", encoding="utf-8"
+    )
+    (operations / "skills" / "eng-monitor" / "SKILL.md").write_text(
+        "old monitor\n", encoding="utf-8"
+    )
+
+    injection = tmp_path / "process-death-injection"
+    injection.mkdir()
+    (injection / "sitecustomize.py").write_text(
+        """import os
+import sys
+
+if sys.argv and sys.argv[0].endswith("engineering_publish.py"):
+    _real_rename = os.rename
+    _skill_moves = 0
+
+    def _crash_after_engineering(src, dst, *args, **kwargs):
+        global _skill_moves
+        result = _real_rename(src, dst, *args, **kwargs)
+        if src == "SKILL.md" and dst == "SKILL.md":
+            _skill_moves += 1
+            if _skill_moves == 6:
+                os._exit(71)
+        return result
+
+    os.rename = _crash_after_engineering
+""",
+        encoding="utf-8",
+    )
+    crashed = subprocess.run(
+        ["sh", str(script), "--refresh-engineering-control-plane", str(target)],
+        capture_output=True,
+        text=True,
+        env={**env, "PYTHONPATH": str(injection)},
+    )
+    assert crashed.returncode == 71
+    assert (target / ".engineering-publish.transaction.json").is_file()
+    assert (engineering / ".engineering-control-plane.staging").is_dir()
+    assert (operations / ".engineering-control-plane.staging").is_dir()
+
+    recovered = subprocess.run(
+        ["sh", str(script), "--refresh-engineering-control-plane", str(target)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert recovered.returncode == 0, recovered.stderr
+    assert (engineering / "skills" / "eng-plan" / "SKILL.md").read_bytes() == (
+        ENG / "skills" / "eng-plan" / "SKILL.md"
+    ).read_bytes()
+    assert (operations / "skills" / "eng-monitor" / "SKILL.md").read_bytes() == (
+        OPS / "skills" / "eng-monitor" / "SKILL.md"
+    ).read_bytes()
+    assert not (target / ".engineering-publish.transaction.json").exists()
+    assert not (engineering / ".engineering-control-plane.staging").exists()
+    assert not (operations / ".engineering-control-plane.staging").exists()
+
+
+def test_refresh_wrapper_serializes_competing_processes(tmp_path):
+    script = REPO / "scripts" / "install_profiles.sh"
+    target, env = _installed_refresh_target(tmp_path)
+    marker = tmp_path / "journal-written"
+    release = tmp_path / "release-first-refresh"
+    injection = tmp_path / "lock-injection"
+    injection.mkdir()
+    (injection / "sitecustomize.py").write_text(
+        f"""import os
+import sys
+import time
+
+if sys.argv and sys.argv[0].endswith("engineering_publish.py"):
+    _real_rename = os.rename
+    _paused = False
+
+    def _pause_after_journal(src, dst, *args, **kwargs):
+        global _paused
+        result = _real_rename(src, dst, *args, **kwargs)
+        if src == ".engineering-publish.transaction.new" and not _paused:
+            _paused = True
+            open({os.fspath(marker)!r}, "w").close()
+            deadline = time.time() + 15
+            while not os.path.exists({os.fspath(release)!r}):
+                if time.time() >= deadline:
+                    raise RuntimeError("timed out waiting to release refresh")
+                time.sleep(0.02)
+        return result
+
+    os.rename = _pause_after_journal
+""",
+        encoding="utf-8",
+    )
+    command = ["sh", str(script), "--refresh-engineering-control-plane", str(target)]
+    first = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**env, "PYTHONPATH": str(injection)},
+    )
+    second = None
+    try:
+        deadline = time.time() + 15
+        while not marker.exists() and first.poll() is None and time.time() < deadline:
+            time.sleep(0.02)
+        assert marker.exists(), first.communicate(timeout=1)
+
+        second = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        time.sleep(0.4)
+        assert second.poll() is None, "competing refresh bypassed the transaction lock"
+        release.touch()
+
+        first_stdout, first_stderr = first.communicate(timeout=30)
+        second_stdout, second_stderr = second.communicate(timeout=30)
+    finally:
+        release.touch()
+        for process in (first, second):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.communicate(timeout=5)
+    assert first.returncode == 0, first_stdout + first_stderr
+    assert second.returncode == 0, second_stdout + second_stderr
+    assert not (target / ".engineering-publish.transaction.json").exists()
+    assert not (target / "engineering" / ".engineering-control-plane.staging").exists()
+    assert not (target / "engineering-ops" / ".engineering-control-plane.staging").exists()

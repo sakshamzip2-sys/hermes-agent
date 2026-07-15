@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -95,6 +96,8 @@ _AMBIGUOUS_ROLLBACK = "has an ambiguous target and rollback backup"
 _UNSAFE_TRANSACTION = "transaction state is unsafe or does not match this refresh"
 _JOURNAL_NAME = ".engineering-publish.transaction.json"
 _JOURNAL_TEMP_NAME = ".engineering-publish.transaction.new"
+_LOCK_NAME = ".engineering-publish.lock"
+_LOCK_FD_ENV = "OC_ENGINEERING_REFRESH_LOCK_FD"
 _JOURNAL_VERSION = 1
 _MAX_JOURNAL_BYTES = 1024 * 1024
 _TXID_RE = re.compile(r"[0-9a-f]{32}\Z")
@@ -677,13 +680,58 @@ class _DurableTransaction:
             raise PublishError(_UNSAFE_TRANSACTION)
         self.parent_identity = (metadata.st_dev, metadata.st_ino)
         self.parent_owner = metadata.st_uid
+        self.lock_fd = self._acquire_lock()
         self.journal: dict[str, Any] | None = None
 
     def close(self) -> None:
         try:
+            os.close(self.lock_fd)
+        except OSError:
+            pass
+        try:
             os.close(self.parent_fd)
         except OSError:
             pass
+
+    def _validate_lock(self, fd: int) -> None:
+        try:
+            linked = os.lstat(_LOCK_NAME, dir_fd=self.parent_fd)
+            opened = os.fstat(fd)
+        except OSError:
+            raise PublishError(_UNSAFE_TRANSACTION) from None
+        if (
+            not stat.S_ISREG(linked.st_mode)
+            or not stat.S_ISREG(opened.st_mode)
+            or linked.st_nlink != 1
+            or opened.st_nlink != 1
+            or (linked.st_dev, linked.st_ino) != (opened.st_dev, opened.st_ino)
+            or linked.st_uid not in {0, self.parent_owner, os.geteuid()}
+            or stat.S_IMODE(linked.st_mode) != 0o600
+        ):
+            raise PublishError(_UNSAFE_TRANSACTION)
+
+    def _acquire_lock(self) -> int:
+        inherited = os.environ.get(_LOCK_FD_ENV)
+        if inherited:
+            try:
+                fd = int(inherited)
+                if fd < 0:
+                    raise ValueError
+                self._validate_lock(fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except (OSError, ValueError, PublishError):
+                raise PublishError(_UNSAFE_TRANSACTION) from None
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _O_CLOEXEC
+        try:
+            fd = os.open(_LOCK_NAME, flags, 0o600, dir_fd=self.parent_fd)
+            self._validate_lock(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            return fd
+        except (OSError, PublishError):
+            if "fd" in locals():
+                os.close(fd)
+            raise PublishError(_UNSAFE_TRANSACTION) from None
 
     def _controlled_owner(self, uid: int) -> bool:
         return uid in {0, self.parent_owner, os.geteuid()}

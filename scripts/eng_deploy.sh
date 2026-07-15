@@ -57,6 +57,7 @@ MAYA_HOST="${ENG_DEPLOY_MAYA_HOST:-local}"
 MAYA_SERVICE="${ENG_DEPLOY_MAYA_SERVICE:-hermes-gateway.service}"
 MAYA_HEALTH_URL="${ENG_DEPLOY_MAYA_HEALTH_URL:-http://127.0.0.1:8642/health}"
 CONTROL_ROOT="/opt/opencomputer/deploy-control"
+DEPLOY_LEDGER_ROOT="/var/lib/opencomputer/deploy-ledger"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RELEASE_HELPER="$CONTROL_ROOT/eng_deploy_release.py"
 PYTHON_BIN="/usr/bin/python3"
@@ -971,15 +972,62 @@ PY
       echo "eng_deploy.sh: REFUSE - approval token replay record is unsafe or bound to a different deployment." >&2
       exit 77
     }
-    if [ "$used_record_status" = "MATCH" ]; then
-      echo "eng_deploy.sh: resuming exact previously authorized activation."
-    elif [ "$used_record_status" != "CREATED" ]; then
+    if [ "$used_record_status" != "MATCH" ] && [ "$used_record_status" != "CREATED" ]; then
       if [ "$used_record_status" != "COMPLETED" ]; then
         echo "eng_deploy.sh: REFUSE - approval token replay record status is invalid." >&2
         exit 77
       fi
     fi
-    remove_task_token_after_success() {
+    activation_recovery_state() {
+      "$PYTHON_BIN" -I - "$DEPLOY_LEDGER_ROOT" "$COMMIT" "$ARTIFACT_SHA256" <<'PY'
+import os
+import re
+import stat
+import sys
+
+root, commit, artifact_sha256 = sys.argv[1:]
+if not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(
+    r"[0-9a-f]{64}", artifact_sha256
+):
+    raise SystemExit(1)
+release = f"{commit}-{artifact_sha256[:16]}"
+journal = os.path.join(root, f".{release}.activation.json")
+ledger = os.path.join(root, f"{release}.json")
+try:
+    directory = os.lstat(root)
+except FileNotFoundError:
+    print("NONE")
+    raise SystemExit(0)
+if (
+    not stat.S_ISDIR(directory.st_mode)
+    or directory.st_uid != os.geteuid()
+    or directory.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
+):
+    raise SystemExit(1)
+
+def present(path, mode):
+    try:
+        metadata = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != os.geteuid()
+        or stat.S_IMODE(metadata.st_mode) != mode
+        or metadata.st_nlink != 1
+    ):
+        raise SystemExit(1)
+    return True
+
+if present(journal, 0o600):
+    print("IN_PROGRESS")
+elif present(ledger, 0o444):
+    print("COMPLETED")
+else:
+    print("NONE")
+PY
+    }
+    remove_task_token() {
       if [ -z "$APPROVAL_TOKEN_FILE" ]; then
         return 0
       fi
@@ -1019,7 +1067,7 @@ PY
         echo "eng_deploy.sh: REFUSE - this signed approval token already completed its one-use deployment." >&2
         exit 77
       fi
-      remove_task_token_after_success
+      remove_task_token
       echo "eng_deploy.sh: cleaned retained token for an already completed activation."
       echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=local service=$MAYA_SERVICE ts=$STAMP)"
       exit 0
@@ -1028,6 +1076,23 @@ PY
       echo "eng_deploy.sh: REFUSE - approval token replay record status is invalid." >&2
       exit 77
     fi
+    if [ "$used_record_status" = "MATCH" ]; then
+      recovery_state="$(activation_recovery_state)" || {
+        echo "eng_deploy.sh: REFUSE - activation recovery state is unsafe." >&2
+        exit 77
+      }
+      if [ "$recovery_state" = "NONE" ]; then
+        remove_task_token
+        echo "eng_deploy.sh: REFUSE - spent token has no resumable activation journal or ledger." >&2
+        exit 77
+      fi
+      if [ "$recovery_state" != "IN_PROGRESS" ] && [ "$recovery_state" != "COMPLETED" ]; then
+        echo "eng_deploy.sh: REFUSE - activation recovery state is invalid." >&2
+        exit 77
+      fi
+      echo "eng_deploy.sh: resuming exact previously authorized activation."
+    fi
+    set +e
     "$PYTHON_BIN" -I "$RELEASE_HELPER" activate \
       --artifact "$WHEEL" \
       --artifact-sha256 "$ARTIFACT_SHA256" \
@@ -1038,6 +1103,15 @@ PY
       --release-public-key-sha256 "$RELEASE_PUBLIC_KEY_SHA256" \
       --service "$MAYA_SERVICE" \
       --health-url "$MAYA_HEALTH_URL"
+    helper_status=$?
+    set -e
+    if [ "$helper_status" -ne 0 ]; then
+      recovery_state="$(activation_recovery_state)" || recovery_state=UNSAFE
+      if [ "$recovery_state" = "NONE" ]; then
+        remove_task_token
+      fi
+      exit "$helper_status"
+    fi
     completion_status="$(replay_record_status complete)" || {
       echo "eng_deploy.sh: activation succeeded but the one-use completion record could not be committed." >&2
       exit 77
@@ -1046,7 +1120,7 @@ PY
       echo "eng_deploy.sh: activation succeeded but the one-use completion record is invalid." >&2
       exit 77
     fi
-    remove_task_token_after_success
+    remove_task_token
     echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=local service=$MAYA_SERVICE ts=$STAMP)"
     exit 0
     ;;
