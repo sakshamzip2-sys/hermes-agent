@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -351,6 +352,113 @@ def _assert_profile_trees(args: argparse.Namespace, prefix: str) -> None:
             assert path.stat().st_mode & 0o777 == expected_mode
 
 
+def _patch_activation_runtime(previous_commit: str | None = None) -> None:
+    release._validate_artifact = lambda _args: None
+    release._seal_release_directories = lambda _root: None
+    release.release_manifest.verify_release = lambda **_kwargs: {}
+    release._probe = lambda *_args, **_kwargs: True
+    release._service_identity = lambda *_args: "service-v1"
+    release._capture_health_identity = lambda _url: release._HealthIdentity(
+        "open-computer", "0.18.8", None
+    )
+    release._run = lambda command, **_kwargs: subprocess.CompletedProcess(command, 0)
+    if previous_commit is not None:
+        release._release_commit = lambda _path: previous_commit
+
+
+def _wait_for_crash(pid: int) -> None:
+    _pid, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) or os.WIFSIGNALED(status)
+    if os.WIFEXITED(status):
+        assert os.WEXITSTATUS(status) in {91, 92}
+    else:
+        assert os.WTERMSIG(status) == signal.SIGKILL
+
+
+def _crash_activation(
+    args: argparse.Namespace,
+    final_release: Path,
+    phase: str,
+    *,
+    previous_commit: str,
+) -> None:
+    pid = os.fork()
+    if pid == 0:
+        _patch_activation_runtime(previous_commit)
+        signature_install = final_release / release.release_manifest.SIGNATURE_NAME
+        if phase == "signature":
+            real_copy = release._copy_approved_artifact
+
+            def crash_after_signature(source, destination, expected):
+                real_copy(source, destination, expected)
+                if destination == signature_install:
+                    os._exit(91)
+
+            release._copy_approved_artifact = crash_after_signature
+        elif phase == "control":
+            real_install = release._atomic_install
+            calls = 0
+
+            def crash_after_control(*install_args, **install_kwargs):
+                nonlocal calls
+                real_install(*install_args, **install_kwargs)
+                calls += 1
+                if calls == 1:
+                    os._exit(91)
+
+            release._atomic_install = crash_after_control
+        elif phase == "profile":
+            real_publish = release._ProfileTreeTransaction.publish
+
+            def crash_after_profiles(self):
+                real_publish(self)
+                os._exit(91)
+
+            release._ProfileTreeTransaction.publish = crash_after_profiles
+        elif phase == "link":
+            real_link = release._atomic_symlink
+
+            def crash_after_current(target, link):
+                real_link(target, link)
+                if link == args.current_link:
+                    os._exit(91)
+
+            release._atomic_symlink = crash_after_current
+        elif phase == "ledger":
+            real_ledger = release._write_ledger
+
+            def crash_after_ledger(path, payload):
+                real_ledger(path, payload)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            release._write_ledger = crash_after_ledger
+        else:
+            raise AssertionError(f"unknown crash phase: {phase}")
+        release._activate(args)
+        os._exit(99)
+    _wait_for_crash(pid)
+
+
+def _assert_completed_activation(
+    args: argparse.Namespace, final_release: Path, previous: Path
+) -> None:
+    assert args.current_link.resolve() == final_release
+    assert args.previous_link.resolve() == previous
+    _assert_profile_trees(args, "new")
+    ledgers = [path for path in args.ledger_root.glob("*.json") if not path.name.startswith(".")]
+    assert len(ledgers) == 1
+    assert ledgers[0].stat().st_mode & 0o777 == 0o444
+    ledger = json.loads(ledgers[0].read_text(encoding="ascii"))
+    assert ledger["schema_version"] == 2
+    assert ledger["git_commit"] == args.commit
+    assert ledger["signature_sha256"] == args.signature_sha256
+    assert not list(args.ledger_root.glob(".*activation*"))
+    for root in args.profile_roots:
+        assert not list(root.rglob("*.staged.*"))
+        assert not list(root.rglob("*.rollback.*"))
+        assert not list(root.rglob("*.restore.*"))
+
+
 def test_profile_prepare_failure_cleans_partial_staging(tmp_path: Path, monkeypatch) -> None:
     payload = tmp_path / "payload"
     _profile_trees(payload.parent, "new")
@@ -412,10 +520,11 @@ def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, mo
     ledgers = list(args.ledger_root.glob("*.json"))
     assert len(ledgers) == 1
     _assert_profile_trees(args, "new")
+    assert not list(args.ledger_root.glob(".*activation*"))
 
 
-def test_profile_backup_cleanup_failure_does_not_roll_back_healthy_release(
-    tmp_path: Path, monkeypatch, capsys
+def test_profile_backup_cleanup_failure_resumes_healthy_release(
+    tmp_path: Path, monkeypatch
 ) -> None:
     args, final_release, _ = _activation_fixture(tmp_path)
     baseline = release._HealthIdentity("open-computer", "0.18.8", None)
@@ -439,10 +548,15 @@ def test_profile_backup_cleanup_failure_does_not_roll_back_healthy_release(
 
     monkeypatch.setattr(release.shutil, "rmtree", fail_backup_cleanup)
 
-    assert release._activate(args) == 0
+    with pytest.raises(OSError, match="injected backup cleanup failure"):
+        release._activate(args)
     assert args.current_link.resolve() == final_release
     _assert_profile_trees(args, "new")
-    assert "profile transaction cleanup failed" in capsys.readouterr().err
+    assert list(args.ledger_root.glob(".*activation.json"))
+
+    monkeypatch.setattr(release.shutil, "rmtree", real_rmtree)
+    assert release._activate(args) == 0
+    assert not list(args.ledger_root.glob(".*activation*"))
 
 
 def test_failed_first_activation_restores_original_controls(tmp_path: Path, monkeypatch) -> None:
@@ -530,12 +644,14 @@ def test_profile_rollback_error_does_not_skip_service_recovery(
         or subprocess.CompletedProcess(command, 0),
     )
     monkeypatch.setattr(
-        release._ProfileTreeTransaction,
-        "rollback",
-        lambda _self: ["injected profile restore failure"],
+        release,
+        "_restore_snapshot",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError("injected profile restore failure")
+        ),
     )
 
-    with pytest.raises(RuntimeError, match="recovery was incomplete"):
+    with pytest.raises(RuntimeError, match="durable recovery was incomplete"):
         release._activate(args)
 
     assert commands[-2:] == [
@@ -544,7 +660,7 @@ def test_profile_rollback_error_does_not_skip_service_recovery(
     ]
 
 
-def test_post_health_ledger_failure_rolls_back_to_previous_identity(
+def test_post_health_ledger_failure_finalizes_same_candidate_on_retry(
     tmp_path: Path, monkeypatch
 ) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
@@ -556,6 +672,7 @@ def test_post_health_ledger_failure_rolls_back_to_previous_identity(
     release._atomic_symlink(older, args.previous_link)
     previous_commit = "b" * 40
     probes: list[str | None] = []
+    real_write_ledger = release._write_ledger
 
     monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
     monkeypatch.setattr(release, "_release_commit", lambda _path: previous_commit)
@@ -581,13 +698,133 @@ def test_post_health_ledger_failure_rolls_back_to_previous_identity(
     with pytest.raises(OSError, match="disk full"):
         release._activate(args)
 
+    assert args.current_link.resolve() == final_release
+    assert args.previous_link.resolve() == previous
+    assert probes == [args.commit, args.commit]
+    assert (final_release / release.release_manifest.SIGNATURE_NAME).exists()
+    assert all(path.read_bytes() != original for path, original in old_controls.items())
+    _assert_profile_trees(args, "new")
+    assert list(args.ledger_root.glob(".*activation.json"))
+
+    monkeypatch.setattr(release, "_write_ledger", real_write_ledger)
+    assert release._activate(args) == 0
+    _assert_completed_activation(args, final_release, previous)
+
+
+@pytest.mark.parametrize("phase", ["signature", "control", "profile", "link", "ledger"])
+def test_crash_stopped_activation_recovers_and_completes_exact_release(
+    tmp_path: Path, monkeypatch, phase: str
+) -> None:
+    args, final_release, old_controls = _activation_fixture(tmp_path)
+    previous = args.release_root / "previous-release"
+    previous.mkdir()
+    release._atomic_symlink(previous, args.current_link)
+    older = args.release_root / "older-release"
+    older.mkdir()
+    release._atomic_symlink(older, args.previous_link)
+    previous_commit = "b" * 40
+
+    _crash_activation(
+        args,
+        final_release,
+        phase,
+        previous_commit=previous_commit,
+    )
+    assert list(args.ledger_root.glob(".*activation.json"))
+
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_release_commit", lambda _path: previous_commit)
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
+    monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
+    monkeypatch.setattr(
+        release,
+        "_run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0),
+    )
+
+    assert release._activate(args) == 0
+    _assert_completed_activation(args, final_release, previous)
+    assert all(path.read_bytes() != original for path, original in old_controls.items())
+    assert release._activate(args) == 0
+    _assert_completed_activation(args, final_release, previous)
+
+
+def test_durable_recovery_survives_a_second_process_crash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    args, final_release, _old_controls = _activation_fixture(tmp_path)
+    previous = args.release_root / "previous-release"
+    previous.mkdir()
+    release._atomic_symlink(previous, args.current_link)
+    previous_commit = "b" * 40
+    _crash_activation(
+        args,
+        final_release,
+        "profile",
+        previous_commit=previous_commit,
+    )
+
+    pid = os.fork()
+    if pid == 0:
+        _patch_activation_runtime(previous_commit)
+        real_restore = release._restore_snapshot
+        calls = 0
+
+        def crash_during_recovery(*restore_args, **restore_kwargs):
+            nonlocal calls
+            real_restore(*restore_args, **restore_kwargs)
+            calls += 1
+            if calls == 1:
+                os._exit(92)
+
+        release._restore_snapshot = crash_during_recovery
+        release._activate(args)
+        os._exit(99)
+    _wait_for_crash(pid)
+    assert list(args.ledger_root.glob(".*activation.json"))
+
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_release_commit", lambda _path: previous_commit)
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
+    monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
+    monkeypatch.setattr(
+        release,
+        "_run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0),
+    )
+    assert release._activate(args) == 0
+    _assert_completed_activation(args, final_release, previous)
+
+
+def test_in_progress_journal_refuses_a_different_service_binding(
+    tmp_path: Path, monkeypatch
+) -> None:
+    args, final_release, _old_controls = _activation_fixture(tmp_path)
+    previous = args.release_root / "previous-release"
+    previous.mkdir()
+    release._atomic_symlink(previous, args.current_link)
+    previous_commit = "b" * 40
+    _crash_activation(
+        args,
+        final_release,
+        "signature",
+        previous_commit=previous_commit,
+    )
+
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_release_commit", lambda _path: previous_commit)
+    monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
+    changed = argparse.Namespace(**vars(args))
+    changed.service = "different.service"
+    with pytest.raises(RuntimeError, match="does not match the approved deployment"):
+        release._activate(changed)
+
     assert args.current_link.resolve() == previous
-    assert args.previous_link.resolve() == older
-    assert probes == [args.commit, previous_commit]
-    assert not (final_release / release.release_manifest.SIGNATURE_NAME).exists()
-    for path, original in old_controls.items():
-        assert path.read_bytes() == original
-    _assert_profile_trees(args, "old")
+    assert list(args.ledger_root.glob(".*activation.json"))
 
 
 @pytest.mark.integration

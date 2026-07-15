@@ -198,6 +198,202 @@ def _signed_manual_deploy_approval_env(
     return env
 
 
+def _deploy_execute_fixture(tmp_path: Path) -> dict[str, object]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    control_root = tmp_path / "control"
+    artifact_root = tmp_path / "artifacts"
+    token_root = tmp_path / "approval" / "tokens"
+    used_root = tmp_path / "approval" / "used"
+    trust_root = tmp_path / "trust-root"
+    home = trust_root / ".hermes"
+    for directory in (control_root, artifact_root, token_root, home):
+        directory.mkdir(parents=True, exist_ok=True)
+        directory.chmod(0o700)
+
+    release_key = tmp_path / "release-public-key.pem"
+    release_key.write_bytes(b"fixed release key\n")
+    release_key.chmod(0o400)
+    approval_key = Ed25519PrivateKey.generate()
+    approval_public = tmp_path / "approval" / "public-key.pem"
+    approval_public.parent.mkdir(parents=True, exist_ok=True)
+    approval_public.parent.chmod(0o700)
+    approval_public.write_text(
+        base64.b64encode(
+            approval_key.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw,
+            )
+        ).decode("ascii"),
+        encoding="ascii",
+    )
+    approval_public.chmod(0o400)
+    openssl = tmp_path / "openssl"
+    openssl.write_text(
+        f"""#!{sys.executable}
+import sys
+from pathlib import Path
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+arguments = sys.argv[1:]
+key = load_pem_public_key(Path(arguments[arguments.index("-inkey") + 1]).read_bytes())
+message = Path(arguments[arguments.index("-in") + 1]).read_bytes()
+signature = Path(arguments[arguments.index("-sigfile") + 1]).read_bytes()
+try:
+    key.verify(signature, message)
+except Exception:
+    raise SystemExit(1)
+""",
+        encoding="utf-8",
+    )
+    openssl.chmod(0o555)
+
+    helper = control_root / "eng_deploy_release.py"
+    helper.write_text(
+        """from pathlib import Path
+import sys
+
+attempts = Path(__file__).with_name("helper-attempts")
+count = int(attempts.read_text() if attempts.exists() else "0") + 1
+attempts.write_text(str(count))
+if count == 1:
+    raise SystemExit(42)
+Path(__file__).with_name("helper-args").write_text("\\n".join(sys.argv[1:]))
+""",
+        encoding="utf-8",
+    )
+    helper.chmod(0o444)
+    manifest_helper = control_root / "eng_release_manifest.py"
+    manifest_helper.write_text("# test manifest helper\n", encoding="utf-8")
+    manifest_helper.chmod(0o444)
+    signer = control_root / "eng_deploy_sign_approval.py"
+    signer.write_text("# test signer\n", encoding="utf-8")
+    signer.chmod(0o444)
+
+    script = control_root / "eng_deploy.sh"
+    script_text = DEPLOY.read_text(encoding="utf-8")
+    replacements = {
+        "/opt/opencomputer/deploy-control": str(control_root),
+        "/root/.hermes/deploy-approval/public-key.pem": str(approval_public),
+        "/root/.hermes/release-manifest/public-key.pem": str(release_key),
+        "/root/.hermes/deploy-approval/tokens": str(token_root),
+        "/root/.hermes/deploy-approval/used": str(used_root),
+        "/root/deploy-artifacts": str(artifact_root),
+        "/usr/bin/openssl": str(openssl),
+        'APPROVAL_DB_TRUST_ROOT="/root"': f'APPROVAL_DB_TRUST_ROOT="{trust_root}"',
+        'APPROVAL_DB_ROOT="/root/.hermes/kanban/boards"': (
+            f'APPROVAL_DB_ROOT="{home / "kanban" / "boards"}"'
+        ),
+        "PRODUCTION_UID=0": f"PRODUCTION_UID={os.geteuid()}",
+        '[ "$token_dir_uid" != "0" ]': (
+            f'[ "$token_dir_uid" != "{os.geteuid()}" ]'
+        ),
+        '[ "$token_uid" != "0" ]': f'[ "$token_uid" != "{os.geteuid()}" ]',
+    }
+    for old, new in replacements.items():
+        script_text = script_text.replace(old, new)
+    script.write_text(script_text, encoding="utf-8")
+    script.chmod(0o755)
+
+    commit = "c" * 40
+    control_manifest = {
+        "schema_version": 1,
+        "git_commit": commit,
+        "files": {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (script, helper, manifest_helper, signer)
+        },
+    }
+    manifest_path = control_root / "control-manifest.json"
+    manifest_path.write_text(
+        json.dumps(control_manifest, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="ascii",
+    )
+    manifest_path.chmod(0o444)
+
+    artifact = artifact_root / "candidate.whl"
+    manifest = artifact_root / "candidate.manifest.json"
+    signature = artifact_root / "candidate.manifest.sig"
+    artifact.write_bytes(b"wheel\n")
+    manifest.write_bytes(b"manifest\n")
+    signature.write_bytes(b"signature\n")
+    for path in (artifact, manifest, signature):
+        path.chmod(0o400)
+
+    def oc(arguments: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["oc", "kanban", *arguments],
+            cwd=str(REPO),
+            env={**os.environ, "HERMES_HOME": str(home)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    board = "resume"
+    oc(["boards", "create", board, "--switch"])
+    approval = json.loads(
+        oc(["--board", board, "create", "APPROVAL", "--json"]).stdout
+    )["id"]
+    deploy = json.loads(
+        oc(
+            [
+                "--board",
+                board,
+                "create",
+                "deploy",
+                "--assignee",
+                "engineering-ops",
+                "--parent",
+                approval,
+                "--json",
+            ]
+        ).stdout
+    )["id"]
+    oc(["--board", board, "complete", approval, "--summary", "human approved"])
+    db_path = home / "kanban" / "boards" / board / "kanban.db"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    payload = {
+        "v": 3,
+        "scope": "eng-deploy-approval",
+        "branch": "release/test",
+        "commit": commit,
+        "deploy_task": deploy,
+        "approval_task": approval,
+        "target": "maya-hermes-wheel",
+        "artifact_basename": artifact.name,
+        "artifact_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        "manifest_basename": manifest.name,
+        "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        "signature_basename": signature.name,
+        "signature_sha256": hashlib.sha256(signature.read_bytes()).hexdigest(),
+        "release_public_key_sha256": hashlib.sha256(release_key.read_bytes()).hexdigest(),
+        "exp": int(time.time()) + 300,
+        "nonce": "resume-test",
+    }
+    payload_b64 = _b64url(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    token = f"{payload_b64}.{_b64url(approval_key.sign(payload_b64.encode('ascii')))}"
+    token_file = token_root / f"{deploy}.token"
+    token_file.write_text(token + "\n", encoding="ascii")
+    token_file.chmod(0o600)
+    return {
+        "script": script,
+        "home": home,
+        "board": board,
+        "deploy": deploy,
+        "token": token,
+        "token_file": token_file,
+        "used_root": used_root,
+        "control_root": control_root,
+        "db_path": db_path,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # SOUL identity discipline (both membranes)
 # --------------------------------------------------------------------------- #
@@ -1639,6 +1835,95 @@ def test_deploy_script_dry_runs_safely_and_refuses_execute_without_target(tmp_pa
                        cwd=str(REPO), env={**os.environ, "HERMES_HOME": str(home)},
                        capture_output=True, text=True)
     assert r.returncode == 77, f"no-approval dry-run must refuse fail-closed: rc={r.returncode}"
+
+
+def test_deploy_shell_retains_token_and_resumes_only_the_same_binding(tmp_path):
+    fixture = _deploy_execute_fixture(tmp_path)
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(fixture["home"]),
+        "HERMES_KANBAN_BOARD": str(fixture["board"]),
+        "HERMES_KANBAN_TASK": str(fixture["deploy"]),
+    }
+    command = ["bash", str(fixture["script"])]
+
+    first = subprocess.run(
+        command, cwd=str(REPO), env=env, capture_output=True, text=True
+    )
+    assert first.returncode == 42, first.stdout + first.stderr
+    assert Path(fixture["token_file"]).is_file()
+    used_records = list(Path(fixture["used_root"]).iterdir())
+    assert len(used_records) == 1
+    assert used_records[0].stat().st_mode & 0o777 == 0o600
+
+    mismatch = subprocess.run(
+        command,
+        cwd=str(REPO),
+        env={**env, "ENG_DEPLOY_MAYA_SERVICE": "other.service"},
+        capture_output=True,
+        text=True,
+    )
+    assert mismatch.returncode == 77
+    assert "different deployment" in mismatch.stderr
+    assert Path(fixture["token_file"]).is_file()
+    assert (Path(fixture["control_root"]) / "helper-attempts").read_text() == "1"
+
+    resumed = subprocess.run(
+        command, cwd=str(REPO), env=env, capture_output=True, text=True
+    )
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert "resuming exact previously authorized activation" in resumed.stdout
+    assert not Path(fixture["token_file"]).exists()
+    assert (Path(fixture["control_root"]) / "helper-attempts").read_text() == "2"
+
+
+def test_deploy_shell_refuses_completed_token_replay(tmp_path):
+    fixture = _deploy_execute_fixture(tmp_path)
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(fixture["home"]),
+        "HERMES_KANBAN_BOARD": str(fixture["board"]),
+        "HERMES_KANBAN_TASK": str(fixture["deploy"]),
+    }
+    command = ["bash", str(fixture["script"])]
+    assert subprocess.run(command, cwd=str(REPO), env=env).returncode == 42
+    assert subprocess.run(command, cwd=str(REPO), env=env).returncode == 0
+
+    replay = subprocess.run(
+        command,
+        cwd=str(REPO),
+        env={**env, "ENG_DEPLOY_APPROVAL_TOKEN": str(fixture["token"])},
+        capture_output=True,
+        text=True,
+    )
+    assert replay.returncode == 77, replay.stdout + replay.stderr
+    assert "already completed its one-use deployment" in replay.stderr
+    assert (Path(fixture["control_root"]) / "helper-attempts").read_text() == "2"
+
+
+def test_deploy_shell_cleans_retained_token_after_completed_activation(tmp_path):
+    fixture = _deploy_execute_fixture(tmp_path)
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(fixture["home"]),
+        "HERMES_KANBAN_BOARD": str(fixture["board"]),
+        "HERMES_KANBAN_TASK": str(fixture["deploy"]),
+    }
+    command = ["bash", str(fixture["script"])]
+    assert subprocess.run(command, cwd=str(REPO), env=env).returncode == 42
+    assert subprocess.run(command, cwd=str(REPO), env=env).returncode == 0
+
+    token_file = Path(fixture["token_file"])
+    token_file.write_text(f"{fixture['token']}\n", encoding="ascii")
+    token_file.chmod(0o600)
+    cleanup = subprocess.run(
+        command, cwd=str(REPO), env=env, capture_output=True, text=True
+    )
+
+    assert cleanup.returncode == 0, cleanup.stdout + cleanup.stderr
+    assert "cleaned retained token" in cleanup.stdout
+    assert not token_file.exists()
+    assert (Path(fixture["control_root"]) / "helper-attempts").read_text() == "2"
 
 
 # --------------------------------------------------------------------------- #

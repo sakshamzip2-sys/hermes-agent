@@ -838,8 +838,8 @@ case "$TARGET" in
     echo "eng_deploy.sh: starting atomic local release service=$MAYA_SERVICE target=$TARGET"
     verify_release_materials_unchanged
     # Spend the exact signed token only after every preflight has passed and
-    # immediately before the release transaction. The root-only noclobber ledger
-    # prevents replay of both task-file and direct human tokens.
+    # immediately before the release transaction. A matching record may resume the
+    # same crash-stopped activation; every other replay remains refused.
     token_digest="$(printf '%s' "$APPROVAL_TOKEN" | "$PYTHON_BIN" -I -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
     install -d -m 700 "$APPROVAL_USED_DIR"
     used_dir_meta="$(path_metadata "$APPROVAL_USED_DIR" 2>/dev/null || true)"
@@ -850,12 +850,183 @@ case "$TARGET" in
       echo "eng_deploy.sh: approval replay ledger directory is unsafe." >&2
       exit 77
     fi
-    if ! (set -o noclobber; umask 077; printf '%s\n' "$DEPLOY_TASK" > "$APPROVAL_USED_DIR/$token_digest") 2>/dev/null; then
-      echo "eng_deploy.sh: REFUSE - this signed approval token was already spent." >&2
+    used_record_path="$APPROVAL_USED_DIR/$token_digest"
+    used_record="$($PYTHON_BIN -I - \
+      "$token_digest" "$BRANCH" "$COMMIT" "$DEPLOY_TASK" "$VERIFIED_APPROVAL_TASK" \
+      "$TARGET" "$ARTIFACT_BASENAME" "$ARTIFACT_SHA256" "$MANIFEST_BASENAME" \
+      "$MANIFEST_SHA256" "$SIGNATURE_BASENAME" "$SIGNATURE_SHA256" \
+      "$RELEASE_PUBLIC_KEY_SHA256" "$MAYA_SERVICE" "$MAYA_HEALTH_URL" <<'PY'
+import json
+import sys
+
+names = (
+    "token_sha256", "branch", "commit", "deploy_task", "approval_task", "target",
+    "artifact_basename", "artifact_sha256", "manifest_basename", "manifest_sha256",
+    "signature_basename", "signature_sha256", "release_public_key_sha256", "service",
+    "health_url",
+)
+if len(sys.argv[1:]) != len(names):
+    raise SystemExit(1)
+payload = {"schema_version": 1, **dict(zip(names, sys.argv[1:]))}
+print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+PY
+)"
+    replay_record_status() {
+      "$PYTHON_BIN" -I - "$1" "$APPROVAL_USED_DIR" "$used_record_path" "$token_digest" 3<<<"$used_record" <<'PY'
+import hmac
+import os
+import re
+import stat
+import sys
+
+action, directory, path, token_digest = sys.argv[1:]
+expected = (os.fdopen(3, "r", encoding="ascii").read().rstrip("\n") + "\n").encode("ascii")
+directory_stat = os.lstat(directory)
+if (
+    action not in {"check", "complete"}
+    or not stat.S_ISDIR(directory_stat.st_mode)
+    or directory_stat.st_uid != os.geteuid()
+    or directory_stat.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
+    or os.path.dirname(path) != directory
+    or os.path.basename(path) != token_digest
+    or not re.fullmatch(r"[0-9a-f]{64}", token_digest)
+):
+    raise SystemExit(1)
+completed_path = f"{path}.completed"
+
+def read_exact(candidate):
+    fd = os.open(candidate, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_nlink not in {1, 2}
+        ):
+            raise SystemExit(1)
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            observed = handle.read()
+    finally:
+        os.close(fd)
+    if not hmac.compare_digest(observed, expected):
+        raise SystemExit(1)
+
+def fsync_directory():
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+def ensure_exact(candidate):
+    temporary = os.path.join(directory, f".{os.path.basename(candidate)}.tmp")
+    try:
+        read_exact(candidate)
+    except FileNotFoundError:
+        if os.path.lexists(temporary):
+            read_exact(temporary)
+        else:
+            fd = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                with os.fdopen(fd, "wb", closefd=False) as handle:
+                    handle.write(expected)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            finally:
+                os.close(fd)
+        try:
+            os.link(temporary, candidate, follow_symlinks=False)
+        except FileExistsError:
+            read_exact(candidate)
+        fsync_directory()
+    if os.path.lexists(temporary):
+        read_exact(temporary)
+        os.unlink(temporary)
+        fsync_directory()
+
+record_existed = os.path.lexists(path)
+if action == "check":
+    if not record_existed and os.path.lexists(completed_path):
+        raise SystemExit(1)
+    ensure_exact(path)
+    if os.path.lexists(completed_path):
+        ensure_exact(completed_path)
+        print("COMPLETED")
+    else:
+        print("MATCH" if record_existed else "CREATED")
+else:
+    if not record_existed:
+        raise SystemExit(1)
+    ensure_exact(path)
+    ensure_exact(completed_path)
+    print("COMPLETED")
+PY
+    }
+    used_record_status="$(replay_record_status check)" || {
+      echo "eng_deploy.sh: REFUSE - approval token replay record is unsafe or bound to a different deployment." >&2
       exit 77
+    }
+    if [ "$used_record_status" = "MATCH" ]; then
+      echo "eng_deploy.sh: resuming exact previously authorized activation."
+    elif [ "$used_record_status" != "CREATED" ]; then
+      if [ "$used_record_status" != "COMPLETED" ]; then
+        echo "eng_deploy.sh: REFUSE - approval token replay record status is invalid." >&2
+        exit 77
+      fi
     fi
-    if [ -n "$APPROVAL_TOKEN_FILE" ]; then
+    remove_task_token_after_success() {
+      if [ -z "$APPROVAL_TOKEN_FILE" ]; then
+        return 0
+      fi
+      token_file_digest="$($PYTHON_BIN -I - "$APPROVAL_TOKEN_FILE" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+
+fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    metadata = os.fstat(fd)
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != os.geteuid()
+        or metadata.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
+    ):
+        raise SystemExit(1)
+    with os.fdopen(fd, "rb", closefd=False) as handle:
+        token = handle.read().rstrip(b"\n")
+finally:
+    os.close(fd)
+print(hashlib.sha256(token).hexdigest())
+PY
+)" || {
+        echo "eng_deploy.sh: REFUSE - task token file changed before successful cleanup." >&2
+        exit 77
+      }
+      if [ "$token_file_digest" != "$token_digest" ]; then
+        echo "eng_deploy.sh: REFUSE - task token file changed before successful cleanup." >&2
+        exit 77
+      fi
       rm -f -- "$APPROVAL_TOKEN_FILE"
+    }
+    if [ "$used_record_status" = "COMPLETED" ]; then
+      if [ -z "$APPROVAL_TOKEN_FILE" ]; then
+        echo "eng_deploy.sh: REFUSE - this signed approval token already completed its one-use deployment." >&2
+        exit 77
+      fi
+      remove_task_token_after_success
+      echo "eng_deploy.sh: cleaned retained token for an already completed activation."
+      echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=local service=$MAYA_SERVICE ts=$STAMP)"
+      exit 0
+    fi
+    if [ "$used_record_status" != "CREATED" ] && [ "$used_record_status" != "MATCH" ]; then
+      echo "eng_deploy.sh: REFUSE - approval token replay record status is invalid." >&2
+      exit 77
     fi
     "$PYTHON_BIN" -I "$RELEASE_HELPER" activate \
       --artifact "$WHEEL" \
@@ -867,6 +1038,15 @@ case "$TARGET" in
       --release-public-key-sha256 "$RELEASE_PUBLIC_KEY_SHA256" \
       --service "$MAYA_SERVICE" \
       --health-url "$MAYA_HEALTH_URL"
+    completion_status="$(replay_record_status complete)" || {
+      echo "eng_deploy.sh: activation succeeded but the one-use completion record could not be committed." >&2
+      exit 77
+    }
+    if [ "$completion_status" != "COMPLETED" ]; then
+      echo "eng_deploy.sh: activation succeeded but the one-use completion record is invalid." >&2
+      exit 77
+    fi
+    remove_task_token_after_success
     echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=local service=$MAYA_SERVICE ts=$STAMP)"
     exit 0
     ;;

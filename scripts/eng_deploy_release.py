@@ -170,9 +170,15 @@ def _copy_approved_artifact(source: Path, destination: Path, expected: str) -> N
             destination.unlink(missing_ok=True)
 
 
-def _atomic_install(source: Path, destination: Path, mode: int) -> None:
+def _atomic_install(
+    source: Path,
+    destination: Path,
+    mode: int,
+    transaction_id: str | None = None,
+) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-    temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+    suffix = transaction_id or str(os.getpid())
+    temporary = destination.with_name(f".{destination.name}.{suffix}.tmp")
     temporary.unlink(missing_ok=True)
     try:
         _copy_approved_artifact(source, temporary, _sha256(source))
@@ -356,6 +362,11 @@ def _atomic_symlink(target: Path, link: Path) -> None:
         temporary.unlink()
     os.symlink(target, temporary)
     os.replace(temporary, link)
+    directory_fd = os.open(link.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def _current_release(link: Path, release_root: Path) -> Path:
@@ -616,9 +627,15 @@ class _ProfilePathTransaction:
 class _ProfileTreeTransaction:
     """Publish the signed profile payload with verified, best-effort rollback."""
 
-    def __init__(self, payload_root: Path, profile_roots: tuple[Path, ...]) -> None:
+    def __init__(
+        self,
+        payload_root: Path,
+        profile_roots: tuple[Path, ...],
+        transaction_id: str | None = None,
+    ) -> None:
         self.payload_root = payload_root
         self.profile_roots = profile_roots
+        self.transaction_id = transaction_id or str(os.getpid())
         self._prepared: list[_ProfilePathTransaction] = []
 
     @staticmethod
@@ -634,9 +651,8 @@ class _ProfileTreeTransaction:
             original_digest = None
             original_mode = None
 
-        pid = os.getpid()
-        staged = target.with_name(f".{target.name}.staged.{pid}")
-        backup = target.with_name(f".{target.name}.rollback.{pid}")
+        staged = target.with_name(f".{target.name}.staged.{self.transaction_id}")
+        backup = target.with_name(f".{target.name}.rollback.{self.transaction_id}")
         for temporary in (staged, backup):
             if temporary.exists() or temporary.is_symlink():
                 raise RuntimeError(f"stale profile transaction path exists: {temporary}")
@@ -964,8 +980,12 @@ def _snapshot_file(path: Path) -> _PathSnapshot:
         metadata = path.lstat()
     except FileNotFoundError:
         return _PathSnapshot(False)
-    if not stat.S_ISREG(metadata.st_mode):
-        raise RuntimeError(f"release control path is not a regular file: {path}")
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != _effective_uid()
+        or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        raise RuntimeError(f"release control path ownership, mode, or type is unsafe: {path}")
     return _PathSnapshot(True, path.read_bytes(), stat.S_IMODE(metadata.st_mode))
 
 
@@ -1023,6 +1043,997 @@ def _write_ledger(path: Path, payload: dict[str, object]) -> None:
         os.close(directory_fd)
 
 
+class _ProfileTarget(NamedTuple):
+    source: Path
+    target: Path
+    directory: bool
+    mode: int
+
+
+def _profile_targets(
+    payload_root: Path, profile_roots: tuple[Path, ...]
+) -> list[_ProfileTarget]:
+    targets: list[_ProfileTarget] = []
+    for root in profile_roots:
+        _assert_secure_owned_path(root, directory=True)
+        for profile, skills in PROFILE_SKILLS.items():
+            skills_root = root / profile / "skills"
+            _assert_secure_owned_path(root / profile, directory=True)
+            _assert_secure_owned_path(skills_root, directory=True)
+            for skill in skills:
+                source = payload_root / profile / "skills" / skill
+                metadata = _assert_secure_owned_path(source, directory=True)
+                targets.append(
+                    _ProfileTarget(
+                        source,
+                        skills_root / skill,
+                        True,
+                        stat.S_IMODE(metadata.st_mode),
+                    )
+                )
+        runtime_root = root / "engineering" / "runtime"
+        _assert_secure_owned_path(runtime_root, directory=True)
+        for name, mode in (
+            ("eng_review_workflow", 0o555),
+            ("eng_eval", 0o555),
+            ("operator-root", 0o600),
+            ("review-runtime.json", 0o600),
+        ):
+            source = payload_root / "engineering" / "runtime" / name
+            _assert_secure_owned_path(source, directory=False)
+            targets.append(_ProfileTarget(source, runtime_root / name, False, mode))
+    return targets
+
+
+def _fsync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _validate_owned_tree(path: Path) -> None:
+    for entry in (path, *path.rglob("*")):
+        metadata = entry.lstat()
+        if metadata.st_uid != _effective_uid() or metadata.st_mode & (
+            stat.S_IWGRP | stat.S_IWOTH
+        ):
+            raise RuntimeError(f"deployment tree ownership or mode is unsafe: {entry}")
+        if not (stat.S_ISREG(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode)):
+            raise RuntimeError(f"deployment tree contains an unsafe path type: {entry}")
+
+
+def _fsync_tree(path: Path) -> None:
+    _validate_owned_tree(path)
+    files = [entry for entry in path.rglob("*") if entry.is_file()]
+    for entry in files:
+        fd = os.open(entry, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    directories = [path, *(entry for entry in path.rglob("*") if entry.is_dir())]
+    for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+        _fsync_directory(directory)
+
+
+def _path_state(path: Path, *, directory: bool) -> tuple[str, int]:
+    metadata = _assert_secure_owned_path(path, directory=directory)
+    if directory:
+        _validate_owned_tree(path)
+    return release_manifest.path_sha256(path), stat.S_IMODE(metadata.st_mode)
+
+
+def _remove_secure_path(path: Path, *, directory: bool) -> None:
+    _assert_secure_owned_path(path, directory=directory)
+    if directory:
+        _validate_owned_tree(path)
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+    _fsync_directory(path.parent)
+
+
+def _atomic_json(path: Path, payload: dict[str, object], mode: int) -> None:
+    if path.exists() or path.is_symlink():
+        metadata = _assert_secure_owned_path(path, directory=False)
+        if stat.S_IMODE(metadata.st_mode) != mode:
+            raise RuntimeError(f"deployment JSON mode is unsafe: {path}")
+    data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode(
+        "ascii"
+    )
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.unlink(missing_ok=True)
+    fd = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        mode,
+    )
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+        _fsync_directory(path.parent)
+    finally:
+        os.close(fd)
+        temporary.unlink(missing_ok=True)
+
+
+def _read_secure_json(path: Path, *, mode: int) -> dict[str, object]:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != _effective_uid()
+            or stat.S_IMODE(metadata.st_mode) != mode
+            or metadata.st_size > 1024 * 1024
+        ):
+            raise RuntimeError(f"deployment JSON ownership, mode, or type is unsafe: {path}")
+        with os.fdopen(fd, "r", encoding="ascii", closefd=False) as handle:
+            payload = json.load(handle)
+    finally:
+        os.close(fd)
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"deployment JSON is not an object: {path}")
+    return payload
+
+
+def _binding_digest(binding: dict[str, object]) -> str:
+    encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _activation_binding(
+    args: argparse.Namespace,
+    final_release: Path,
+    payload: dict[str, object],
+    profile_targets: list[_ProfileTarget],
+) -> dict[str, object]:
+    controls = (
+        (args.launcher_install, final_release / RELEASE_LAUNCHER, 0o555),
+        (args.verifier_install, final_release / RELEASE_VERIFIER, 0o555),
+        (args.unit_install, final_release / RELEASE_UNIT, 0o444),
+    )
+    return {
+        "schema_version": 1,
+        "git_commit": args.commit,
+        "artifact_basename": args.artifact.name,
+        "artifact_sha256": args.artifact_sha256,
+        "manifest_sha256": args.manifest_sha256,
+        "signature_sha256": args.signature_sha256,
+        "release_public_key_sha256": args.release_public_key_sha256,
+        "tree_sha256": payload["tree_sha256"],
+        "signature_source": os.fspath(args.signature),
+        "public_key": os.fspath(args.public_key),
+        "release_root": os.fspath(args.release_root),
+        "release": os.fspath(final_release),
+        "current_link": os.fspath(args.current_link),
+        "previous_link": os.fspath(args.previous_link),
+        "ledger_root": os.fspath(args.ledger_root),
+        "service": args.service,
+        "health_url": args.health_url,
+        "controls": [
+            {
+                "target": os.fspath(target),
+                "source": os.fspath(source),
+                "digest": _sha256(source),
+                "mode": mode,
+            }
+            for target, source, mode in controls
+        ],
+        "profiles": [
+            {
+                "target": os.fspath(item.target),
+                "source": os.fspath(item.source),
+                "directory": item.directory,
+                "digest": release_manifest.path_sha256(item.source),
+                "mode": item.mode,
+            }
+            for item in profile_targets
+        ],
+    }
+
+
+def _transaction_paths(
+    args: argparse.Namespace, final_release: Path
+) -> tuple[Path, Path, Path]:
+    journal = args.ledger_root / f".{final_release.name}.activation.json"
+    backup = args.ledger_root / f".{final_release.name}.activation-backup"
+    ledger = args.ledger_root / f"{final_release.name}.json"
+    return journal, backup, ledger
+
+
+def _backup_existing_path(
+    source: Path, destination: Path, *, directory: bool, mode: int, digest: str
+) -> None:
+    if directory:
+        _validate_owned_tree(source)
+        _copy_profile_tree(source, destination)
+        os.chmod(destination, mode)
+        _fsync_tree(destination)
+    else:
+        _copy_approved_artifact(source, destination, digest)
+        os.chmod(destination, mode)
+        fd = os.open(destination, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    _fsync_directory(destination.parent)
+
+
+def _snapshot_for_journal(
+    path: Path,
+    backup_root: Path,
+    backup_name: str,
+    *,
+    directory: bool,
+) -> dict[str, object]:
+    backup = backup_root / backup_name
+    try:
+        digest, mode = _path_state(path, directory=directory)
+    except FileNotFoundError:
+        return {
+            "target": os.fspath(path),
+            "backup": backup_name,
+            "directory": directory,
+            "existed": False,
+            "digest": None,
+            "mode": None,
+        }
+    _backup_existing_path(
+        path,
+        backup,
+        directory=directory,
+        mode=mode,
+        digest=digest,
+    )
+    return {
+        "target": os.fspath(path),
+        "backup": backup_name,
+        "directory": directory,
+        "existed": True,
+        "digest": digest,
+        "mode": mode,
+    }
+
+
+def _health_to_json(identity: _HealthIdentity | None) -> list[str | None] | None:
+    return list(identity) if identity is not None else None
+
+
+def _health_from_json(value: object) -> _HealthIdentity | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, list)
+        or len(value) != 3
+        or not isinstance(value[0], str)
+        or not isinstance(value[1], str)
+        or (value[2] is not None and not isinstance(value[2], str))
+    ):
+        raise RuntimeError("activation journal has an invalid health identity")
+    return _HealthIdentity(value[0], value[1], value[2])
+
+
+def _ledger_payload(
+    args: argparse.Namespace,
+    final_release: Path,
+    payload: dict[str, object],
+    binding_sha256: str,
+    previous: Path | None,
+) -> dict[str, object]:
+    return {
+        "schema_version": 2,
+        "deployed_at": datetime.now(UTC)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z"),
+        "binding_sha256": binding_sha256,
+        "git_commit": args.commit,
+        "artifact_basename": args.artifact.name,
+        "artifact_sha256": args.artifact_sha256,
+        "manifest_sha256": args.manifest_sha256,
+        "signature_sha256": args.signature_sha256,
+        "release_public_key_sha256": args.release_public_key_sha256,
+        "tree_sha256": payload["tree_sha256"],
+        "release": os.fspath(final_release),
+        "previous": os.fspath(previous) if previous else None,
+        "service": args.service,
+        "health_url": args.health_url,
+    }
+
+
+def _new_activation_journal(
+    args: argparse.Namespace,
+    final_release: Path,
+    payload: dict[str, object],
+    binding: dict[str, object],
+    profile_targets: list[_ProfileTarget],
+    previous: Path | None,
+    previous_service_identity: str,
+    bootstrap_health_identity: _HealthIdentity | None,
+    previous_link_snapshot: _LinkSnapshot,
+) -> dict[str, object]:
+    journal_path, backup_root, _ledger_path = _transaction_paths(args, final_release)
+    if backup_root.exists() or backup_root.is_symlink():
+        _assert_secure_owned_path(backup_root, directory=True)
+        _validate_owned_tree(backup_root)
+        shutil.rmtree(backup_root)
+        _fsync_directory(backup_root.parent)
+    backup_root.mkdir(mode=0o700)
+    controls = [
+        _snapshot_for_journal(
+            Path(item["target"]),
+            backup_root,
+            f"control-{index}",
+            directory=False,
+        )
+        for index, item in enumerate(binding["controls"])
+    ]
+    profiles = [
+        _snapshot_for_journal(
+            item.target,
+            backup_root,
+            f"profile-{index}",
+            directory=item.directory,
+        )
+        for index, item in enumerate(profile_targets)
+    ]
+    _fsync_directory(backup_root)
+    binding_sha256 = _binding_digest(binding)
+    journal: dict[str, object] = {
+        "schema_version": 1,
+        "phase": "prepared",
+        "binding": binding,
+        "binding_sha256": binding_sha256,
+        "previous": os.fspath(previous) if previous else None,
+        "previous_commit": _release_commit(previous) if previous else None,
+        "previous_service_identity": previous_service_identity,
+        "bootstrap_health_identity": _health_to_json(bootstrap_health_identity),
+        "previous_link": {
+            "existed": previous_link_snapshot.existed,
+            "target": previous_link_snapshot.target,
+        },
+        "controls": controls,
+        "profiles": profiles,
+        "ledger": _ledger_payload(
+            args, final_release, payload, binding_sha256, previous
+        ),
+        "candidate_service_identity": None,
+    }
+    _atomic_json(journal_path, journal, 0o600)
+    return journal
+
+
+def _journal_entries(
+    journal: dict[str, object], name: str, count: int
+) -> list[dict[str, object]]:
+    value = journal.get(name)
+    if not isinstance(value, list) or len(value) != count:
+        raise RuntimeError(f"activation journal has an invalid {name} list")
+    entries: list[dict[str, object]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise RuntimeError(f"activation journal has an invalid {name} entry")
+        entries.append(item)
+    return entries
+
+
+def _validate_snapshot_entry(
+    entry: dict[str, object],
+    *,
+    target: Path,
+    backup_name: str,
+    directory: bool,
+) -> None:
+    if set(entry) != {"target", "backup", "directory", "existed", "digest", "mode"}:
+        raise RuntimeError("activation journal snapshot fields are invalid")
+    if (
+        entry["target"] != os.fspath(target)
+        or entry["backup"] != backup_name
+        or entry["directory"] is not directory
+        or not isinstance(entry["existed"], bool)
+    ):
+        raise RuntimeError("activation journal snapshot path binding is invalid")
+    if entry["existed"]:
+        if (
+            not isinstance(entry["digest"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", entry["digest"])
+            or not isinstance(entry["mode"], int)
+            or not 0 <= entry["mode"] <= 0o7777
+        ):
+            raise RuntimeError("activation journal snapshot metadata is invalid")
+    elif entry["digest"] is not None or entry["mode"] is not None:
+        raise RuntimeError("activation journal absent snapshot has metadata")
+
+
+def _validate_release_path(path_text: object, release_root: Path) -> Path | None:
+    if path_text is None:
+        return None
+    if not isinstance(path_text, str):
+        raise RuntimeError("activation journal previous release path is invalid")
+    path = Path(path_text)
+    root = release_root.resolve(strict=True)
+    target = path.resolve(strict=True)
+    if path_text != os.fspath(target) or not target.is_relative_to(root):
+        raise RuntimeError("activation journal previous release escaped the release root")
+    _assert_secure_owned_path(target, directory=True)
+    return target
+
+
+def _validate_previous_link_snapshot(
+    value: object, previous_link: Path, release_root: Path
+) -> _LinkSnapshot:
+    if not isinstance(value, dict) or set(value) != {"existed", "target"}:
+        raise RuntimeError("activation journal previous-link snapshot is invalid")
+    existed = value["existed"]
+    target = value["target"]
+    if not isinstance(existed, bool) or not isinstance(target, str):
+        raise RuntimeError("activation journal previous-link metadata is invalid")
+    if not existed:
+        if target:
+            raise RuntimeError("activation journal absent previous link has a target")
+        return _LinkSnapshot(False)
+    resolved = (
+        Path(target)
+        if Path(target).is_absolute()
+        else previous_link.parent / Path(target)
+    ).resolve(strict=True)
+    if not resolved.is_relative_to(release_root.resolve(strict=True)):
+        raise RuntimeError("activation journal previous link escaped the release root")
+    _assert_secure_owned_path(resolved, directory=True)
+    return _LinkSnapshot(True, target)
+
+
+def _validate_activation_journal(
+    journal: dict[str, object],
+    args: argparse.Namespace,
+    final_release: Path,
+    binding: dict[str, object],
+    profile_targets: list[_ProfileTarget],
+) -> tuple[
+    str,
+    Path | None,
+    _HealthIdentity | None,
+    _LinkSnapshot,
+    list[dict[str, object]],
+    list[dict[str, object]],
+]:
+    required = {
+        "schema_version",
+        "phase",
+        "binding",
+        "binding_sha256",
+        "previous",
+        "previous_commit",
+        "previous_service_identity",
+        "bootstrap_health_identity",
+        "previous_link",
+        "controls",
+        "profiles",
+        "ledger",
+        "candidate_service_identity",
+    }
+    if set(journal) != required or journal.get("schema_version") != 1:
+        raise RuntimeError("activation journal schema is invalid")
+    phase = journal["phase"]
+    if phase not in {"prepared", "rolled_back", "health_verified", "completed"}:
+        raise RuntimeError("activation journal phase is invalid")
+    binding_sha256 = _binding_digest(binding)
+    if journal["binding"] != binding or journal["binding_sha256"] != binding_sha256:
+        raise RuntimeError("activation journal does not match the approved deployment")
+    previous = _validate_release_path(journal["previous"], args.release_root)
+    previous_commit = journal["previous_commit"]
+    if previous is None:
+        if previous_commit is not None:
+            raise RuntimeError("activation journal has a commit without a previous release")
+    elif previous_commit != _release_commit(previous):
+        raise RuntimeError("activation journal previous release commit changed")
+    if not isinstance(journal["previous_service_identity"], str):
+        raise RuntimeError("activation journal service identity is invalid")
+    bootstrap_health = _health_from_json(journal["bootstrap_health_identity"])
+    previous_link = _validate_previous_link_snapshot(
+        journal["previous_link"], args.previous_link, args.release_root
+    )
+    controls = _journal_entries(journal, "controls", len(binding["controls"]))
+    for index, (entry, expected) in enumerate(zip(controls, binding["controls"], strict=True)):
+        _validate_snapshot_entry(
+            entry,
+            target=Path(expected["target"]),
+            backup_name=f"control-{index}",
+            directory=False,
+        )
+    profiles = _journal_entries(journal, "profiles", len(profile_targets))
+    for index, (entry, target) in enumerate(zip(profiles, profile_targets, strict=True)):
+        _validate_snapshot_entry(
+            entry,
+            target=target.target,
+            backup_name=f"profile-{index}",
+            directory=target.directory,
+        )
+    ledger = journal["ledger"]
+    if not isinstance(ledger, dict) or ledger.get("binding_sha256") != binding_sha256:
+        raise RuntimeError("activation journal ledger binding is invalid")
+    expected_ledger = _ledger_payload(args, final_release, binding, binding_sha256, previous)
+    expected_ledger["tree_sha256"] = binding["tree_sha256"]
+    expected_ledger["deployed_at"] = ledger.get("deployed_at")
+    if not isinstance(ledger.get("deployed_at"), str) or ledger != expected_ledger:
+        raise RuntimeError("activation journal ledger payload is invalid")
+    candidate_identity = journal["candidate_service_identity"]
+    if phase in {"health_verified", "completed"}:
+        if not isinstance(candidate_identity, str):
+            raise RuntimeError("activation journal lacks candidate service identity")
+    elif candidate_identity is not None:
+        raise RuntimeError("activation journal has a premature candidate identity")
+    return (
+        phase,
+        previous,
+        bootstrap_health,
+        previous_link,
+        controls,
+        profiles,
+    )
+
+
+def _candidate_state(binding_entry: dict[str, object]) -> tuple[str, int]:
+    digest = binding_entry.get("digest")
+    mode = binding_entry.get("mode")
+    if not isinstance(digest, str) or not isinstance(mode, int):
+        raise RuntimeError("activation binding candidate metadata is invalid")
+    return digest, mode
+
+
+def _restore_snapshot(
+    entry: dict[str, object],
+    candidate: dict[str, object],
+    backup_root: Path,
+    transaction_id: str,
+) -> None:
+    target = Path(str(entry["target"]))
+    directory = bool(entry["directory"])
+    existed = bool(entry["existed"])
+    old_state = (
+        (str(entry["digest"]), int(entry["mode"])) if existed else None
+    )
+    candidate_state = _candidate_state(candidate)
+    try:
+        current_state = _path_state(target, directory=directory)
+    except FileNotFoundError:
+        current_state = None
+    if current_state not in {None, old_state, candidate_state}:
+        raise RuntimeError(f"refusing to replace ambiguous transaction path: {target}")
+
+    backup = backup_root / str(entry["backup"])
+    if existed:
+        if _path_state(backup, directory=directory) != old_state:
+            raise RuntimeError(f"activation backup changed: {backup}")
+        if current_state != old_state:
+            if current_state is not None:
+                _remove_secure_path(target, directory=directory)
+            temporary = target.with_name(f".{target.name}.restore.{transaction_id}")
+            if temporary.exists() or temporary.is_symlink():
+                if _path_state(temporary, directory=directory) != old_state:
+                    raise RuntimeError(f"ambiguous restore debris: {temporary}")
+                _remove_secure_path(temporary, directory=directory)
+            _backup_existing_path(
+                backup,
+                temporary,
+                directory=directory,
+                mode=old_state[1],
+                digest=old_state[0],
+            )
+            os.replace(temporary, target)
+            _fsync_directory(target.parent)
+    elif current_state == candidate_state:
+        _remove_secure_path(target, directory=directory)
+
+    staged = target.with_name(f".{target.name}.staged.{transaction_id}")
+    rollback = target.with_name(f".{target.name}.rollback.{transaction_id}")
+    restore = target.with_name(f".{target.name}.restore.{transaction_id}")
+    for debris, allowed in (
+        (staged, candidate_state),
+        (rollback, old_state),
+        (restore, old_state),
+    ):
+        if not (debris.exists() or debris.is_symlink()):
+            continue
+        if allowed is None or _path_state(debris, directory=directory) != allowed:
+            raise RuntimeError(f"refusing to remove ambiguous transaction debris: {debris}")
+        _remove_secure_path(debris, directory=directory)
+    final_state = None
+    try:
+        final_state = _path_state(target, directory=directory)
+    except FileNotFoundError:
+        pass
+    if final_state != old_state:
+        raise RuntimeError(f"activation rollback did not restore exact state: {target}")
+
+
+def _link_resolved(path: Path) -> Path | None:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != _effective_uid():
+        raise RuntimeError(f"release link has unsafe type or owner: {path}")
+    raw = Path(os.readlink(path))
+    return (raw if raw.is_absolute() else path.parent / raw).resolve(strict=True)
+
+
+def _restore_activation_links(
+    args: argparse.Namespace,
+    final_release: Path,
+    previous: Path | None,
+    previous_link: _LinkSnapshot,
+) -> None:
+    current = _link_resolved(args.current_link)
+    allowed_current = {final_release.resolve(strict=True), previous}
+    if current not in allowed_current:
+        raise RuntimeError("current release link has an ambiguous transaction target")
+    if previous is None:
+        if current is not None:
+            args.current_link.unlink()
+            _fsync_directory(args.current_link.parent)
+    elif current != previous:
+        _atomic_symlink(previous, args.current_link)
+
+    try:
+        current_previous_raw = os.readlink(args.previous_link)
+        metadata = args.previous_link.lstat()
+        if not stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != _effective_uid():
+            raise RuntimeError("previous release link has unsafe type or owner")
+    except FileNotFoundError:
+        current_previous_raw = None
+    allowed_previous = {
+        previous_link.target if previous_link.existed else None,
+        os.fspath(previous) if previous is not None else None,
+    }
+    if current_previous_raw not in allowed_previous:
+        raise RuntimeError("previous release link has an ambiguous transaction target")
+    _restore_link(args.previous_link, previous_link)
+    _fsync_directory(args.previous_link.parent)
+
+
+def _verify_prior_state(
+    args: argparse.Namespace,
+    journal: dict[str, object],
+    previous: Path | None,
+    bootstrap_health: _HealthIdentity | None,
+    controls: list[dict[str, object]],
+    profiles: list[dict[str, object]],
+) -> None:
+    expected_current = previous.resolve(strict=True) if previous else None
+    if _link_resolved(args.current_link) != expected_current:
+        raise RuntimeError("previous current release link did not recover")
+    for entry in (*controls, *profiles):
+        target = Path(str(entry["target"]))
+        directory = bool(entry["directory"])
+        expected = (
+            (str(entry["digest"]), int(entry["mode"]))
+            if entry["existed"]
+            else None
+        )
+        try:
+            observed = _path_state(target, directory=directory)
+        except FileNotFoundError:
+            observed = None
+        if observed != expected:
+            raise RuntimeError(f"previous deployment state did not recover: {target}")
+    if _service_identity(args.systemctl, args.service) != journal["previous_service_identity"]:
+        raise RuntimeError("systemd service identity did not recover")
+    if not _probe(
+        args.health_url,
+        str(journal["previous_commit"]) if previous else None,
+        attempts=args.health_attempts,
+        expected_identity=bootstrap_health,
+    ):
+        raise RuntimeError("previous service health identity did not recover")
+
+
+def _remove_transaction_backup(backup_root: Path) -> None:
+    if not (backup_root.exists() or backup_root.is_symlink()):
+        return
+    _assert_secure_owned_path(backup_root, directory=True)
+    _validate_owned_tree(backup_root)
+    shutil.rmtree(backup_root)
+    _fsync_directory(backup_root.parent)
+
+
+def _clear_journal(journal_path: Path, backup_root: Path) -> None:
+    _remove_transaction_backup(backup_root)
+    journal_path.unlink(missing_ok=True)
+    _fsync_directory(journal_path.parent)
+
+
+def _recover_prepared_activation(
+    args: argparse.Namespace,
+    final_release: Path,
+    binding: dict[str, object],
+    profile_targets: list[_ProfileTarget],
+    journal: dict[str, object],
+) -> None:
+    journal_path, backup_root, ledger_path = _transaction_paths(args, final_release)
+    (
+        phase,
+        previous,
+        bootstrap_health,
+        previous_link,
+        controls,
+        profiles,
+    ) = _validate_activation_journal(
+        journal, args, final_release, binding, profile_targets
+    )
+    if phase == "rolled_back":
+        _verify_prior_state(
+            args, journal, previous, bootstrap_health, controls, profiles
+        )
+        _clear_journal(journal_path, backup_root)
+        return
+    if phase != "prepared":
+        raise RuntimeError("activation recovery requested for a committed transaction")
+    transaction_id = str(journal["binding_sha256"])
+    errors: list[str] = []
+
+    def attempt(label: str, action) -> None:
+        try:
+            action()
+        except BaseException as exc:
+            errors.append(f"{label}: {type(exc).__name__}: {exc}")
+
+    for entry, candidate in zip(
+        reversed(profiles), reversed(binding["profiles"]), strict=True
+    ):
+        attempt(
+            f"restore profile {entry['target']}",
+            lambda item=entry, expected=candidate: _restore_snapshot(
+                item, expected, backup_root, transaction_id
+            ),
+        )
+    for entry, candidate in zip(controls, binding["controls"], strict=True):
+        attempt(
+            f"restore control {entry['target']}",
+            lambda item=entry, expected=candidate: _restore_snapshot(
+                item, expected, backup_root, transaction_id
+            ),
+        )
+        temporary = Path(str(candidate["target"])).with_name(
+            f".{Path(str(candidate['target'])).name}.{transaction_id}.tmp"
+        )
+        if temporary.exists() or temporary.is_symlink():
+            def remove_control_debris(
+                path: Path = temporary, expected: dict[str, object] = candidate
+            ) -> None:
+                if _path_state(path, directory=False) != _candidate_state(expected):
+                    raise RuntimeError(f"ambiguous control transaction debris: {path}")
+                _remove_secure_path(path, directory=False)
+
+            attempt(f"remove control debris {temporary}", remove_control_debris)
+    attempt(
+        "restore release links",
+        lambda: _restore_activation_links(
+            args, final_release, previous, previous_link
+        ),
+    )
+    if ledger_path.exists() or ledger_path.is_symlink():
+        def remove_ledger() -> None:
+            if _read_secure_json(ledger_path, mode=0o444) != journal["ledger"]:
+                raise RuntimeError("refusing to remove an ambiguous deployment ledger")
+            ledger_path.unlink()
+            _fsync_directory(ledger_path.parent)
+
+        attempt("remove failed deployment ledger", remove_ledger)
+    signature_install = final_release / release_manifest.SIGNATURE_NAME
+    if signature_install.exists() or signature_install.is_symlink():
+        def remove_signature() -> None:
+            if _sha256(signature_install) != args.signature_sha256:
+                raise RuntimeError("failed release signature changed during recovery")
+            os.chmod(final_release, 0o755)
+            signature_install.unlink()
+            _fsync_directory(final_release)
+
+        attempt("remove failed release signature", remove_signature)
+    attempt("reload restored systemd configuration", lambda: _run([args.systemctl, "daemon-reload"]))
+    attempt("restart restored service", lambda: _run([args.systemctl, "restart", args.service]))
+    attempt(
+        "verify recovered deployment",
+        lambda: _verify_prior_state(
+            args, journal, previous, bootstrap_health, controls, profiles
+        ),
+    )
+    if errors:
+        raise RuntimeError("durable recovery was incomplete: " + "; ".join(errors))
+    journal["phase"] = "rolled_back"
+    _atomic_json(journal_path, journal, 0o600)
+    _clear_journal(journal_path, backup_root)
+
+
+def _verify_candidate_activation(
+    args: argparse.Namespace,
+    final_release: Path,
+    binding: dict[str, object],
+    *,
+    expected_service_identity: str | None,
+) -> None:
+    signature_install = final_release / release_manifest.SIGNATURE_NAME
+    _assert_secure_owned_path(signature_install, directory=False)
+    if _sha256(signature_install) != args.signature_sha256:
+        raise RuntimeError("deployed release signature does not match approval")
+    if _current_release(args.current_link, args.release_root) != final_release.resolve(
+        strict=True
+    ):
+        raise RuntimeError("current release link does not select the approved release")
+    for item in binding["controls"]:
+        target = Path(item["target"])
+        if _path_state(target, directory=False) != _candidate_state(item):
+            raise RuntimeError(f"deployed release control changed: {target}")
+    for item in binding["profiles"]:
+        target = Path(item["target"])
+        if _path_state(target, directory=bool(item["directory"])) != _candidate_state(item):
+            raise RuntimeError(f"deployed profile control changed: {target}")
+    release_manifest.verify_release(
+        release=final_release,
+        manifest_path=final_release / release_manifest.MANIFEST_NAME,
+        signature_path=signature_install,
+        public_key_path=args.public_key,
+        launcher=args.launcher_install,
+        verifier=args.verifier_install,
+        unit=args.unit_install,
+    )
+    observed_identity = _service_identity(args.systemctl, args.service)
+    if expected_service_identity is not None and observed_identity != expected_service_identity:
+        raise RuntimeError("candidate systemd service identity changed")
+    if not _probe(args.health_url, args.commit, attempts=args.health_attempts):
+        raise RuntimeError("candidate release lost commit-bound health")
+
+
+def _verify_ledger(path: Path, expected: dict[str, object]) -> None:
+    if _read_secure_json(path, mode=0o444) != expected:
+        raise RuntimeError("deployment ledger does not match the approved activation")
+
+
+def _cleanup_committed_debris(
+    binding: dict[str, object],
+    controls: list[dict[str, object]],
+    profiles: list[dict[str, object]],
+    transaction_id: str,
+) -> None:
+    for entry, candidate in zip(profiles, binding["profiles"], strict=True):
+        target = Path(str(entry["target"]))
+        directory = bool(entry["directory"])
+        old_state = (
+            (str(entry["digest"]), int(entry["mode"]))
+            if entry["existed"]
+            else None
+        )
+        for debris, allowed in (
+            (target.with_name(f".{target.name}.staged.{transaction_id}"), _candidate_state(candidate)),
+            (target.with_name(f".{target.name}.rollback.{transaction_id}"), old_state),
+            (target.with_name(f".{target.name}.restore.{transaction_id}"), old_state),
+        ):
+            if not (debris.exists() or debris.is_symlink()):
+                continue
+            if allowed is None or _path_state(debris, directory=directory) != allowed:
+                raise RuntimeError(f"ambiguous committed transaction debris: {debris}")
+            _remove_secure_path(debris, directory=directory)
+    for _entry, candidate in zip(controls, binding["controls"], strict=True):
+        target = Path(candidate["target"])
+        temporary = target.with_name(f".{target.name}.{transaction_id}.tmp")
+        if not (temporary.exists() or temporary.is_symlink()):
+            continue
+        if _path_state(temporary, directory=False) != _candidate_state(candidate):
+            raise RuntimeError(f"ambiguous committed control debris: {temporary}")
+        _remove_secure_path(temporary, directory=False)
+
+
+def _finalize_activation(
+    args: argparse.Namespace,
+    final_release: Path,
+    binding: dict[str, object],
+    profile_targets: list[_ProfileTarget],
+    journal: dict[str, object],
+) -> None:
+    journal_path, backup_root, ledger_path = _transaction_paths(args, final_release)
+    (
+        phase,
+        previous,
+        _bootstrap_health,
+        previous_link,
+        controls,
+        profiles,
+    ) = _validate_activation_journal(
+        journal, args, final_release, binding, profile_targets
+    )
+    if phase not in {"health_verified", "completed"}:
+        raise RuntimeError("activation finalization requested before commit-bound health")
+    _verify_candidate_activation(
+        args,
+        final_release,
+        binding,
+        expected_service_identity=str(journal["candidate_service_identity"]),
+    )
+    if previous is not None:
+        observed_previous = _link_resolved(args.previous_link)
+        allowed = {
+            previous.resolve(strict=True),
+            (
+                Path(previous_link.target)
+                if previous_link.existed and Path(previous_link.target).is_absolute()
+                else (
+                    args.previous_link.parent / previous_link.target
+                    if previous_link.existed
+                    else None
+                )
+            ).resolve(strict=True)
+            if previous_link.existed
+            else None,
+        }
+        if observed_previous not in allowed:
+            raise RuntimeError("previous release link has an ambiguous finalization target")
+        if observed_previous != previous:
+            _atomic_symlink(previous, args.previous_link)
+    elif _snapshot_link(args.previous_link) != previous_link:
+        raise RuntimeError("previous release link changed during first activation")
+    expected_ledger = journal["ledger"]
+    if not isinstance(expected_ledger, dict):
+        raise RuntimeError("activation journal ledger payload is invalid")
+    if ledger_path.exists() or ledger_path.is_symlink():
+        _verify_ledger(ledger_path, expected_ledger)
+    else:
+        _write_ledger(ledger_path, expected_ledger)
+    if phase != "completed":
+        journal["phase"] = "completed"
+        _atomic_json(journal_path, journal, 0o600)
+    _cleanup_committed_debris(
+        binding, controls, profiles, str(journal["binding_sha256"])
+    )
+    _clear_journal(journal_path, backup_root)
+
+
+def _completed_ledger_matches(
+    args: argparse.Namespace,
+    final_release: Path,
+    binding: dict[str, object],
+    ledger_path: Path,
+) -> bool:
+    ledger = _read_secure_json(ledger_path, mode=0o444)
+    binding_sha256 = _binding_digest(binding)
+    exact = {
+        "schema_version": 2,
+        "binding_sha256": binding_sha256,
+        "git_commit": args.commit,
+        "artifact_basename": args.artifact.name,
+        "artifact_sha256": args.artifact_sha256,
+        "manifest_sha256": args.manifest_sha256,
+        "signature_sha256": args.signature_sha256,
+        "release_public_key_sha256": args.release_public_key_sha256,
+        "tree_sha256": binding["tree_sha256"],
+        "release": os.fspath(final_release),
+        "service": args.service,
+        "health_url": args.health_url,
+    }
+    if any(ledger.get(key) != value for key, value in exact.items()):
+        return False
+    if set(ledger) != {*exact, "deployed_at", "previous"}:
+        return False
+    if not isinstance(ledger.get("deployed_at"), str):
+        return False
+    previous_text = ledger.get("previous")
+    if previous_text is not None:
+        previous = _validate_release_path(previous_text, args.release_root)
+        if _link_resolved(args.previous_link) != previous:
+            return False
+    _verify_candidate_activation(
+        args, final_release, binding, expected_service_identity=None
+    )
+    return True
+
+
 def _activate(args: argparse.Namespace) -> int:
     _validate_artifact(args)
     for name, digest in (
@@ -1043,7 +2054,16 @@ def _activate(args: argparse.Namespace) -> int:
         _assert_secure_owned_path(path, directory=False)
     args.release_root.mkdir(parents=True, exist_ok=True, mode=0o755)
     _assert_secure_owned_path(args.release_root, directory=True)
-    _assert_secure_owned_path(args.current_link.parent, directory=True)
+    for mutable_path in (
+        args.current_link,
+        args.previous_link,
+        args.launcher_install,
+        args.verifier_install,
+        args.unit_install,
+    ):
+        if not mutable_path.is_absolute():
+            raise SystemExit("release: mutable activation paths must be absolute")
+        _assert_secure_owned_path(mutable_path.parent, directory=True)
     final_release = args.release_root / _release_name(args.commit, args.artifact_sha256)
     _assert_secure_owned_path(final_release, directory=True)
     launcher_template = final_release / RELEASE_LAUNCHER
@@ -1067,43 +2087,104 @@ def _activate(args: argparse.Namespace) -> int:
     if payload.get("artifact_basename") != args.artifact.name:
         raise SystemExit("release: manifest wheel basename does not match approved artifact")
 
+    profile_roots = getattr(args, "profile_roots", DEFAULT_PROFILE_ROOTS)
+    profile_targets = _profile_targets(final_release / "profile-control", profile_roots)
+    binding = _activation_binding(args, final_release, payload, profile_targets)
+    transaction_id = _binding_digest(binding)
+
     with _deployment_lock(args.lock_path):
+        args.ledger_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _assert_secure_owned_path(args.ledger_root, directory=True)
+        journal_path, _backup_root, ledger_path = _transaction_paths(args, final_release)
+
+        if journal_path.exists() or journal_path.is_symlink():
+            journal = _read_secure_json(journal_path, mode=0o600)
+            phase = journal.get("phase")
+            if phase in {"prepared", "rolled_back"}:
+                _recover_prepared_activation(
+                    args, final_release, binding, profile_targets, journal
+                )
+            elif phase in {"health_verified", "completed"}:
+                _finalize_activation(
+                    args, final_release, binding, profile_targets, journal
+                )
+                print(
+                    "release: DEPLOYED-VERIFIED "
+                    f"commit={args.commit} artifact_sha256={args.artifact_sha256} "
+                    f"tree_sha256={payload['tree_sha256']}"
+                )
+                return 0
+            else:
+                raise RuntimeError("activation journal phase is invalid")
+
+        if ledger_path.exists() or ledger_path.is_symlink():
+            if not _completed_ledger_matches(
+                args, final_release, binding, ledger_path
+            ):
+                raise SystemExit(
+                    "release: deployment ledger exists for a different or incomplete activation"
+                )
+            print(
+                "release: DEPLOYED-VERIFIED "
+                f"commit={args.commit} artifact_sha256={args.artifact_sha256} "
+                f"tree_sha256={payload['tree_sha256']}"
+            )
+            return 0
+
+        signature_install = final_release / release_manifest.SIGNATURE_NAME
+        if signature_install.exists() or signature_install.is_symlink():
+            raise SystemExit("release: prepared release already contains a signature")
+
         previous = _optional_current_release(args.current_link, args.release_root)
-        previous_commit = _release_commit(previous) if previous is not None else None
         previous_service_identity = _service_identity(args.systemctl, args.service)
         bootstrap_health_identity = (
             _capture_health_identity(args.health_url) if previous is None else None
         )
         previous_link_snapshot = _snapshot_link(args.previous_link)
-        signature_install = final_release / release_manifest.SIGNATURE_NAME
-        if signature_install.exists():
-            raise SystemExit("release: prepared release already contains a signature")
-        ledger_path = args.ledger_root / f"{final_release.name}.json"
-        if ledger_path.exists():
-            raise SystemExit("release: deployment ledger already exists for this release")
-        controls = {
-            args.launcher_install: _snapshot_file(args.launcher_install),
-            args.verifier_install: _snapshot_file(args.verifier_install),
-            args.unit_install: _snapshot_file(args.unit_install),
-        }
-        profile_transaction = _ProfileTreeTransaction(
-            final_release / "profile-control",
-            getattr(args, "profile_roots", DEFAULT_PROFILE_ROOTS),
+        previous_link_snapshot = _validate_previous_link_snapshot(
+            {
+                "existed": previous_link_snapshot.existed,
+                "target": previous_link_snapshot.target,
+            },
+            args.previous_link,
+            args.release_root,
         )
-        with tempfile.TemporaryDirectory(prefix=".verify-", dir=args.release_root) as verify_dir:
-            verify_root = Path(verify_dir)
-            pinned_manifest = verify_root / release_manifest.MANIFEST_NAME
-            pinned_signature = verify_root / release_manifest.SIGNATURE_NAME
-            pinned_public_key = verify_root / "release-public-key.pem"
-            _copy_approved_artifact(manifest_path, pinned_manifest, args.manifest_sha256)
-            _copy_approved_artifact(args.signature, pinned_signature, args.signature_sha256)
-            _copy_approved_artifact(
-                args.public_key, pinned_public_key, args.release_public_key_sha256
-            )
-            _copy_approved_artifact(
-                pinned_signature, signature_install, args.signature_sha256
-            )
-            try:
+        journal = _new_activation_journal(
+            args,
+            final_release,
+            payload,
+            binding,
+            profile_targets,
+            previous,
+            previous_service_identity,
+            bootstrap_health_identity,
+            previous_link_snapshot,
+        )
+        profile_transaction = _ProfileTreeTransaction(
+            final_release / "profile-control", profile_roots, transaction_id
+        )
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix=".verify-", dir=args.release_root
+            ) as verify_dir:
+                verify_root = Path(verify_dir)
+                pinned_manifest = verify_root / release_manifest.MANIFEST_NAME
+                pinned_signature = verify_root / release_manifest.SIGNATURE_NAME
+                pinned_public_key = verify_root / "release-public-key.pem"
+                _copy_approved_artifact(
+                    manifest_path, pinned_manifest, args.manifest_sha256
+                )
+                _copy_approved_artifact(
+                    args.signature, pinned_signature, args.signature_sha256
+                )
+                _copy_approved_artifact(
+                    args.public_key,
+                    pinned_public_key,
+                    args.release_public_key_sha256,
+                )
+                _copy_approved_artifact(
+                    pinned_signature, signature_install, args.signature_sha256
+                )
                 release_manifest.verify_release(
                     release=final_release,
                     manifest_path=pinned_manifest,
@@ -1113,9 +2194,21 @@ def _activate(args: argparse.Namespace) -> int:
                     verifier=verifier_template,
                     unit=unit_template,
                 )
-                _atomic_install(launcher_template, args.launcher_install, 0o555)
-                _atomic_install(verifier_template, args.verifier_install, 0o555)
-                _atomic_install(unit_template, args.unit_install, 0o444)
+                _atomic_install(
+                    launcher_template,
+                    args.launcher_install,
+                    0o555,
+                    transaction_id,
+                )
+                _atomic_install(
+                    verifier_template,
+                    args.verifier_install,
+                    0o555,
+                    transaction_id,
+                )
+                _atomic_install(
+                    unit_template, args.unit_install, 0o444, transaction_id
+                )
                 release_manifest.verify_release(
                     release=final_release,
                     manifest_path=pinned_manifest,
@@ -1131,115 +2224,46 @@ def _activate(args: argparse.Namespace) -> int:
                 _run([args.systemctl, "daemon-reload"])
                 _atomic_symlink(final_release, args.current_link)
                 _run([args.systemctl, "restart", args.service])
-                if not _probe(args.health_url, args.commit, attempts=args.health_attempts):
-                    raise RuntimeError("new release failed commit-bound health verification")
-                if previous is not None:
-                    _atomic_symlink(previous, args.previous_link)
-                ledger_payload: dict[str, object] = {
-                    "schema_version": 1,
-                    "deployed_at": datetime.now(UTC)
-                    .replace(microsecond=0)
-                    .isoformat()
-                    .replace("+00:00", "Z"),
-                    "git_commit": args.commit,
-                    "artifact_basename": args.artifact.name,
-                    "artifact_sha256": args.artifact_sha256,
-                    "manifest_sha256": args.manifest_sha256,
-                    "signature_sha256": args.signature_sha256,
-                    "tree_sha256": payload["tree_sha256"],
-                    "release": os.fspath(final_release),
-                    "previous": os.fspath(previous) if previous else None,
-                    "service": args.service,
-                    "health_url": args.health_url,
-                }
-                _write_ledger(ledger_path, ledger_payload)
-                for cleanup_error in profile_transaction.commit():
-                    print(
-                        f"release: WARNING: profile transaction cleanup failed: {cleanup_error}",
-                        file=sys.stderr,
-                    )
-            except BaseException as deploy_error:
-                recovery_errors = profile_transaction.rollback()
-
-                def recover(label: str, action) -> None:
-                    try:
-                        action()
-                    except BaseException as exc:  # every recovery step must be attempted
-                        recovery_errors.append(f"{label}: {type(exc).__name__}: {exc}")
-
-                if previous is None:
-                    recover(
-                        "remove current release link",
-                        lambda: args.current_link.unlink(missing_ok=True),
-                    )
-                else:
-                    recover(
-                        "restore current release link",
-                        lambda: _atomic_symlink(previous, args.current_link),
-                    )
-                recover(
-                    "restore previous release link",
-                    lambda: _restore_link(args.previous_link, previous_link_snapshot),
-                )
-                recover(
-                    "remove deployment ledger",
-                    lambda: ledger_path.unlink(missing_ok=True),
-                )
-                for path, snapshot in controls.items():
-                    recover(
-                        f"restore release control {path}",
-                        lambda p=path, s=snapshot: _restore_file(p, s),
-                    )
-                recover(
-                    "reload restored systemd configuration",
-                    lambda: _run([args.systemctl, "daemon-reload"]),
-                )
-                recover(
-                    "restart restored service",
-                    lambda: _run([args.systemctl, "restart", args.service]),
-                )
-                try:
-                    if (
-                        _service_identity(args.systemctl, args.service)
-                        != previous_service_identity
-                    ):
-                        recovery_errors.append(
-                            "systemd service identity did not recover"
-                        )
-                except BaseException as exc:
-                    recovery_errors.append(
-                        f"verify systemd recovery: {type(exc).__name__}: {exc}"
-                    )
-                try:
-                    if not _probe(
-                        args.health_url,
-                        previous_commit,
-                        attempts=args.health_attempts,
-                        expected_identity=bootstrap_health_identity,
-                    ):
-                        recovery_errors.append(
-                            "previous service health identity did not recover"
-                        )
-                except BaseException as exc:
-                    recovery_errors.append(
-                        f"verify service recovery: {type(exc).__name__}: {exc}"
-                    )
-                recover("unseal failed release", lambda: os.chmod(final_release, 0o755))
-                recover(
-                    "remove failed release signature",
-                    lambda: signature_install.unlink(missing_ok=True),
-                )
-                if recovery_errors:
+                if not _probe(
+                    args.health_url, args.commit, attempts=args.health_attempts
+                ):
                     raise RuntimeError(
-                        "deploy failed and recovery was incomplete: "
-                        + "; ".join(recovery_errors)
-                    ) from deploy_error
-                raise
+                        "new release failed commit-bound health verification"
+                    )
+                journal["candidate_service_identity"] = _service_identity(
+                    args.systemctl, args.service
+                )
+                journal["phase"] = "health_verified"
+                _atomic_json(journal_path, journal, 0o600)
+            _finalize_activation(
+                args, final_release, binding, profile_targets, journal
+            )
+        except BaseException as deploy_error:
+            try:
+                current_journal = _read_secure_json(journal_path, mode=0o600)
+                if current_journal.get("phase") in {"prepared", "rolled_back"}:
+                    _recover_prepared_activation(
+                        args,
+                        final_release,
+                        binding,
+                        profile_targets,
+                        current_journal,
+                    )
+            except BaseException as recovery_error:
+                raise RuntimeError(
+                    "deploy failed and durable recovery was incomplete: "
+                    f"{type(recovery_error).__name__}: {recovery_error}"
+                ) from deploy_error
+            raise
+
         try:
             protected = (previous,) if previous is not None else ()
             _prune_releases(args.release_root, final_release, protected=protected)
         except Exception as exc:
-            print(f"release: WARNING: release retention cleanup failed: {exc}", file=sys.stderr)
+            print(
+                f"release: WARNING: release retention cleanup failed: {exc}",
+                file=sys.stderr,
+            )
 
     print(
         "release: DEPLOYED-VERIFIED "

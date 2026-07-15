@@ -80,10 +80,13 @@ The release path has four distinct operator-controlled phases:
    operator verifies the staged materials and explicitly unblocks it.
 4. **Activate.** The zero-argument worker calls
    `/opt/opencomputer/deploy-control/eng_deploy.sh`, which rechecks the human
-   gate, token, receipt, and all staged hashes before consuming the token and invoking
+   gate, token, receipt, and all staged hashes before recording the exact one-use deployment
+   binding and invoking
    `eng_deploy_release.py activate`. Activation verifies the signed tree, atomically installs the
    root launcher/verifier/unit control, switches the current symlink, restarts the gateway, and
-   requires commit-bound health before writing an immutable deployment ledger.
+   requires commit-bound health before writing an immutable deployment ledger. The task token file
+   is retained until activation succeeds. An exact retry may resume the same incomplete binding;
+   after success, the durable completion record makes that token a refused replay.
 
 The root launcher verifies the manifest signature, complete release-tree digest, runtime config
 digests, and installed control-file digests on every service start before executing the release's
@@ -94,6 +97,13 @@ fails, the activator restores the previous symlink when one existed, restores or
 control files as appropriate, restarts the service, and requires the original systemd definition
 and pre-deploy health identity to recover. Rolling back an already healthy deployment is a new
 human-gated deployment, not an automatic post-success action.
+
+Before the signature or any live control, profile, or link is changed, activation fsyncs a
+root-owned journal and exact rollback backups under the deployment-ledger root. A retry validates
+that journal against paths and digests derived from the current approved arguments. Pre-health
+transactions are restored and restarted before the same activation begins again; transactions
+that durably reached commit-bound health are finalized forward. The journal and transaction debris
+are removed only after the immutable ledger and coherent candidate state have been verified.
 
 This architecture being present in the repository is not evidence that it has been activated in
 production. Production status requires a matching signed receipt, immutable ledger, commit-bound
