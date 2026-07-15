@@ -1064,7 +1064,7 @@ PY
     }
     if [ "$used_record_status" = "COMPLETED" ]; then
       if [ -z "$APPROVAL_TOKEN_FILE" ]; then
-        echo "eng_deploy.sh: REFUSE - this signed approval token already completed its one-use deployment." >&2
+        echo "eng_deploy.sh: REFUSE - this signed approval token is already spent; it already completed its one-use deployment." >&2
         exit 77
       fi
       remove_task_token
