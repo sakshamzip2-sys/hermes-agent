@@ -31,7 +31,6 @@ Require the request, repository, branch context, and lessons utility.
 ## How to Run
 Use native read/search tools and only the bounded model and test launchers named here.
 ## Quick Reference
-
 - Card caps: `max_runtime 1200s`, `--max-retries 2`; each terminal call `timeout <= 180`.
 - Claude spend: ONE drafting `claude -p` at `--max-budget-usd 2`; at most ONE refine at
   `--max-budget-usd 1` (=> <= $3 total). A second refine failure means you fix it yourself.
@@ -180,7 +179,8 @@ Use native read/search tools and only the bounded model and test launchers named
       MUST appear here for remote eval); which existing tests guard regressions;
       changed-path ruff list; note verbatim: "existing tests are immutable — weakening or
       deleting one is an automatic REJECT".
-   10. ROLLOUT / ROLLBACK — today's reality: deploy is `scripts/eng_deploy.sh` behind the human
+   10. ROLLOUT / ROLLBACK — today's reality: deploy is the fixed, root-owned
+      `/opt/opencomputer/deploy-control/eng_deploy` launcher behind the human
       gate; recovery is `git revert <commit>` + full pipeline re-run + a FRESH gate — no
       fast-rollback lane. State the revert unit (the exact pipeline commit list), the change-specific soak
       signals, and for any STATEFUL change the revert-compatibility window (additive-only /

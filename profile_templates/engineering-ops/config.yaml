@@ -90,6 +90,12 @@ platform_toolsets:
     - terminal
     - no_mcp
 
+terminal:
+  # The only unattended command is the fixed deploy launcher. Start even the
+  # terminal's outer shell with system PATH and no inherited startup/loader hooks.
+  backend: local
+  trusted_startup_environment: true
+
 # Money backstop on this membrane's own Hermes-side token spend.
 spend_limits:
   session_max_usd: 5.0
@@ -104,6 +110,9 @@ kanban:
 
 approvals:
   mode: smart
+  # This turns permissions.ask into a hard deny in every context, including
+  # gateway workers and yolo/off sessions. It enforces the shell allowlist.
+  permissions_ask_mode: deny
   destructive_slash_confirm: true
 
 # Permission engine. The deploy stage is the ONLY place a production deploy runs, and it
@@ -116,11 +125,10 @@ permissions:
   mode: normal
   allow:
     # The one root-owned, read-only deploy entrypoint. Keep it argument-free.
-    - Bash(/opt/opencomputer/deploy-control/eng_deploy.sh)
-    # Preserve the factory entrypoint identity without allowing model-authored arguments.
-    # The current installer requires arguments, so real installs still hit Bash(*) below
-    # and require operator approval. Never widen this to agent_install.sh*.
-    - Bash(<REPO>/scripts/agent_install.sh)
+    - Bash(/opt/opencomputer/deploy-control/eng_deploy)
+    # The installer derives its exact profile and approval from the current card's
+    # canonical direct parent. Never widen this to agent_install.sh*.
+    - Bash(/opt/opencomputer/deploy-control/agent_install.sh)
   deny:
     # Human deploy gate — defense in depth (primary locks are the unassigned card +
     # the CLI-layer ownership guard in hermes_cli/kanban.py). Wildcards catch the
@@ -137,8 +145,9 @@ permissions:
     - Bash(*rm *-r *-f*)
     - Bash(*git clean*-fd*)
   # This credential-bearing membrane is not an open root shell. The exact zero-argument
-  # deploy entrypoint is the only bypass. Parameterized agent installation remains behind
-  # fresh external approval: a prefix wildcard here would also allow shell chaining.
+  # deploy and agent-install entrypoints are the only bypasses. Parameterized agent
+  # installation remains behind fresh external approval: a prefix wildcard would also
+  # allow shell chaining.
   # Deploy monitoring consumes an outside-monitor receipt; factory monitoring is run by
   # trusted operator automation and also arrives as a receipt. Every other shell command
   # therefore fails closed in an unattended worker.

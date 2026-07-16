@@ -1486,6 +1486,9 @@ def _get_env_config() -> Dict[str, Any]:
             os.getenv("TERMINAL_PERSISTENT_SHELL", "true"),
         ).lower() in {"true", "1", "yes"},
         "local_persistent": os.getenv("TERMINAL_LOCAL_PERSISTENT", "false").lower() in {"true", "1", "yes"},
+        "trusted_startup_environment": os.getenv(
+            "TERMINAL_TRUSTED_STARTUP_ENVIRONMENT", "false"
+        ).lower() in {"true", "1", "yes"},
         # Container resource config (applies to docker, singularity, modal,
         # daytona -- ignored for local/ssh)
         "container_cpu": container_cpu,
@@ -1559,7 +1562,13 @@ def _create_environment(env_type: str, image: str, cwd: str, timeout: int,
     docker_network = cc.get("docker_network", True)
 
     if env_type == "local":
-        return _LocalEnvironment(cwd=cwd, timeout=timeout)
+        return _LocalEnvironment(
+            cwd=cwd,
+            timeout=timeout,
+            trusted_startup_environment=bool(
+                (local_config or {}).get("trusted_startup_environment", False)
+            ),
+        )
     
     elif env_type == "docker":
         # One-shot orphan reaper: clean up labeled containers left behind by
@@ -2370,11 +2379,36 @@ def terminal_tool(
         config = _get_env_config()
         env_type = config["env_type"]
 
+        # The engineering-operations profile is a deliberately narrow,
+        # foreground-only execution surface.  Background commands bypass the
+        # hardened LocalEnvironment launcher through process_registry, while
+        # PTY sessions add another shell startup path.  Reject both instead of
+        # silently falling back to the general-purpose terminal machinery.
+        if config.get("trusted_startup_environment") and (background or pty):
+            return json.dumps({
+                "output": "",
+                "exit_code": -1,
+                "error": (
+                    "Trusted startup environments only allow foreground, "
+                    "non-PTY commands."
+                ),
+                "status": "blocked",
+            }, ensure_ascii=False)
+
         # Use task_id for environment isolation. By default all subagent
         # task_ids collapse back to "default" so the top-level agent and
         # every delegate_task child share one container; only task_ids with
         # a registered env override (RL benchmarks) get isolated sandboxes.
         effective_task_id = _resolve_container_task_id(task_id)
+        trusted_startup_environment = bool(config.get("trusted_startup_environment"))
+        # Security modes must never share a cached local shell. Most gateway
+        # sessions intentionally collapse to ``default``; the credential-bearing
+        # operations membrane gets a distinct cache and creation-lock identity.
+        environment_cache_key = (
+            f"trusted-startup::{effective_task_id}"
+            if trusted_startup_environment
+            else effective_task_id
+        )
 
         # Check per-task overrides (set by environments like TerminalBench2Env)
         # before falling back to global env var config. ``resolve_task_overrides``
@@ -2458,8 +2492,15 @@ def terminal_tool(
             # sharing, yet an env may already be cached under the originating
             # task_id; honor it instead of spawning a duplicate.
             _existing_key = (
-                effective_task_id if effective_task_id in _active_environments
-                else (task_id if task_id and task_id in _active_environments else None)
+                environment_cache_key
+                if environment_cache_key in _active_environments
+                else (
+                    task_id
+                    if not trusted_startup_environment
+                    and task_id
+                    and task_id in _active_environments
+                    else None
+                )
             )
             if _existing_key is not None:
                 _last_activity[_existing_key] = time.time()
@@ -2471,16 +2512,23 @@ def terminal_tool(
         if needs_creation:
             # Per-task lock: only one thread creates the sandbox, others wait
             with _creation_locks_lock:
-                if effective_task_id not in _creation_locks:
-                    _creation_locks[effective_task_id] = threading.Lock()
-                task_lock = _creation_locks[effective_task_id]
+                if environment_cache_key not in _creation_locks:
+                    _creation_locks[environment_cache_key] = threading.Lock()
+                task_lock = _creation_locks[environment_cache_key]
 
             with task_lock:
                 # Double-check after acquiring the per-task lock
                 with _env_lock:
                     _existing_key = (
-                        effective_task_id if effective_task_id in _active_environments
-                        else (task_id if task_id and task_id in _active_environments else None)
+                        environment_cache_key
+                        if environment_cache_key in _active_environments
+                        else (
+                            task_id
+                            if not trusted_startup_environment
+                            and task_id
+                            and task_id in _active_environments
+                            else None
+                        )
                     )
                     if _existing_key is not None:
                         _last_activity[_existing_key] = time.time()
@@ -2525,6 +2573,9 @@ def terminal_tool(
                         if env_type == "local":
                             local_config = {
                                 "persistent": config.get("local_persistent", False),
+                                "trusted_startup_environment": config.get(
+                                    "trusted_startup_environment", False
+                                ),
                             }
 
                         new_env = _create_environment(
@@ -2547,8 +2598,8 @@ def terminal_tool(
                         }, ensure_ascii=False)
 
                     with _env_lock:
-                        _active_environments[effective_task_id] = new_env
-                        _last_activity[effective_task_id] = time.time()
+                        _active_environments[environment_cache_key] = new_env
+                        _last_activity[environment_cache_key] = time.time()
                         env = new_env
                     logger.info("%s environment ready for task %s", env_type, effective_task_id[:8])
 

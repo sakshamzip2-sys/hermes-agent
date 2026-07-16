@@ -192,10 +192,9 @@ hooks:
 cron:
   model: claude-haiku-4-5
 
-# Candidate evaluation is bubblewrap-contained and cost-free by default; it
-# fails closed when bubblewrap or an active virtualenv is unavailable. Remote
-# execution is an explicit, tightly bounded opt-in and still ends at an
-# unassigned human approval card; this profile has no production release action.
+# Candidate evaluation is bubblewrap-contained and cost-free. It fails closed
+# when bubblewrap or an active virtualenv is unavailable. Remote evaluation is
+# not shipped because its platform route and evaluator image are not provisioned.
 engineering_eval:
   environment: local_sandbox
   evidence_root: evals
@@ -209,10 +208,3 @@ engineering_eval:
     - claude-opus-4-8
   ttl_seconds: 1800
   max_cost_micros: 250000
-  remote:
-    enabled: false
-    api_url: ""
-    api_token_env: OC_EVAL_API_TOKEN
-    ttl_seconds: 1800
-    max_cost_micros: 250000
-    ssh_key_file_env: OC_EVAL_SSH_KEY_FILE

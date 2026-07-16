@@ -21,6 +21,6 @@ def test_changed_file_limit_matches_accepted_adr() -> None:
     skill = SKILL.read_text(encoding="utf-8")
     adr = " ".join(ADR.read_text(encoding="utf-8").split())
 
-    assert _MAX_CHANGED_FILES == 32
+    assert _MAX_CHANGED_FILES == 128
     assert f">{_MAX_CHANGED_FILES} changed files" in skill
     assert f"maximum of {_MAX_CHANGED_FILES} changed files" in adr

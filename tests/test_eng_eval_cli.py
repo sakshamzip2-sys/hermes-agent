@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import subprocess
+import tarfile
 from dataclasses import asdict
 from pathlib import Path
 
@@ -10,14 +12,12 @@ import pytest
 
 from plugins.oc_orchestrator.evaluation import (
     CandidateIdentity,
-    EvaluationPolicy,
-    EvaluationRequest,
     ReviewContext,
     build_review_receipt,
     candidate_code_digest,
 )
-from scripts.eng_eval import _remote_host, build_parser, load_review_receipt, prepare_candidate_inputs
-from scripts.eng_review_workflow import ReviewRuntime
+import scripts.eng_eval as eng_eval
+from scripts.eng_eval import build_parser, load_review_receipt, prepare_candidate_inputs
 
 
 ATTESTATION_KEY = base64.urlsafe_b64encode(b"eng-eval-cli-attestation-key-32bytes").decode()
@@ -91,6 +91,55 @@ def test_trusted_cli_generates_bundle_and_artifact_from_clean_exact_git_candidat
     assert verify.returncode == 0, verify.stderr
 
 
+def test_trusted_cli_ignores_replace_refs_and_inherited_git_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo, base, approved = _repo(tmp_path)
+    approved_tree = _git(repo, "--no-replace-objects", "rev-parse", f"{approved}^{{tree}}")
+    _git(repo, "--no-replace-objects", "checkout", "-qb", "replacement", base)
+    (repo / "candidate.txt").write_text("substituted\n", encoding="utf-8")
+    (repo / "substituted.txt").write_text("not approved\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "replacement")
+    replacement = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "--no-replace-objects", "checkout", "-q", "--detach", approved)
+    _git(repo, "replace", approved, replacement)
+    assert _git(repo, "show", f"{approved}:candidate.txt") == "substituted"
+    hostile_home = tmp_path / "hostile-home"
+    hostile_home.mkdir()
+    fsmonitor_marker = tmp_path / "eval-fsmonitor-ran"
+    fsmonitor = tmp_path / "eval-fsmonitor"
+    fsmonitor.write_text(f"#!/bin/sh\ntouch {fsmonitor_marker}\nexit 0\n", encoding="utf-8")
+    fsmonitor.chmod(0o755)
+    (hostile_home / ".gitconfig").write_text(
+        "[core]\n"
+        f"\tfsmonitor = {fsmonitor}\n"
+        f"\thooksPath = {tmp_path / 'hostile-hooks'}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", os.fspath(hostile_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", os.fspath(hostile_home))
+    monkeypatch.setenv("GIT_DIR", os.fspath(tmp_path / "attacker-git-dir"))
+    monkeypatch.setenv("GIT_WORK_TREE", os.fspath(tmp_path / "attacker-work-tree"))
+
+    candidate, _bundle, artifact = prepare_candidate_inputs(
+        repo=repo,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=approved,
+        destination=tmp_path / "inputs",
+    )
+
+    assert candidate.commit_sha == approved
+    assert candidate.tree_sha == approved_tree
+    with tarfile.open(artifact, "r:") as archive:
+        approved_file = archive.extractfile("candidate.txt")
+        assert approved_file is not None
+        assert approved_file.read() == b"candidate\n"
+        assert "substituted.txt" not in archive.getnames()
+    assert not fsmonitor_marker.exists()
+
+
 def test_trusted_cli_refuses_dirty_candidate(tmp_path: Path):
     repo, base, head = _repo(tmp_path)
     (repo / "untracked-secret.txt").write_text("must not be packaged\n", encoding="utf-8")
@@ -155,98 +204,7 @@ def test_cli_has_no_caller_supplied_request_bundle_artifact_or_evidence_root_fla
     assert "--expected-spec-sha256" in help_text
 
 
-# --- Regression coverage: eval API URL is trusted-config only, never caller env
-import shutil  # noqa: E402
-
-
-def _remote_request() -> EvaluationRequest:
-    candidate = CandidateIdentity(
-        repository="Open-Computer-AI/OpenComputerV2",
-        base_sha="1" * 40,
-        commit_sha="2" * 40,
-        tree_sha="3" * 40,
-        bundle_sha256="4" * 64,
-        artifact_sha256="5" * 64,
-    )
-    context = _context()
-    return EvaluationRequest(
-        run_id="eval-url-001",
-        candidate=candidate,
-        suite="opencomputer.engineering",
-        review_context=context,
-        review_receipts=tuple(
-            build_review_receipt(
-                kind=kind,
-                candidate_code_digest=candidate.code_digest,
-                context=context,
-                checks=[{"name": kind, "passed": True, "evidence": "verified"}],
-                attestation_key=ATTESTATION_KEY,
-            )
-            for kind in ("review", "security")
-        ),
-        policy=EvaluationPolicy(environment="hetzner", ttl_seconds=900, max_cost_micros=250_000),
-    )
-
-
-def _remote_runtime(tmp_path: Path) -> ReviewRuntime:
-    operator = tmp_path / "operator"
-    operator.mkdir()
-    (operator / "pyproject.toml").write_text('[project]\nname = "operator"\n', encoding="utf-8")
-    git = Path(shutil.which("git") or "/usr/bin/git")
-    ssh = Path(shutil.which("ssh") or shutil.which("git") or "/usr/bin/ssh")
-    scp = Path(shutil.which("scp") or shutil.which("git") or "/usr/bin/scp")
-    return ReviewRuntime(
-        profile_home=tmp_path,
-        operator_root=operator,
-        workflow=tmp_path / "workflow.js",
-        git_executable=git,
-        claude_executable=git,
-        bwrap_executable=git,
-        ssh_executable=ssh,
-        scp_executable=scp,
-    )
-
-
-def test_remote_host_url_comes_only_from_trusted_config_not_caller_env(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    request = _remote_request()
-    runtime = _remote_runtime(tmp_path)
-    bundle = tmp_path / "candidate.bundle"
-    artifact = tmp_path / "candidate.tar"
-    key = tmp_path / "eval-key"
-    for path in (bundle, artifact):
-        path.write_bytes(b"x")
-    key.write_text("private key placeholder", encoding="utf-8")
-    key.chmod(0o600)
-    base_remote = {
-        "enabled": True,
-        "api_token_env": "OC_EVAL_API_TOKEN",
-        "ssh_key_file_env": "OC_EVAL_SSH_KEY_FILE",
-        "ttl_seconds": 1800,
-        "max_cost_micros": 250_000,
-    }
-    monkeypatch.setenv("OC_EVAL_API_TOKEN", "scoped-token")
-    monkeypatch.setenv("OC_EVAL_SSH_KEY_FILE", str(key))
-    # A hostile caller sets OC_EVAL_API_URL; it must never redirect the token.
-    monkeypatch.setenv("OC_EVAL_API_URL", "https://attacker.example")
-
-    # Blank trusted URL -> fail closed; the caller-env URL is ignored.
-    with pytest.raises(ValueError, match="required"):
-        _remote_host(
-            request,
-            bundle=bundle,
-            artifact=artifact,
-            remote={**base_remote, "api_url": ""},
-            runtime=runtime,
-        )
-
-    # Trusted URL present -> the host uses exactly that, never the attacker env.
-    host = _remote_host(
-        request,
-        bundle=bundle,
-        artifact=artifact,
-        remote={**base_remote, "api_url": "https://trusted.example"},
-        runtime=runtime,
-    )
-    assert host.api_url == "https://trusted.example"
+def test_production_cli_does_not_expose_unprovisioned_remote_host() -> None:
+    assert not hasattr(eng_eval, "_remote_host")
+    source = Path(eng_eval.__file__).read_text(encoding="utf-8")
+    assert "only local_sandbox evaluation is shipped" in source

@@ -170,8 +170,9 @@ handoff gap, never silently ignored.
    release-key fingerprint. The independently signed manifest binds the complete immutable
    release tree, runtime configs, and commit-pinned launcher/verifier/unit controls. A
    non-secret `RELEASE-MATERIALS RECEIPT` precedes explicit unblock. The deploy worker runs
-   `/opt/opencomputer/deploy-control/eng_deploy.sh` with no arguments; the root-owned,
-   read-only script rehashes every staged material before
+   `/opt/opencomputer/deploy-control/eng_deploy` with no arguments; that root-owned,
+   read-only launcher scrubs shell startup state before the internal control script
+   rehashes every staged material and performs
    activation, and the root launcher verifies the signed release again on every service start.
 
 ## Verification

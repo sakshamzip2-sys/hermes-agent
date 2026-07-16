@@ -30,7 +30,7 @@ def test_versioned_review_workflow_has_bounded_adversarial_fanout():
     assert "pipeline(" in text
     assert text.count("agent(") >= 3
     assert "MAX_CHANGED_FILES" in text
-    assert "const MAX_CHANGED_FILES = 96" in text
+    assert "const MAX_CHANGED_FILES = 128" in text
     assert "FILE_BATCH_SIZE" in text
     assert "REVIEW_JOBS" in text
     assert "FILE_BATCHES.map" in text
@@ -38,6 +38,8 @@ def test_versioned_review_workflow_has_bounded_adversarial_fanout():
     assert "synth" in text.lower()
     assert "unverified" in text.lower()
     assert text.count("Repository path: ${inventory.worktree}") >= 2
+    assert "diff/show subcommand" in text
+    assert "--no-ext-diff --no-textconv" in text
     assert "Edit" not in text
     assert "Write" not in text
 
@@ -53,15 +55,12 @@ def test_review_and_security_skills_invoke_operator_workflow_read_only_with_budg
         assert "--repo <worktree>" in text
 
 
-def test_eval_profile_defaults_remote_execution_off_and_bounded():
+def test_eval_profile_exposes_only_the_shipped_local_environment():
     config = yaml.safe_load((ENG / "config.yaml").read_text(encoding="utf-8"))
     eval_config = config["engineering_eval"]
 
     assert eval_config["environment"] == "local_sandbox"
-    assert eval_config["remote"]["enabled"] is False
-    assert 300 <= eval_config["remote"]["ttl_seconds"] <= 7200
-    assert eval_config["remote"]["max_cost_micros"] > 0
-    assert eval_config["remote"]["api_token_env"] == "OC_EVAL_API_TOKEN"
+    assert "remote" not in eval_config
 
 
 def test_eval_skill_requires_exact_candidate_identity_cleanup_and_evidence_digest():

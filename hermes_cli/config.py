@@ -1368,6 +1368,9 @@ DEFAULT_CONFIG = {
         # Enabled by default for non-local backends (SSH); local is always opt-in
         # via TERMINAL_LOCAL_PERSISTENT env var.
         "persistent_shell": True,
+        # Use only for root-controlled profiles whose fixed entrypoints must start
+        # without inherited shell/loader hooks or PATH lookup.
+        "trusted_startup_environment": False,
     },
 
     "web": {
@@ -6968,6 +6971,7 @@ TERMINAL_CONFIG_ENV_MAP = {
     "docker_orphan_reaper": "TERMINAL_DOCKER_ORPHAN_REAPER",
     "sandbox_dir": "TERMINAL_SANDBOX_DIR",
     "persistent_shell": "TERMINAL_PERSISTENT_SHELL",
+    "trusted_startup_environment": "TERMINAL_TRUSTED_STARTUP_ENVIRONMENT",
 }
 
 

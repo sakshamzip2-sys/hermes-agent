@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 import tarfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -24,8 +26,11 @@ from plugins.oc_orchestrator.evaluation import (
 
 ATTESTATION_KEY = base64.urlsafe_b64encode(b"remote-host-review-attestation-key").decode()
 from plugins.oc_orchestrator.evaluation.remote_host import (
+    _NoRedirectHandler,
+    _PLATFORM_OPENER,
     _REMOTE_SETUP_SCRIPT,
     _REMOTE_SUITE_SCRIPT,
+    _TRUSTED_GIT_SHELL,
     _parse_setup_identity,
     PlatformHttpError,
     PlatformSshBundleHost,
@@ -113,6 +118,51 @@ def _host(tmp_path: Path) -> tuple[PlatformSshBundleHost, EvaluationRequest]:
             operator_root=_clean_operator_repo(tmp_path),
         ),
         _request(bundle, artifact),
+    )
+
+
+def test_platform_http_client_rejects_redirects_and_ambient_proxies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    host, _request_value = _host(tmp_path)
+    captured: dict[str, object] = {}
+
+    def reject_redirect(request, *, timeout):
+        captured["request"] = request
+        captured["timeout"] = timeout
+        raise urllib.error.HTTPError(
+            request.full_url,
+            302,
+            "redirect refused",
+            {"Location": "https://attacker.example.invalid/capture"},
+            None,
+        )
+
+    monkeypatch.setattr(_PLATFORM_OPENER, "open", reject_redirect)
+
+    with pytest.raises(PlatformHttpError) as error:
+        host._request_json("GET", "/v1/eval-leases/example")
+
+    assert error.value.status == 302
+    request = captured["request"]
+    assert isinstance(request, urllib.request.Request)
+    assert request.get_header("Authorization") == "Bearer scoped-token"
+    assert captured["timeout"] == 30
+    assert any(
+        isinstance(handler, urllib.request.ProxyHandler) and handler.proxies == {}
+        for handler in _PLATFORM_OPENER.handlers
+    )
+    assert any(isinstance(handler, _NoRedirectHandler) for handler in _PLATFORM_OPENER.handlers)
+    assert (
+        _NoRedirectHandler().redirect_request(
+            request,
+            None,
+            302,
+            "Found",
+            {},
+            "https://attacker.example.invalid/capture",
+        )
+        is None
     )
 
 
@@ -596,38 +646,31 @@ def test_remote_setup_and_suite_are_separate_and_bound_to_base_and_head():
     assert "operator_sha=$6" in _REMOTE_SETUP_SCRIPT
     assert 'sha256sum "$operator_tar"' in _REMOTE_SETUP_SCRIPT
     assert "OC_OPERATOR_HARNESS_SHA256" in _REMOTE_SETUP_SCRIPT
-    assert "$operator/pyproject.toml" in _REMOTE_SUITE_SCRIPT
-    assert "$operator/tests" in _REMOTE_SUITE_SCRIPT
-    assert "pythonpath=$checkout" in _REMOTE_SUITE_SCRIPT
+    assert 'runner=/opt/opencomputer-eval/bin/oc-eval-gate' in _REMOTE_SUITE_SCRIPT
+    assert '--operator "$operator"' in _REMOTE_SUITE_SCRIPT
+    assert '--behavioral' in _REMOTE_SUITE_SCRIPT
     assert "pytest tests" not in _REMOTE_SUITE_SCRIPT
     assert "ruff check --no-cache ." not in _REMOTE_SUITE_SCRIPT
-    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in _REMOTE_SUITE_SCRIPT
-    assert "run_operator_pytest opencomputer-release" in _REMOTE_SUITE_SCRIPT
-    assert "run_operator_pytest opencomputer-engineering" in _REMOTE_SUITE_SCRIPT
-    assert "run_operator_pytest opencomputer-evaluator" in _REMOTE_SUITE_SCRIPT
-    assert "run_and_record run_operator_pytest" in _REMOTE_SUITE_SCRIPT
+    assert "OC_EVAL_TRUSTED_GATE_UNAVAILABLE" in _REMOTE_SUITE_SCRIPT
+    assert "run_trusted_operator_gate opencomputer.release" in _REMOTE_SUITE_SCRIPT
+    assert "run_trusted_operator_gate opencomputer.engineering" in _REMOTE_SUITE_SCRIPT
+    assert "run_trusted_operator_gate opencomputer.evaluator" in _REMOTE_SUITE_SCRIPT
     assert "run_and_record /opt/opencomputer-eval/.venv/bin/ruff" in _REMOTE_SUITE_SCRIPT
     assert "run_and_record run_candidate_tests" in _REMOTE_SUITE_SCRIPT
     assert 'exit "$final_rc"' in _REMOTE_SUITE_SCRIPT
 
 
-def test_remote_operator_pytest_fails_closed_without_trusted_runner():
-    # Remote operator pytest executes candidate code in the same interpreter
-    # pytest would use to emit success evidence. A malicious candidate can forge
-    # in-process reports, so the remote sandbox must fail closed until a trusted
-    # out-of-process evaluator is available.
+def test_remote_operator_gate_requires_root_owned_external_runner():
     script = _REMOTE_SUITE_SCRIPT
-    marker = "run_operator_pytest() {"
+    marker = "run_trusted_operator_gate() {"
     start = script.index(marker)
     body = script[start : script.index("\n}\n", start) + len("\n}\n")]
 
-    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in body
-    assert "remote_sandbox cannot prove same-process pytest evidence" in body
+    assert 'runner=/opt/opencomputer-eval/bin/oc-eval-gate' in body
+    assert '[ "$owner" != 0 ]' in body
+    assert '[ "$mode" != 555 ]' in body
+    assert "--behavioral" in body
     assert "return 91" in body
-    assert '--junitxml="$junit"' not in body
-    assert "OC_EVAL_PYTEST_JUNIT" not in body
-    assert "OC_EVAL_PYTEST_EVIDENCE_INVALID" not in body
-    assert "validate_pytest_junit" not in script
 
 
 def test_remote_suite_continues_collecting_evidence_after_operator_pytest_fails_closed(
@@ -689,14 +732,14 @@ def test_remote_suite_continues_collecting_evidence_after_operator_pytest_fails_
     script_path.write_text(script, encoding="utf-8")
 
     result = subprocess.run(
-        ("bash", str(script_path), str(root), base, head, "opencomputer.release"),
+        ("bash", str(script_path), str(root), base, head, "opencomputer.release", "a" * 64),
         capture_output=True,
         text=True,
         check=False,
     )
 
     assert result.returncode == 91
-    assert "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED" in result.stdout
+    assert "OC_EVAL_TRUSTED_GATE_UNAVAILABLE" in result.stdout
     assert "## ruff" in result.stdout
     assert "RUFF_RAN" in result.stdout
     assert "## candidate-tests" in result.stdout
@@ -727,7 +770,8 @@ def test_remote_candidate_gate_records_a_named_gap_without_trusted_evidence():
     # targets untouched.
     operator_region = script.replace(body, "")
     assert '"$checkout/$rel"' not in operator_region
-    assert '"$operator/tests"' in operator_region
+    assert "run_trusted_operator_gate" in operator_region
+    assert '--operator "$operator"' in operator_region
 
 
 def test_remote_candidate_gap_does_not_fail_passing_operator_checks(tmp_path: Path):
@@ -759,9 +803,31 @@ def test_remote_candidate_gap_does_not_fail_passing_operator_checks(tmp_path: Pa
         ("git", "rev-parse", "HEAD"), cwd=checkout, capture_output=True, text=True, check=True
     ).stdout.strip()
 
+    operator_hash = "a" * 64
+    runner = tmp_path / "oc-eval-gate"
+    runner.write_text(
+        "#!/bin/sh\n"
+        "label=\nsha=\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    --suite) label=$2; shift 2 ;;\n"
+        "    --operator-sha256) sha=$2; shift 2 ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "printf 'OC_EVAL_TRUSTED_GATE %s %s PASS\\n' \"$label\" \"$sha\"\n",
+        encoding="utf-8",
+    )
+    runner.chmod(0o555)
     script = _REMOTE_SUITE_SCRIPT.replace(
-        '  echo "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED remote_sandbox cannot prove same-process pytest evidence for candidate-executing operator tests; run a trusted external evaluator or out-of-process operator checks ($label)"\n  return 91',
-        '  echo "OPERATOR_CHECK_PASSED $label"\n  return 0',
+        "runner=/opt/opencomputer-eval/bin/oc-eval-gate",
+        f"runner={runner}",
+    ).replace(
+        '  owner=$(stat -c \'%u\' "$runner" 2>/dev/null || echo invalid)',
+        "  owner=0",
+    ).replace(
+        '  mode=$(stat -c \'%a\' "$runner" 2>/dev/null || echo invalid)',
+        "  mode=555",
     ).replace(
         "/opt/opencomputer-eval/.venv/bin/ruff check",
         "remote_ruff",
@@ -770,14 +836,25 @@ def test_remote_candidate_gap_does_not_fail_passing_operator_checks(tmp_path: Pa
     script_path.write_text("remote_ruff() { return 0; }\n" + script, encoding="utf-8")
 
     result = subprocess.run(
-        ("bash", str(script_path), str(root), base, head, "opencomputer.release"),
+        (
+            "bash",
+            str(script_path),
+            str(root),
+            base,
+            head,
+            "opencomputer.release",
+            operator_hash,
+        ),
         capture_output=True,
         text=True,
         check=False,
     )
 
     assert result.returncode == 0
-    assert "OPERATOR_CHECK_PASSED opencomputer-release" in result.stdout
+    assert (
+        f"OC_EVAL_TRUSTED_GATE opencomputer.release {operator_hash} PASS"
+        in result.stdout
+    )
     assert "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED PASS-WITH-NAMED-GAPS" in result.stdout
     assert "tests/test_candidate_added.py" in result.stdout
     assert not sentinel.exists()
@@ -837,6 +914,78 @@ def test_remote_operator_archive_ignores_git_replace_refs(
         project = tar.extractfile("pyproject.toml")
         assert project is not None
         assert b"substituted" not in project.read()
+
+
+def test_remote_trusted_git_ignores_hostile_home_and_xdg_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    operator = _clean_operator_repo(tmp_path)
+    host_root = tmp_path / "host"
+    host_root.mkdir()
+    host, _request_value = _host(host_root)
+    host.operator_root = operator
+
+    hook_marker = tmp_path / "hook-ran"
+    fsmonitor_marker = tmp_path / "fsmonitor-ran"
+    hooks = tmp_path / "hostile-hooks"
+    hooks.mkdir()
+    post_checkout = hooks / "post-checkout"
+    post_checkout.write_text(
+        f'#!/bin/sh\nprintf hook > "{hook_marker}"\n', encoding="utf-8"
+    )
+    post_checkout.chmod(0o700)
+    fsmonitor = tmp_path / "hostile-fsmonitor"
+    fsmonitor.write_text(
+        f'#!/bin/sh\nprintf fsmonitor > "{fsmonitor_marker}"\n', encoding="utf-8"
+    )
+    fsmonitor.chmod(0o700)
+    home = tmp_path / "hostile-home"
+    xdg = tmp_path / "hostile-xdg"
+    home.mkdir()
+    (xdg / "git").mkdir(parents=True)
+    subprocess.run(
+        ("git", "config", "--file", str(home / ".gitconfig"), "core.hooksPath", str(hooks)),
+        check=True,
+    )
+    subprocess.run(
+        (
+            "git",
+            "config",
+            "--file",
+            str(xdg / "git" / "config"),
+            "core.fsmonitor",
+            str(fsmonitor),
+        ),
+        check=True,
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    subprocess.run(("git", "status", "--porcelain"), cwd=operator, check=True)
+    subprocess.run(("git", "checkout", "--detach", "HEAD"), cwd=operator, check=True)
+    assert hook_marker.is_file()
+    assert fsmonitor_marker.is_file()
+    hook_marker.unlink()
+    fsmonitor_marker.unlink()
+
+    host._write_operator_archive(tmp_path / "operator.tar")
+    probe = (
+        _TRUSTED_GIT_SHELL
+        + '\nset -eu\ngit_trusted -C "$1" status --porcelain\n'
+        + 'git_trusted -C "$1" checkout --detach HEAD\n'
+    )
+    subprocess.run(
+        ("bash", "-s", "--", str(operator)),
+        input=probe,
+        text=True,
+        env=os.environ.copy(),
+        check=True,
+    )
+
+    assert _REMOTE_SETUP_SCRIPT.startswith(_TRUSTED_GIT_SHELL)
+    assert _REMOTE_SUITE_SCRIPT.startswith(_TRUSTED_GIT_SHELL)
+    assert not hook_marker.exists()
+    assert not fsmonitor_marker.exists()
 
 
 def test_remote_http_409_blocks_evaluation_without_any_delete(

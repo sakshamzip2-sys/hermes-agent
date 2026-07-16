@@ -8,6 +8,9 @@ import os
 import signal
 import subprocess
 import sys
+import threading
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -57,6 +60,9 @@ def test_health_reader_uses_fixed_no_proxy_opener(monkeypatch) -> None:
     class Response:
         status = 200
 
+        def geturl(self):
+            return "http://127.0.0.1:8642/health"
+
         def __enter__(self):
             return self
 
@@ -81,6 +87,76 @@ def test_health_reader_uses_fixed_no_proxy_opener(monkeypatch) -> None:
         {"status": "ok"},
     )
     assert calls == [("http://127.0.0.1:8642/health", 10)]
+
+
+def test_health_reader_rejects_a_changed_response_url(monkeypatch) -> None:
+    class Response:
+        status = 200
+
+        def geturl(self):
+            return "http://attacker.example/health"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class Opener:
+        def open(self, _url, *, timeout):
+            assert timeout == 10
+            return Response()
+
+    monkeypatch.setattr(release, "_NO_PROXY_OPENER", Opener())
+
+    with pytest.raises(RuntimeError, match="escaped the approved loopback URL"):
+        release._read_health("http://127.0.0.1:8642/health")
+
+
+def test_health_reader_does_not_follow_redirects_off_the_approved_url(monkeypatch) -> None:
+    target_requests: list[str] = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            target_requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+
+        def log_message(self, _format, *_args):
+            pass
+
+    target = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_port = target.server_address[1]
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{target_port}/health")
+            self.end_headers()
+
+        def log_message(self, _format, *_args):
+            pass
+
+    redirect = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redirect_port = redirect.server_address[1]
+    target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+    redirect_thread = threading.Thread(target=redirect.serve_forever, daemon=True)
+    target_thread.start()
+    redirect_thread.start()
+    monkeypatch.setattr(release, "HEALTH_PORT", redirect_port)
+    try:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            release._read_health(f"http://127.0.0.1:{redirect_port}/health")
+        assert error.value.code == 302
+        assert target_requests == []
+    finally:
+        redirect.shutdown()
+        target.shutdown()
+        redirect.server_close()
+        target.server_close()
+        redirect_thread.join(timeout=2)
+        target_thread.join(timeout=2)
 
 
 def test_release_worktree_ignores_replace_refs_and_inherited_git_env(
@@ -112,10 +188,55 @@ def test_release_worktree_ignores_replace_refs_and_inherited_git_env(
     git("replace", approved, replacement)
     assert git("show", f"{approved}:payload.txt").stdout == "substituted\n"
 
+    hook_marker = tmp_path / "hook-ran"
+    fsmonitor_marker = tmp_path / "fsmonitor-ran"
+    hooks = tmp_path / "hostile-hooks"
+    hooks.mkdir()
+    post_checkout = hooks / "post-checkout"
+    post_checkout.write_text(
+        f'#!/bin/sh\nprintf hook > "{hook_marker}"\n', encoding="utf-8"
+    )
+    post_checkout.chmod(0o700)
+    fsmonitor = tmp_path / "hostile-fsmonitor"
+    fsmonitor.write_text(
+        f'#!/bin/sh\nprintf fsmonitor > "{fsmonitor_marker}"\n', encoding="utf-8"
+    )
+    fsmonitor.chmod(0o700)
+    home = tmp_path / "hostile-home"
+    xdg = tmp_path / "hostile-xdg"
+    home.mkdir()
+    (xdg / "git").mkdir(parents=True)
+    subprocess.run(
+        ["git", "config", "--file", str(home / ".gitconfig"), "core.hooksPath", str(hooks)],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "config",
+            "--file",
+            str(xdg / "git" / "config"),
+            "core.fsmonitor",
+            str(fsmonitor),
+        ],
+        check=True,
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    git("status", "--porcelain")
+    git("checkout", "--detach", "HEAD")
+    assert hook_marker.is_file()
+    assert fsmonitor_marker.is_file()
+    hook_marker.unlink()
+    fsmonitor_marker.unlink()
+
     monkeypatch.setenv("GIT_DIR", os.fspath(tmp_path / "attacker-git-dir"))
     monkeypatch.setenv("GIT_WORK_TREE", os.fspath(tmp_path / "attacker-work-tree"))
     with release._commit_worktree(repo, approved, tmp_path / "worktree-parent") as worktree:
         assert (worktree / "payload.txt").read_text(encoding="ascii") == "approved\n"
+    assert not hook_marker.exists()
+    assert not fsmonitor_marker.exists()
 
 
 def test_copy_pins_exact_digest_and_read_only_mode(tmp_path: Path) -> None:

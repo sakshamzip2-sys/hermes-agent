@@ -114,6 +114,9 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
     trusted_key.parent.mkdir(parents=True, exist_ok=True)
     trusted_key.parent.chmod(0o700)
     script = tmp_path / "eng_deploy.sh"
+    openssl = tmp_path / "test-openssl"
+    openssl.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    openssl.chmod(0o755)
     script.write_text(
         DEPLOY.read_text(encoding="utf-8").replace(
             "/opt/opencomputer/deploy-control",
@@ -121,10 +124,16 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
         ).replace(
             "/root/.hermes/deploy-approval/public-key.pem",
             str(trusted_key),
+        ).replace(
+            "/usr/bin/openssl",
+            str(openssl),
         ),
         encoding="utf-8",
     )
     script.chmod(0o755)
+    launcher = tmp_path / "eng_deploy"
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    launcher.chmod(0o555)
     release_helper = tmp_path / "eng_deploy_release.py"
     release_helper.write_text("# test release helper\n", encoding="utf-8")
     release_helper.chmod(0o444)
@@ -139,7 +148,7 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
         "git_commit": "c" * 40,
         "files": {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (script, release_helper, manifest_helper, approval_signer)
+            for path in (launcher, script, release_helper, manifest_helper, approval_signer)
         },
     }
     manifest_path = tmp_path / "control-manifest.json"
@@ -253,13 +262,31 @@ except Exception:
 
     helper = control_root / "eng_deploy_release.py"
     helper.write_text(
-        f"""import os
+        f"""import fcntl
+import os
 from pathlib import Path
 import sys
+import time
 
+concurrent = os.environ.get("FAKE_HELPER_CONCURRENT") == "1"
+if concurrent:
+    lock_path = Path(__file__).with_name("helper-concurrent.lock")
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(73)
 attempts = Path(__file__).with_name("helper-attempts")
 count = int(attempts.read_text() if attempts.exists() else "0") + 1
 attempts.write_text(str(count))
+if concurrent:
+    Path(__file__).with_name("helper-started").touch()
+    release = Path(__file__).with_name("helper-release")
+    deadline = time.monotonic() + 10
+    while not release.exists():
+        if time.monotonic() >= deadline:
+            raise SystemExit(74)
+        time.sleep(0.02)
 arguments = sys.argv[1:]
 commit = arguments[arguments.index("--commit") + 1]
 artifact_sha256 = arguments[arguments.index("--artifact-sha256") + 1]
@@ -288,6 +315,9 @@ Path(__file__).with_name("helper-args").write_text("\\n".join(sys.argv[1:]))
     signer = control_root / "eng_deploy_sign_approval.py"
     signer.write_text("# test signer\n", encoding="utf-8")
     signer.chmod(0o444)
+    launcher = control_root / "eng_deploy"
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    launcher.chmod(0o555)
 
     script = control_root / "eng_deploy.sh"
     script_text = DEPLOY.read_text(encoding="utf-8")
@@ -299,6 +329,9 @@ Path(__file__).with_name("helper-args").write_text("\\n".join(sys.argv[1:]))
         "/root/.hermes/deploy-approval/used": str(used_root),
         "/root/deploy-artifacts": str(artifact_root),
         "/var/lib/opencomputer/deploy-ledger": str(ledger_root),
+        "/root/.hermes/deploy-approval/deploy-flow.lock": str(
+            tmp_path / "deploy-flow.lock"
+        ),
         "/usr/bin/openssl": str(openssl),
         'APPROVAL_DB_TRUST_ROOT="/root"': f'APPROVAL_DB_TRUST_ROOT="{trust_root}"',
         'APPROVAL_DB_ROOT="/root/.hermes/kanban/boards"': (
@@ -321,7 +354,7 @@ Path(__file__).with_name("helper-args").write_text("\\n".join(sys.argv[1:]))
         "git_commit": commit,
         "files": {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (script, helper, manifest_helper, signer)
+            for path in (launcher, script, helper, manifest_helper, signer)
         },
     }
     manifest_path = control_root / "control-manifest.json"
@@ -408,6 +441,7 @@ Path(__file__).with_name("helper-args").write_text("\\n".join(sys.argv[1:]))
         "token": token,
         "token_file": token_file,
         "used_root": used_root,
+        "ledger_root": ledger_root,
         "control_root": control_root,
         "db_path": db_path,
     }
@@ -540,11 +574,13 @@ def test_eval_grader_model_is_guaranteed_different_from_reviewers():
     assert eval_model != security_model, f"eval model {eval_model} must differ from security {security_model}"
 
 
-def test_ops_allowlists_exactly_one_deploy_script_and_eng_does_not():
+def test_ops_allowlists_exactly_one_deploy_launcher_and_eng_does_not():
     ops = yaml.safe_load(OPS_CONFIG.read_text(encoding="utf-8"))
     allow = (ops.get("permissions") or {}).get("allow") or []
-    deploy_rules = [a for a in allow if "eng_deploy.sh" in a]
-    assert len(deploy_rules) == 1, f"engineering-ops must allow exactly one deploy script, got {allow}"
+    deploy_rules = [a for a in allow if "eng_deploy" in a]
+    assert deploy_rules == ["Bash(/opt/opencomputer/deploy-control/eng_deploy)"], (
+        f"engineering-ops must allow only the zero-argument deploy launcher, got {allow}"
+    )
 
     eng = yaml.safe_load(ENG_CONFIG.read_text(encoding="utf-8"))
     eng_allow = (eng.get("permissions") or {}).get("allow") or []
@@ -555,14 +591,19 @@ def test_ops_terminal_is_approval_gated_except_reviewed_entrypoints():
     import tools.permission_rules as pr
 
     cfg = yaml.safe_load(OPS_CONFIG.read_text(encoding="utf-8"))
+    assert cfg["terminal"] == {
+        "backend": "local",
+        "trusted_startup_environment": True,
+    }
+    assert cfg["approvals"]["permissions_ask_mode"] == "deny"
     policy = pr.build_policy(cfg["permissions"])
     assert pr.decide(
         policy,
         "terminal",
-        {"command": "/opt/opencomputer/deploy-control/eng_deploy.sh"},
+        {"command": "/opt/opencomputer/deploy-control/eng_deploy"},
     ).action == "allow"
     assert pr.decide(
-        policy, "terminal", {"command": "<REPO>/scripts/agent_install.sh"}
+        policy, "terminal", {"command": "/opt/opencomputer/deploy-control/agent_install.sh"}
     ).action == "allow"
     assert pr.decide(policy, "terminal", {"command": "cat /root/.hermes/.env"}).action == "ask"
     assert pr.decide(policy, "terminal", {"command": "curl https://example.invalid"}).action == "ask"
@@ -571,14 +612,41 @@ def test_ops_terminal_is_approval_gated_except_reviewed_entrypoints():
         policy, "terminal", {"command": "<REPO>/scripts/agent_monitor.sh --slug demo"}
     ).action == "ask"
     for command in (
-        "<REPO>/scripts/agent_install.sh --slug demo",
-        "<REPO>/scripts/agent_install.sh --slug demo; id",
-        "<REPO>/scripts/agent_install.sh --slug demo && cat /root/.hermes/.env",
+        "/opt/opencomputer/deploy-control/agent_install.sh --slug demo",
+        "/opt/opencomputer/deploy-control/agent_install.sh --slug demo; id",
+        "/opt/opencomputer/deploy-control/agent_install.sh && cat /root/.hermes/.env",
     ):
         assert pr.decide(policy, "terminal", {"command": command}).action == "ask"
     allow = cfg["permissions"]["allow"]
     install_rules = [rule for rule in allow if "agent_install.sh" in rule]
-    assert install_rules == ["Bash(<REPO>/scripts/agent_install.sh)"]
+    assert install_rules == ["Bash(/opt/opencomputer/deploy-control/agent_install.sh)"]
+
+
+def test_ops_gateway_worker_permissions_ask_is_a_hard_deny(monkeypatch):
+    """A gateway worker cannot turn an ask, yolo, or smart verdict into consent."""
+    import tools.approval as approval
+    import tools.permission_rules as pr
+
+    cfg = yaml.safe_load(OPS_CONFIG.read_text(encoding="utf-8"))
+    policy = pr.build_policy(cfg["permissions"])
+    monkeypatch.setattr(pr, "load_live_policy", lambda session_id="": policy)
+    monkeypatch.setattr(approval, "_get_approval_config", lambda: cfg["approvals"])
+    monkeypatch.setattr(approval, "_is_interactive_cli", lambda: False)
+    monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: True)
+    monkeypatch.setattr(approval, "_YOLO_MODE_FROZEN", True)
+    monkeypatch.setenv("HERMES_EXEC_ASK", "1")
+    monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+
+    blocked = approval._check_all_command_guards_impl(
+        "cat /root/.hermes/profiles/engineering-ops/.env", "local"
+    )
+    allowed = approval._check_all_command_guards_impl(
+        "/opt/opencomputer/deploy-control/eng_deploy", "local"
+    )
+
+    assert blocked["approved"] is False
+    assert "permissions_ask_mode is deny" in blocked["message"]
+    assert allowed["approved"] is True
 
 
 def test_ops_skills_do_not_require_an_open_shell():
@@ -587,7 +655,7 @@ def test_ops_skills_do_not_require_an_open_shell():
     deploy_flat = " ".join(deploy.split())
 
     assert deploy.count(
-        'terminal(command="/opt/opencomputer/deploy-control/eng_deploy.sh", timeout=600)'
+        'terminal(command="/opt/opencomputer/deploy-control/eng_deploy", timeout=600)'
     ) == 1
     assert "No model arguments" in deploy
     assert "RELEASE-MATERIALS RECEIPT" in deploy
@@ -1895,6 +1963,79 @@ def test_deploy_shell_retains_token_and_resumes_only_the_same_binding(tmp_path):
     assert "resuming exact previously authorized activation" in resumed.stdout
     assert not Path(fixture["token_file"]).exists()
     assert (Path(fixture["control_root"]) / "helper-attempts").read_text() == "2"
+
+
+def test_deploy_shell_serializes_concurrent_retry_before_replay_mutation(tmp_path):
+    fixture = _deploy_execute_fixture(tmp_path)
+    control_root = Path(fixture["control_root"])
+    token_file = Path(fixture["token_file"])
+    used_root = Path(fixture["used_root"])
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(fixture["home"]),
+        "HERMES_KANBAN_BOARD": str(fixture["board"]),
+        "HERMES_KANBAN_TASK": str(fixture["deploy"]),
+        "FAKE_HELPER_CONCURRENT": "1",
+    }
+    command = ["bash", str(fixture["script"])]
+    first = subprocess.Popen(
+        command,
+        cwd=str(REPO),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    second = None
+    release = control_root / "helper-release"
+    try:
+        started = control_root / "helper-started"
+        deadline = time.monotonic() + 10
+        while not started.exists() and first.poll() is None:
+            if time.monotonic() >= deadline:
+                pytest.fail("first deploy helper did not reach the concurrent barrier")
+            time.sleep(0.02)
+        assert first.poll() is None
+
+        second = subprocess.Popen(
+            command,
+            cwd=str(REPO),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.25)
+
+        assert second.poll() is None, "retry must wait outside replay-state mutation"
+        assert token_file.is_file(), "active recovery must retain its task token"
+        records = list(used_root.iterdir())
+        assert len(records) == 2
+        assert any(path.name.endswith(".intent") for path in records)
+        assert (control_root / "helper-attempts").read_text() == "1"
+
+        release.touch()
+        first_stdout, first_stderr = first.communicate(timeout=10)
+        second_stdout, second_stderr = second.communicate(timeout=10)
+    finally:
+        release.touch(exist_ok=True)
+        for process in (first, second):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    outcomes = [first.returncode, second.returncode]
+    assert outcomes.count(0) == 1, (
+        outcomes,
+        first_stdout + first_stderr,
+        second_stdout + second_stderr,
+    )
+    assert outcomes.count(42) == 1
+    assert "resuming exact previously authorized activation" in second_stdout
+    assert (control_root / "helper-attempts").read_text() == "2"
+    assert not token_file.exists()
+    assert not any(path.name.endswith(".intent") for path in used_root.iterdir())
+    assert len(list(Path(fixture["ledger_root"]).glob("*.json"))) == 1
 
 
 @pytest.mark.parametrize(

@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
-# eng_deploy.sh — the SINGLE allowlisted deploy entrypoint for the engineering pipeline.
+#!/bin/bash
+# eng_deploy.sh — internal Bash control invoked only by the allowlisted eng_deploy launcher.
 #
-# It is the ONLY command the engineering-ops membrane allows for deploy, so the deploy
-# stage cannot improvise a second path. Maya's wired target installs a commit-reproducible
+# The root-owned eng_deploy launcher is the ONLY command the engineering-ops membrane
+# allows for deploy, so the stage cannot improvise a second path. Maya's wired target installs a commit-reproducible
 # wheel into an immutable release directory, atomically switches the service symlink, and
 # verifies commit-bound health with automatic failed-activation recovery.
 #
@@ -14,7 +14,7 @@
 # Never echo a credential here. Prod secrets live in the engineering-ops profile .env and
 # must be consumed by the real deploy command, never printed.
 #
-# Worker usage (exact, no model-authored arguments): eng_deploy.sh
+# Worker usage (exact, no model-authored arguments): /opt/opencomputer/deploy-control/eng_deploy
 # Manual/test usage: eng_deploy.sh --branch <branch> --commit <sha> [--target <name>] [--wheel <path>] [--deploy-task <id>] [--approval-task <id>] [--execute]
 set -euo pipefail
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
@@ -58,6 +58,7 @@ MAYA_SERVICE="hermes-gateway.service"
 MAYA_HEALTH_URL="http://127.0.0.1:8642/health"
 CONTROL_ROOT="/opt/opencomputer/deploy-control"
 DEPLOY_LEDGER_ROOT="/var/lib/opencomputer/deploy-ledger"
+DEPLOY_FLOW_LOCK="/root/.hermes/deploy-approval/deploy-flow.lock"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RELEASE_HELPER="$CONTROL_ROOT/eng_deploy_release.py"
 PYTHON_BIN="/usr/bin/python3"
@@ -97,6 +98,7 @@ if (
 ):
     raise SystemExit(1)
 for name in (
+    "eng_deploy",
     "eng_deploy.sh",
     "eng_deploy_release.py",
     "eng_release_manifest.py",
@@ -136,6 +138,43 @@ else:
     kind = "other"
 print(metadata.st_uid, format(stat.S_IMODE(metadata.st_mode), "o"), kind)
 PY
+}
+
+acquire_deploy_flow_lock() {
+  local previous_umask
+  previous_umask="$(umask)"
+  umask 077
+  if ! exec 9>>"$DEPLOY_FLOW_LOCK"; then
+    umask "$previous_umask"
+    echo "eng_deploy.sh: REFUSE - deployment flow lock could not be opened." >&2
+    exit 77
+  fi
+  umask "$previous_umask"
+  if ! "$PYTHON_BIN" -I - "$DEPLOY_FLOW_LOCK" 9 <<'PY'
+import fcntl
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+fd = int(sys.argv[2])
+path_metadata = os.lstat(path)
+fd_metadata = os.fstat(fd)
+if (
+    not stat.S_ISREG(path_metadata.st_mode)
+    or path_metadata.st_uid != os.geteuid()
+    or stat.S_IMODE(path_metadata.st_mode) != 0o600
+    or path_metadata.st_nlink != 1
+    or (path_metadata.st_dev, path_metadata.st_ino)
+    != (fd_metadata.st_dev, fd_metadata.st_ino)
+):
+    raise SystemExit(1)
+fcntl.flock(fd, fcntl.LOCK_EX)
+PY
+  then
+    echo "eng_deploy.sh: REFUSE - deployment flow lock is unsafe." >&2
+    exit 77
+  fi
 }
 
 hash_artifact() {
@@ -541,8 +580,9 @@ if not db_path.is_absolute() or db_path.is_symlink() or not db_path.is_file():
 conn = None
 
 def open_connection():
-    candidate = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    candidate = sqlite3.connect(str(db_path), timeout=5.0)
     candidate.row_factory = sqlite3.Row
+    candidate.execute("PRAGMA query_only=ON")
     candidate.execute("PRAGMA busy_timeout=5000")
     return candidate
 
@@ -843,6 +883,10 @@ case "$TARGET" in
     esac
     [ -f "$RELEASE_HELPER" ] || { echo "eng_deploy.sh: release helper is missing." >&2; exit 70; }
     echo "eng_deploy.sh: starting atomic local release service=$MAYA_SERVICE target=$TARGET"
+    # The helper's own lock is deliberately nonblocking. Hold a separate blocking
+    # shell-flow lock before touching replay state so a concurrent retry cannot
+    # mistake the active helper's pre-journal window for an abandoned activation.
+    acquire_deploy_flow_lock
     verify_release_materials_unchanged
     # Persist an exact activation intent before spending the token. This closes the
     # crash window between the replay write and helper startup while keeping every
@@ -1102,8 +1146,12 @@ PY
         echo "eng_deploy.sh: REFUSE - this signed approval token is already spent; it already completed its one-use deployment." >&2
         exit 77
       fi
-      remove_task_token
-      echo "eng_deploy.sh: cleaned retained token for an already completed activation."
+      if [ -e "$APPROVAL_TOKEN_FILE" ] || [ -L "$APPROVAL_TOKEN_FILE" ]; then
+        remove_task_token
+        echo "eng_deploy.sh: cleaned retained token for an already completed activation."
+      else
+        echo "eng_deploy.sh: concurrent activation already completed and cleaned its task token."
+      fi
       echo "DEPLOY: EXECUTE OK (branch=$BRANCH commit=$COMMIT target=$TARGET host=local service=$MAYA_SERVICE ts=$STAMP)"
       exit 0
     fi

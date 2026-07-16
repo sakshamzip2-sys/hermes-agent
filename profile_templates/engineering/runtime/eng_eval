@@ -37,13 +37,7 @@ PRESERVED_ENV = {
     "OC_REVIEW_ATTESTATION_KEY",
     "TERM",
     "TZ",
-    "OC_EVAL_API_TOKEN",
-    "OC_EVAL_SSH_KEY_FILE",
 }
-# OC_EVAL_API_URL is deliberately NOT preserved: the eval API URL is
-# authoritative operator policy read from trusted profile config, never from the
-# caller environment, so a scoped eval token cannot be redirected to an
-# attacker-controlled endpoint.
 
 
 def fail() -> None:

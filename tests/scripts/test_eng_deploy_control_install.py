@@ -31,10 +31,16 @@ def test_installs_versioned_read_only_control_bundle(tmp_path: Path) -> None:
         check=True,
     )
     sources = {
+        "scripts/eng_deploy": b"#!/bin/sh\nexit 0\n",
         "scripts/eng_deploy.sh": b"#!/bin/sh\nexit 0\n",
         "scripts/eng_deploy_release.py": b"# release helper\n",
         "scripts/eng_release_manifest.py": b"# manifest helper\n",
         "scripts/eng_deploy_sign_approval.py": b"# approval signer\n",
+        "scripts/agent_install.sh": b"#!/bin/sh\nexit 0\n",
+        "scripts/agent_factory_verify.sh": b"#!/bin/sh\nexit 0\n",
+        "profile_templates/engineering-ops/factory-keys.yaml": b"read-only: []\n",
+        "scripts/agent_factory_golden/using-your-skills.md": b"# Skills\n",
+        "scripts/agent_factory_golden/self-evolution-loop.md": b"# Evolution\n",
     }
     for name, data in sources.items():
         path = repo / name
@@ -236,6 +242,7 @@ def test_cli_rejects_modified_installer(tmp_path: Path) -> None:
     )
     sources = {
         installer.INSTALLER_SOURCE: INSTALLER_PATH.read_bytes(),
+        "scripts/eng_deploy": b"#!/bin/sh\nexit 0\n",
         "scripts/eng_deploy.sh": b"#!/bin/sh\nexit 0\n",
         "scripts/eng_deploy_release.py": b"# release helper\n",
         "scripts/eng_release_manifest.py": b"# manifest helper\n",

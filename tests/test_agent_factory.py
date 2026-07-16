@@ -23,12 +23,14 @@ import json
 import os
 import pwd
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
@@ -42,6 +44,37 @@ DEPLOY = SCRIPTS / "eng_deploy.sh"
 GOLDEN = SCRIPTS / "agent_factory_golden"
 OPS_CONFIG = REPO / "profile_templates" / "engineering-ops" / "config.yaml"
 FACTORY_KEYS = REPO / "profile_templates" / "engineering-ops" / "factory-keys.yaml"
+FACTORY_CONTROL_SOURCES = {
+    "agent_install.sh": (INSTALL, 0o555),
+    "agent_factory_verify.sh": (VERIFY, 0o555),
+    "factory-keys.yaml": (FACTORY_KEYS, 0o444),
+    "using-your-skills.md": (GOLDEN / "using-your-skills.md", 0o444),
+    "self-evolution-loop.md": (GOLDEN / "self-evolution-loop.md", 0o444),
+}
+
+
+def _factory_control_manifest() -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "git_commit": FULL_COMMIT,
+        "factory_policy_version": 1,
+        "files": {
+            name: hashlib.sha256(source.read_bytes()).hexdigest()
+            for name, (source, _mode) in FACTORY_CONTROL_SOURCES.items()
+        },
+    }
+
+
+def _factory_control_bytes() -> bytes:
+    return (
+        json.dumps(_factory_control_manifest(), sort_keys=True, separators=(",", ":"))
+        + "\n"
+    ).encode("ascii")
+
+
+FACTORY_CONTROL_BINDING = (
+    "factory-control-v1:sha256:" + hashlib.sha256(_factory_control_bytes()).hexdigest()
+)
 
 PERSONA = """# Support Ops Agent
 
@@ -90,6 +123,19 @@ def _hash(profile_dir: Path) -> str:
     return r.stdout.strip()
 
 
+def _factory_control(root: Path) -> Path:
+    manifest_path = root / "control-manifest.json"
+    if manifest_path.is_file():
+        return root / "agent_install.sh"
+    root.mkdir(parents=True, exist_ok=True)
+    for name, (source, mode) in FACTORY_CONTROL_SOURCES.items():
+        shutil.copy2(source, root / name)
+        (root / name).chmod(mode)
+    manifest_path.write_bytes(_factory_control_bytes())
+    manifest_path.chmod(0o444)
+    return root / "agent_install.sh"
+
+
 def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
@@ -99,6 +145,9 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
     trusted_key.parent.mkdir(parents=True, exist_ok=True)
     trusted_key.parent.chmod(0o700)
     script = tmp_path / "eng_deploy.sh"
+    openssl = tmp_path / "test-openssl"
+    openssl.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    openssl.chmod(0o755)
     script_text = DEPLOY.read_text(encoding="utf-8").replace(
         "/opt/opencomputer/deploy-control",
         str(tmp_path),
@@ -110,11 +159,17 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
         "/root/.hermes/deploy-approval/used",
         str(trust_root / "deploy-approval" / "used"),
     ).replace(
+        "/root/.hermes/deploy-approval/deploy-flow.lock",
+        str(trust_root / "deploy-approval" / "deploy-flow.lock"),
+    ).replace(
         "/root/.hermes/deploy-approval/tokens",
         str(trust_root / "deploy-approval" / "tokens"),
     ).replace(
         "/root/.hermes/release-manifest/public-key.pem",
         str(trust_root / "release-manifest" / "public-key.pem"),
+    ).replace(
+        "/usr/bin/openssl",
+        str(openssl),
     ).replace(
         'APPROVAL_DB_TRUST_ROOT="/root"',
         f'APPROVAL_DB_TRUST_ROOT="{tmp_path}"',
@@ -132,6 +187,9 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
         encoding="utf-8",
     )
     script.chmod(0o755)
+    launcher = tmp_path / "eng_deploy"
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+    launcher.chmod(0o555)
     release_helper = tmp_path / "eng_deploy_release.py"
     release_helper.write_text(
         "import sys\nprint('release-helper ' + ' '.join(sys.argv[1:]))\n",
@@ -149,7 +207,7 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
         "git_commit": FULL_COMMIT,
         "files": {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (script, release_helper, manifest_helper, approval_signer)
+            for path in (launcher, script, release_helper, manifest_helper, approval_signer)
         },
     }
     manifest_path = tmp_path / "control-manifest.json"
@@ -304,6 +362,7 @@ def test_emitter_produces_a_complete_membrane(tmp_path):
     assert "gateway" not in cfg or not (cfg.get("gateway") or {}).get("membrane_bound")
     deny = " ".join(str(x) for x in cfg["permissions"]["deny"])
     assert "agent_install.sh" in deny and "reset" in deny, "deny guardrails present"
+    assert "Bash(*eng_deploy)" in deny and "Bash(*eng_deploy.sh*)" in deny
     # No committed secret in the emitted config.
     assert "api_key" not in (d / "config.yaml").read_text() or "sk-" not in (d / "config.yaml").read_text()
 
@@ -337,11 +396,19 @@ def test_lint_fails_on_anti_recursion(tmp_path):
     assert r.returncode != 0 and "RECURSION" in r.stderr
 
 
-def test_lint_fails_on_forbidden_script_allowlist(tmp_path):
-    """A membrane may not allowlist the privileged install/deploy scripts."""
-    d = _emit(tmp_path)
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "Bash(*agent_install.sh*)",
+        "Bash(/opt/opencomputer/deploy-control/eng_deploy)",
+        "Bash(*eng_deploy.sh*)",
+    ],
+)
+def test_lint_fails_on_forbidden_script_allowlist(tmp_path, rule):
+    """A membrane may not allowlist privileged install/deploy entrypoints."""
+    d = _emit(tmp_path / rule.replace("/", "_").replace("*", "x"))
     cfg = yaml.safe_load((d / "config.yaml").read_text())
-    cfg.setdefault("permissions", {}).setdefault("allow", []).append("Bash(*agent_install.sh*)")
+    cfg.setdefault("permissions", {}).setdefault("allow", []).append(rule)
     (d / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
     r = _lint(d)
     assert r.returncode != 0 and "RECURSION" in r.stderr
@@ -508,7 +575,8 @@ def test_install_filters_creds_by_risk_class_not_union(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(fake_home))
     appr = _mk_approval_board(home, "research-only", h)
     env = {**os.environ, "HERMES_HOME": str(home), "HOME": str(fake_home)}
-    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", appr,
+    installer = _factory_control(home / ".test-factory-control")
+    r = subprocess.run(["bash", str(installer), "--profile-dir", str(d), "--approval-task", appr,
                         "--home", str(home), "--repo", str(REPO), "--accept-shared-uid-risk"],  # NON-sandbox
                        env=env, capture_output=True, text=True)
     assert r.returncode == 0, f"prod install (single-uid path) should succeed: rc={r.returncode} {r.stdout} {r.stderr}"
@@ -565,7 +633,8 @@ def test_revoke_unpublishes_global_skill_category(tmp_path):
     assert _install(d, appr, home).returncode == 0
     assert (home / "skills" / "unpub").is_dir(), "install publishes to global pool"
     env = {**os.environ, "HERMES_HOME": str(home)}
-    subprocess.run(["bash", str(INSTALL), "--slug", "unpub", "--approval-task", appr,
+    installer = _factory_control(home / ".test-factory-control")
+    subprocess.run(["bash", str(installer), "--slug", "unpub", "--approval-task", appr,
                     "--home", str(home), "--sandbox", "--revoke"], env=env, capture_output=True, text=True)
     assert not (home / "skills" / "unpub").exists(), "revoke must unpublish the global skill category"
 
@@ -625,7 +694,7 @@ def _mk_approval_board(home: Path, slug: str, hash_str: str):
         env = {**os.environ, "HERMES_HOME": str(home)}
         return subprocess.run(["oc", "kanban", *args], env=env, capture_output=True, text=True)
     oc(["boards", "create", "mint", "--switch"])
-    title = f"AGENT-MINT APPROVAL: {slug} @ {hash_str}"
+    title = f"AGENT-MINT APPROVAL: {slug} @ {hash_str} {FACTORY_CONTROL_BINDING}"
     appr = json.loads(oc(["--board", "mint", "create", title, "--json"]).stdout)["id"]
     oc(["--board", "mint", "complete", appr, "--summary", "approved by human"])
     return appr
@@ -633,7 +702,8 @@ def _mk_approval_board(home: Path, slug: str, hash_str: str):
 
 def _install(profile_dir, approval_task, home, extra=None):
     env = {**os.environ, "HERMES_HOME": str(home)}
-    args = ["bash", str(INSTALL), "--profile-dir", str(profile_dir),
+    installer = _factory_control(home / ".test-factory-control")
+    args = ["bash", str(installer), "--profile-dir", str(profile_dir),
             "--approval-task", approval_task, "--home", str(home), "--sandbox"]
     if extra:
         args += extra
@@ -644,7 +714,8 @@ def test_install_refuses_without_approval_task(tmp_path):
     d = _emit(tmp_path)
     home = tmp_path / "home"; home.mkdir()
     env = {**os.environ, "HERMES_HOME": str(home)}
-    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--home", str(home), "--sandbox"],
+    installer = _factory_control(home / ".test-factory-control")
+    r = subprocess.run(["bash", str(installer), "--profile-dir", str(d), "--home", str(home), "--sandbox"],
                        env=env, capture_output=True, text=True)
     assert r.returncode == 77, f"no approval must exit 77: rc={r.returncode} {r.stdout} {r.stderr}"
 
@@ -669,10 +740,154 @@ def test_install_refuses_prod_without_os_isolation(tmp_path, monkeypatch):
     h = _hash(d)
     appr = _mk_approval_board(home, "support-ops", h)
     env = {**os.environ, "HERMES_HOME": str(home), "HOME": str(fake_home)}
-    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d),
+    installer = _factory_control(home / ".test-factory-control")
+    r = subprocess.run(["bash", str(installer), "--profile-dir", str(d),
                         "--approval-task", appr, "--home", str(home)],  # NO --sandbox
                        env=env, capture_output=True, text=True)
     assert r.returncode == 79, f"prod install w/o isolation must exit 79: rc={r.returncode} {r.stdout} {r.stderr}"
+
+
+def test_zero_argument_worker_install_from_profile_local_home_succeeds(tmp_path):
+    source_profile = _emit(tmp_path / "source")
+    approved_worktree = tmp_path / "approved-worktree"
+    approved_profile = approved_worktree / "profile_templates" / "support-ops"
+    approved_profile.parent.mkdir(parents=True)
+    shutil.copytree(source_profile, approved_profile)
+    fake_home = tmp_path / "operator-home"
+    home = fake_home / ".hermes"
+    home.mkdir(parents=True)
+    ops_profile = home / "profiles" / "engineering-ops"
+    ops_profile.mkdir(parents=True)
+    (ops_profile / ".ops-sentinel").write_text("isolated\n", encoding="utf-8")
+    (ops_profile / ".env").write_text("FACTORY_TOKEN=placeholder\n", encoding="utf-8")
+    (ops_profile / ".env").chmod(0o600)
+    (home / "config.yaml").write_text(
+        "kanban:\n  worker_uid_map:\n    engineering: daemon\n",
+        encoding="utf-8",
+    )
+    approved_hash = _hash(source_profile)
+    approval = _mk_approval_board(home, "support-ops", approved_hash)
+
+    env = {**os.environ, "HOME": str(fake_home), "HERMES_HOME": str(home)}
+    created = subprocess.run(
+        [
+            "oc",
+            "kanban",
+            "--board",
+            "mint",
+            "create",
+            "install: support-ops",
+            "--assignee",
+            "engineering-ops",
+            "--parent",
+            approval,
+            "--workspace",
+            f"dir:{approved_worktree}",
+            "--json",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    worker = json.loads(created.stdout)["id"]
+
+    test_repo = tmp_path / "operator-repo"
+    installer = _factory_control(test_repo / "scripts")
+    hostile_python_marker = tmp_path / "hostile-python-ran"
+    hostile_python = approved_worktree / ".venv" / "bin" / "python3"
+    hostile_python.parent.mkdir(parents=True)
+    hostile_python.write_text(
+        f"#!/bin/sh\ntouch {hostile_python_marker!s}\nexit 99\n", encoding="utf-8"
+    )
+    hostile_python.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(installer)],
+        cwd=test_repo,
+        env={
+            **env,
+            "HERMES_HOME": str(ops_profile),
+            "HERMES_KANBAN_BOARD": "mint",
+            "HERMES_KANBAN_TASK": worker,
+            "HERMES_GATEWAY_UID": str(pwd.getpwnam("daemon").pw_uid),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "approval verified" in result.stdout
+    assert "content hash matches" in result.stdout
+    assert (home / "profiles" / "support-ops" / "SOUL.md").is_file()
+    assert not (ops_profile / "profiles" / "support-ops").exists()
+    assert not hostile_python_marker.exists(), "candidate-controlled Python executed"
+
+
+def test_zero_argument_worker_rejects_marker_quoted_in_noncanonical_title(tmp_path):
+    fake_home = tmp_path / "operator-home"
+    home = fake_home / ".hermes"
+    home.mkdir(parents=True)
+    approved_worktree = tmp_path / "approved-worktree"
+    approved_worktree.mkdir()
+    env = {**os.environ, "HOME": str(fake_home), "HERMES_HOME": str(home)}
+
+    subprocess.run(
+        ["oc", "kanban", "boards", "create", "mint", "--switch"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    quoted = json.loads(
+        subprocess.run(
+            [
+                "oc", "kanban", "--board", "mint", "create",
+                "REJECTED: AGENT-MINT APPROVAL: support-ops @ sha256:" + "0" * 64,
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )["id"]
+    subprocess.run(
+        ["oc", "kanban", "--board", "mint", "complete", quoted, "--summary", "human"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    worker = json.loads(
+        subprocess.run(
+            [
+                "oc", "kanban", "--board", "mint", "create", "install: support-ops",
+                "--assignee", "engineering-ops", "--parent", quoted,
+                "--workspace", f"dir:{approved_worktree}", "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )["id"]
+
+    installer = _factory_control(home / ".test-factory-control")
+    result = subprocess.run(
+        ["bash", str(installer)],
+        env={
+            **env,
+            "HERMES_KANBAN_BOARD": "mint",
+            "HERMES_KANBAN_TASK": worker,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 77
+    assert "exactly one canonical" in result.stderr
 
 
 def test_sandbox_install_succeeds_end_to_end(tmp_path):
@@ -697,6 +912,100 @@ def test_sandbox_install_succeeds_end_to_end(tmp_path):
         assert "OC_ROUTER_API_KEY=" not in env_file.read_text()
 
 
+def test_update_replaces_global_skill_category_exactly(tmp_path):
+    d = _emit(tmp_path, slug="exact-update")
+    home = tmp_path / "home"
+    home.mkdir()
+    first_hash = _hash(d)
+    first_approval = _mk_approval_board(home, "exact-update", first_hash)
+    assert _install(d, first_approval, home).returncode == 0
+    published = home / "skills" / "exact-update"
+    (published / "stale.md").write_text("must disappear\n", encoding="utf-8")
+    (d / "skills" / "exact-update" / "new.md").write_text("new bytes\n", encoding="utf-8")
+    second_hash = _hash(d)
+    second_approval = _mk_approval_board(home, "exact-update", second_hash)
+
+    result = _install(d, second_approval, home, extra=["--update"])
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (published / "stale.md").exists()
+    assert (published / "new.md").read_text(encoding="utf-8") == "new bytes\n"
+
+
+def test_update_rolls_back_prior_publications_when_later_destination_is_unsafe(tmp_path):
+    d = _emit(tmp_path, slug="rollback-update")
+    home = tmp_path / "home"
+    home.mkdir()
+    first_hash = _hash(d)
+    first_approval = _mk_approval_board(home, "rollback-update", first_hash)
+    assert _install(d, first_approval, home).returncode == 0
+    published = home / "skills" / "rollback-update"
+    (published / "old-only.md").write_text("old\n", encoding="utf-8")
+    old_profile = (home / "profiles" / "rollback-update" / "SOUL.md").read_bytes()
+    old_manifest = (home / "agents" / ".factory-manifest.json").read_bytes()
+    card = home / "agents" / "rollback-update.md"
+    card.unlink()
+    card.symlink_to(tmp_path / "attacker-card")
+    (d / "skills" / "rollback-update" / "new-only.md").write_text("new\n", encoding="utf-8")
+    second_hash = _hash(d)
+    second_approval = _mk_approval_board(home, "rollback-update", second_hash)
+
+    result = _install(d, second_approval, home, extra=["--update"])
+
+    assert result.returncode != 0
+    assert card.is_symlink()
+    assert (published / "old-only.md").read_text(encoding="utf-8") == "old\n"
+    assert not (published / "new-only.md").exists()
+    assert (home / "profiles" / "rollback-update" / "SOUL.md").read_bytes() == old_profile
+    assert (home / "agents" / ".factory-manifest.json").read_bytes() == old_manifest
+
+
+def test_approval_is_invalidated_when_any_control_manifest_byte_changes(tmp_path):
+    d = _emit(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    approved_hash = _hash(d)
+    approval = _mk_approval_board(home, "support-ops", approved_hash)
+    control_root = home / ".test-factory-control"
+    installer = _factory_control(control_root)
+    verifier = control_root / "agent_factory_verify.sh"
+    verifier.chmod(0o755)
+    verifier.write_bytes(verifier.read_bytes() + b"\n# new reviewed control release\n")
+    verifier.chmod(0o555)
+    manifest_path = control_root / "control-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+    manifest["files"]["agent_factory_verify.sh"] = hashlib.sha256(
+        verifier.read_bytes()
+    ).hexdigest()
+    manifest_path.chmod(0o644)
+    manifest_path.write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="ascii",
+    )
+    manifest_path.chmod(0o444)
+
+    result = subprocess.run(
+        [
+            "bash",
+            str(installer),
+            "--profile-dir",
+            str(d),
+            "--approval-task",
+            approval,
+            "--home",
+            str(home),
+            "--sandbox",
+        ],
+        env={**os.environ, "HERMES_HOME": str(home)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 77
+    assert "not a valid human approval" in result.stderr
+
+
 def test_revoke_removes_both_trees(tmp_path):
     d = _emit(tmp_path)
     home = tmp_path / "home"; home.mkdir()
@@ -704,7 +1013,8 @@ def test_revoke_removes_both_trees(tmp_path):
     appr = _mk_approval_board(home, "support-ops", h)
     assert _install(d, appr, home).returncode == 0
     env = {**os.environ, "HERMES_HOME": str(home)}
-    r = subprocess.run(["bash", str(INSTALL), "--slug", "support-ops", "--approval-task", appr,
+    installer = _factory_control(home / ".test-factory-control")
+    r = subprocess.run(["bash", str(installer), "--slug", "support-ops", "--approval-task", appr,
                         "--home", str(home), "--sandbox", "--revoke"],
                        env=env, capture_output=True, text=True)
     assert r.returncode == 0, f"revoke: {r.stdout} {r.stderr}"
@@ -1281,7 +1591,8 @@ def test_ops_allowlists_the_install_script():
     cfg = yaml.safe_load(OPS_CONFIG.read_text())
     allow = cfg["permissions"]["allow"]
     assert any("agent_install.sh" in str(a) for a in allow), "ops must allowlist agent_install.sh"
-    assert any("eng_deploy.sh" in str(a) for a in allow), "ops keeps the deploy allowlist"
+    assert "Bash(/opt/opencomputer/deploy-control/eng_deploy)" in allow
+    assert not any("eng_deploy.sh" in str(a) for a in allow)
 
 
 def test_factory_keys_never_grant_infra_secrets():
@@ -1373,18 +1684,19 @@ def test_accept_shared_uid_installs_to_default_home_but_keeps_gates(tmp_path, mo
     h = _hash(d)
     appr = _mk_approval_board(home, "uidprobe", h)
     env = {**os.environ, "HERMES_HOME": str(home), "HOME": str(fake_home)}
+    installer = _factory_control(home / ".test-factory-control")
     # Without the override: non-sandbox install into the default home w/o isolation -> 79.
-    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", appr,
+    r = subprocess.run(["bash", str(installer), "--profile-dir", str(d), "--approval-task", appr,
                         "--home", str(home), "--repo", str(REPO)], env=env, capture_output=True, text=True)
     assert r.returncode == 79, f"no override must exit 79: {r.returncode} {r.stderr}"
     # With the override: installs, with a loud warning.
-    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", appr,
+    r = subprocess.run(["bash", str(installer), "--profile-dir", str(d), "--approval-task", appr,
                         "--home", str(home), "--repo", str(REPO), "--accept-shared-uid-risk"],
                        env=env, capture_output=True, text=True)
     assert r.returncode == 0 and "INSTALL: OK" in r.stdout and "WARNING" in r.stderr
     assert (home / "profiles" / "uidprobe" / "SOUL.md").is_file()
     # The override does NOT waive the human gate: a bad approval still 77.
-    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", "nope",
+    r = subprocess.run(["bash", str(installer), "--profile-dir", str(d), "--approval-task", "nope",
                         "--home", str(home), "--repo", str(REPO), "--accept-shared-uid-risk"],
                        env=env, capture_output=True, text=True)
     assert r.returncode == 77, f"override must still enforce the human gate: {r.returncode}"
@@ -1421,8 +1733,9 @@ def test_prod_install_accepts_explicit_legacy_swe_oc_stage_profile_alias(tmp_pat
         "HERMES_ENGINEERING_OPS_PROFILE": "swe-oc-ops",
         "HERMES_ENGINEERING_STAGE_PROFILES": "swe-oc",
     }
+    installer = _factory_control(home / ".test-factory-control")
 
-    r = subprocess.run(["bash", str(INSTALL), "--profile-dir", str(d), "--approval-task", appr,
+    r = subprocess.run(["bash", str(installer), "--profile-dir", str(d), "--approval-task", appr,
                         "--home", str(home), "--repo", str(REPO)],
                        env=env, capture_output=True, text=True)
 
@@ -1440,7 +1753,8 @@ def test_revoke_preserves_other_agents_manifest(tmp_path):
     appr2 = _mk_approval_board(home, "agentb", h2)
     assert _install(d2, appr2, home).returncode == 0
     env = {**os.environ, "HERMES_HOME": str(home)}
-    subprocess.run(["bash", str(INSTALL), "--slug", "agenta", "--approval-task",
+    installer = _factory_control(home / ".test-factory-control")
+    subprocess.run(["bash", str(installer), "--slug", "agenta", "--approval-task",
                     _mk_approval_board(home, "agenta", h1), "--home", str(home), "--sandbox", "--revoke"],
                    env=env, capture_output=True, text=True)
     mf = json.loads((home / "agents" / ".factory-manifest.json").read_text())

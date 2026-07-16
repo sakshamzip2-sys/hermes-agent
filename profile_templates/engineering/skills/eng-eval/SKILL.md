@@ -14,7 +14,7 @@ metadata:
 You are the GRADER: a separate process, fresh context, and DIFFERENT model for the LLM
 judgment (`claude -p --model` in step 7). An auxiliary judge also grades your `--goal` run.
 Re-run the gate; never trust stage self-report or edit code/tests. Weak tests are FINDINGS.
-**Know your evaluator.** `local_sandbox` (`remote.enabled: false`) runs operator smoke and
+**Know your evaluator.** The shipped `local_sandbox` runs static operator smoke and
 `ruff`, trusted only for named contracts, plus changed candidate tests with no host filesystem,
 capabilities, secrets, or network. Candidate failure FAILS; green is mandatory
 `PASS-UNTRUSTED` evidence but proves no criterion. Operator pytest remains exit 91 (`OC_EVAL_OPERATOR_PYTEST_UNTRUSTED`); missing evidence is a NAMED GAP.
@@ -110,10 +110,8 @@ scripts cannot redefine the gate. ANY of the following => BLOCKED, never a fallb
 - [ ] receipt missing, placeholder digest, wrong commit/tree/spec/model/suite/workflow,
       or invalid `OC_REVIEW_ATTESTATION_KEY` HMAC
 - [ ] cleanup unconfirmed, evidence digest not durable, TTL expired, budget refusal
-- [ ] any remote parameter (api_url, token var, bootstrap, image, host key, command)
-      sourced from spec/repository -- remote mode only via profile config
-      (`remote.enabled: true`), token/key only in `OC_EVAL_API_TOKEN`/`OC_EVAL_SSH_KEY_FILE`,
-      operator-pinned host key, first-use trust forbidden.
+- [ ] any non-local evaluation environment requested; remote infrastructure is not
+      provisioned or shipped, and the production CLI rejects it.
 The evaluator has no deploy/promotion action; it ends at the unassigned human approval
 card. A candidate-test nonzero result always leaves `ready_for_human_approval=false` and
 FAILS. Plain PASS requires `ready_for_human_approval=true`; step 8 defines the explicit

@@ -171,19 +171,25 @@ never a reconstructed or intended one.
 Take `HASH` (the full `sha256:<64hex>`) from the eval handoff. The approval card is
 UNASSIGNED (no `--assignee`), so the dispatcher structurally cannot spawn onto it; only
 a human can complete an unassigned card, which is exactly the proof `agent_install.sh`
-demands.
+demands. Read the eval card's resolved worktree and bind install/monitor to that exact
+directory; the zero-argument installer derives the approved membrane from the worker
+card's workspace, never from the checkout containing the launcher.
 
 ```
-APPROVAL=$(oc kanban create "AGENT-MINT APPROVAL: <slug> @ ${HASH}" --parent $EVAL \
+FACTORY_WORKTREE=$(oc kanban --board mint-<slug> show "$EVAL" --json | jq -er '.task.workspace_path')
+case "$FACTORY_WORKTREE" in /*) ;; *) echo "eval worktree is not absolute" >&2; exit 1 ;; esac
+APPROVAL=$(oc kanban --board mint-<slug> create "AGENT-MINT APPROVAL: <slug> @ ${HASH} factory-control-v1:sha256:<control-hash>" --parent "$EVAL" \
   --body "Unassigned on purpose — a human completes this from a shell OUTSIDE any agent \
   membrane: oc kanban complete <this-id> --summary 'approved by <name>'. Minting agent \
   <slug>, risk class <class>. CREDENTIAL MANIFEST (names only, injected by ops per \
   factory-keys.yaml): ${ENV_NAME_1}, ${ENV_NAME_2}. Evidence: eval card $EVAL handoff \
   (lint PASS, smoke PASS, hash above)." --json | jq -r .id)
-INSTALL=$(oc kanban create "install: agent_install.sh <slug>" --assignee engineering-ops \
-  --skill eng-agent-install --parent $APPROVAL --max-runtime 900 --max-retries 1 --json | jq -r .id)
-MONITOR=$(oc kanban create "monitor: verify installed <slug> vs .factory-manifest.json" \
-  --assignee engineering-ops --skill eng-monitor --parent $INSTALL --max-runtime 1800 \
+INSTALL=$(oc kanban --board mint-<slug> create "install: agent_install.sh <slug>" --assignee engineering-ops \
+  --skill eng-agent-install --parent "$APPROVAL" --workspace "dir:$FACTORY_WORKTREE" \
+  --max-runtime 900 --max-retries 1 --json | jq -r .id)
+MONITOR=$(oc kanban --board mint-<slug> create "monitor: verify installed <slug> vs .factory-manifest.json" \
+  --assignee engineering-ops --skill eng-monitor --parent "$INSTALL" \
+  --workspace "dir:$FACTORY_WORKTREE" --max-runtime 1800 \
   --max-retries 1 \
   --body "FACTORY MONITOR (not an HTTP soak — a manufactured membrane serves no endpoint). \
 Run the real mechanism: <REPO>/scripts/agent_monitor.sh --slug <slug> --profile-dir \
@@ -200,8 +206,10 @@ factory incident path re-enters the FACTORY, never eng_deploy.sh." \
 
 - **install** (`engineering-ops`, `eng-agent-install` — the ONLY membrane whose
   permissions allowlist `<REPO>/scripts/agent_install.sh`): runs
-  `agent_install.sh --profile-dir <REPO>/profile_templates/<slug> --approval-task
-  $APPROVAL` (`--sandbox` for the staging/E2E path: non-default `HERMES_HOME`, skips
+  zero-argument `agent_install.sh`, which derives `<slug>`, the profile directory,
+  the eval worktree, and `$APPROVAL` from its worker-card workspace and canonical direct
+  parent (`--sandbox` is a trusted-operator
+  staging/E2E path: non-default `HERMES_HOME`, skips
   the OS-isolation preflight, injects NO prod creds). The script is fail-closed and
   re-verifies everything itself: exit 77 = no valid human approval bound to this
   slug+hash (card must be done AND unassigned AND name the slug AND contain the
@@ -280,8 +288,8 @@ and files tickets in our helpdesk."
    with the credential manifest (`${HELPDESK_API_TOKEN}`, side-effecting) in the body;
    install card (`engineering-ops`, `eng-agent-install`); monitor card. Relay the eval
    evidence bundle + the exact completion command to the operator, then WAIT.
-6. Human completes the approval; the install worker runs `agent_install.sh
-   --profile-dir <REPO>/profile_templates/support-ops --approval-task <id>`; monitor
+6. Human completes the approval; the install worker runs zero-argument
+   `agent_install.sh`; monitor
    re-hashes against `.factory-manifest.json` and confirms `support-ops` answers as
    itself.
 

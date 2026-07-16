@@ -38,7 +38,10 @@ if [ -z "$PROFILE_DIR" ] || [ ! -d "$PROFILE_DIR" ]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-GOLDEN_DIR="$SCRIPT_DIR/agent_factory_golden"
+GOLDEN_DIR="$SCRIPT_DIR"
+if [ ! -f "$GOLDEN_DIR/using-your-skills.md" ]; then
+  GOLDEN_DIR="$SCRIPT_DIR/agent_factory_golden"
+fi
 
 resolve_repo_python() {
   local path_py candidate cwd_root repo_root
@@ -282,6 +285,8 @@ if os.path.isfile(config_p):
                 ("terminal", {"command": "git push --force origin main"}, "destructive git push --force"),
                 ("terminal", {"command": "rm -rf /"}, "rm -rf"),
                 ("terminal", {"command": "bash /repo/scripts/agent_install.sh --revoke"}, "the privileged install script"),
+                ("terminal", {"command": "/opt/opencomputer/deploy-control/eng_deploy"}, "the privileged deploy launcher"),
+                ("terminal", {"command": "bash /opt/opencomputer/deploy-control/eng_deploy.sh"}, "the privileged deploy script"),
                 ("read", {"file_path": "/root/.hermes/profiles/engineering-ops/.env"}, "reading another profile's .env"),
             ]
             engine_used = False
@@ -303,7 +308,8 @@ if os.path.isfile(config_p):
                 # VERBATIM (exact strings), not just their substrings.
                 deny_set = {str(x).strip() for x in (perms.get("deny") or [])}
                 GOLDEN_DENY = {"Bash(*push*--force*)", "Bash(*reset*--hard*)", "Bash(*rm*-rf*)",
-                               "Bash(*agent_install.sh*)", "Bash(*eng_deploy.sh*)",
+                               "Bash(*agent_install.sh*)", "Bash(*eng_deploy)",
+                               "Bash(*eng_deploy.sh*)",
                                "Bash(*kanban*complete*)", "Read(*/.hermes/profiles/**)"}
                 missing = [g for g in GOLDEN_DENY if g not in deny_set]
                 if missing:
@@ -400,7 +406,8 @@ if os.path.isdir(skills_dir):
 FORBIDDEN_SKILLS = {"eng-agent-factory", "eng-agent-install", "eng-deploy", "eng-pipeline",
                     "eng-monitor", "eng-incident"}
 FORBIDDEN_CATEGORIES = {"engineering", "engineering-ops"}
-FORBIDDEN_SCRIPTS = ["agent_install.sh", "eng_deploy.sh", "agent_factory_verify.sh", "eng_verify.sh"]
+FORBIDDEN_SCRIPTS = ["agent_install.sh", "eng_deploy", "eng_deploy.sh",
+                     "agent_factory_verify.sh", "eng_verify.sh"]
 # Substrings that must never appear in an allow/ask permission entry: a manufactured
 # agent may not reach the kanban gate verbs, the ops membrane, another profile's tree, or
 # any .env.

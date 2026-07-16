@@ -42,7 +42,7 @@ Use native read/search tools plus the pinned read-only review workflow.
    - IF HEAD ≠ handoff commit, OR SPEC.md missing → **BLOCKED**, stop.
    - IF `git status --porcelain` contains anything except `?? SPEC.md` → **BLOCKED** (tree not clean), stop.
    - **Handoff cross-check:** the `diff --stat` file list is ground truth, the handoff's `changed_files` is the author's claim. Any file present in the diff but absent from the handoff is *undeclared*: force it into the risk map at novelty=hi and record a finding (BLOCKING if it touches auth/tool-dispatch/deploy surfaces, else SHOULD). List undeclared files in the CANDIDATE contract line.
-   - IF the *actual* diff has >32 changed files → the wrapper will refuse; **BLOCKED** with "split required", stop.
+   - IF the *actual* diff has >128 changed files → the wrapper will refuse; **BLOCKED** with "split required", stop.
 
 2. **Risk map (read-only; ≈5 min intent — the enforced bounds live in step 5).** Score each changed file on three factors, each hi/med/lo = 3/2/1; rank by the product blast_radius × likelihood × novelty; break ties by blast_radius.
    - blast_radius: use native repository search to identify importers; touches auth, config, tool dispatch, prompt assembly, shell/subprocess, deploy scripts → hi.

@@ -79,7 +79,11 @@ The release path has four distinct operator-controlled phases:
    fingerprint. The deploy card receives only a non-secret receipt and remains blocked until the
    operator verifies the staged materials and explicitly unblocks it.
 4. **Activate.** The zero-argument worker calls
-   `/opt/opencomputer/deploy-control/eng_deploy.sh`, which rechecks the human
+   `/opt/opencomputer/deploy-control/eng_deploy`. The engineering-ops terminal starts its
+   outer shell through an absolute Bash path with a fixed system `PATH` and no inherited
+   shell/loader startup variables. The launcher then accepts no arguments, repeats that
+   cleanup, and invokes the adjacent `eng_deploy.sh` through absolute
+   `/bin/bash --noprofile --norc`. The script then rechecks the human
    gate, token, receipt, and all staged hashes before recording the exact one-use deployment
    binding and invoking
    `eng_deploy_release.py activate`. Activation verifies the signed tree, atomically installs the
@@ -92,6 +96,13 @@ The release path has four distinct operator-controlled phases:
 The root launcher verifies the manifest signature, complete release-tree digest, runtime config
 digests, and installed control-file digests on every service start before executing the release's
 own Python. Caller-selected trust anchors and systemctl paths are refused.
+
+The pre-Bash launcher can clear inherited startup variables before Bash begins, but no script can
+sanitize the environment used by the dynamic loader that starts its own interpreter. This boundary
+therefore assumes the kernel, `/bin/sh`, its loader and shared libraries, and the service process
+that supplies the launcher's environment are root-controlled and not attacker-writable. An actor
+who can alter those files or inject loader state before `/bin/sh` starts is already inside the host
+execution trust boundary and must be contained by the OS/service manager, not this shell control.
 
 First deployment is supported when no current symlink or release controls exist. If activation
 fails, the activator restores the previous symlink when one existed, restores or removes the prior
@@ -120,7 +131,7 @@ health evidence, and monitor evidence from the actual Maya run.
   a verified release-materials receipt; explicit operator unblock; a v3 Ed25519 approval token
   checked against `/root/.hermes/deploy-approval/public-key.pem`; and a signed release manifest
   checked against `/root/.hermes/release-manifest/public-key.pem`. The only worker entrypoint is
-  `/opt/opencomputer/deploy-control/eng_deploy.sh`, installed from the reviewed commit by
+  `/opt/opencomputer/deploy-control/eng_deploy`, installed from the reviewed commit by
   a trusted operator and never executed from a mutable worktree.
 - **INV-4 - Fail closed.** Missing, stale, mutable, mismatched, or unverifiable privileged evidence
   refuses deployment. A database write, card alone, or caller-supplied key cannot authorize it.

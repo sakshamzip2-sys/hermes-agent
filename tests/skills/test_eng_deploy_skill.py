@@ -8,6 +8,9 @@ def test_eng_deploy_skill_contract() -> None:
     text = SKILL.read_text(encoding="utf-8")
     assert "name: eng-deploy" in text
     assert len(text.splitlines()) <= 250
-    assert "/opt/opencomputer/deploy-control/eng_deploy.sh" in text
+    assert (
+        'terminal(command="/opt/opencomputer/deploy-control/eng_deploy", timeout=600)'
+        in text
+    )
     for heading in ("When to Use", "Prerequisites", "How to Run", "Quick Reference", "Procedure", "Pitfalls", "Verification"):
         assert f"## {heading}" in text

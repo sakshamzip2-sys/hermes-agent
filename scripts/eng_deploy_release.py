@@ -61,10 +61,27 @@ DEFAULT_REVIEW_EXECUTABLES = {
     "scp_executable": Path("/usr/bin/scp"),
 }
 GIT_BIN = Path("/usr/bin/git")
+_TRUSTED_GIT_OPTIONS = (
+    "--no-replace-objects",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+)
 ALLOWED_HEALTH_HOSTS = {"127.0.0.1", "localhost", "::1"}
 HEALTH_PORT = 8642
 HEALTH_PATH = "/health"
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 RELEASE_LAUNCHER = Path("control/launch-hermes-release.sh")
 RELEASE_VERIFIER = Path("control/eng_release_manifest.py")
 RELEASE_UNIT = Path("control/hermes-gateway-release.conf")
@@ -94,7 +111,14 @@ def _run(args: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 def _git_env() -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update({"GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0"})
+    env.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+        }
+    )
     return env
 
 
@@ -102,7 +126,7 @@ def _run_git(args: list[str], **kwargs) -> subprocess.CompletedProcess:
     if "env" in kwargs:
         raise TypeError("Git trust-boundary environment is fixed")
     return _run(
-        [os.fspath(GIT_BIN), "--no-replace-objects", *args], env=_git_env(), **kwargs
+        [os.fspath(GIT_BIN), *_TRUSTED_GIT_OPTIONS, *args], env=_git_env(), **kwargs
     )
 
 
@@ -310,7 +334,10 @@ class _HealthIdentity(NamedTuple):
 
 
 def _read_health(url: str) -> tuple[int, dict[str, object]]:
+    _validate_health_url(url)
     with _NO_PROXY_OPENER.open(url, timeout=10) as response:
+        if response.geturl() != url:
+            raise RuntimeError("health response escaped the approved loopback URL")
         return response.status, json.load(response)
 
 

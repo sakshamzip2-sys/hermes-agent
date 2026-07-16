@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -30,9 +31,13 @@ WORKFLOW = (
 
 
 def _git(repo: Path, *args: str) -> str:
+    env = os.environ.copy()
+    env.pop("GIT_DIR", None)
+    env.pop("GIT_WORK_TREE", None)
     result = subprocess.run(
         ("git", *args),
         cwd=repo,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -156,6 +161,70 @@ def test_manifest_deterministically_binds_repo_diff_spec_and_tree(tmp_path: Path
     assert len(manifest["candidateCodeDigest"]) == 64
 
 
+def test_manifest_ignores_replace_refs_and_inherited_git_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    repo, base, approved = _repo(tmp_path)
+    approved_tree = _git(repo, "--no-replace-objects", "rev-parse", f"{approved}^{{tree}}")
+    approved_diff = subprocess.run(
+        ("git", "--no-replace-objects", "diff", "--binary", f"{base}...{approved}"),
+        cwd=repo,
+        capture_output=True,
+        check=True,
+    ).stdout
+    _git(repo, "--no-replace-objects", "checkout", "-qb", "replacement", base)
+    (repo / "change-0.txt").write_text("substituted\n", encoding="utf-8")
+    (repo / "substituted.txt").write_text("not approved\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "replacement")
+    replacement = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "--no-replace-objects", "checkout", "-q", "--detach", approved)
+    _git(repo, "replace", approved, replacement)
+    assert _git(repo, "show", f"{approved}:change-0.txt") == "substituted"
+    hostile_home = tmp_path / "hostile-home"
+    hostile_home.mkdir()
+    fsmonitor_marker = tmp_path / "review-fsmonitor-ran"
+    fsmonitor = tmp_path / "review-fsmonitor"
+    fsmonitor.write_text(f"#!/bin/sh\ntouch {fsmonitor_marker}\nexit 0\n", encoding="utf-8")
+    fsmonitor.chmod(0o755)
+    (hostile_home / ".gitconfig").write_text(
+        "[core]\n"
+        f"\tfsmonitor = {fsmonitor}\n"
+        f"\thooksPath = {tmp_path / 'hostile-hooks'}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(hostile_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(hostile_home))
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "attacker-git-dir"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "attacker-work-tree"))
+    external_marker = tmp_path / "review-external-diff-ran"
+    external_diff = tmp_path / "review-external-diff"
+    external_diff.write_text(
+        f"#!/bin/sh\ntouch {external_marker}\nexit 99\n", encoding="utf-8"
+    )
+    external_diff.chmod(0o755)
+    attributes = tmp_path / "hostile-attributes"
+    attributes.write_text("*.txt diff=hostile\n", encoding="utf-8")
+    _git(repo, "config", "diff.external", str(external_diff))
+    _git(repo, "config", "diff.hostile.textconv", str(external_diff))
+    _git(repo, "config", "core.attributesFile", str(attributes))
+
+    manifest = build_manifest(
+        repo=repo,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=approved,
+        spec=Path("SPEC.md"),
+    )
+
+    assert manifest["head"] == approved
+    assert manifest["tree"] == approved_tree
+    assert manifest["diffSha256"] == hashlib.sha256(approved_diff).hexdigest()
+    assert manifest["materialFiles"] == ["SPEC.md", "change-0.txt"]
+    assert not fsmonitor_marker.exists()
+    assert not external_marker.exists()
+
+
 def test_rendered_workflow_contains_exact_manifest_and_no_placeholder(tmp_path: Path):
     repo, base, head = _repo(tmp_path)
     manifest = build_manifest(
@@ -177,6 +246,17 @@ def test_rendered_workflow_contains_exact_manifest_and_no_placeholder(tmp_path: 
     assert base in rendered
     assert head in rendered
     assert "/operator/bin/git" in rendered
+    assert (
+        "/operator/bin/git --no-replace-objects -c core.hooksPath=/dev/null "
+        "-c core.fsmonitor=false"
+    ) in rendered
+    assert "--no-ext-diff --no-textconv" in rendered
+
+    wrapper = (Path(__file__).resolve().parents[1] / "scripts" / "eng_review_workflow.py").read_text(
+        encoding="utf-8"
+    )
+    assert "diff --no-ext-diff --no-textconv*" in wrapper
+    assert "show --no-ext-diff --no-textconv*" in wrapper
 
 
 def test_wrapper_rejects_dirty_or_oversized_candidate(tmp_path: Path):
@@ -192,7 +272,7 @@ def test_wrapper_rejects_dirty_or_oversized_candidate(tmp_path: Path):
         )
 
     bounded_repo, bounded_base, bounded_head = _repo(
-        tmp_path / "bounded", changed_files=31
+        tmp_path / "bounded", changed_files=127
     )
     bounded_manifest = build_manifest(
         repo=bounded_repo,
@@ -201,10 +281,10 @@ def test_wrapper_rejects_dirty_or_oversized_candidate(tmp_path: Path):
         head=bounded_head,
         spec=Path("SPEC.md"),
     )
-    assert bounded_manifest["totalChangedFiles"] == 32
+    assert bounded_manifest["totalChangedFiles"] == 128
 
-    large_repo, large_base, large_head = _repo(tmp_path / "large", changed_files=32)
-    with pytest.raises(ValueError, match="33 files.*at most 32 files"):
+    large_repo, large_base, large_head = _repo(tmp_path / "large", changed_files=128)
+    with pytest.raises(ValueError, match="129 files.*at most 128 files"):
         build_manifest(
             repo=large_repo,
             repository="Open-Computer-AI/OpenComputerV2",

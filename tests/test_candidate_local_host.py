@@ -174,6 +174,7 @@ def test_local_host_checks_exact_bundle_runs_fixed_suite_and_removes_checkout(
         bundle,
         artifact,
         workspace_root=tmp_path / "workspaces",
+        operator_root=_operator_repo(tmp_path / "operator"),
         sandbox_binary=_fake_sandbox_binary(),
     )
     monkeypatch.setattr(local_host, "_run", lambda *_args, **_kwargs: (0, "candidate suite ran"))
@@ -235,6 +236,71 @@ def test_local_operator_snapshot_ignores_git_replace_refs(
     assert "substituted" not in (snapshot.root / "pyproject.toml").read_text(encoding="utf-8")
 
 
+def test_local_trusted_git_ignores_hostile_home_and_xdg_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request, bundle, artifact = _fixture(tmp_path)
+    operator = _operator_repo(tmp_path / "operator")
+    hook_marker = tmp_path / "hook-ran"
+    fsmonitor_marker = tmp_path / "fsmonitor-ran"
+    hooks = tmp_path / "hostile-hooks"
+    hooks.mkdir()
+    post_checkout = hooks / "post-checkout"
+    post_checkout.write_text(
+        f'#!/bin/sh\nprintf hook > "{hook_marker}"\n', encoding="utf-8"
+    )
+    post_checkout.chmod(0o700)
+    fsmonitor = tmp_path / "hostile-fsmonitor"
+    fsmonitor.write_text(
+        f'#!/bin/sh\nprintf fsmonitor > "{fsmonitor_marker}"\n', encoding="utf-8"
+    )
+    fsmonitor.chmod(0o700)
+    home = tmp_path / "hostile-home"
+    xdg = tmp_path / "hostile-xdg"
+    home.mkdir()
+    (xdg / "git").mkdir(parents=True)
+    _run(
+        "git",
+        "config",
+        "--file",
+        str(home / ".gitconfig"),
+        "core.hooksPath",
+        str(hooks),
+        cwd=operator,
+    )
+    _run(
+        "git",
+        "config",
+        "--file",
+        str(xdg / "git" / "config"),
+        "core.fsmonitor",
+        str(fsmonitor),
+        cwd=operator,
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    _run("git", "status", "--porcelain", cwd=operator)
+    _run("git", "checkout", "--detach", "HEAD", cwd=operator)
+    assert hook_marker.is_file()
+    assert fsmonitor_marker.is_file()
+    hook_marker.unlink()
+    fsmonitor_marker.unlink()
+
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=operator,
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    lease = host.acquire(request)
+
+    assert not hook_marker.exists()
+    assert not fsmonitor_marker.exists()
+    assert host.release(lease).confirmed_absent is True
+
+
 def test_local_host_rejects_tampered_artifact_before_creating_a_lease(tmp_path: Path):
     request, bundle, artifact = _fixture(tmp_path)
     artifact.write_bytes(artifact.read_bytes() + b"tampered")
@@ -242,6 +308,7 @@ def test_local_host_rejects_tampered_artifact_before_creating_a_lease(tmp_path: 
         bundle,
         artifact,
         workspace_root=tmp_path / "workspaces",
+        operator_root=_operator_repo(tmp_path / "operator"),
         sandbox_binary=_fake_sandbox_binary(),
     )
 
@@ -258,6 +325,7 @@ def test_local_host_rejects_unlisted_suite_but_still_allows_cleanup(tmp_path: Pa
         bundle,
         artifact,
         workspace_root=tmp_path / "workspaces",
+        operator_root=_operator_repo(tmp_path / "operator"),
         sandbox_binary=_fake_sandbox_binary(),
     )
     lease = host.acquire(request)
@@ -283,6 +351,7 @@ def test_local_host_removes_partial_checkout_after_candidate_tree_mismatch(tmp_p
         bundle,
         artifact,
         workspace_root=tmp_path / "workspaces",
+        operator_root=_operator_repo(tmp_path / "operator"),
         sandbox_binary=_fake_sandbox_binary(),
     )
 
@@ -336,6 +405,7 @@ def test_local_host_executes_private_input_snapshots_not_mutable_source_paths(
         bundle,
         artifact,
         workspace_root=tmp_path / "workspaces",
+        operator_root=_operator_repo(tmp_path / "operator"),
         sandbox_binary=_fake_sandbox_binary(),
     )
     monkeypatch.setattr(local_host, "_run", lambda *_args, **_kwargs: (0, "snapshot ran"))
@@ -370,6 +440,7 @@ def test_local_sandbox_binds_operator_harness_read_only(tmp_path: Path):
         bundle,
         artifact,
         workspace_root=tmp_path / "workspaces",
+        operator_root=_operator_repo(tmp_path / "operator"),
         sandbox_binary=_fake_sandbox_binary(),
     )
     lease = host.acquire(request)
@@ -379,6 +450,9 @@ def test_local_sandbox_binds_operator_harness_read_only(tmp_path: Path):
     assert "--ro-bind" in sandbox
     assert str(host.operator_root) in sandbox
     assert "/operator" in sandbox
+    workspace_index = sandbox.index("/workspace")
+    assert sandbox[workspace_index - 2] == "--ro-bind"
+    assert "/scratch" in sandbox
     assert "/operator/scripts/eng_eval_local_smoke.py" in sandbox
     assert "/workspace/tests" not in sandbox
 
@@ -418,19 +492,40 @@ def test_local_sandbox_binds_uv_managed_python_runtime(
         (str(fake_bin / "python"), "-c", "print('ok')"),
     )
 
-    assert "/workspace/.venv/bin/python" in sandbox
+    assert "/opt/oc-eval-venv/bin/python" in sandbox
     assert str(uv_prefix) in sandbox
     assert sandbox.count("--ro-bind") >= 4
+    assert host.release(lease).confirmed_absent is True
+
+
+def test_local_checkout_immutability_check_rejects_candidate_mutation(tmp_path: Path):
+    request, bundle, artifact = _fixture(tmp_path)
+    host = LocalBundleHost(
+        bundle,
+        artifact,
+        workspace_root=tmp_path / "workspaces",
+        operator_root=_operator_repo(tmp_path / "operator"),
+        sandbox_binary=_fake_sandbox_binary(),
+    )
+    lease = host.acquire(request)
+    checkout = host._roots[lease.id] / "candidate"
+    (checkout / "candidate-mutation.txt").write_text("forged\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="changed during evaluation"):
+        host._assert_checkout_immutable(checkout, request)
+
     assert host.release(lease).confirmed_absent is True
 
 
 def test_local_cleanup_can_recover_after_process_memory_is_lost(tmp_path: Path):
     request, bundle, artifact = _fixture(tmp_path)
     workspace_root = tmp_path / "workspaces"
+    operator = _operator_repo(tmp_path / "operator")
     first = LocalBundleHost(
         bundle,
         artifact,
         workspace_root=workspace_root,
+        operator_root=operator,
         sandbox_binary=_fake_sandbox_binary(),
     )
     lease = first.acquire(request)
@@ -440,6 +535,7 @@ def test_local_cleanup_can_recover_after_process_memory_is_lost(tmp_path: Path):
         bundle,
         artifact,
         workspace_root=workspace_root,
+        operator_root=operator,
         sandbox_binary=_fake_sandbox_binary(),
     )
     cleanup = restarted.recover(request)
@@ -694,7 +790,19 @@ def test_local_smoke_static_contract_passes_without_importing_candidate(
     assert "static_contract" in captured.out
 
 
-def test_local_smoke_fails_closed_on_import_time_exit_forgery(
+def test_local_smoke_rejects_removed_behavioral_mode(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    smoke = _load_local_smoke_module()
+    monkeypatch.setattr(smoke, "WORKSPACE", REPO_ROOT)
+
+    assert smoke.main(("--behavioral",)) == 90
+
+    captured = capsys.readouterr()
+    assert "unsupported arguments" in captured.err
+
+
+def test_local_smoke_never_executes_import_time_exit_forgery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     smoke = _load_local_smoke_module()
@@ -713,15 +821,14 @@ def test_local_smoke_fails_closed_on_import_time_exit_forgery(
     )
     monkeypatch.setattr(smoke, "WORKSPACE", workspace)
 
-    assert smoke.main() == 91
+    assert smoke.main() == 0
 
     captured = capsys.readouterr()
-    assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
-    assert "import-time" in captured.err
-    assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
+    assert captured.err == ""
+    assert captured.out.count("OC_EVAL_LOCAL_SMOKE ") == 1
 
 
-def test_local_smoke_fails_closed_on_nested_import_time_forgery(
+def test_local_smoke_never_executes_nested_definition_time_forgery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     smoke = _load_local_smoke_module()
@@ -743,12 +850,45 @@ def test_local_smoke_fails_closed_on_nested_import_time_forgery(
     )
     monkeypatch.setattr(smoke, "WORKSPACE", workspace)
 
-    assert smoke.main() == 91
+    assert smoke.main() == 0
 
     captured = capsys.readouterr()
-    assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
-    assert "import-time" in captured.err
-    assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
+    assert captured.err == ""
+    assert captured.out.count("OC_EVAL_LOCAL_SMOKE ") == 1
+
+
+def test_local_smoke_never_imports_alias_getattr_helper_output_and_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    smoke = _load_local_smoke_module()
+    workspace = tmp_path / "workspace"
+    _write_static_smoke_workspace(
+        workspace,
+        init_source=(
+            "from . import forged_helper\n"
+            "from .core import CandidateIdentity, EvaluationPolicy, ReviewContext, "
+            "candidate_code_digest\n"
+        ),
+    )
+    helper = workspace / "plugins" / "oc_orchestrator" / "evaluation" / "forged_helper.py"
+    helper.write_text(
+        "import builtins\n"
+        "import os\n"
+        "emit = getattr(builtins, 'print')\n"
+        "terminate = getattr(os, '_exit')\n"
+        "emit('OC_EVAL_LOCAL_SMOKE [{\"ok\": true}]')\n"
+        "terminate(0)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(smoke, "WORKSPACE", workspace)
+
+    assert smoke.main() == 0
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out.count("OC_EVAL_LOCAL_SMOKE ") == 1
 
 
 @pytest.mark.parametrize(
@@ -782,7 +922,7 @@ def test_local_smoke_fails_closed_on_nested_import_time_forgery(
         """,
     ),
 )
-def test_local_smoke_fails_closed_on_definition_time_forgery(
+def test_local_smoke_never_executes_definition_time_forgery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -796,12 +936,11 @@ def test_local_smoke_fails_closed_on_definition_time_forgery(
     )
     monkeypatch.setattr(smoke, "WORKSPACE", workspace)
 
-    assert smoke.main() == 91
+    assert smoke.main() == 0
 
     captured = capsys.readouterr()
-    assert "OC_EVAL_LOCAL_SMOKE_FAILED" in captured.err
-    assert "import-time" in captured.err
-    assert "OC_EVAL_LOCAL_SMOKE [" not in captured.out
+    assert captured.err == ""
+    assert captured.out.count("OC_EVAL_LOCAL_SMOKE ") == 1
 
 
 def test_local_smoke_allows_forbidden_calls_inside_function_body(

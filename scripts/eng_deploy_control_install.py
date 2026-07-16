@@ -28,10 +28,16 @@ _DIR_FLAGS = (
 )
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 CONTROL_FILES = {
+    "eng_deploy": ("scripts/eng_deploy", 0o555),
     "eng_deploy.sh": ("scripts/eng_deploy.sh", 0o555),
     "eng_deploy_release.py": ("scripts/eng_deploy_release.py", 0o444),
     "eng_release_manifest.py": ("scripts/eng_release_manifest.py", 0o444),
     "eng_deploy_sign_approval.py": ("scripts/eng_deploy_sign_approval.py", 0o444),
+    "agent_install.sh": ("scripts/agent_install.sh", 0o555),
+    "agent_factory_verify.sh": ("scripts/agent_factory_verify.sh", 0o555),
+    "factory-keys.yaml": ("profile_templates/engineering-ops/factory-keys.yaml", 0o444),
+    "using-your-skills.md": ("scripts/agent_factory_golden/using-your-skills.md", 0o444),
+    "self-evolution-loop.md": ("scripts/agent_factory_golden/self-evolution-loop.md", 0o444),
 }
 
 
@@ -160,6 +166,7 @@ def _manifest_bytes(commit: str, files: dict[str, tuple[str, int, bytes]]) -> by
     manifest = {
         "schema_version": 1,
         "git_commit": commit,
+        "factory_policy_version": 1,
         "files": {name: _sha256(data) for name, (_source, _mode, data) in files.items()},
     }
     return (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")

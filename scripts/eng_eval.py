@@ -32,7 +32,6 @@ from plugins.oc_orchestrator.evaluation import (  # noqa: E402
     redact_evaluation_text,
 )
 from plugins.oc_orchestrator.evaluation.local_host import LocalBundleHost  # noqa: E402
-from plugins.oc_orchestrator.evaluation.remote_host import PlatformSshBundleHost  # noqa: E402
 from scripts.eng_review_workflow import ReviewRuntime, _load_operator_runtime  # noqa: E402
 
 
@@ -53,6 +52,28 @@ _RECEIPT_KEYS = {
     "signature",
 }
 _MAX_INPUT_BYTES = 512 * 1024 * 1024
+_TRUSTED_GIT_OPTIONS = (
+    "--no-replace-objects",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+)
+
+
+def _git_env() -> dict[str, str]:
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    environment.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+        }
+    )
+    return environment
 
 
 def _repository_from_remote_url(value: str) -> str | None:
@@ -95,17 +116,19 @@ def _verify_repository_remote(
 def _git(
     repo: Path,
     *args: str,
+    check: bool = True,
     executable: str | Path = "git",
 ) -> subprocess.CompletedProcess[bytes]:
     completed = subprocess.run(
-        (os.fspath(executable), *args),
+        (os.fspath(executable), *_TRUSTED_GIT_OPTIONS, *args),
         cwd=repo,
         stdin=subprocess.DEVNULL,
         capture_output=True,
+        env=_git_env(),
         timeout=300,
         check=False,
     )
-    if completed.returncode != 0:
+    if check and completed.returncode != 0:
         detail = completed.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"git {' '.join(args)} failed: {detail}")
     return completed
@@ -185,14 +208,14 @@ def prepare_candidate_inputs(
     head_sha = _resolve_commit(repo, head, git_executable=git_executable)
     if head_sha != _resolve_commit(repo, "HEAD", git_executable=git_executable):
         raise ValueError("candidate head does not match the checked-out HEAD")
-    if subprocess.run(
-        (os.fspath(git_executable), "merge-base", "--is-ancestor", base_sha, head_sha),
-        cwd=repo,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=30,
+    if _git(
+        repo,
+        "merge-base",
+        "--is-ancestor",
+        base_sha,
+        head_sha,
         check=False,
+        executable=git_executable,
     ).returncode:
         raise ValueError("candidate base is not an ancestor of head")
     tree_sha = _git(
@@ -274,47 +297,6 @@ def _profile_eval_config(profile_home: Path) -> dict[str, Any]:
     return evaluation
 
 
-def _remote_host(
-    request: EvaluationRequest,
-    *,
-    bundle: Path,
-    artifact: Path,
-    remote: dict[str, Any],
-    runtime: ReviewRuntime,
-) -> PlatformSshBundleHost:
-    if remote.get("enabled") is not True:
-        raise ValueError("remote evaluation is disabled by profile policy")
-    if remote.get("api_token_env") != "OC_EVAL_API_TOKEN":
-        raise ValueError("remote eval token environment name is not allowlisted")
-    if remote.get("ssh_key_file_env") != "OC_EVAL_SSH_KEY_FILE":
-        raise ValueError("remote eval SSH environment name is not allowlisted")
-    if request.policy.ttl_seconds > int(remote.get("ttl_seconds", 0)):
-        raise ValueError("request TTL exceeds the profile remote-eval policy")
-    if request.policy.max_cost_micros > int(remote.get("max_cost_micros", 0)):
-        raise ValueError("request cost exceeds the profile remote-eval policy")
-
-    # The eval API URL is authoritative operator policy only. It must never be
-    # sourced from the caller environment: a scoped eval token combined with a
-    # caller-controlled URL would let an untrusted task redirect the bearer token
-    # to an attacker endpoint.
-    api_url = str(remote.get("api_url") or "").strip()
-    api_token = os.environ.get("OC_EVAL_API_TOKEN", "")
-    ssh_key = os.environ.get("OC_EVAL_SSH_KEY_FILE", "")
-    if not api_url or not api_token or not ssh_key:
-        raise ValueError("remote eval URL, scoped token, and SSH key are required")
-    return PlatformSshBundleHost(
-        api_url=api_url,
-        api_token=api_token,
-        ssh_key_file=ssh_key,
-        bundle_path=bundle,
-        artifact_path=artifact,
-        operator_root=runtime.operator_root,
-        git_executable=runtime.git_executable,
-        ssh_executable=runtime.ssh_executable,
-        scp_executable=runtime.scp_executable,
-    )
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, type=Path)
@@ -347,6 +329,10 @@ def main() -> int:
         if not isinstance(review_models, list):
             raise ValueError("review model allowlist is not configured")
         environment = eval_config.get("environment")
+        if environment != "local_sandbox":
+            raise ValueError(
+                "only local_sandbox evaluation is shipped; remote evaluator infrastructure is not provisioned"
+            )
         ttl_seconds = int(eval_config.get("ttl_seconds", 0))
         max_cost_micros = int(eval_config.get("max_cost_micros", 0))
         policy = EvaluationPolicy(
@@ -405,26 +391,14 @@ def main() -> int:
                 review_receipts=(review, security),
                 policy=policy,
             )
-            if environment == "local_sandbox":
-                host = LocalBundleHost(
-                    bundle,
-                    artifact,
-                    workspace_root=hermes_home / "eval-workspaces",
-                    operator_root=runtime.operator_root,
-                    sandbox_binary=runtime.bwrap_executable,
-                    git_executable=runtime.git_executable,
-                )
-            else:
-                remote = eval_config.get("remote")
-                if not isinstance(remote, dict):
-                    raise ValueError("remote evaluation policy must be an object")
-                host = _remote_host(
-                    request,
-                    bundle=bundle,
-                    artifact=artifact,
-                    remote=remote,
-                    runtime=runtime,
-                )
+            host = LocalBundleHost(
+                bundle,
+                artifact,
+                workspace_root=hermes_home / "eval-workspaces",
+                operator_root=runtime.operator_root,
+                sandbox_binary=runtime.bwrap_executable,
+                git_executable=runtime.git_executable,
+            )
             configured_root = Path(str(eval_config.get("evidence_root", "evals"))).expanduser()
             evidence_root = (
                 configured_root if configured_root.is_absolute() else hermes_home / configured_root

@@ -1977,6 +1977,14 @@ def _get_cron_approval_mode() -> str:
         return "deny"
 
 
+def _get_permissions_ask_mode() -> str:
+    """Return whether ``permissions.ask`` prompts or acts as a hard deny."""
+    mode = str(
+        _get_approval_config().get("permissions_ask_mode", "approve")
+    ).lower().strip()
+    return "deny" if mode == "deny" else "approve"
+
+
 def _strip_shell_comments(command: str) -> str:
     """Strip shell-style comments from a command before LLM assessment.
 
@@ -2837,20 +2845,10 @@ def _check_all_command_guards_impl(command: str, env_type: str,
                        deny_pattern, command[:200])
         return _user_deny_block_result(deny_pattern)
 
-    # --yolo or approvals.mode=off: bypass all approval prompts.
-    # Gateway /yolo is session-scoped; CLI --yolo remains process-scoped.
-    approval_mode = _get_approval_mode()
-    if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled() or approval_mode == "off":
-        return {"approved": True, "message": None}
-
-    if _command_matches_permanent_allowlist(command):
-        return {"approved": True, "message": None}
-
-    # Subagents (platform=="subagent") auto-approve when the user opted them in
-    # via delegation.subagent_auto_approve — delegated work then never blocks on
-    # an escalated approval that has no listener. Hardline/sudo floors above win.
-    if _get_session_platform() == "subagent" and _subagent_auto_approve_enabled():
-        return {"approved": True, "message": None}
+    is_cli = _is_interactive_cli()
+    is_gateway = _is_gateway_approval_context()
+    is_ask = env_var_enabled("HERMES_EXEC_ASK")
+    strict_allowlist = _get_permissions_ask_mode() == "deny"
 
     # Declarative permission rules (model-agnostic) for terminal commands.
     # permissions.mode=yolo bypasses prompts; an explicit permissions.allow rule
@@ -2861,23 +2859,71 @@ def _check_all_command_guards_impl(command: str, env_type: str,
     _perm_ask = False
     try:
         from tools.permission_rules import (
+            MODE_NORMAL as _PERM_MODE_NORMAL,
+            decide as _perm_decide,
             evaluate_tool_call as _perm_eval,
             current_mode as _perm_current_mode,
+            load_live_policy as _perm_load_policy,
         )
 
         _perm_sid = get_current_session_key("default")
-        if _perm_current_mode(_perm_sid) == "yolo":
+        if strict_allowlist:
+            # Resolve the underlying rules with yolo disabled. In this mode an
+            # explicit allow is the only admissible outcome; ask/deny/no-match
+            # all block below. This makes the ops membrane a real allowlist.
+            _strict_policy = _perm_load_policy(_perm_sid)
+            _strict_policy.mode = _PERM_MODE_NORMAL
+            _perm_decision = _perm_decide(
+                _strict_policy, "terminal", {"command": command}
+            )
+        elif _perm_current_mode(_perm_sid) == "yolo":
             return {"approved": True, "message": None}
-        _perm_decision = _perm_eval("terminal", {"command": command}, _perm_sid)
+        else:
+            _perm_decision = _perm_eval("terminal", {"command": command}, _perm_sid)
         if _perm_decision.action == "allow":
             return {"approved": True, "message": None}
         _perm_ask = _perm_decision.action == "ask"
     except Exception:  # noqa: BLE001 — policy must never break the approval path
+        if strict_allowlist:
+            return {
+                "approved": False,
+                "message": (
+                    "BLOCKED: strict non-interactive permission policy could not "
+                    "be evaluated; refusing command."
+                ),
+            }
         _perm_ask = False
 
-    is_cli = _is_interactive_cli()
-    is_gateway = _is_gateway_approval_context()
-    is_ask = env_var_enabled("HERMES_EXEC_ASK")
+    # A credential-bearing headless profile can opt into a strict allowlist by
+    # combining explicit permissions.allow entries with permissions.ask Bash(*)
+    # and this fail-closed mode. Enforce it before every approval bypass,
+    # including yolo/off and subagent auto-approve, so an unattended worker can
+    # never turn an unanswered prompt into consent.
+    if (
+        strict_allowlist
+    ):
+        return {
+            "approved": False,
+            "message": (
+                "BLOCKED: command is not explicitly allowed and "
+                "approvals.permissions_ask_mode is deny."
+            ),
+        }
+
+    # --yolo or approvals.mode=off: bypass recoverable approval prompts.
+    # The strict non-interactive permissions.ask policy above remains a floor.
+    approval_mode = _get_approval_mode()
+    if _YOLO_MODE_FROZEN or is_current_session_yolo_enabled() or approval_mode == "off":
+        return {"approved": True, "message": None}
+
+    if _command_matches_permanent_allowlist(command):
+        return {"approved": True, "message": None}
+
+    # Subagents (platform=="subagent") auto-approve when the user opted them in
+    # via delegation.subagent_auto_approve — delegated work then never blocks on
+    # an escalated approval that has no listener. Hardline/sudo/strict-ask floors win.
+    if _get_session_platform() == "subagent" and _subagent_auto_approve_enabled():
+        return {"approved": True, "message": None}
 
     # Preserve the existing non-interactive behavior: outside CLI/gateway/ask
     # flows, we do not block on approvals and we skip external guard work.
