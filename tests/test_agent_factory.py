@@ -929,6 +929,53 @@ def test_sandbox_install_succeeds_end_to_end(tmp_path):
         assert public_path.resolve() == release_path
 
 
+def test_sandbox_install_accepts_explicit_home_when_parent_home_is_unset(
+    tmp_path, monkeypatch
+):
+    d = _emit(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    h = _hash(d)
+    appr = _mk_approval_board(home, "support-ops", h)
+    monkeypatch.delenv("HOME", raising=False)
+
+    result = _install(d, appr, home)
+
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert (home / "profiles" / "support-ops" / "SOUL.md").is_file()
+
+
+def test_production_install_refuses_when_parent_home_is_unset(tmp_path, monkeypatch):
+    d = _emit(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    h = _hash(d)
+    appr = _mk_approval_board(home, "support-ops", h)
+    monkeypatch.delenv("HOME", raising=False)
+    env = {**os.environ, "HERMES_HOME": str(home)}
+    installer = _factory_control(home / ".test-factory-control")
+
+    result = subprocess.run(
+        [
+            "bash",
+            str(installer),
+            "--profile-dir",
+            str(d),
+            "--approval-task",
+            appr,
+            "--home",
+            str(home),
+            "--accept-shared-uid-risk",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 79
+    assert "HOME is unset" in result.stderr
+
+
 def test_concurrent_installs_preserve_every_agent_in_shared_index(tmp_path):
     home = tmp_path / "home"
     home.mkdir()

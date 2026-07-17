@@ -38,7 +38,7 @@ ARGUMENT_COUNT=$#
 ACTION="install"
 PROFILE_DIR=""
 APPROVAL_TASK=""
-HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
+HOME_DIR="${HERMES_HOME:-${HOME:+$HOME/.hermes}}"
 HOME_EXPLICIT=0
 REPO=""
 SANDBOX=0
@@ -66,6 +66,11 @@ while [ $# -gt 0 ]; do
     *) echo "agent_install.sh: unknown arg: $1" >&2; exit 64 ;;
   esac
 done
+
+if [ -z "$HOME_DIR" ]; then
+  echo "agent_install.sh: REFUSE — set HERMES_HOME or pass --home when HOME is unset." >&2
+  exit 64
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CONTROL_ROOT="${HERMES_AGENT_CONTROL_ROOT:-$SCRIPT_DIR}"
@@ -373,14 +378,18 @@ fi
 # the ops .env must be unreadable by the gateway uid. On a shared-uid host this cannot be
 # satisfied, so a prod install is structurally refused. --sandbox (a non-default test
 # HERMES_HOME, no prod creds) skips this with a loud log — that is the E2E path.
-DEFAULT_HOME="$HOME/.hermes"
+DEFAULT_HOME="${HOME:+$HOME/.hermes}"
 if [ "$SANDBOX" -eq 1 ]; then
-  if [ "$(cd "$HOME_DIR" && pwd)" = "$(cd "$DEFAULT_HOME" 2>/dev/null && pwd || echo /nonexistent)" ]; then
+  if [ -n "$DEFAULT_HOME" ] && [ "$(cd "$HOME_DIR" && pwd)" = "$(cd "$DEFAULT_HOME" 2>/dev/null && pwd || echo /nonexistent)" ]; then
     echo "agent_install.sh: REFUSE — --sandbox may not target the default home ($DEFAULT_HOME)." >&2
     exit 79
   fi
   echo "agent_install.sh: SANDBOX MODE — OS-isolation preflight SKIPPED, NO prod creds injected, home=$HOME_DIR (NOT production)."
 else
+  if [ -z "$DEFAULT_HOME" ]; then
+    echo "agent_install.sh: REFUSE — HOME is unset; cannot establish the production Hermes root." >&2
+    exit 79
+  fi
   ops_profile="${HERMES_ENGINEERING_OPS_PROFILE:-engineering-ops}"
   ops_sentinel="$DEFAULT_HOME/profiles/$ops_profile/.ops-sentinel"
   ops_env="$DEFAULT_HOME/profiles/$ops_profile/.env"
