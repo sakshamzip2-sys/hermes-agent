@@ -39,7 +39,7 @@ LESSON_FIELDS = {
     "recorded_at",
     "receipt_sha256",
 }
-SCHEMA_RECORD = {"schema": "opencomputer.engineering-lessons", "version": 2}
+SCHEMA_RECORD = {"schema": "opencomputer.engineering-lessons", "version": 3}
 RECEIPT_FIELDS = {
     "schema",
     "version",
@@ -49,6 +49,7 @@ RECEIPT_FIELDS = {
     "paths",
     "status",
     "observed_at",
+    "lesson_sha256",
 }
 UNSAFE_MARKUP_RE = re.compile(
     r"```|~~~|`|<!--|-->|<[^>]*>|"
@@ -196,7 +197,7 @@ def _canonical_receipt_bytes(receipt: object) -> tuple[dict, bytes]:
         raise ValueError("lesson receipt has an invalid schema")
     if receipt["schema"] != "opencomputer.engineering-lesson-receipt":
         raise ValueError("lesson receipt has an invalid schema")
-    if receipt["version"] != 1:
+    if receipt["version"] != 2:
         raise ValueError("lesson receipt has an unsupported version")
     source = receipt["source"]
     if source not in SOURCES:
@@ -213,13 +214,14 @@ def _canonical_receipt_bytes(receipt: object) -> tuple[dict, bytes]:
     paths = sorted({_clean_path(path) for path in receipt["paths"]})
     normalized = {
         "schema": receipt["schema"],
-        "version": 1,
+        "version": 2,
         "id": _clean_id(receipt["id"]),
         "commit": _clean_commit(receipt["commit"]),
         "source": source,
         "paths": paths,
         "status": expected_status,
         "observed_at": _clean_recorded_at(receipt["observed_at"]),
+        "lesson_sha256": _clean_digest(receipt["lesson_sha256"]),
     }
     if paths != receipt["paths"] or not paths or len(paths) > 20:
         raise ValueError("receipt paths must contain 1-20 sorted, unique paths")
@@ -239,7 +241,8 @@ def _verify_receipt(
     commit: str,
     source: str,
     paths: list[str],
-) -> str:
+    lesson_sha256: str,
+) -> tuple[str, bytes, bytes]:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -256,6 +259,7 @@ def _verify_receipt(
         or receipt["commit"] != commit
         or receipt["source"] != source
         or receipt["paths"] != paths
+        or receipt["lesson_sha256"] != lesson_sha256
     ):
         raise ValueError("lesson receipt does not match the requested lesson provenance")
     key_metadata = public_key_path.lstat()
@@ -268,8 +272,9 @@ def _verify_receipt(
     key = serialization.load_pem_public_key(public_key_path.read_bytes())
     if not isinstance(key, Ed25519PublicKey):
         raise ValueError("lesson receipt public key must be Ed25519")
+    signature = signature_path.read_bytes()
     try:
-        key.verify(signature_path.read_bytes(), canonical)
+        key.verify(signature, canonical)
     except Exception as exc:
         raise ValueError("lesson receipt signature is invalid") from exc
 
@@ -316,10 +321,128 @@ def _verify_receipt(
     changed_paths = set(changed.stdout.splitlines())
     if not set(paths).issubset(changed_paths):
         raise ValueError("lesson paths are not bound to changes in the trusted commit")
-    return hashlib.sha256(canonical).hexdigest()
+    return hashlib.sha256(canonical).hexdigest(), canonical, signature
 
 
-def _records(store: Path) -> list[dict]:
+def _provenance_paths(store: Path, receipt_sha256: str) -> tuple[Path, Path]:
+    root = store.parent / ".engineering-lessons-provenance"
+    return (
+        root / f"{receipt_sha256}.receipt.json",
+        root / f"{receipt_sha256}.receipt.sig",
+    )
+
+
+def _write_all(descriptor: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError("short provenance write")
+        view = view[written:]
+
+
+def _persist_provenance(
+    store: Path, receipt_sha256: str, receipt: bytes, signature: bytes
+) -> None:
+    receipt_path, signature_path = _provenance_paths(store, receipt_sha256)
+    root = receipt_path.parent
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = root.lstat()
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid not in {0, os.geteuid()}  # windows-footgun: ok - POSIX store
+        or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        raise ValueError("lesson provenance directory has unsafe metadata")
+    for path, payload in ((receipt_path, receipt), (signature_path, signature)):
+        if path.exists():
+            if path.is_symlink() or path.read_bytes() != payload:
+                raise ValueError("lesson provenance artifact conflicts with its digest")
+            continue
+        descriptor = os.open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            _write_all(descriptor, payload)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _read_safe_provenance(path: Path) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(descriptor)
+        named = path.lstat()
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid not in {0, os.geteuid()}  # windows-footgun: ok - POSIX store
+            or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or metadata.st_nlink != 1
+            or (metadata.st_dev, metadata.st_ino) != (named.st_dev, named.st_ino)
+        ):
+            raise ValueError("lesson provenance artifact has unsafe metadata")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 64 * 1024):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _verify_record_provenance(
+    store: Path, record: dict, public_key_path: Path
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    receipt_path, signature_path = _provenance_paths(
+        store, record["receipt_sha256"]
+    )
+    receipt_bytes = _read_safe_provenance(receipt_path)
+    signature = _read_safe_provenance(signature_path)
+    try:
+        parsed = json.loads(receipt_bytes.decode("ascii"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("stored lesson receipt is invalid") from exc
+    receipt, canonical = _canonical_receipt_bytes(parsed)
+    if receipt_bytes != canonical:
+        raise ValueError("stored lesson receipt is not canonical")
+    if hashlib.sha256(canonical).hexdigest() != record["receipt_sha256"]:
+        raise ValueError("stored lesson receipt digest does not match")
+    if (
+        receipt["id"] != record["id"]
+        or receipt["commit"] != record["commit"]
+        or receipt["source"] != record["source"]
+        or receipt["paths"] != record["paths"]
+        or receipt["lesson_sha256"]
+        != hashlib.sha256(record["lesson"].encode("utf-8")).hexdigest()
+    ):
+        raise ValueError("stored lesson receipt does not bind the lesson record")
+    key_metadata = public_key_path.lstat()
+    if (
+        not stat.S_ISREG(key_metadata.st_mode)
+        or key_metadata.st_uid not in {0, os.geteuid()}  # windows-footgun: ok
+        or key_metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        raise ValueError("lesson receipt public key has unsafe metadata")
+    key = serialization.load_pem_public_key(public_key_path.read_bytes())
+    if not isinstance(key, Ed25519PublicKey):
+        raise ValueError("lesson receipt public key must be Ed25519")
+    try:
+        key.verify(signature, canonical)
+    except Exception as exc:
+        raise ValueError("stored lesson receipt signature is invalid") from exc
+
+
+def _records(store: Path, public_key_path: Path) -> list[dict]:
     if not store.exists():
         return []
     records: list[dict] = []
@@ -330,8 +453,10 @@ def _records(store: Path) -> list[dict]:
             item = json.loads(line)
             if item == SCHEMA_RECORD:
                 continue
-            records.append(_validate_record(item))
-        except (json.JSONDecodeError, TypeError, ValueError):
+            record = _validate_record(item)
+            _verify_record_provenance(store, record, public_key_path)
+            records.append(record)
+        except (json.JSONDecodeError, OSError, TypeError, ValueError):
             continue
     return records
 
@@ -350,7 +475,8 @@ def append_lesson(args: argparse.Namespace) -> int:
         and args.public_key.resolve(strict=False) != DEFAULT_PUBLIC_KEY
     ):
         raise ValueError("the production lesson store requires the fixed trusted public key")
-    receipt_sha256 = _verify_receipt(
+    lesson = _clean_lesson(args.lesson)
+    receipt_sha256, receipt_bytes, receipt_signature = _verify_receipt(
         receipt_path=args.receipt,
         signature_path=args.receipt_signature,
         public_key_path=args.public_key,
@@ -359,17 +485,21 @@ def append_lesson(args: argparse.Namespace) -> int:
         commit=commit,
         source=args.source,
         paths=paths,
+        lesson_sha256=hashlib.sha256(lesson.encode("utf-8")).hexdigest(),
     )
     entry = {
         "id": lesson_id,
         "commit": commit,
         "source": args.source,
         "paths": paths,
-        "lesson": _clean_lesson(args.lesson),
+        "lesson": lesson,
         "recorded_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         "receipt_sha256": receipt_sha256,
     }
     args.store.parent.mkdir(parents=True, exist_ok=True)
+    _persist_provenance(
+        args.store, receipt_sha256, receipt_bytes, receipt_signature
+    )
     with args.store.open("a", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         handle.write(json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n")
@@ -389,7 +519,7 @@ def _matches(query: str, lesson_path: str) -> bool:
 def search_lessons(args: argparse.Namespace) -> int:
     queries = [_clean_path(path) for path in args.path]
     matches = [
-        item for item in _records(args.store)
+        item for item in _records(args.store, args.public_key)
         if any(_matches(query, lesson_path) for query in queries for lesson_path in item["paths"])
     ]
     selected = matches[-args.limit:]
@@ -430,6 +560,7 @@ def parser() -> argparse.ArgumentParser:
     search.add_argument("--path", action="append", required=True)
     search.add_argument("--limit", type=int, default=5, choices=range(1, 6))
     search.add_argument("--format", choices=("jsonl", "spec"), default="jsonl")
+    search.add_argument("--public-key", type=Path, default=DEFAULT_PUBLIC_KEY)
     search.set_defaults(func=search_lessons)
     return root
 

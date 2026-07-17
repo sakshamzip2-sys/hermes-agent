@@ -193,6 +193,8 @@ def test_pending_revoke_rolls_forward_after_each_durable_boundary(
 
     state_root = home / ".agent-factory"
     assert (state_root / publisher.TRANSACTION_NAME).is_file()
+    if failpoint in {"after_current", "after_index"}:
+        assert not (home / "agent-releases" / installed.slug / "current").exists()
     monkeypatch.setattr(publisher, "_fault_injection_point", lambda _name: None)
     publisher.recover_pending_transaction(home, state_root)
 

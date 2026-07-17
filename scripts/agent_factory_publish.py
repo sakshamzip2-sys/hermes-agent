@@ -441,13 +441,6 @@ def apply_revoke_transaction(
     home: Path, state_root: Path, transaction: dict[str, object]
 ) -> None:
     slug = str(transaction["slug"])
-    agents = require_owned_directory(home / "agents")
-    index_path = agents / ".factory-manifest.json"
-    index = load_index(index_path)
-    index.pop(slug, None)
-    write_json_atomic(index_path, index)
-    _fault_injection_point("after_index")
-
     releases = require_owned_directory(home / "agent-releases")
     release_root = releases / slug
     if os.path.lexists(release_root):
@@ -456,6 +449,13 @@ def apply_revoke_transaction(
         ensure_safe_current(current)
         unlink_file(current, missing_ok=True)
     _fault_injection_point("after_current")
+
+    agents = require_owned_directory(home / "agents")
+    index_path = agents / ".factory-manifest.json"
+    index = load_index(index_path)
+    index.pop(slug, None)
+    write_json_atomic(index_path, index)
+    _fault_injection_point("after_index")
 
     for destination, target in public_links(home, slug):
         if os.path.lexists(destination):

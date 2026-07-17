@@ -835,8 +835,12 @@ try:
 except Exception:
     print("BAD_APPROVAL_TOKEN")
     sys.exit(0)
-if exp < int(time.time()):
+now = int(time.time())
+if exp <= now:
     print("APPROVAL_TOKEN_EXPIRED")
+    sys.exit(0)
+if exp > now + 600:
+    print("APPROVAL_TOKEN_TTL_INVALID")
     sys.exit(0)
 if not payload.get("nonce"):
     print("BAD_APPROVAL_TOKEN")

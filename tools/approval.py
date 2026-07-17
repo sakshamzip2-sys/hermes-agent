@@ -1980,8 +1980,14 @@ def _get_cron_approval_mode() -> str:
 def _get_permissions_ask_mode() -> str:
     """Return whether ``permissions.ask`` prompts or acts as a hard deny."""
     try:
-        from hermes_cli.config import load_config
+        from hermes_cli.config import fast_safe_load, get_config_path, load_config
 
+        config_path = get_config_path()
+        if config_path.exists():
+            with config_path.open(encoding="utf-8") as handle:
+                raw_config = fast_safe_load(handle) or {}
+            if not isinstance(raw_config, dict):
+                return "deny"
         config = load_config()
         approvals = config.get("approvals", {})
         if not isinstance(approvals, dict):

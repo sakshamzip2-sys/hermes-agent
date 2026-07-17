@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -13,10 +14,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "eng_lessons.py"
+SIGNER = REPO / "scripts" / "eng_lesson_sign_receipt.py"
 
 
 def run(store: Path, *args: str) -> subprocess.CompletedProcess[str]:
     arguments = list(args)
+    private_key_path = store.parent / "lesson-test-private.pem"
+    public_key_path = store.parent / "lesson-test-public.pem"
     if arguments and arguments[0] == "append" and "--receipt" not in arguments:
         def value(flag: str) -> str:
             return arguments[arguments.index(flag) + 1]
@@ -56,31 +60,49 @@ def run(store: Path, *args: str) -> subprocess.CompletedProcess[str]:
         ).stdout.strip()
         arguments[arguments.index("--commit") + 1] = commit
         source = value("--source")
+        if private_key_path.exists():
+            key = serialization.load_pem_private_key(
+                private_key_path.read_bytes(), password=None
+            )
+            assert isinstance(key, Ed25519PrivateKey)
+        else:
+            key = Ed25519PrivateKey.generate()
+            private_key_path.write_bytes(
+                key.private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.PKCS8,
+                    encryption_algorithm=serialization.NoEncryption(),
+                )
+            )
+            private_key_path.chmod(0o600)
+            public_key_path.write_bytes(
+                key.public_key().public_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+                )
+            )
         receipt = {
             "schema": "opencomputer.engineering-lesson-receipt",
-            "version": 1,
+            "version": 2,
             "id": value("--id"),
             "commit": commit,
             "source": source,
             "paths": sorted(set(paths)),
             "status": "healthy" if source == "successful-delivery" else "resolved",
             "observed_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+            "lesson_sha256": hashlib.sha256(
+                value("--lesson").encode("utf-8")
+            ).hexdigest(),
         }
         receipt_bytes = (
             json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n"
         ).encode("ascii")
         receipt_path = repo / "receipt.json"
         signature_path = repo / "receipt.sig"
-        public_key_path = repo / "public.pem"
+        repo_public_key_path = repo / "public.pem"
         receipt_path.write_bytes(receipt_bytes)
-        key = Ed25519PrivateKey.generate()
         signature_path.write_bytes(key.sign(receipt_bytes))
-        public_key_path.write_bytes(
-            key.public_key().public_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PublicFormat.SubjectPublicKeyInfo,
-            )
-        )
+        repo_public_key_path.write_bytes(public_key_path.read_bytes())
         arguments.extend(
             [
                 "--receipt",
@@ -93,6 +115,8 @@ def run(store: Path, *args: str) -> subprocess.CompletedProcess[str]:
                 str(repo),
             ]
         )
+    elif arguments and arguments[0] == "search" and public_key_path.exists():
+        arguments.extend(["--public-key", str(public_key_path)])
     return subprocess.run(
         [sys.executable, str(SCRIPT), "--store", str(store), *arguments],
         text=True,
@@ -130,6 +154,143 @@ def test_postmortem_lesson_compounds_only_for_matching_path(tmp_path: Path):
         store, "search", "--path", "src/unrelated_renderer.py", "--format", "spec",
     )
     assert negative_spec.stdout == "PRIOR LESSONS: none\n"
+
+
+def test_operator_signer_proves_write_retrieve_and_forgery_rejection(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    changed = repo / "src" / "parser.py"
+    changed.parent.mkdir()
+    changed.write_text("fixed = True\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "fix parser"], check=True)
+    commit = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    key = Ed25519PrivateKey.generate()
+    private_key = tmp_path / "release-private.pem"
+    public_key = tmp_path / "release-public.pem"
+    private_key.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    private_key.chmod(0o600)
+    public_key.write_bytes(
+        key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    lesson = "The parser regression test confirmed malformed input remained isolated."
+    receipt = tmp_path / "receipt.json"
+    signature = tmp_path / "receipt.sig"
+    signed = subprocess.run(
+        [
+            sys.executable,
+            str(SIGNER),
+            "--private-key",
+            str(private_key),
+            "--repo",
+            str(repo),
+            "--id",
+            "INC-REAL-1",
+            "--commit",
+            commit,
+            "--source",
+            "resolved-incident",
+            "--path",
+            "src/parser.py",
+            "--lesson",
+            lesson,
+            "--receipt-out",
+            str(receipt),
+            "--signature-out",
+            str(signature),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert signed.returncode == 0, signed.stderr
+    store = tmp_path / "lessons.jsonl"
+    appended = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--store",
+            str(store),
+            "append",
+            "--id",
+            "INC-REAL-1",
+            "--commit",
+            commit,
+            "--source",
+            "resolved-incident",
+            "--path",
+            "src/parser.py",
+            "--lesson",
+            lesson,
+            "--receipt",
+            str(receipt),
+            "--receipt-signature",
+            str(signature),
+            "--public-key",
+            str(public_key),
+            "--repo",
+            str(repo),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert appended.returncode == 0, appended.stderr
+    valid = json.loads(appended.stdout)
+    with store.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    **valid,
+                    "id": "FORGED",
+                    "lesson": "The parser regression test confirmed forged input remained isolated.",
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+    searched = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--store",
+            str(store),
+            "search",
+            "--path",
+            "src/parser.py",
+            "--public-key",
+            str(public_key),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert searched.returncode == 0, searched.stderr
+    rows = [json.loads(line) for line in searched.stdout.splitlines()]
+    assert [row["id"] for row in rows] == ["INC-REAL-1"]
 
 
 def test_postmortem_lesson_does_not_match_an_unrelated_file_in_same_directory(

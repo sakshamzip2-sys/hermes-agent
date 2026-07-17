@@ -2134,6 +2134,28 @@ def test_deploy_shell_rechecks_token_expiry_after_waiting_for_flow_lock(tmp_path
     assert not (Path(fixture["control_root"]) / "helper-attempts").exists()
 
 
+def test_deploy_shell_rejects_signed_token_with_excessive_ttl(tmp_path):
+    fixture = _deploy_execute_fixture(tmp_path, token_exp=int(time.time()) + 3600)
+
+    result = subprocess.run(
+        ["bash", str(fixture["script"])],
+        cwd=str(REPO),
+        env={
+            **os.environ,
+            "HERMES_HOME": str(fixture["home"]),
+            "HERMES_KANBAN_BOARD": str(fixture["board"]),
+            "HERMES_KANBAN_TASK": str(fixture["deploy"]),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 77, result.stdout + result.stderr
+    assert "APPROVAL_TOKEN_TTL_INVALID" in result.stderr
+    assert not (Path(fixture["control_root"]) / "helper-attempts").exists()
+
+
 def test_deploy_shell_rechecks_board_approval_after_waiting_for_flow_lock(tmp_path):
     import fcntl
 
