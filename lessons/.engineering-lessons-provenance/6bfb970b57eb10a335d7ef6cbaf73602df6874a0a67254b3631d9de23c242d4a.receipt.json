@@ -1,0 +1,1 @@
+{"commit":"e0af593056386e615c91c7d4cc036370ef47b842","id":"AUDIT-20260717-PROVENANCE","lesson_sha256":"7becb0bab6e518920c2a293a5f011156cd181a633231777ddd4a2fe88aa6b559","observed_at":"2026-07-17T05:32:09+00:00","paths":["scripts/eng_lessons.py"],"schema":"opencomputer.engineering-lesson-receipt","source":"resolved-incident","status":"resolved","version":2}

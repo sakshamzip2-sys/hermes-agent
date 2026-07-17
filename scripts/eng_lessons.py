@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 DEFAULT_STORE = Path(__file__).resolve().parents[1] / "lessons" / "engineering-lessons.jsonl"
 DEFAULT_REPO = Path(__file__).resolve().parents[1]
 DEFAULT_PUBLIC_KEY = Path("/root/.hermes/release-manifest/public-key.pem")
+REPOSITORY_PUBLIC_KEY = DEFAULT_REPO / "release-trust" / "public-key.pem"
 GIT = Path("/usr/bin/git")
 SOURCES = {"successful-delivery", "resolved-incident"}
 SECRET_RE = re.compile(
@@ -472,7 +473,11 @@ def append_lesson(args: argparse.Namespace) -> int:
         raise ValueError("provide 1-20 repository paths")
     if (
         args.store.resolve(strict=False) == DEFAULT_STORE.resolve(strict=False)
-        and args.public_key.resolve(strict=False) != DEFAULT_PUBLIC_KEY
+        and args.public_key.resolve(strict=False)
+        not in {
+            DEFAULT_PUBLIC_KEY,
+            REPOSITORY_PUBLIC_KEY.resolve(strict=False),
+        }
     ):
         raise ValueError("the production lesson store requires the fixed trusted public key")
     lesson = _clean_lesson(args.lesson)

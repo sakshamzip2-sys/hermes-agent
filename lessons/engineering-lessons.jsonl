@@ -1,1 +1,2 @@
 {"schema":"opencomputer.engineering-lessons","version":2}
+{"commit":"e0af593056386e615c91c7d4cc036370ef47b842","id":"AUDIT-20260717-PROVENANCE","lesson":"The signed provenance regression test confirmed forged lesson rows remained excluded during retrieval.","paths":["scripts/eng_lessons.py"],"receipt_sha256":"6bfb970b57eb10a335d7ef6cbaf73602df6874a0a67254b3631d9de23c242d4a","recorded_at":"2026-07-17T05:32:09+00:00","source":"resolved-incident"}
