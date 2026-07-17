@@ -22,6 +22,10 @@ from unittest import mock
 
 import pytest
 
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="Board ACL tests require POSIX setfacl"
+)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from hermes_cli import kanban_db

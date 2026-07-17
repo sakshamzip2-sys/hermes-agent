@@ -25,6 +25,12 @@ from pathlib import Path
 
 import pytest
 
+if sys.platform == "win32":
+    pytest.skip(
+        "Engineering publication requires POSIX dir_fd and signals",
+        allow_module_level=True,
+    )
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MODULE_PATH = REPO_ROOT / "scripts" / "engineering_publish.py"
 

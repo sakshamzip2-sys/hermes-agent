@@ -11,6 +11,9 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="Deploy controls require POSIX ownership and modes"
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 INSTALLER_PATH = ROOT / "scripts" / "eng_deploy_control_install.py"

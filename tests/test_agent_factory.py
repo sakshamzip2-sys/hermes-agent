@@ -18,11 +18,15 @@ plumbing is exercised on the real kanban engine with manual (claim-free) card co
 from __future__ import annotations
 
 import base64
-import fcntl
+try:
+    import fcntl
+    import pwd
+except ImportError:  # pragma: no cover - module is skipped on Windows
+    fcntl = None
+    pwd = None
 import hashlib
 import json
 import os
-import pwd
 import re
 import shutil
 import sqlite3
@@ -33,6 +37,9 @@ from pathlib import Path
 
 import pytest
 import yaml
+
+if sys.platform == "win32":
+    pytest.skip("Agent factory controls require POSIX primitives", allow_module_level=True)
 
 REPO = Path(__file__).resolve().parents[1]
 FULL_COMMIT = "c" * 40
@@ -1765,6 +1772,21 @@ def test_factory_skills_exist_with_valid_frontmatter():
         fm = yaml.safe_load(text.split("---", 2)[1])
         assert fm["name"] == expect_name
         assert fm.get("license") == "MIT" and "version" in fm
+        assert len(fm["description"]) <= 60
+        assert "windows" not in fm["platforms"]
+        assert text.split("---", 2)[2].lstrip().startswith(
+            f"# {'Agent Factory' if expect_name == 'eng-agent-factory' else 'Agent Install'} Skill"
+        )
+        for heading in (
+            "When to Use",
+            "Prerequisites",
+            "How to Run",
+            "Quick Reference",
+            "Procedure",
+            "Pitfalls",
+            "Verification",
+        ):
+            assert f"## {heading}" in text
 
 
 def test_factory_skill_references_the_deterministic_gate():

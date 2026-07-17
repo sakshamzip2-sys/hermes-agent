@@ -1,17 +1,17 @@
 ---
 name: eng-agent-install
-description: "Agent factory INSTALL stage: runs the single allowlisted install script to place a manufactured agent membrane into a live Hermes home, AFTER a human completed the unassigned AGENT-MINT approval card binding this slug to this exact content hash. Runs as an isolated engineering-ops kanban worker (sole holder of prod credentials). Fail-closed: no valid approval, wrong bytes, or a non-isolated prod host means NO install. Use when working a kanban task whose skill is eng-agent-install."
+description: Install a human-approved manufactured agent membrane.
 version: 1.0.0
 author: OpenComputer
 license: MIT
-platforms: [linux, macos, windows]
+platforms: [linux]
 metadata:
   opencomputer:
     tags: [Engineering, AgentFactory, Install, HumanGate, Ops, Pipeline, Membrane]
     related_skills: [eng-deploy, eng-pipeline, eng-agent-factory, eng-monitor]
 ---
 
-# eng-agent-install — the INSTALL stage (human-gated privilege minting, ops membrane)
+# Agent Install Skill
 
 You are the INSTALL worker in the `engineering-ops` membrane. Installing a manufactured
 agent is PRIVILEGE MINTING: it creates a new autonomous membrane and (in production)
@@ -20,7 +20,18 @@ the AGENT-MINT approval card ("AGENT-MINT APPROVAL: <slug> @ sha256:<hash> facto
 completed by a HUMAN. You run exactly one allowlisted install script and capture its
 output. You never install on your own initiative and never route around the gate.
 
-## Your job (one command)
+## When to Use
+
+Use this skill only for an `eng-agent-install` Kanban card whose direct parent is the
+completed, unassigned AGENT-MINT approval card for the exact membrane hash.
+
+## Prerequisites
+
+- Linux with the engineering-ops profile and its isolated production credentials.
+- A completed, unassigned direct-parent AGENT-MINT approval card.
+- The approved factory worktree and deterministic verification receipt.
+
+## How to Run
 
 Run the single zero-argument allowlisted installer. It derives the membrane slug,
 directory, and approval id from your DIRECT parent approval card:
@@ -47,7 +58,9 @@ Production installs inject risk-class-filtered credentials by name before activa
 Do NOT improvise a second install path — no manual `cp` into `~/.hermes`, no hand-edited
 config, no direct `.env` writes. Those are not allowlisted and are not your job.
 
-## Exit codes (fail-closed; know what each means and do exactly this)
+## Quick Reference
+
+### Exit codes
 
 - **exit 77 — no valid human approval bound to this slug+hash.** The approval card is
   missing, not done, assigned (a worker touched it), names a different slug, or carries
@@ -73,7 +86,9 @@ config, no direct `.env` writes. Those are not allowlisted and are not your job.
 Any non-zero exit: do NOT complete green. Block your card with the real (redacted)
 error. A refused install is a human escalation, not an auto-retry.
 
-## Receipts (complete your card with the install record)
+## Procedure
+
+### Record the receipt
 
 On `INSTALL: OK`, your handoff summary MUST carry:
 
@@ -88,7 +103,7 @@ On `INSTALL: OK`, your handoff summary MUST carry:
 NEVER put a credential, token, or secret value into the summary, the board, or a log
 line. The script injects credentials by name only; keep it that way.
 
-## Restart matrix (what is live immediately vs after a gateway restart)
+### Apply the restart matrix
 
 - **Zero restart** — gallery card (`agents/<slug>.md`), active-release receipt
   (`agents/<slug>.factory.json`), compatibility index (`.factory-manifest.json`), and
@@ -108,7 +123,7 @@ line. The script injects credentials by name only; keep it that way.
   self-contained ops profiles only; if you ever install one, its binding needs a gateway
   re-read (restart).
 
-## Update / revoke (same gate, fresh proof)
+### Update or revoke
 
 - `--update` activates a complete new release with one atomic pointer switch. It is
   gated on a FRESH approval card carrying the NEW hash; a spent approval never
@@ -116,7 +131,9 @@ line. The script injects credentials by name only; keep it that way.
 - `--revoke` removes the active pointer first, then the managed links, release, and
   compatibility-index entry; it still demands a valid approval card naming the slug.
 
-## Rules
+## Pitfalls
+
+### Rules
 
 1. **Human gate is inviolable** — install only after the human completed the AGENT-MINT
    approval card. You can NEVER complete that card yourself: it is unassigned, and the
@@ -132,3 +149,10 @@ line. The script injects credentials by name only; keep it that way.
    risk class) from the ops `.env`; never echo a value anywhere.
 6. **Record the mint** — hash, path, sandbox flag, restart note; the monitor and any
    future update/revoke key off this receipt.
+
+## Verification
+
+Before completing the card, verify the command exited zero, the emitted content hash
+matches the approval, the receipt names the actual install path and sandbox state, and
+the handoff records whether a gateway restart is required. Never report green from a
+partial install or from a retried refusal.
