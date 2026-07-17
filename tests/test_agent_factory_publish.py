@@ -11,6 +11,11 @@ from pathlib import Path
 import pytest
 
 
+pytestmark = pytest.mark.skipif(
+    os.name == "nt", reason="agent factory publication is POSIX-only"
+)
+
+
 REPO = Path(__file__).resolve().parents[1]
 PUBLISHER_PATH = REPO / "scripts" / "agent_factory_publish.py"
 SPEC = importlib.util.spec_from_file_location("agent_factory_publish", PUBLISHER_PATH)
@@ -91,14 +96,16 @@ def test_completed_manifest_is_validated_before_current_switch(tmp_path, monkeyp
     publisher.publish(initial)
     old_target, old_entry = _active_state(home)
     old_index = (home / "agents" / ".factory-manifest.json").read_bytes()
-    real_write_json = publisher.write_json_atomic
+    real_write_json = publisher._write_json_atomic_at
 
-    def write_invalid_manifest(path: Path, value: object, mode: int = 0o600) -> None:
-        if path.name == "manifest-entry.json":
+    def write_invalid_manifest(
+        parent_fd: int, name: str, value: object, mode: int = 0o600
+    ) -> None:
+        if name == "manifest-entry.json":
             value = {"content_hash": initial.content_hash}
-        real_write_json(path, value, mode)
+        real_write_json(parent_fd, name, value, mode)
 
-    monkeypatch.setattr(publisher, "write_json_atomic", write_invalid_manifest)
+    monkeypatch.setattr(publisher, "_write_json_atomic_at", write_invalid_manifest)
     update = _publication(tmp_path, home, marker="b", action="update")
 
     with pytest.raises(SystemExit, match="invalid schema"):
@@ -122,6 +129,20 @@ def test_staged_input_symlink_is_rejected_without_dereference(tmp_path):
     release_root = home / "agent-releases" / "publisher-test"
     assert not (release_root / "current").exists()
     assert not (home / "agents" / ".factory-manifest.json").exists()
+
+
+def test_copy_release_preserves_path_based_helper_api(tmp_path):
+    home = _home(tmp_path)
+    publication = _publication(tmp_path, home, marker="a")
+    release_root = home / "agent-releases" / publication.slug
+    release_root.mkdir(parents=True, mode=0o700)
+
+    release, entry = publisher.copy_release(publication, release_root)
+
+    assert release.parent == release_root
+    assert release.is_dir()
+    assert entry["content_hash"] == publication.content_hash
+    assert publisher.read_manifest_entry(release / "manifest-entry.json") == entry
 
 
 def test_fsync_directory_rejects_symlink(tmp_path):
@@ -219,3 +240,60 @@ def test_symlinked_release_ancestor_is_rejected_before_outside_mutation(tmp_path
         publisher.publish(publication)
 
     assert list(attacker.iterdir()) == []
+
+
+@pytest.mark.parametrize("replacement_kind", ["symlink", "directory"])
+def test_swapped_public_link_ancestor_fails_closed_without_redirected_mutation(
+    tmp_path, monkeypatch, replacement_kind
+):
+    home = _home(tmp_path)
+    publication = _publication(tmp_path, home, marker="a")
+    attacker = tmp_path / "attacker"
+    attacker.mkdir(mode=0o700)
+    (attacker / "sentinel").write_text("outside\n", encoding="utf-8")
+    original = home / "profiles"
+    displaced = home / "profiles.displaced"
+
+    def swap_at_boundary(name: str) -> None:
+        if name != "before_public_links":
+            return
+        original.rename(displaced)
+        if replacement_kind == "symlink":
+            original.symlink_to(attacker, target_is_directory=True)
+        else:
+            attacker.rename(original)
+
+    monkeypatch.setattr(publisher, "_fault_injection_point", swap_at_boundary)
+
+    with pytest.raises(SystemExit, match="changed during publication"):
+        publisher.publish(publication)
+
+    replacement = attacker if replacement_kind == "symlink" else original
+    assert {child.name for child in replacement.iterdir()} == {"sentinel"}
+    assert not (replacement / publication.slug).exists()
+
+
+def test_swapped_release_ancestor_fails_closed_before_release_commit(
+    tmp_path, monkeypatch
+):
+    home = _home(tmp_path)
+    publication = _publication(tmp_path, home, marker="a")
+    attacker = tmp_path / "attacker"
+    attacker.mkdir(mode=0o700)
+    (attacker / "sentinel").write_text("outside\n", encoding="utf-8")
+    releases = home / "agent-releases"
+    displaced = home / "agent-releases.displaced"
+
+    def swap_at_boundary(name: str) -> None:
+        if name != "before_release_commit":
+            return
+        releases.rename(displaced)
+        releases.symlink_to(attacker, target_is_directory=True)
+
+    monkeypatch.setattr(publisher, "_fault_injection_point", swap_at_boundary)
+
+    with pytest.raises(SystemExit, match="changed during publication"):
+        publisher.publish(publication)
+
+    assert {child.name for child in attacker.iterdir()} == {"sentinel"}
+    assert not (attacker / publication.slug).exists()

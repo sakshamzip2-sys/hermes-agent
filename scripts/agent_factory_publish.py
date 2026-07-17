@@ -1,5 +1,10 @@
 #!/usr/bin/python3 -I
-"""Atomically activate or revoke one manufactured-agent release."""
+"""Atomically activate or revoke one manufactured-agent release.
+
+All mutable publication paths are reached from a pinned home directory with
+openat-style operations. A same-UID process may rename entries, but it cannot
+redirect this publisher through a substituted ancestor or symlink.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +13,6 @@ import fcntl
 import json
 import os
 import re
-import shutil
 import stat
 import uuid
 from pathlib import Path
@@ -17,40 +21,213 @@ from pathlib import Path
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 RELEASE_RE = re.compile(r"[0-9a-f]{16}-[0-9a-f]{32}")
 TRANSACTION_NAME = "publication-transaction.json"
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | _O_CLOEXEC
 
 
 def fail(message: str) -> None:
     raise SystemExit(f"agent_factory_publish.py: {message}")
 
 
-def require_owned_directory(path: Path, *, create: bool = False) -> Path:
-    if create:
-        try:
-            path.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-    metadata = path.lstat()
-    if (
-        not stat.S_ISDIR(metadata.st_mode)
-        or stat.S_ISLNK(metadata.st_mode)
-        or metadata.st_uid != os.geteuid()  # windows-footgun: ok - POSIX publisher
-        or metadata.st_mode & 0o022
-    ):
-        fail(f"unsafe publication directory: {path}")
-    return path
+def _safe_components(path: str) -> tuple[str, ...]:
+    components = tuple(part for part in path.split("/") if part)
+    if any(part in {".", ".."} for part in components):
+        fail(f"unsafe publication path: {path}")
+    return components
 
 
-def open_owned_directory(path: Path) -> int:
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def _open_absolute_directory(path: Path) -> int:
+    absolute = os.path.abspath(os.fspath(path))
+    descriptor = os.open("/", _DIR_FLAGS)
+    try:
+        for component in _safe_components(absolute):
+            child = os.open(component, _DIR_FLAGS, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _open_absolute_parent(path: Path) -> tuple[int, str]:
+    absolute = os.path.abspath(os.fspath(path))
+    name = os.path.basename(absolute)
+    if not name or name in {".", ".."}:
+        fail(f"unsafe publication path: {path}")
+    return _open_absolute_directory(Path(os.path.dirname(absolute))), name
+
+
+def _validate_owned_directory(descriptor: int, label: object) -> None:
     metadata = os.fstat(descriptor)
     if (
         not stat.S_ISDIR(metadata.st_mode)
         or metadata.st_uid != os.geteuid()  # windows-footgun: ok - POSIX publisher
         or metadata.st_mode & 0o022
     ):
+        fail(f"unsafe publication directory: {label}")
+
+
+def require_owned_directory(path: Path, *, create: bool = False) -> Path:
+    parent_descriptor = -1
+    if create:
+        parent_descriptor, name = _open_absolute_parent(path)
+        try:
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent_descriptor)
+                os.fsync(parent_descriptor)
+            except FileExistsError:
+                pass
+        finally:
+            os.close(parent_descriptor)
+    descriptor = open_owned_directory(path)
+    os.close(descriptor)
+    return path
+
+
+def open_owned_directory(path: Path) -> int:
+    descriptor = _open_absolute_directory(path)
+    try:
+        _validate_owned_directory(descriptor, path)
+    except BaseException:
         os.close(descriptor)
-        fail(f"unsafe publication directory: {path}")
+        raise
     return descriptor
+
+
+class PinnedHome:
+    """Pinned descriptor graph for one publication invocation."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(os.path.abspath(os.fspath(path)))
+        self._fds: dict[str, int] = {}
+        self._closed = False
+        try:
+            home_fd = _open_absolute_directory(self.path)
+        except OSError:
+            fail(f"unsafe publication directory: {path}")
+        try:
+            _validate_owned_directory(home_fd, path)
+        except BaseException:
+            os.close(home_fd)
+            raise
+        self._fds[""] = home_fd
+        root_metadata = os.fstat(home_fd)
+        self._root_identity = (root_metadata.st_dev, root_metadata.st_ino)
+
+    def __enter__(self) -> PinnedHome:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for descriptor in reversed(tuple(self._fds.values())):
+            os.close(descriptor)
+
+    def directory(self, relpath: str, *, create: bool = False) -> int:
+        relpath = relpath.strip("/")
+        if relpath in self._fds:
+            return self._fds[relpath]
+        components = _safe_components(relpath)
+        if not components:
+            return self._fds[""]
+        parent_rel = "/".join(components[:-1])
+        name = components[-1]
+        parent_fd = self.directory(parent_rel, create=create)
+        try:
+            descriptor = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if not create:
+                raise
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+            except FileExistsError:
+                pass
+            try:
+                descriptor = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+            except OSError:
+                fail(f"unsafe publication directory: {self.path / relpath}")
+        except OSError:
+            fail(f"unsafe publication directory: {self.path / relpath}")
+        try:
+            _validate_owned_directory(descriptor, self.path / relpath)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        self._fds[relpath] = descriptor
+        return descriptor
+
+    def optional_directory(self, relpath: str) -> int | None:
+        try:
+            return self.directory(relpath)
+        except FileNotFoundError:
+            return None
+
+    def assert_pinned(self, relpath: str = "") -> None:
+        """Fail if any cached entry in the requested chain was substituted."""
+        if relpath == "":
+            try:
+                replacement = _open_absolute_directory(self.path)
+            except OSError:
+                fail("publication home changed during publication")
+            try:
+                metadata = os.fstat(replacement)
+                if (metadata.st_dev, metadata.st_ino) != self._root_identity:
+                    fail("publication home changed during publication")
+            finally:
+                os.close(replacement)
+            return
+
+        components = _safe_components(relpath)
+        for index, name in enumerate(components):
+            current_rel = "/".join(components[: index + 1])
+            descriptor = self._fds.get(current_rel)
+            if descriptor is None:
+                fail(f"publication directory is not pinned: {current_rel}")
+            parent_rel = "/".join(components[:index])
+            parent_fd = self._fds[parent_rel]
+            try:
+                linked = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError:
+                fail(f"publication directory changed during publication: {current_rel}")
+            opened = os.fstat(descriptor)
+            if not stat.S_ISDIR(linked.st_mode) or (linked.st_dev, linked.st_ino) != (
+                opened.st_dev,
+                opened.st_ino,
+            ):
+                fail(f"publication directory changed during publication: {current_rel}")
+
+
+def _fsync_tree_fd(root_fd: int, label: str) -> None:
+    for name in os.listdir(root_fd):
+        metadata = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        child_label = f"{label}/{name}"
+        if stat.S_ISLNK(metadata.st_mode):
+            fail(f"release contains a symlink: {child_label}")
+        if stat.S_ISDIR(metadata.st_mode):
+            child_fd = os.open(name, _DIR_FLAGS, dir_fd=root_fd)
+            try:
+                _fsync_tree_fd(child_fd, child_label)
+            finally:
+                os.close(child_fd)
+            continue
+        if not stat.S_ISREG(metadata.st_mode):
+            fail(f"release contains a special file: {child_label}")
+        descriptor = os.open(name, _FILE_FLAGS, dir_fd=root_fd)
+        try:
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode):
+                fail(f"release contains a special file: {child_label}")
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    os.fsync(root_fd)
 
 
 def fsync_directory(path: Path) -> None:
@@ -62,87 +239,123 @@ def fsync_directory(path: Path) -> None:
 
 
 def fsync_tree(root: Path) -> None:
-    for directory, subdirectories, files in os.walk(root, followlinks=False):
-        current = Path(directory)
-        for name in subdirectories:
-            path = current / name
-            if path.is_symlink():
-                fail(f"release contains a symlink: {path}")
-        for name in files:
-            path = current / name
-            if path.is_symlink():
-                fail(f"release contains a symlink: {path}")
-            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-        fsync_directory(current)
+    descriptor = open_owned_directory(root)
+    try:
+        _fsync_tree_fd(descriptor, os.fspath(root))
+    finally:
+        os.close(descriptor)
+
+
+def _atomic_symlink_at(parent_fd: int, name: str, target: str) -> None:
+    temporary_name = f".{name}.link.{uuid.uuid4().hex}"
+    try:
+        os.symlink(target, temporary_name, dir_fd=parent_fd)
+        os.rename(
+            temporary_name,
+            name,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=parent_fd,
+        )
+        os.fsync(parent_fd)
+    finally:
+        try:
+            os.unlink(temporary_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
 
 
 def atomic_symlink(target: str, destination: Path) -> None:
-    parent_descriptor = open_owned_directory(destination.parent)
-    temporary_name = f".{destination.name}.link.{uuid.uuid4().hex}"
+    parent_descriptor, name = _open_absolute_parent(destination)
     try:
-        os.symlink(target, temporary_name, dir_fd=parent_descriptor)
-        os.replace(
-            temporary_name,
-            destination.name,
-            src_dir_fd=parent_descriptor,
-            dst_dir_fd=parent_descriptor,
-        )
-        os.fsync(parent_descriptor)
+        _validate_owned_directory(parent_descriptor, destination.parent)
+        _atomic_symlink_at(parent_descriptor, name, target)
     finally:
-        try:
-            os.unlink(temporary_name, dir_fd=parent_descriptor)
-        except FileNotFoundError:
-            pass
         os.close(parent_descriptor)
+
+
+def _unlink_at(
+    parent_fd: int, name: str, *, missing_ok: bool = False, sync: bool = True
+) -> None:
+    try:
+        os.unlink(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
+    if sync:
+        os.fsync(parent_fd)
 
 
 def unlink_file(path: Path, *, missing_ok: bool = False) -> None:
-    parent_descriptor = open_owned_directory(path.parent)
+    parent_descriptor, name = _open_absolute_parent(path)
     try:
-        try:
-            os.unlink(path.name, dir_fd=parent_descriptor)
-        except FileNotFoundError:
-            if not missing_ok:
-                raise
-        os.fsync(parent_descriptor)
+        _validate_owned_directory(parent_descriptor, path.parent)
+        _unlink_at(parent_descriptor, name, missing_ok=missing_ok)
     finally:
         os.close(parent_descriptor)
+
+
+def _read_regular_file_at(
+    parent_fd: int,
+    name: str,
+    label: object,
+    *,
+    mode: int = 0o600,
+    missing_ok: bool = False,
+) -> bytes | None:
+    try:
+        descriptor = os.open(name, _FILE_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    try:
+        metadata = os.fstat(descriptor)
+        linked = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()  # windows-footgun: ok
+            or stat.S_IMODE(metadata.st_mode) != mode
+            or metadata.st_nlink != 1
+            or (metadata.st_dev, metadata.st_ino) != (linked.st_dev, linked.st_ino)
+        ):
+            fail(f"unsafe publication file metadata: {label}")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 65536):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
 
 
 def read_regular_file(
     path: Path, *, mode: int = 0o600, missing_ok: bool = False
 ) -> bytes | None:
-    parent_descriptor = open_owned_directory(path.parent)
+    parent_descriptor, name = _open_absolute_parent(path)
     try:
-        try:
-            descriptor = os.open(
-                path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_descriptor
-            )
-        except FileNotFoundError:
-            if missing_ok:
-                return None
-            raise
-        try:
-            metadata = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(metadata.st_mode)
-                or metadata.st_uid != os.geteuid()  # windows-footgun: ok
-                or stat.S_IMODE(metadata.st_mode) != mode
-                or metadata.st_nlink != 1
-            ):
-                fail(f"unsafe publication file metadata: {path}")
-            chunks: list[bytes] = []
-            while chunk := os.read(descriptor, 65536):
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            os.close(descriptor)
+        _validate_owned_directory(parent_descriptor, path.parent)
+        return _read_regular_file_at(
+            parent_descriptor, name, path, mode=mode, missing_ok=missing_ok
+        )
     finally:
         os.close(parent_descriptor)
+
+
+def _load_index_at(agents_fd: int) -> dict[str, object]:
+    payload = _read_regular_file_at(
+        agents_fd, ".factory-manifest.json", "shared factory index", missing_ok=True
+    )
+    if payload is None:
+        return {}
+    try:
+        value = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        _write_bytes_atomic_at(
+            agents_fd, ".factory-manifest.json.corrupt", payload, mode=0o600
+        )
+        fail(f"shared factory index is corrupt; preserved copy: {error}")
+    if not isinstance(value, dict):
+        fail("shared factory index is not an object")
+    return value
 
 
 def load_index(path: Path) -> dict[str, object]:
@@ -152,8 +365,7 @@ def load_index(path: Path) -> dict[str, object]:
     try:
         value = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:
-        backup = path.with_name(path.name + ".corrupt")
-        write_bytes_atomic(backup, payload)
+        write_bytes_atomic(path.with_name(path.name + ".corrupt"), payload)
         fail(f"shared factory index is corrupt; preserved copy: {error}")
     if not isinstance(value, dict):
         fail("shared factory index is not an object")
@@ -169,15 +381,16 @@ def write_all(descriptor: int, payload: bytes) -> None:
         offset += written
 
 
-def write_bytes_atomic(path: Path, payload: bytes, mode: int = 0o600) -> None:
-    parent_descriptor = open_owned_directory(path.parent)
-    temporary_name = f".{path.name}.{uuid.uuid4().hex}"
+def _write_bytes_atomic_at(
+    parent_fd: int, name: str, payload: bytes, mode: int = 0o600
+) -> None:
+    temporary_name = f".{name}.{uuid.uuid4().hex}"
     try:
         descriptor = os.open(
             temporary_name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC,
             mode,
-            dir_fd=parent_descriptor,
+            dir_fd=parent_fd,
         )
         try:
             os.fchmod(descriptor, mode)
@@ -185,19 +398,34 @@ def write_bytes_atomic(path: Path, payload: bytes, mode: int = 0o600) -> None:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
-        os.replace(
+        os.rename(
             temporary_name,
-            path.name,
-            src_dir_fd=parent_descriptor,
-            dst_dir_fd=parent_descriptor,
+            name,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=parent_fd,
         )
-        os.fsync(parent_descriptor)
+        os.fsync(parent_fd)
     finally:
         try:
-            os.unlink(temporary_name, dir_fd=parent_descriptor)
+            os.unlink(temporary_name, dir_fd=parent_fd)
         except FileNotFoundError:
             pass
+
+
+def write_bytes_atomic(path: Path, payload: bytes, mode: int = 0o600) -> None:
+    parent_descriptor, name = _open_absolute_parent(path)
+    try:
+        _validate_owned_directory(parent_descriptor, path.parent)
+        _write_bytes_atomic_at(parent_descriptor, name, payload, mode)
+    finally:
         os.close(parent_descriptor)
+
+
+def _write_json_atomic_at(
+    parent_fd: int, name: str, value: object, mode: int = 0o600
+) -> None:
+    payload = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _write_bytes_atomic_at(parent_fd, name, payload, mode)
 
 
 def write_json_atomic(path: Path, value: object, mode: int = 0o600) -> None:
@@ -205,26 +433,58 @@ def write_json_atomic(path: Path, value: object, mode: int = 0o600) -> None:
     write_bytes_atomic(path, payload, mode)
 
 
-def reject_staged_symlinks(path: Path, *, expect_directory: bool) -> None:
-    metadata = path.lstat()
-    expected = stat.S_ISDIR(metadata.st_mode) if expect_directory else stat.S_ISREG(
-        metadata.st_mode
-    )
-    if stat.S_ISLNK(metadata.st_mode) or not expected:
+def _open_staged_directory(path: Path) -> int:
+    try:
+        descriptor = _open_absolute_directory(path)
+    except OSError:
         fail(f"unsafe staged publication path: {path}")
-    if not expect_directory:
-        return
-    for directory, subdirectories, files in os.walk(path, followlinks=False):
-        for name in (*subdirectories, *files):
-            child = Path(directory) / name
-            child_metadata = child.lstat()
-            if stat.S_ISLNK(child_metadata.st_mode):
-                fail(f"staged publication contains a symlink: {child}")
-            if not (
-                stat.S_ISDIR(child_metadata.st_mode)
-                or stat.S_ISREG(child_metadata.st_mode)
-            ):
-                fail(f"staged publication contains a special file: {child}")
+    metadata = os.fstat(descriptor)
+    if not stat.S_ISDIR(metadata.st_mode):
+        os.close(descriptor)
+        fail(f"unsafe staged publication path: {path}")
+    return descriptor
+
+
+def _open_staged_file(path: Path) -> int:
+    parent_fd, name = _open_absolute_parent(path)
+    try:
+        descriptor = os.open(name, _FILE_FLAGS, dir_fd=parent_fd)
+    except OSError:
+        os.close(parent_fd)
+        fail(f"unsafe staged publication path: {path}")
+    os.close(parent_fd)
+    metadata = os.fstat(descriptor)
+    if not stat.S_ISREG(metadata.st_mode):
+        os.close(descriptor)
+        fail(f"unsafe staged publication path: {path}")
+    return descriptor
+
+
+def reject_staged_symlinks(path: Path, *, expect_directory: bool) -> None:
+    descriptor = (
+        _open_staged_directory(path) if expect_directory else _open_staged_file(path)
+    )
+    try:
+        if expect_directory:
+            _validate_source_tree(descriptor, os.fspath(path))
+    finally:
+        os.close(descriptor)
+
+
+def _validate_source_tree(source_fd: int, label: str) -> None:
+    for name in os.listdir(source_fd):
+        metadata = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+        child_label = f"{label}/{name}"
+        if stat.S_ISLNK(metadata.st_mode):
+            fail(f"staged publication contains a symlink: {child_label}")
+        if stat.S_ISDIR(metadata.st_mode):
+            child_fd = os.open(name, _DIR_FLAGS, dir_fd=source_fd)
+            try:
+                _validate_source_tree(child_fd, child_label)
+            finally:
+                os.close(child_fd)
+        elif not stat.S_ISREG(metadata.st_mode):
+            fail(f"staged publication contains a special file: {child_label}")
 
 
 def validate_manifest_entry(
@@ -259,6 +519,20 @@ def validate_manifest_entry(
     return value
 
 
+def _read_manifest_entry_at(
+    parent_fd: int, *, expected: argparse.Namespace | None = None
+) -> dict[str, object]:
+    payload = _read_regular_file_at(
+        parent_fd, "manifest-entry.json", "release manifest entry"
+    )
+    assert payload is not None
+    try:
+        value = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        fail("release manifest entry is not valid UTF-8 JSON")
+    return validate_manifest_entry(value, expected=expected)
+
+
 def read_manifest_entry(
     path: Path, *, expected: argparse.Namespace | None = None
 ) -> dict[str, object]:
@@ -285,39 +559,163 @@ def public_links(home: Path, slug: str) -> tuple[tuple[Path, str], ...]:
     )
 
 
-def ensure_public_links(home: Path, slug: str, *, fresh: bool) -> None:
-    for destination, target in public_links(home, slug):
-        if os.path.lexists(destination):
-            if not destination.is_symlink() or os.readlink(destination) != target:
+def _public_link_entries(slug: str) -> tuple[tuple[str, str, str], ...]:
+    release_prefix = f"../agent-releases/{slug}/current"
+    return (
+        ("profiles", slug, f"{release_prefix}/profile"),
+        ("agent-profiles", slug, f"{release_prefix}/gateway"),
+        ("skills", slug, f"{release_prefix}/skills"),
+        ("agents", f"{slug}.md", f"{release_prefix}/card.md"),
+        (
+            "agents",
+            f"{slug}.factory.json",
+            f"{release_prefix}/manifest-entry.json",
+        ),
+    )
+
+
+def _ensure_public_links(tree: PinnedHome, slug: str, *, fresh: bool) -> None:
+    for parent_rel, name, target in _public_link_entries(slug):
+        tree.assert_pinned(parent_rel)
+        parent_fd = tree.directory(parent_rel)
+        try:
+            metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            if not fresh:
                 fail(
-                    "legacy or unsafe publication path requires explicit migration: "
-                    f"{destination}"
+                    f"managed publication link is missing: {tree.path / parent_rel / name}"
                 )
+            _atomic_symlink_at(parent_fd, name, target)
             continue
-        if not fresh:
-            fail(f"managed publication link is missing: {destination}")
-        atomic_symlink(target, destination)
+        if (
+            not stat.S_ISLNK(metadata.st_mode)
+            or os.readlink(name, dir_fd=parent_fd) != target
+        ):
+            fail(
+                "legacy or unsafe publication path requires explicit migration: "
+                f"{tree.path / parent_rel / name}"
+            )
 
 
-def copy_release(
-    args: argparse.Namespace, release_root: Path
-) -> tuple[Path, dict[str, object]]:
-    reject_staged_symlinks(Path(args.cli), expect_directory=True)
-    reject_staged_symlinks(Path(args.gateway), expect_directory=True)
-    reject_staged_symlinks(Path(args.skills), expect_directory=True)
-    reject_staged_symlinks(Path(args.card), expect_directory=False)
-    release_id = f"{args.content_hash.removeprefix('sha256:')[:16]}-{uuid.uuid4().hex}"
-    temporary = release_root / f".release-{uuid.uuid4().hex}"
-    final = release_root / release_id
-    temporary.mkdir(mode=0o700)
+def ensure_public_links(home: Path, slug: str, *, fresh: bool) -> None:
+    with PinnedHome(home) as tree:
+        for parent_rel, _name, _target in _public_link_entries(slug):
+            tree.directory(parent_rel)
+        _ensure_public_links(tree, slug, fresh=fresh)
+
+
+def _copy_file(source_fd: int, destination_fd: int, name: str, mode: int) -> None:
+    output_fd = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC,
+        mode,
+        dir_fd=destination_fd,
+    )
     try:
-        # Preserve a raced-in source symlink so fsync_tree rejects it; never dereference it.
-        shutil.copytree(args.cli, temporary / "profile", symlinks=True)
-        shutil.copytree(args.gateway, temporary / "gateway", symlinks=True)
-        shutil.copytree(args.skills, temporary / "skills", symlinks=True)
-        shutil.copy2(args.card, temporary / "card.md", follow_symlinks=False)
-        write_json_atomic(
-            temporary / "manifest-entry.json",
+        os.fchmod(output_fd, mode)
+        while chunk := os.read(source_fd, 1024 * 1024):
+            write_all(output_fd, chunk)
+        os.fsync(output_fd)
+    finally:
+        os.close(output_fd)
+
+
+def _copy_directory_contents(source_fd: int, destination_fd: int, label: str) -> None:
+    for name in sorted(os.listdir(source_fd)):
+        metadata = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+        child_label = f"{label}/{name}"
+        if stat.S_ISLNK(metadata.st_mode):
+            fail(f"staged publication contains a symlink: {child_label}")
+        mode = stat.S_IMODE(metadata.st_mode)
+        if stat.S_ISDIR(metadata.st_mode):
+            source_child = os.open(name, _DIR_FLAGS, dir_fd=source_fd)
+            try:
+                os.mkdir(name, mode, dir_fd=destination_fd)
+                destination_child = os.open(name, _DIR_FLAGS, dir_fd=destination_fd)
+                try:
+                    os.fchmod(destination_child, mode)
+                    _copy_directory_contents(
+                        source_child, destination_child, child_label
+                    )
+                    os.fsync(destination_child)
+                finally:
+                    os.close(destination_child)
+            finally:
+                os.close(source_child)
+            continue
+        if not stat.S_ISREG(metadata.st_mode):
+            fail(f"staged publication contains a special file: {child_label}")
+        source_file = os.open(name, _FILE_FLAGS, dir_fd=source_fd)
+        try:
+            opened = os.fstat(source_file)
+            if not stat.S_ISREG(opened.st_mode):
+                fail(f"staged publication contains a special file: {child_label}")
+            _copy_file(source_file, destination_fd, name, mode)
+        finally:
+            os.close(source_file)
+
+
+def _copy_directory(source_path: Path, destination_fd: int, name: str) -> None:
+    source_fd = _open_staged_directory(source_path)
+    try:
+        source_mode = stat.S_IMODE(os.fstat(source_fd).st_mode)
+        os.mkdir(name, source_mode, dir_fd=destination_fd)
+        child_fd = os.open(name, _DIR_FLAGS, dir_fd=destination_fd)
+        try:
+            os.fchmod(child_fd, source_mode)
+            _copy_directory_contents(source_fd, child_fd, os.fspath(source_path))
+            os.fsync(child_fd)
+        finally:
+            os.close(child_fd)
+    finally:
+        os.close(source_fd)
+
+
+def _copy_single_file(source_path: Path, destination_fd: int, name: str) -> None:
+    source_fd = _open_staged_file(source_path)
+    try:
+        mode = stat.S_IMODE(os.fstat(source_fd).st_mode)
+        _copy_file(source_fd, destination_fd, name, mode)
+    finally:
+        os.close(source_fd)
+
+
+def _remove_tree_at(parent_fd: int, name: str, label: str) -> None:
+    descriptor = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    try:
+        for child in os.listdir(descriptor):
+            metadata = os.stat(child, dir_fd=descriptor, follow_symlinks=False)
+            child_label = f"{label}/{child}"
+            if stat.S_ISDIR(metadata.st_mode):
+                _remove_tree_at(descriptor, child, child_label)
+            elif stat.S_ISREG(metadata.st_mode):
+                _unlink_at(descriptor, child, sync=False)
+            else:
+                fail(f"refusing to remove unsafe publication path: {child_label}")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.rmdir(name, dir_fd=parent_fd)
+    os.fsync(parent_fd)
+
+
+def _copy_release(
+    args: argparse.Namespace, tree: PinnedHome, release_root_rel: str
+) -> tuple[str, dict[str, object]]:
+    release_root_fd = tree.directory(release_root_rel)
+    release_id = f"{args.content_hash.removeprefix('sha256:')[:16]}-{uuid.uuid4().hex}"
+    temporary_name = f".release-{uuid.uuid4().hex}"
+    os.mkdir(temporary_name, 0o700, dir_fd=release_root_fd)
+    temporary_fd = os.open(temporary_name, _DIR_FLAGS, dir_fd=release_root_fd)
+    renamed = False
+    try:
+        _copy_directory(Path(args.cli), temporary_fd, "profile")
+        _copy_directory(Path(args.gateway), temporary_fd, "gateway")
+        _copy_directory(Path(args.skills), temporary_fd, "skills")
+        _copy_single_file(Path(args.card), temporary_fd, "card.md")
+        _write_json_atomic_at(
+            temporary_fd,
+            "manifest-entry.json",
             {
                 "content_hash": args.content_hash,
                 "approval_task": args.approval_task,
@@ -325,42 +723,55 @@ def copy_release(
                 "installed_at": args.installed_at,
             },
         )
-        fsync_tree(temporary)
-        entry = read_manifest_entry(
-            temporary / "manifest-entry.json", expected=args
+        _fsync_tree_fd(temporary_fd, temporary_name)
+        entry = _read_manifest_entry_at(temporary_fd, expected=args)
+        _fault_injection_point("before_release_commit")
+        tree.assert_pinned(release_root_rel)
+        os.rename(
+            temporary_name,
+            release_id,
+            src_dir_fd=release_root_fd,
+            dst_dir_fd=release_root_fd,
         )
-        release_root_descriptor = open_owned_directory(release_root)
-        try:
-            os.replace(
-                temporary.name,
-                final.name,
-                src_dir_fd=release_root_descriptor,
-                dst_dir_fd=release_root_descriptor,
-            )
-            os.fsync(release_root_descriptor)
-        finally:
-            os.close(release_root_descriptor)
-        fsync_directory(release_root)
-        return final, entry
+        renamed = True
+        os.fsync(release_root_fd)
+        return release_id, entry
     except BaseException:
-        shutil.rmtree(temporary, ignore_errors=True)
+        if not renamed:
+            try:
+                _remove_tree_at(release_root_fd, temporary_name, temporary_name)
+            except FileNotFoundError:
+                pass
         raise
+    finally:
+        os.close(temporary_fd)
+
+
+def copy_release(
+    args: argparse.Namespace, release_root: Path
+) -> tuple[Path, dict[str, object]]:
+    """Compatibility wrapper for callers that publish into an existing root."""
+    absolute_root = Path(os.path.abspath(os.fspath(release_root)))
+    releases = absolute_root.parent
+    if releases.name != "agent-releases" or not SLUG_RE.fullmatch(absolute_root.name):
+        fail(f"unsafe publication directory: {release_root}")
+    home = releases.parent
+    with PinnedHome(home) as tree:
+        release_root_rel = f"agent-releases/{absolute_root.name}"
+        tree.directory("agent-releases")
+        tree.directory(release_root_rel)
+        release_name, entry = _copy_release(args, tree, release_root_rel)
+        return absolute_root / release_name, entry
 
 
 def _fault_injection_point(_name: str) -> None:
     """Overridden by tests to simulate process death between durable steps."""
 
 
-def transaction_path(state_root: Path) -> Path:
-    return state_root / TRANSACTION_NAME
-
-
-def write_transaction(state_root: Path, transaction: dict[str, object]) -> None:
-    write_json_atomic(transaction_path(state_root), transaction)
-
-
-def load_transaction(state_root: Path) -> dict[str, object] | None:
-    payload = read_regular_file(transaction_path(state_root), missing_ok=True)
+def _transaction_payload(state_fd: int) -> dict[str, object] | None:
+    payload = _read_regular_file_at(
+        state_fd, TRANSACTION_NAME, "publication transaction", missing_ok=True
+    )
     if payload is None:
         return None
     try:
@@ -371,9 +782,11 @@ def load_transaction(state_root: Path) -> dict[str, object] | None:
         fail("publication transaction has an invalid schema")
     action = value.get("action")
     slug = value.get("slug")
-    if action not in {"publish", "revoke"} or not isinstance(
-        slug, str
-    ) or not SLUG_RE.fullmatch(slug):
+    if (
+        action not in {"publish", "revoke"}
+        or not isinstance(slug, str)
+        or not SLUG_RE.fullmatch(slug)
+    ):
         fail("publication transaction has invalid routing fields")
     expected_keys = {"schema_version", "action", "slug"}
     if action == "publish":
@@ -387,164 +800,228 @@ def load_transaction(state_root: Path) -> dict[str, object] | None:
     return value
 
 
-def ensure_safe_current(current: Path) -> str | None:
-    parent_descriptor = open_owned_directory(current.parent)
+def transaction_path(state_root: Path) -> Path:
+    return state_root / TRANSACTION_NAME
+
+
+def write_transaction(state_root: Path, transaction: dict[str, object]) -> None:
+    write_json_atomic(transaction_path(state_root), transaction)
+
+
+def load_transaction(state_root: Path) -> dict[str, object] | None:
+    state_fd = open_owned_directory(state_root)
     try:
-        try:
-            metadata = os.stat(
-                current.name, dir_fd=parent_descriptor, follow_symlinks=False
-            )
-        except FileNotFoundError:
-            return None
-        if not stat.S_ISLNK(metadata.st_mode):
-            fail("release current pointer is unsafe")
-        target = os.readlink(current.name, dir_fd=parent_descriptor)
-        if not RELEASE_RE.fullmatch(target):
-            fail("release current pointer target is unsafe")
-        return target
+        return _transaction_payload(state_fd)
     finally:
-        os.close(parent_descriptor)
+        os.close(state_fd)
+
+
+def _safe_current_at(release_root_fd: int) -> str | None:
+    try:
+        metadata = os.stat("current", dir_fd=release_root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISLNK(metadata.st_mode):
+        fail("release current pointer is unsafe")
+    target = os.readlink("current", dir_fd=release_root_fd)
+    if not RELEASE_RE.fullmatch(target):
+        fail("release current pointer target is unsafe")
+    return target
+
+
+def ensure_safe_current(current: Path) -> str | None:
+    parent_fd, name = _open_absolute_parent(current)
+    try:
+        if name != "current":
+            fail("release current pointer is unsafe")
+        return _safe_current_at(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
+def _cleanup_superseded_releases_at(
+    release_root_fd: int, active_name: str, label: str
+) -> None:
+    for name in os.listdir(release_root_fd):
+        if name in {"current", active_name}:
+            continue
+        metadata = os.stat(name, dir_fd=release_root_fd, follow_symlinks=False)
+        if stat.S_ISDIR(metadata.st_mode):
+            _remove_tree_at(release_root_fd, name, f"{label}/{name}")
+        else:
+            fail(f"refusing to remove unsafe publication path: {label}/{name}")
+    os.fsync(release_root_fd)
+
+
+def cleanup_superseded_releases(release_root: Path, active_name: str) -> None:
+    descriptor = open_owned_directory(release_root)
+    try:
+        _cleanup_superseded_releases_at(
+            descriptor, active_name, os.fspath(release_root)
+        )
+    finally:
+        os.close(descriptor)
+
+
+def _apply_publish_transaction(
+    tree: PinnedHome, state_fd: int, transaction: dict[str, object]
+) -> None:
+    slug = str(transaction["slug"])
+    release_target = str(transaction["release_target"])
+    entry = validate_manifest_entry(transaction["entry"])
+    agents_fd = tree.directory("agents")
+    release_root_rel = f"agent-releases/{slug}"
+    release_root_fd = tree.directory(release_root_rel)
+    release_fd = tree.directory(f"{release_root_rel}/{release_target}")
+    persisted_entry = _read_manifest_entry_at(release_fd)
+    if persisted_entry != entry:
+        fail("transaction manifest does not match its completed release")
+
+    fresh = _safe_current_at(release_root_fd) is None
+    _fault_injection_point("before_public_links")
+    tree.assert_pinned("")
+    _ensure_public_links(tree, slug, fresh=fresh)
+
+    tree.assert_pinned("agents")
+    index = _load_index_at(agents_fd)
+    index[slug] = entry
+    _write_json_atomic_at(agents_fd, ".factory-manifest.json", index)
+    _fault_injection_point("after_index")
+
+    tree.assert_pinned(release_root_rel)
+    _atomic_symlink_at(release_root_fd, "current", release_target)
+    _fault_injection_point("after_current")
+
+    tree.assert_pinned(".agent-factory")
+    _unlink_at(state_fd, TRANSACTION_NAME)
+    _cleanup_superseded_releases_at(
+        release_root_fd, release_target, os.fspath(tree.path / release_root_rel)
+    )
 
 
 def apply_publish_transaction(
     home: Path, state_root: Path, transaction: dict[str, object]
 ) -> None:
+    del state_root
+    with PinnedHome(home) as tree:
+        state_fd = tree.directory(".agent-factory")
+        _apply_publish_transaction(tree, state_fd, transaction)
+
+
+def _apply_revoke_transaction(
+    tree: PinnedHome, state_fd: int, transaction: dict[str, object]
+) -> None:
     slug = str(transaction["slug"])
-    release_target = str(transaction["release_target"])
-    entry = validate_manifest_entry(transaction["entry"])
-    agents = require_owned_directory(home / "agents")
-    releases = require_owned_directory(home / "agent-releases")
-    release_root = require_owned_directory(releases / slug)
-    release = require_owned_directory(release_root / release_target)
-    persisted_entry = read_manifest_entry(release / "manifest-entry.json")
-    if persisted_entry != entry:
-        fail("transaction manifest does not match its completed release")
-
-    current = release_root / "current"
-    fresh = ensure_safe_current(current) is None
-    ensure_public_links(home, slug, fresh=fresh)
-
-    index_path = agents / ".factory-manifest.json"
-    index = load_index(index_path)
-    index[slug] = entry
-    write_json_atomic(index_path, index)
-    _fault_injection_point("after_index")
-
-    atomic_symlink(release_target, current)
+    releases_fd = tree.directory("agent-releases")
+    release_root_rel = f"agent-releases/{slug}"
+    release_root_fd = tree.optional_directory(release_root_rel)
+    if release_root_fd is not None:
+        _safe_current_at(release_root_fd)
+        tree.assert_pinned(release_root_rel)
+        _unlink_at(release_root_fd, "current", missing_ok=True)
     _fault_injection_point("after_current")
 
-    unlink_file(transaction_path(state_root))
-    cleanup_superseded_releases(release_root, release_target)
+    agents_fd = tree.directory("agents")
+    tree.assert_pinned("agents")
+    index = _load_index_at(agents_fd)
+    index.pop(slug, None)
+    _write_json_atomic_at(agents_fd, ".factory-manifest.json", index)
+    _fault_injection_point("after_index")
+
+    for parent_rel, name, target in _public_link_entries(slug):
+        parent_fd = tree.directory(parent_rel)
+        tree.assert_pinned(parent_rel)
+        try:
+            metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if (
+            not stat.S_ISLNK(metadata.st_mode)
+            or os.readlink(name, dir_fd=parent_fd) != target
+        ):
+            fail(
+                "refusing to remove unsafe publication path: "
+                f"{tree.path / parent_rel / name}"
+            )
+        _unlink_at(parent_fd, name)
+    if release_root_fd is not None:
+        tree.assert_pinned(release_root_rel)
+        _remove_tree_at(releases_fd, slug, os.fspath(tree.path / release_root_rel))
+    tree.assert_pinned(".agent-factory")
+    _unlink_at(state_fd, TRANSACTION_NAME)
 
 
 def apply_revoke_transaction(
     home: Path, state_root: Path, transaction: dict[str, object]
 ) -> None:
-    slug = str(transaction["slug"])
-    releases = require_owned_directory(home / "agent-releases")
-    release_root = releases / slug
-    if os.path.lexists(release_root):
-        require_owned_directory(release_root)
-        current = release_root / "current"
-        ensure_safe_current(current)
-        unlink_file(current, missing_ok=True)
-    _fault_injection_point("after_current")
-
-    agents = require_owned_directory(home / "agents")
-    index_path = agents / ".factory-manifest.json"
-    index = load_index(index_path)
-    index.pop(slug, None)
-    write_json_atomic(index_path, index)
-    _fault_injection_point("after_index")
-
-    for destination, target in public_links(home, slug):
-        if os.path.lexists(destination):
-            if not destination.is_symlink() or os.readlink(destination) != target:
-                fail(f"refusing to remove unsafe publication path: {destination}")
-            unlink_file(destination)
-    if os.path.lexists(release_root):
-        shutil.rmtree(release_root)
-        fsync_directory(releases)
-    unlink_file(transaction_path(state_root))
+    del state_root
+    with PinnedHome(home) as tree:
+        state_fd = tree.directory(".agent-factory")
+        _apply_revoke_transaction(tree, state_fd, transaction)
 
 
-def recover_pending_transaction(home: Path, state_root: Path) -> None:
-    transaction = load_transaction(state_root)
+def _recover_pending_transaction(tree: PinnedHome, state_fd: int) -> None:
+    transaction = _transaction_payload(state_fd)
     if transaction is None:
         return
     if transaction["action"] == "publish":
-        apply_publish_transaction(home, state_root, transaction)
+        _apply_publish_transaction(tree, state_fd, transaction)
     else:
-        apply_revoke_transaction(home, state_root, transaction)
+        _apply_revoke_transaction(tree, state_fd, transaction)
 
 
-def cleanup_superseded_releases(release_root: Path, active_name: str) -> None:
-    for child in release_root.iterdir():
-        if child.name in {"current", active_name}:
-            continue
-        if child.is_dir() and not child.is_symlink():
-            shutil.rmtree(child)
-    fsync_directory(release_root)
+def recover_pending_transaction(home: Path, state_root: Path) -> None:
+    del state_root
+    with PinnedHome(home) as tree:
+        state_fd = tree.directory(".agent-factory")
+        for relpath in ("profiles", "agent-profiles", "skills", "agents"):
+            tree.directory(relpath)
+        tree.directory("agent-releases")
+        _recover_pending_transaction(tree, state_fd)
 
 
 def publish(args: argparse.Namespace) -> None:
-    requested_home = Path(args.home)
-    if requested_home.is_symlink():
-        fail("publication home must not be a symlink")
-    home = requested_home.resolve(strict=True)
-    require_owned_directory(home)
-    for name in ("profiles", "agent-profiles", "skills", "agents"):
-        require_owned_directory(home / name, create=True)
-    state_root = require_owned_directory(home / ".agent-factory", create=True)
-    lock_path = state_root / "publication.lock"
-    state_descriptor = -1
-    lock_descriptor = -1
-    try:
-        # Concurrent first-use can transiently return ENOENT inside the newly
-        # created state directory. Re-open and revalidate it before retrying;
-        # never fall back to a path-based lock.
+    if not SLUG_RE.fullmatch(args.slug):
+        fail("invalid slug")
+    with PinnedHome(Path(args.home)) as tree:
+        for relpath in ("profiles", "agent-profiles", "skills", "agents"):
+            tree.directory(relpath, create=True)
+        state_fd = tree.directory(".agent-factory", create=True)
+        lock_descriptor = -1
         for attempt in range(3):
-            state_descriptor = open_owned_directory(state_root)
             try:
                 lock_descriptor = os.open(
-                    lock_path.name,
-                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                    "publication.lock",
+                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _O_CLOEXEC,
                     0o600,
-                    dir_fd=state_descriptor,
+                    dir_fd=state_fd,
                 )
                 break
             except FileNotFoundError:
-                os.close(state_descriptor)
-                state_descriptor = -1
                 if attempt == 2:
                     raise
-                require_owned_directory(state_root)
         if lock_descriptor < 0:
             fail("publication lock could not be opened")
         try:
             metadata = os.fstat(lock_descriptor)
-            path_metadata = os.stat(
-                lock_path.name, dir_fd=state_descriptor, follow_symlinks=False
-            )
+            linked = os.stat("publication.lock", dir_fd=state_fd, follow_symlinks=False)
             if (
                 not stat.S_ISREG(metadata.st_mode)
                 or metadata.st_uid != os.geteuid()  # windows-footgun: ok
                 or stat.S_IMODE(metadata.st_mode) != 0o600
                 or metadata.st_nlink != 1
-                or (metadata.st_dev, metadata.st_ino)
-                != (path_metadata.st_dev, path_metadata.st_ino)
+                or (metadata.st_dev, metadata.st_ino) != (linked.st_dev, linked.st_ino)
             ):
                 fail("publication lock metadata is unsafe")
             fcntl.flock(lock_descriptor, fcntl.LOCK_EX)
 
-            require_owned_directory(home)
-            recover_pending_transaction(home, state_root)
-
-            agents = home / "agents"
-            require_owned_directory(agents)
-            releases = require_owned_directory(home / "agent-releases", create=True)
-            release_root = require_owned_directory(releases / args.slug, create=True)
-            current = release_root / "current"
+            tree.assert_pinned("")
+            _recover_pending_transaction(tree, state_fd)
+            agents_fd = tree.directory("agents")
+            del agents_fd
+            tree.directory("agent-releases", create=True)
+            release_root_rel = f"agent-releases/{args.slug}"
+            release_root_fd = tree.directory(release_root_rel, create=True)
 
             if args.action == "revoke":
                 transaction = {
@@ -552,41 +1029,39 @@ def publish(args: argparse.Namespace) -> None:
                     "action": "revoke",
                     "slug": args.slug,
                 }
-                write_transaction(state_root, transaction)
+                tree.assert_pinned(".agent-factory")
+                _write_json_atomic_at(state_fd, TRANSACTION_NAME, transaction)
                 _fault_injection_point("after_transaction")
-                apply_revoke_transaction(home, state_root, transaction)
+                _apply_revoke_transaction(tree, state_fd, transaction)
                 return
 
-            fresh = ensure_safe_current(current) is None
+            fresh = _safe_current_at(release_root_fd) is None
             if not fresh:
-                current_target = ensure_safe_current(current)
+                current_target = _safe_current_at(release_root_fd)
                 assert current_target is not None
-                require_owned_directory(release_root / current_target)
-                ensure_public_links(home, args.slug, fresh=False)
-            new_release, entry = copy_release(args, release_root)
+                tree.directory(f"{release_root_rel}/{current_target}")
+                _ensure_public_links(tree, args.slug, fresh=False)
+            new_release, entry = _copy_release(args, tree, release_root_rel)
             transaction = {
                 "schema_version": 1,
                 "action": "publish",
                 "slug": args.slug,
-                "release_target": new_release.name,
+                "release_target": new_release,
                 "entry": entry,
             }
-            write_transaction(state_root, transaction)
+            tree.assert_pinned(".agent-factory")
+            _write_json_atomic_at(state_fd, TRANSACTION_NAME, transaction)
             _fault_injection_point("after_transaction")
-            apply_publish_transaction(home, state_root, transaction)
+            _apply_publish_transaction(tree, state_fd, transaction)
         finally:
             os.close(lock_descriptor)
-            lock_descriptor = -1
-    finally:
-        if lock_descriptor >= 0:
-            os.close(lock_descriptor)
-        if state_descriptor >= 0:
-            os.close(state_descriptor)
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--action", choices=("install", "update", "revoke"), required=True)
+    parser.add_argument(
+        "--action", choices=("install", "update", "revoke"), required=True
+    )
     parser.add_argument("--home", required=True)
     parser.add_argument("--slug", required=True)
     parser.add_argument("--cli")
@@ -610,7 +1085,9 @@ def parse_args() -> argparse.Namespace:
             args.approval_task,
             args.installed_at,
         )
-        if not all(required) or not re.fullmatch(r"sha256:[0-9a-f]{64}", args.content_hash):
+        if not all(required) or not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", args.content_hash
+        ):
             fail("install/update publication arguments are incomplete")
         for value in (args.cli, args.gateway, args.skills, args.card):
             path = Path(value)
