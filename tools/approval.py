@@ -1996,7 +1996,10 @@ def _get_permissions_ask_mode() -> str:
                     raw_mode = str(
                         raw_approvals["permissions_ask_mode"]
                     ).lower().strip()
-                    return raw_mode if raw_mode in {"approve", "deny"} else "deny"
+                    if raw_mode == "deny":
+                        return "deny"
+                    if raw_mode != "approve":
+                        return "deny"
         config = load_config()
         approvals = config.get("approvals", {})
         if not isinstance(approvals, dict):
