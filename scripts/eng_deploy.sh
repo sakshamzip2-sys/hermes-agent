@@ -19,6 +19,9 @@
 set -euo pipefail
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONINSPECT OPENSSL_CONF OPENSSL_MODULES
+while IFS= read -r git_variable; do
+  unset "$git_variable"
+done < <(compgen -A variable GIT_)
 
 ORIGINAL_ARGC=$#
 BRANCH=""
@@ -334,6 +337,14 @@ while [ $# -gt 0 ]; do
     *) echo "eng_deploy.sh: unknown arg: $1" >&2; exit 64 ;;
   esac
 done
+
+# Authorization is evaluated while holding the same serialized flow lock as
+# replay mutation and activation. A queued deployment therefore cannot carry a
+# token or board approval checked before the wait into a later execution.
+if [ "$EXECUTE" -eq 1 ] \
+   || { [ "$ORIGINAL_ARGC" -eq 0 ] && [ -n "$DEPLOY_TASK" ]; }; then
+  acquire_deploy_flow_lock
+fi
 
 # Spawned deploy workers use this exact zero-argument mode. All execution facts come
 # from the signed token; only its validated basename is joined to the fixed artifact
@@ -883,10 +894,6 @@ case "$TARGET" in
     esac
     [ -f "$RELEASE_HELPER" ] || { echo "eng_deploy.sh: release helper is missing." >&2; exit 70; }
     echo "eng_deploy.sh: starting atomic local release service=$MAYA_SERVICE target=$TARGET"
-    # The helper's own lock is deliberately nonblocking. Hold a separate blocking
-    # shell-flow lock before touching replay state so a concurrent retry cannot
-    # mistake the active helper's pre-journal window for an abandoned activation.
-    acquire_deploy_flow_lock
     verify_release_materials_unchanged
     # Persist an exact activation intent before spending the token. This closes the
     # crash window between the replay write and helper startup while keeping every

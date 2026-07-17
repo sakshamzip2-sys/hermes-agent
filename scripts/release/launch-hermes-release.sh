@@ -1,6 +1,10 @@
 #!/bin/sh
 # Root-installed gateway launcher. Refuse to execute an unverified release tree.
 set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONINSPECT PYTHONWARNINGS PYTHONBREAKPOINT
+unset OPENSSL_CONF OPENSSL_MODULES LD_PRELOAD LD_LIBRARY_PATH BASH_ENV ENV CDPATH
 
 release_root=/opt/opencomputer/hermes-releases
 current_link=/opt/opencomputer/hermes-current

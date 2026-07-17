@@ -19,6 +19,7 @@ SPEC = importlib.util.spec_from_file_location("eng_deploy_control_install", INST
 assert SPEC is not None and SPEC.loader is not None
 installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
+EUID = getattr(os, "geteuid", lambda: -1)()
 
 
 def test_installs_versioned_read_only_control_bundle(tmp_path: Path) -> None:
@@ -137,12 +138,12 @@ def test_rejects_symlink_and_writable_destination_ancestors(tmp_path: Path) -> N
 
 
 def test_rejects_destination_directory_owned_by_untrusted_uid() -> None:
-    metadata = SimpleNamespace(st_mode=0o40755, st_uid=os.geteuid() + 1000)
+    metadata = SimpleNamespace(st_mode=0o40755, st_uid=EUID + 1000)
     with pytest.raises(ValueError, match="owner"):
         installer._validate_directory_metadata(metadata, Path("/unsafe"))
 
 
-@pytest.mark.skipif(os.geteuid() != 0, reason="requires root to create a foreign-owned path")
+@pytest.mark.skipif(EUID != 0, reason="requires root to create a foreign-owned path")
 def test_rejects_actual_foreign_owned_destination(tmp_path: Path) -> None:
     foreign = tmp_path / "foreign"
     foreign.mkdir()
@@ -287,3 +288,36 @@ def test_cli_rejects_modified_installer(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "does not match the exact requested commit" in result.stderr
     assert not (tmp_path / "versions").exists()
+
+
+def test_non_root_cli_rejects_unresolved_production_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(installer.os, "geteuid", lambda: 1000)
+    alias = installer.DEFAULT_VERSIONS_ROOT / ".." / installer.DEFAULT_VERSIONS_ROOT.name
+
+    with pytest.raises(SystemExit, match="requires root"):
+        installer.main(
+            [
+                "--repo",
+                ".",
+                "--commit",
+                "a" * 40,
+                "--versions-root",
+                os.fspath(alias),
+                "--current-link",
+                "/tmp/control-link",
+            ]
+        )
+
+
+def test_production_path_match_keeps_final_symlink_identity(tmp_path: Path) -> None:
+    release = tmp_path / "release"
+    release.mkdir()
+    expected = tmp_path / "current"
+    expected.symlink_to(release, target_is_directory=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(expected, target_is_directory=True)
+
+    assert installer._targets_production_path(expected, expected)
+    assert installer._targets_production_path(alias, expected)

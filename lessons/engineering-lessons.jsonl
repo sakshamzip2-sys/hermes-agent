@@ -1,2 +1,1 @@
-{"schema":"opencomputer.engineering-lessons","version":1}
-{"commit":"a9f1607eae7b8522ca674c7b73bdd58555569641","id":"NOW06-SIM-INC-CWD-1","lesson":"Incident evidence confirmed isolated Python mode blocked environment-influenced module loading in privileged deploy controls.","paths":["scripts/eng_deploy.sh"],"recorded_at":"2026-07-13T23:36:44+00:00","source":"resolved-incident"}
+{"schema":"opencomputer.engineering-lessons","version":2}

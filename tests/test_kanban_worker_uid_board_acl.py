@@ -286,7 +286,7 @@ def test_root_own_profile_tree_rejects_nested_links_and_path_race(tmp_path, monk
 @pytest.mark.skipif(
     os.name != "posix"
     or not hasattr(os, "geteuid")
-    or os.geteuid() != 0
+    or os.geteuid() != 0  # windows-footgun: ok - guarded POSIX integration test
     or shutil.which("setfacl") is None,
     reason="requires Linux root with setfacl",
 )
@@ -339,7 +339,7 @@ def test_dropped_worker_profile_acl_fails_closed_without_wal(tmp_path, monkeypat
 @pytest.mark.skipif(
     os.name != "posix"
     or not hasattr(os, "geteuid")
-    or os.geteuid() != 0
+    or os.geteuid() != 0  # windows-footgun: ok - guarded POSIX integration test
     or shutil.which("setfacl") is None
     or shutil.which("setpriv") is None,
     reason="requires Linux root with setfacl and setpriv",

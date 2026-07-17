@@ -59,9 +59,12 @@ def dispatch(
     (``persona_id``/``persona_name``) and an optional ``system_prompt`` the
     worker applies so the background agent runs *as* that persona.
     """
-    if isinstance(meta, dict) and is_protected_profile_name(meta.get("persona_name")):
+    if isinstance(meta, dict) and any(
+        is_protected_profile_name(meta.get(field))
+        for field in ("persona_name", "profile_name")
+    ):
         raise ProtectedPersonaError(
-            "protected operational personas cannot be launched through background dispatch"
+            "protected operational profiles cannot be launched through background dispatch"
         )
     session_id = db.new_session_id()
     log_path = str(db.logs_dir() / f"{session_id}.log")

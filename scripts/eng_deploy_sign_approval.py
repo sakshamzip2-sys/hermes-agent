@@ -169,8 +169,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    if args.ttl_seconds <= 0 or args.ttl_seconds > 86400:
-        print("eng_deploy_sign_approval.py: --ttl-seconds must be 1..86400", file=sys.stderr)
+    if args.ttl_seconds <= 0 or args.ttl_seconds > 600:
+        print("eng_deploy_sign_approval.py: --ttl-seconds must be 1..600", file=sys.stderr)
         return 64
     release_values = (
         args.target,

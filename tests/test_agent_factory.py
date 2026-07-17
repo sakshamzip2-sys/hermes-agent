@@ -181,7 +181,7 @@ def _deploy_script_with_trust_anchor(tmp_path: Path, trust_root: Path) -> Path:
         f'APPROVAL_DB_ROOT="{tmp_path / ".hermes" / "kanban" / "boards"}"',
     ).replace(
         "PRODUCTION_UID=0",
-        f"PRODUCTION_UID={os.geteuid()}",
+        f"PRODUCTION_UID={os.geteuid()}",  # windows-footgun: ok - POSIX gate
     )
     artifact_root = tmp_path / "deploy-artifacts"
     artifact_root.mkdir(exist_ok=True)

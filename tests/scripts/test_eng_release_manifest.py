@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,6 +20,48 @@ SPEC = importlib.util.spec_from_file_location("eng_release_manifest", HELPER_PAT
 assert SPEC is not None and SPEC.loader is not None
 manifest = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(manifest)
+
+
+@pytest.fixture(autouse=True)
+def _portable_openssl_verifier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    verifier = tmp_path / "openssl"
+    verifier.write_text(
+        f"""#!{sys.executable}
+import sys
+from pathlib import Path
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+arguments = sys.argv[1:]
+key = load_pem_public_key(Path(arguments[arguments.index("-inkey") + 1]).read_bytes())
+message = Path(arguments[arguments.index("-in") + 1]).read_bytes()
+signature = Path(arguments[arguments.index("-sigfile") + 1]).read_bytes()
+try:
+    key.verify(signature, message)
+except Exception:
+    raise SystemExit(1)
+""",
+        encoding="utf-8",
+    )
+    verifier.chmod(0o755)
+    monkeypatch.setattr(manifest, "OPENSSL", verifier)
+
+
+def test_signature_verifier_rejects_non_ed25519_public_key(tmp_path: Path) -> None:
+    private_key = generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = tmp_path / "rsa-public.pem"
+    public_key.write_bytes(
+        private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    payload = tmp_path / "manifest.json"
+    signature = tmp_path / "manifest.sig"
+    payload.write_bytes(b"{}\n")
+    signature.write_bytes(b"not-a-signature")
+
+    with pytest.raises(manifest.ManifestError, match="must be Ed25519"):
+        manifest.verify_manifest_signature(payload, signature, public_key)
 
 
 def _keypair(tmp_path: Path) -> tuple[Path, Path]:

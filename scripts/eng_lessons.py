@@ -5,27 +5,51 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
+import subprocess
+import stat
 import sys
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 DEFAULT_STORE = Path(__file__).resolve().parents[1] / "lessons" / "engineering-lessons.jsonl"
+DEFAULT_REPO = Path(__file__).resolve().parents[1]
+DEFAULT_PUBLIC_KEY = Path("/root/.hermes/release-manifest/public-key.pem")
+GIT = Path("/usr/bin/git")
 SOURCES = {"successful-delivery", "resolved-incident"}
 SECRET_RE = re.compile(
     r"(?i)(?:bearer\s+[a-z0-9._-]{12,}|sk-[a-z0-9]{12,}|AKIA[A-Z0-9]{12,}|"
     r"(?:api[_-]?key|secret|token|password)\s*[:=]\s*\S+)"
 )
-COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
 PATH_UNSAFE_RE = re.compile(
     r"[|<>{}`]|\$\(|&&|\|\||;|!\[[^]]*\]\([^)]*\)|\[[^]]+\]\([^)]*\)"
 )
-LESSON_FIELDS = {"id", "commit", "source", "paths", "lesson", "recorded_at"}
-SCHEMA_RECORD = {"schema": "opencomputer.engineering-lessons", "version": 1}
+LESSON_FIELDS = {
+    "id",
+    "commit",
+    "source",
+    "paths",
+    "lesson",
+    "recorded_at",
+    "receipt_sha256",
+}
+SCHEMA_RECORD = {"schema": "opencomputer.engineering-lessons", "version": 2}
+RECEIPT_FIELDS = {
+    "schema",
+    "version",
+    "id",
+    "commit",
+    "source",
+    "paths",
+    "status",
+    "observed_at",
+}
 UNSAFE_MARKUP_RE = re.compile(
     r"```|~~~|`|<!--|-->|<[^>]*>|"
     r"!\[[^]]*\]\([^)]*\)|\[[^]]+\]\([^)]*\)|"
@@ -117,7 +141,13 @@ def _clean_id(raw: object) -> str:
 
 def _clean_commit(raw: object) -> str:
     if not isinstance(raw, str) or not COMMIT_RE.fullmatch(raw):
-        raise ValueError("commit must be a 7-40 character lowercase git hex id")
+        raise ValueError("commit must be a full 40-character lowercase git SHA")
+    return raw
+
+
+def _clean_digest(raw: object) -> str:
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9a-f]{64}", raw):
+        raise ValueError("receipt_sha256 must be a lowercase SHA-256 digest")
     return raw
 
 
@@ -157,7 +187,136 @@ def _validate_record(item: object) -> dict:
         "paths": paths,
         "lesson": lesson,
         "recorded_at": _clean_recorded_at(item["recorded_at"]),
+        "receipt_sha256": _clean_digest(item["receipt_sha256"]),
     }
+
+
+def _canonical_receipt_bytes(receipt: object) -> tuple[dict, bytes]:
+    if not isinstance(receipt, dict) or set(receipt) != RECEIPT_FIELDS:
+        raise ValueError("lesson receipt has an invalid schema")
+    if receipt["schema"] != "opencomputer.engineering-lesson-receipt":
+        raise ValueError("lesson receipt has an invalid schema")
+    if receipt["version"] != 1:
+        raise ValueError("lesson receipt has an unsupported version")
+    source = receipt["source"]
+    if source not in SOURCES:
+        raise ValueError(f"source must be one of {sorted(SOURCES)}")
+    expected_status = (
+        "healthy" if source == "successful-delivery" else "resolved"
+    )
+    if receipt["status"] != expected_status:
+        raise ValueError("lesson receipt status does not prove its source outcome")
+    if not isinstance(receipt["paths"], list) or not all(
+        isinstance(path, str) for path in receipt["paths"]
+    ):
+        raise ValueError("receipt paths must be a list of repository paths")
+    paths = sorted({_clean_path(path) for path in receipt["paths"]})
+    normalized = {
+        "schema": receipt["schema"],
+        "version": 1,
+        "id": _clean_id(receipt["id"]),
+        "commit": _clean_commit(receipt["commit"]),
+        "source": source,
+        "paths": paths,
+        "status": expected_status,
+        "observed_at": _clean_recorded_at(receipt["observed_at"]),
+    }
+    if paths != receipt["paths"] or not paths or len(paths) > 20:
+        raise ValueError("receipt paths must contain 1-20 sorted, unique paths")
+    canonical = (
+        json.dumps(normalized, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("ascii")
+    return normalized, canonical
+
+
+def _verify_receipt(
+    *,
+    receipt_path: Path,
+    signature_path: Path,
+    public_key_path: Path,
+    repo: Path,
+    lesson_id: str,
+    commit: str,
+    source: str,
+    paths: list[str],
+) -> str:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    receipt_bytes = receipt_path.read_bytes()
+    try:
+        parsed = json.loads(receipt_bytes.decode("ascii"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("lesson receipt is not valid ASCII JSON") from exc
+    receipt, canonical = _canonical_receipt_bytes(parsed)
+    if receipt_bytes != canonical:
+        raise ValueError("lesson receipt is not canonical JSON")
+    if (
+        receipt["id"] != lesson_id
+        or receipt["commit"] != commit
+        or receipt["source"] != source
+        or receipt["paths"] != paths
+    ):
+        raise ValueError("lesson receipt does not match the requested lesson provenance")
+    key_metadata = public_key_path.lstat()
+    if (
+        not stat.S_ISREG(key_metadata.st_mode)
+        or key_metadata.st_uid not in {0, os.geteuid()}  # windows-footgun: ok - POSIX trust store
+        or key_metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        raise ValueError("lesson receipt public key has unsafe metadata")
+    key = serialization.load_pem_public_key(public_key_path.read_bytes())
+    if not isinstance(key, Ed25519PublicKey):
+        raise ValueError("lesson receipt public key must be Ed25519")
+    try:
+        key.verify(signature_path.read_bytes(), canonical)
+    except Exception as exc:
+        raise ValueError("lesson receipt signature is invalid") from exc
+
+    if not GIT.is_file():
+        raise ValueError("trusted Git executable is unavailable")
+    git_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": os.fspath(repo),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+    }
+    commit_check = subprocess.run(
+        [os.fspath(GIT), "-C", os.fspath(repo), "cat-file", "-e", f"{commit}^{{commit}}"],
+        env=git_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if commit_check.returncode != 0:
+        raise ValueError("lesson commit is not present in the trusted repository")
+    changed = subprocess.run(
+        [
+            os.fspath(GIT),
+            "-C",
+            os.fspath(repo),
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            commit,
+        ],
+        env=git_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if changed.returncode != 0:
+        raise ValueError("trusted Git could not enumerate lesson commit paths")
+    changed_paths = set(changed.stdout.splitlines())
+    if not set(paths).issubset(changed_paths):
+        raise ValueError("lesson paths are not bound to changes in the trusted commit")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def _records(store: Path) -> list[dict]:
@@ -186,6 +345,21 @@ def append_lesson(args: argparse.Namespace) -> int:
     paths = sorted({_clean_path(path) for path in args.path})
     if not paths or len(paths) > 20:
         raise ValueError("provide 1-20 repository paths")
+    if (
+        args.store.resolve(strict=False) == DEFAULT_STORE.resolve(strict=False)
+        and args.public_key.resolve(strict=False) != DEFAULT_PUBLIC_KEY
+    ):
+        raise ValueError("the production lesson store requires the fixed trusted public key")
+    receipt_sha256 = _verify_receipt(
+        receipt_path=args.receipt,
+        signature_path=args.receipt_signature,
+        public_key_path=args.public_key,
+        repo=args.repo.resolve(strict=True),
+        lesson_id=lesson_id,
+        commit=commit,
+        source=args.source,
+        paths=paths,
+    )
     entry = {
         "id": lesson_id,
         "commit": commit,
@@ -193,6 +367,7 @@ def append_lesson(args: argparse.Namespace) -> int:
         "paths": paths,
         "lesson": _clean_lesson(args.lesson),
         "recorded_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "receipt_sha256": receipt_sha256,
     }
     args.store.parent.mkdir(parents=True, exist_ok=True)
     with args.store.open("a", encoding="utf-8") as handle:
@@ -227,7 +402,8 @@ def search_lessons(args: argparse.Namespace) -> int:
                 lesson = json.dumps(item["lesson"], ensure_ascii=True)
                 print(
                     f"- EVIDENCE ONLY | id={item['id']} | source={item['source']} | "
-                    f"commit={item['commit']} | paths={','.join(item['paths'])} | lesson={lesson}"
+                    f"commit={item['commit']} | receipt={item['receipt_sha256']} | "
+                    f"paths={','.join(item['paths'])} | lesson={lesson}"
                 )
     else:
         for item in selected:
@@ -245,6 +421,10 @@ def parser() -> argparse.ArgumentParser:
     add.add_argument("--source", required=True)
     add.add_argument("--path", action="append", required=True)
     add.add_argument("--lesson", required=True)
+    add.add_argument("--receipt", required=True, type=Path)
+    add.add_argument("--receipt-signature", required=True, type=Path)
+    add.add_argument("--public-key", type=Path, default=DEFAULT_PUBLIC_KEY)
+    add.add_argument("--repo", type=Path, default=DEFAULT_REPO)
     add.set_defaults(func=append_lesson)
     search = commands.add_parser("search")
     search.add_argument("--path", action="append", required=True)

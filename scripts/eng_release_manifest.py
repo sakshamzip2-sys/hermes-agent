@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -182,9 +184,63 @@ def _load_public_key(path: Path):
     return key
 
 
+def _der_tlv(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    if offset + 2 > len(data):
+        raise ManifestError("release manifest public key has invalid DER")
+    tag = data[offset]
+    length = data[offset + 1]
+    cursor = offset + 2
+    if length & 0x80:
+        count = length & 0x7F
+        if count == 0 or count > 4 or cursor + count > len(data):
+            raise ManifestError("release manifest public key has invalid DER")
+        length = int.from_bytes(data[cursor : cursor + count], "big")
+        cursor += count
+    end = cursor + length
+    if end > len(data):
+        raise ManifestError("release manifest public key has invalid DER")
+    return tag, data[cursor:end], end
+
+
+def _assert_ed25519_public_key(path: Path) -> None:
+    raw = path.read_bytes()
+    match = re.fullmatch(
+        rb"-----BEGIN PUBLIC KEY-----\r?\n"
+        rb"([A-Za-z0-9+/=\r\n]+)"
+        rb"-----END PUBLIC KEY-----\r?\n?",
+        raw,
+    )
+    if match is None:
+        raise ManifestError("release manifest public key must be Ed25519")
+    try:
+        der = base64.b64decode(re.sub(rb"\s+", b"", match.group(1)), validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ManifestError("release manifest public key must be Ed25519") from exc
+    outer_tag, outer, outer_end = _der_tlv(der, 0)
+    algorithm_tag, algorithm, algorithm_end = _der_tlv(outer, 0)
+    oid_tag, oid, oid_end = _der_tlv(algorithm, 0)
+    key_tag, key_value, key_end = _der_tlv(outer, algorithm_end)
+    if (
+        outer_tag != 0x30
+        or outer_end != len(der)
+        or algorithm_tag != 0x30
+        or oid_tag != 0x06
+        or oid != b"\x2b\x65\x70"
+        or oid_end != len(algorithm)
+        or key_tag != 0x03
+        or len(key_value) != 33
+        or key_value[0] != 0
+        or key_end != len(outer)
+    ):
+        raise ManifestError("release manifest public key must be Ed25519")
+
+
 def verify_manifest_signature(
     manifest_path: Path, signature_path: Path, public_key_path: Path
 ) -> None:
+    # OpenSSL performs the detached verification, but it accepts several public
+    # key algorithms. Enforce the release contract before invoking it.
+    _assert_ed25519_public_key(public_key_path)
     if not OPENSSL.is_file():
         raise ManifestError(f"required OpenSSL verifier is unavailable: {OPENSSL}")
     result = subprocess.run(

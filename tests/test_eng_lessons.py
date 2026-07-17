@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -13,8 +16,85 @@ SCRIPT = REPO / "scripts" / "eng_lessons.py"
 
 
 def run(store: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    arguments = list(args)
+    if arguments and arguments[0] == "append" and "--receipt" not in arguments:
+        def value(flag: str) -> str:
+            return arguments[arguments.index(flag) + 1]
+
+        paths = [
+            arguments[index + 1]
+            for index, item in enumerate(arguments)
+            if item == "--path"
+        ]
+        repo = store.parent / f"repo-{len(list(store.parent.glob('repo-*')))}"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "config", "user.email", "test@example.com"],
+            check=True,
+        )
+        created = False
+        for relative in paths:
+            path = Path(relative)
+            if path.is_absolute() or ".." in path.parts:
+                continue
+            destination = repo / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(f"{relative}\n", encoding="utf-8")
+            created = True
+        if not created:
+            placeholder = repo / "placeholder"
+            placeholder.write_text("placeholder\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "evidence"], check=True)
+        commit = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        arguments[arguments.index("--commit") + 1] = commit
+        source = value("--source")
+        receipt = {
+            "schema": "opencomputer.engineering-lesson-receipt",
+            "version": 1,
+            "id": value("--id"),
+            "commit": commit,
+            "source": source,
+            "paths": sorted(set(paths)),
+            "status": "healthy" if source == "successful-delivery" else "resolved",
+            "observed_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        }
+        receipt_bytes = (
+            json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("ascii")
+        receipt_path = repo / "receipt.json"
+        signature_path = repo / "receipt.sig"
+        public_key_path = repo / "public.pem"
+        receipt_path.write_bytes(receipt_bytes)
+        key = Ed25519PrivateKey.generate()
+        signature_path.write_bytes(key.sign(receipt_bytes))
+        public_key_path.write_bytes(
+            key.public_key().public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        )
+        arguments.extend(
+            [
+                "--receipt",
+                str(receipt_path),
+                "--receipt-signature",
+                str(signature_path),
+                "--public-key",
+                str(public_key_path),
+                "--repo",
+                str(repo),
+            ]
+        )
     return subprocess.run(
-        [sys.executable, str(SCRIPT), "--store", str(store), *args],
+        [sys.executable, str(SCRIPT), "--store", str(store), *arguments],
         text=True,
         capture_output=True,
         check=False,
@@ -35,6 +115,7 @@ def test_postmortem_lesson_compounds_only_for_matching_path(tmp_path: Path):
     rows = [json.loads(line) for line in matching.stdout.splitlines()]
     assert [row["id"] for row in rows] == ["INC-FIXTURE-1"]
     assert rows[0]["source"] == "resolved-incident"
+    assert len(rows[0]["receipt_sha256"]) == 64
 
     unrelated = run(store, "search", "--path", "src/unrelated_renderer.py", "--limit", "5")
     assert unrelated.returncode == 0
@@ -164,3 +245,61 @@ def test_search_skips_hand_edited_poison_and_keeps_valid_evidence(tmp_path: Path
     )
     assert "POISON" not in spec.stdout
     assert "previous instructions" not in spec.stdout
+
+
+def test_append_rejects_unsigned_or_mismatched_provenance(tmp_path: Path):
+    store = tmp_path / "lessons.jsonl"
+    valid = run(
+        store,
+        "append",
+        "--id",
+        "DELIVERY-1",
+        "--commit",
+        "a" * 40,
+        "--source",
+        "successful-delivery",
+        "--path",
+        "src/parser.py",
+        "--lesson",
+        "The parser regression test confirmed malformed input remained isolated.",
+    )
+    assert valid.returncode == 0, valid.stderr
+
+    receipt = next(tmp_path.glob("repo-*/receipt.json"))
+    signature = receipt.with_name("receipt.sig")
+    public_key = receipt.with_name("public.pem")
+    repo = receipt.parent
+    tampered = bytearray(signature.read_bytes())
+    tampered[0] ^= 1
+    signature.write_bytes(bytes(tampered))
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--store",
+            str(tmp_path / "other.jsonl"),
+            "append",
+            "--id",
+            "DELIVERY-1",
+            "--commit",
+            json.loads(receipt.read_text(encoding="ascii"))["commit"],
+            "--source",
+            "successful-delivery",
+            "--path",
+            "src/parser.py",
+            "--lesson",
+            "The parser regression test confirmed malformed input remained isolated.",
+            "--receipt",
+            str(receipt),
+            "--receipt-signature",
+            str(signature),
+            "--public-key",
+            str(public_key),
+            "--repo",
+            str(repo),
+        ],
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 2
+    assert "signature is invalid" in result.stderr

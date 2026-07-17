@@ -17,6 +17,7 @@ import os
 import stat
 import sys
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import db
@@ -38,13 +39,16 @@ def _infer_profile_name(meta: Dict[str, Any] | None) -> Optional[str]:
         return None
     explicit = str(meta.get("profile_name") or "").strip()
     if explicit:
-        return explicit
-    label = normalize_persona_profile_name(meta.get("persona_name"))
+        label = normalize_persona_profile_name(explicit)
+        source = "explicit"
+    else:
+        label = normalize_persona_profile_name(meta.get("persona_name"))
+        source = "persona-derived"
     if not label:
         return None
     if label in PROTECTED_PROFILE_NAMES:
         raise RuntimeError(
-            f"persona-derived selection of protected profile {label!r} is forbidden"
+            f"{source} selection of protected profile {label!r} is forbidden"
         )
     return label
 
@@ -159,13 +163,14 @@ def _build_headless_agent(row: Dict[str, Any]):
         except Exception:
             toolsets = None
 
-    session_db = None
-    try:
-        from hermes_state import SessionDB
+    from hermes_state import SessionDB
 
-        session_db = SessionDB()
-    except Exception:
-        session_db = None
+    profile_home = os.environ.get("HERMES_HOME", "").strip()
+    session_db = (
+        SessionDB(db_path=Path(profile_home) / "state.db")
+        if profile_home
+        else SessionDB()
+    )
 
     # Honour the same fallback chain as a normal CLI/oneshot turn so a rate-
     # limited or unavailable model degrades gracefully instead of failing.

@@ -66,6 +66,7 @@ VERIFY = REPO / "scripts" / "eng_verify.sh"
 PREFLIGHT = REPO / "scripts" / "eng_preflight.sh"
 DEPLOY = REPO / "scripts" / "eng_deploy.sh"
 CI_WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
+EUID = getattr(os, "geteuid", lambda: -1)()
 
 SHARED_APPENDIX_MARKER = "## Using your skills"
 
@@ -208,7 +209,9 @@ def _signed_manual_deploy_approval_env(
     return env
 
 
-def _deploy_execute_fixture(tmp_path: Path) -> dict[str, object]:
+def _deploy_execute_fixture(
+    tmp_path: Path, *, token_exp: int | None = None
+) -> dict[str, object]:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -337,11 +340,11 @@ Path(__file__).with_name("helper-args").write_text("\\n".join(sys.argv[1:]))
         'APPROVAL_DB_ROOT="/root/.hermes/kanban/boards"': (
             f'APPROVAL_DB_ROOT="{home / "kanban" / "boards"}"'
         ),
-        "PRODUCTION_UID=0": f"PRODUCTION_UID={os.geteuid()}",
+        "PRODUCTION_UID=0": f"PRODUCTION_UID={EUID}",
         '[ "$token_dir_uid" != "0" ]': (
-            f'[ "$token_dir_uid" != "{os.geteuid()}" ]'
+            f'[ "$token_dir_uid" != "{EUID}" ]'
         ),
-        '[ "$token_uid" != "0" ]': f'[ "$token_uid" != "{os.geteuid()}" ]',
+        '[ "$token_uid" != "0" ]': f'[ "$token_uid" != "{EUID}" ]',
     }
     for old, new in replacements.items():
         script_text = script_text.replace(old, new)
@@ -423,7 +426,7 @@ Path(__file__).with_name("helper-args").write_text("\\n".join(sys.argv[1:]))
         "signature_basename": signature.name,
         "signature_sha256": hashlib.sha256(signature.read_bytes()).hexdigest(),
         "release_public_key_sha256": hashlib.sha256(release_key.read_bytes()).hexdigest(),
-        "exp": int(time.time()) + 300,
+        "exp": token_exp if token_exp is not None else int(time.time()) + 300,
         "nonce": "resume-test",
     }
     payload_b64 = _b64url(
@@ -437,6 +440,7 @@ Path(__file__).with_name("helper-args").write_text("\\n".join(sys.argv[1:]))
         "script": script,
         "home": home,
         "board": board,
+        "approval": approval,
         "deploy": deploy,
         "token": token,
         "token_file": token_file,
@@ -630,7 +634,7 @@ def test_ops_gateway_worker_permissions_ask_is_a_hard_deny(monkeypatch):
     cfg = yaml.safe_load(OPS_CONFIG.read_text(encoding="utf-8"))
     policy = pr.build_policy(cfg["permissions"])
     monkeypatch.setattr(pr, "load_live_policy", lambda session_id="": policy)
-    monkeypatch.setattr(approval, "_get_approval_config", lambda: cfg["approvals"])
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: cfg)
     monkeypatch.setattr(approval, "_is_interactive_cli", lambda: False)
     monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: True)
     monkeypatch.setattr(approval, "_YOLO_MODE_FROZEN", True)
@@ -647,6 +651,24 @@ def test_ops_gateway_worker_permissions_ask_is_a_hard_deny(monkeypatch):
     assert blocked["approved"] is False
     assert "permissions_ask_mode is deny" in blocked["message"]
     assert allowed["approved"] is True
+
+
+def test_ops_permissions_config_load_failure_fails_closed_beneath_yolo(monkeypatch):
+    """An unreadable policy must not silently turn the ops allowlist into consent."""
+    import tools.approval as approval
+
+    def fail_config():
+        raise OSError("denied")
+
+    monkeypatch.setattr("hermes_cli.config.load_config", fail_config)
+    monkeypatch.setattr(approval, "_is_interactive_cli", lambda: False)
+    monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: True)
+    monkeypatch.setattr(approval, "_YOLO_MODE_FROZEN", True)
+
+    result = approval._check_all_command_guards_impl("cat /root/.hermes/.env", "local")
+
+    assert result["approved"] is False
+    assert "permissions_ask_mode is deny" in result["message"]
 
 
 def test_ops_skills_do_not_require_an_open_shell():
@@ -1643,6 +1665,44 @@ def test_eng_deploy_signer_utility_mints_token_accepted_by_deploy_gate(tmp_path)
         f"signed token from utility must authorize approved dry-run: rc={r.returncode} {r.stdout} {r.stderr}"
     )
 
+
+def test_eng_deploy_signer_rejects_ttl_over_ten_minutes(tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    private_key = tmp_path / "approval.pem"
+    private_key.write_bytes(
+        Ed25519PrivateKey.generate().private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(REPO / "scripts" / "eng_deploy_sign_approval.py"),
+            "--private-key",
+            str(private_key),
+            "--branch",
+            "main",
+            "--commit",
+            "a" * 40,
+            "--deploy-task",
+            "deploy",
+            "--approval-task",
+            "approval",
+            "--ttl-seconds",
+            "601",
+        ],
+        cwd=str(REPO),
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 64
+    assert "must be 1..600" in result.stderr
+
 def test_eng_deploy_refuses_sqlite_forged_and_env_stripped_approval(tmp_path):
     """Deploy approval must fail closed against the two HIGH-3 forge paths.
 
@@ -2038,6 +2098,89 @@ def test_deploy_shell_serializes_concurrent_retry_before_replay_mutation(tmp_pat
     assert len(list(Path(fixture["ledger_root"]).glob("*.json"))) == 1
 
 
+def test_deploy_shell_rechecks_token_expiry_after_waiting_for_flow_lock(tmp_path):
+    import fcntl
+
+    fixture = _deploy_execute_fixture(tmp_path, token_exp=int(time.time()) + 1)
+    lock_path = tmp_path / "deploy-flow.lock"
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    process = subprocess.Popen(
+        ["bash", str(fixture["script"])],
+        cwd=str(REPO),
+        env={
+            **os.environ,
+            "HERMES_HOME": str(fixture["home"]),
+            "HERMES_KANBAN_BOARD": str(fixture["board"]),
+            "HERMES_KANBAN_TASK": str(fixture["deploy"]),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        time.sleep(1.5)
+        assert process.poll() is None
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        stdout, stderr = process.communicate(timeout=10)
+    finally:
+        os.close(lock_fd)
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+
+    assert process.returncode == 77, stdout + stderr
+    assert "APPROVAL_TOKEN_EXPIRED" in stderr
+    assert not (Path(fixture["control_root"]) / "helper-attempts").exists()
+
+
+def test_deploy_shell_rechecks_board_approval_after_waiting_for_flow_lock(tmp_path):
+    import fcntl
+
+    fixture = _deploy_execute_fixture(tmp_path)
+    lock_path = tmp_path / "deploy-flow.lock"
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    process = subprocess.Popen(
+        ["bash", str(fixture["script"])],
+        cwd=str(REPO),
+        env={
+            **os.environ,
+            "HERMES_HOME": str(fixture["home"]),
+            "HERMES_KANBAN_BOARD": str(fixture["board"]),
+            "HERMES_KANBAN_TASK": str(fixture["deploy"]),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        time.sleep(0.2)
+        assert process.poll() is None
+        with sqlite3.connect(fixture["db_path"]) as connection:
+            connection.execute(
+                "UPDATE tasks SET status = 'todo' WHERE id = ?",
+                (fixture["approval"],),
+            )
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        stdout, stderr = process.communicate(timeout=10)
+    finally:
+        os.close(lock_fd)
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+
+    assert process.returncode == 77, stdout + stderr
+    assert "no human approval" in stderr
+    assert not (Path(fixture["control_root"]) / "helper-attempts").exists()
+
+
+def test_deploy_shell_scrubs_inherited_git_environment() -> None:
+    text = DEPLOY.read_text(encoding="utf-8")
+    assert "compgen -A variable GIT_" in text
+    assert 'unset "$git_variable"' in text
+
+
 @pytest.mark.parametrize(
     "health_url",
     [
@@ -2102,7 +2245,7 @@ def test_deploy_shell_recovers_crash_between_token_spend_and_helper(tmp_path):
     crashed = subprocess.run(
         ["bash", str(script)], cwd=str(REPO), env=env, capture_output=True, text=True
     )
-    assert crashed.returncode == -signal.SIGKILL, crashed.stdout + crashed.stderr
+    assert crashed.returncode == -signal.SIGKILL, crashed.stdout + crashed.stderr  # windows-footgun: ok - POSIX crash test
     assert not (control_root / "helper-attempts").exists()
     records = list(Path(fixture["used_root"]).iterdir())
     assert len(records) == 2

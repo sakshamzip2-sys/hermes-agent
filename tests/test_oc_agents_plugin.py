@@ -212,8 +212,8 @@ def test_worker_handles_build_failure(agents_db, monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "meta",
     [
-        {"profile_name": "Engineering"},
         {"persona_name": "Researcher"},
+        {"profile_name": "Researcher"},
     ],
 )
 def test_worker_activates_requested_profile_before_agent_build(
@@ -222,7 +222,7 @@ def test_worker_activates_requested_profile_before_agent_build(
     from hermes_cli import profiles
 
     root = tmp_path / "hermes"
-    requested = "engineering" if "profile_name" in meta else "researcher"
+    requested = "researcher"
     profile_dir = root / "profiles" / requested
     profile_dir.mkdir(parents=True)
     inherited_home = tmp_path / "inherited"
@@ -273,6 +273,29 @@ def test_worker_rejects_persona_derived_protected_profile_before_agent_build(
     assert "protected profile" in (session["error"] or "")
 
 
+@pytest.mark.parametrize("profile_name", ["Engineering", "engineering ops", "Security"])
+def test_worker_rejects_explicit_protected_profile_before_agent_build(
+    agents_db, monkeypatch, tmp_path, profile_name
+):
+    monkeypatch.setattr(
+        worker,
+        "_build_headless_agent",
+        lambda _row: pytest.fail("protected explicit profile must not reach agent build"),
+    )
+    sid = db.new_session_id()
+    db.create_session(
+        session_id=sid,
+        prompt="x",
+        log_path=str(tmp_path / "worker.log"),
+        meta={"profile_name": profile_name},
+    )
+
+    assert worker.run_worker(sid) == 1
+    session = db.get_session(sid)
+    assert session["status"] == db.STATE_FAILED
+    assert "protected profile" in (session["error"] or "")
+
+
 @pytest.mark.parametrize("persona_name", ["Engineering", "engineering ops", "Security"])
 def test_supervisor_rejects_protected_persona_before_creating_session(
     agents_db, monkeypatch, persona_name
@@ -284,9 +307,25 @@ def test_supervisor_rejects_protected_persona_before_creating_session(
     )
 
     with pytest.raises(
-        supervisor.ProtectedPersonaError, match="protected operational personas"
+        supervisor.ProtectedPersonaError, match="protected operational profiles"
     ):
         supervisor.dispatch("deploy", meta={"persona_name": persona_name})
+
+
+@pytest.mark.parametrize("profile_name", ["Engineering", "engineering ops", "Security"])
+def test_supervisor_rejects_explicit_protected_profile_before_creating_session(
+    agents_db, monkeypatch, profile_name
+):
+    monkeypatch.setattr(
+        db,
+        "create_session",
+        lambda **_kwargs: pytest.fail("protected profile must not create a session"),
+    )
+
+    with pytest.raises(
+        supervisor.ProtectedPersonaError, match="protected operational profiles"
+    ):
+        supervisor.dispatch("deploy", meta={"profile_name": profile_name})
 
 
 @pytest.mark.parametrize("profile_name", ["../engineering", "root"])
@@ -353,7 +392,7 @@ def test_worker_rejects_symlink_profile_before_agent_build(
     profiles_root.mkdir(parents=True)
     real_profile = tmp_path / "real-profile"
     real_profile.mkdir()
-    (profiles_root / "engineering").symlink_to(real_profile, target_is_directory=True)
+    (profiles_root / "researcher").symlink_to(real_profile, target_is_directory=True)
     monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: root)
     monkeypatch.setattr(
         worker,
@@ -365,7 +404,7 @@ def test_worker_rejects_symlink_profile_before_agent_build(
         session_id=sid,
         prompt="x",
         log_path=str(tmp_path / "worker.log"),
-        meta={"profile_name": "engineering"},
+        meta={"profile_name": "researcher"},
     )
 
     assert worker.run_worker(sid) == 1
@@ -396,6 +435,50 @@ def test_worker_without_profile_metadata_preserves_inherited_home(
 
     assert worker.run_worker(sid) == 0
     assert seen["hermes_home"] == str(inherited_home)
+
+
+def test_headless_agent_uses_profile_local_session_database(monkeypatch, tmp_path):
+    profile_home = tmp_path / "profiles" / "researcher"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    captured = {}
+
+    class FakeSessionDB:
+        def __init__(self, *, db_path=None):
+            captured["db_path"] = db_path
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            captured["session_db"] = kwargs["session_db"]
+
+    monkeypatch.setattr("hermes_state.SessionDB", FakeSessionDB)
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"model": "test-model"})
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider.resolve_runtime_provider",
+        lambda **_kwargs: {
+            "api_key": "test",
+            "base_url": "http://127.0.0.1",
+            "provider": "test",
+            "api_mode": "chat_completions",
+            "credential_pool": None,
+        },
+    )
+    monkeypatch.setattr("hermes_cli.tools_config._get_platform_tools", lambda *_args: set())
+    monkeypatch.setattr("hermes_cli.fallback_config.get_fallback_chain", lambda _cfg: [])
+    monkeypatch.setattr("run_agent.AIAgent", FakeAgent)
+
+    worker._build_headless_agent(
+        {
+            "id": "session-test",
+            "model": "",
+            "provider": "",
+            "toolsets": None,
+            "meta": None,
+        }
+    )
+
+    assert captured["db_path"] == profile_home / "state.db"
+    assert isinstance(captured["session_db"], FakeSessionDB)
 
 
 # --------------------------------------------------------------------------- #

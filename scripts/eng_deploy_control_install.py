@@ -362,11 +362,19 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _targets_production_path(candidate: Path, expected: Path) -> bool:
+    normalized = Path(os.path.abspath(os.fspath(candidate)))
+    return (
+        normalized == expected
+        or normalized.resolve(strict=False) == expected.resolve(strict=False)
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if os.geteuid() != 0 and (  # windows-footgun: ok - POSIX control install
-        args.versions_root == DEFAULT_VERSIONS_ROOT
-        or args.current_link == DEFAULT_CURRENT_LINK
+        _targets_production_path(args.versions_root, DEFAULT_VERSIONS_ROOT)
+        or _targets_production_path(args.current_link, DEFAULT_CURRENT_LINK)
     ):
         raise SystemExit("deploy-control: production installation requires root")
     try:

@@ -585,8 +585,8 @@ def main() -> int:
         ("/root/.hermes/deploy-approval/tokens", str(token_dir)),
         ("/root/.hermes/deploy-approval/used", str(used_dir)),
         ('ARTIFACT_ROOT="/root/deploy-artifacts"', f'ARTIFACT_ROOT="{artifact_root}"'),
-        ('[ "$token_dir_uid" != "0" ]', f'[ "$token_dir_uid" != "{os.geteuid()}" ]'),
-        ('[ "$token_uid" != "0" ]', f'[ "$token_uid" != "{os.geteuid()}" ]'),
+        ('[ "$token_dir_uid" != "0" ]', f'[ "$token_dir_uid" != "{os.geteuid()}" ]'),  # windows-footgun: ok - POSIX verifier
+        ('[ "$token_uid" != "0" ]', f'[ "$token_uid" != "{os.geteuid()}" ]'),  # windows-footgun: ok - POSIX verifier
         (
             '    IFS= read -r APPROVAL_TOKEN < "$APPROVAL_TOKEN_FILE" || true',
             '    IFS= read -r APPROVAL_TOKEN < "$APPROVAL_TOKEN_FILE" || true\n'

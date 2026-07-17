@@ -737,7 +737,7 @@ def test_sigkill_after_first_profile_and_again_during_recovery_is_idempotent(
     ("phase", "crash_returncode"),
     (
         ("before-commit", 72),
-        ("after-commit", -signal.SIGKILL),
+        ("after-commit", -signal.SIGKILL),  # windows-footgun: ok - POSIX crash test
     ),
 )
 def test_crash_around_durable_commit_recovers_coherent_new_pair(

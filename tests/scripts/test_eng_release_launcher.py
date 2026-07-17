@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import subprocess
+import sys
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
@@ -16,6 +17,21 @@ SPEC = importlib.util.spec_from_file_location("eng_release_manifest", MANIFEST_P
 assert SPEC is not None and SPEC.loader is not None
 manifest = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(manifest)
+
+
+def test_launcher_scrubs_runtime_injection_environment() -> None:
+    text = LAUNCHER_PATH.read_text(encoding="utf-8")
+    assert "PATH=/usr/sbin:/usr/bin:/sbin:/bin" in text
+    for name in (
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "OPENSSL_CONF",
+        "OPENSSL_MODULES",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+    ):
+        assert name in text
 
 
 def test_launcher_verifies_before_exec_and_refuses_tampered_runtime(tmp_path: Path) -> None:
@@ -43,7 +59,32 @@ def test_launcher_verifies_before_exec_and_refuses_tampered_runtime(tmp_path: Pa
     public_key = tmp_path / "public.pem"
     unit.parent.mkdir()
     unit.write_text("[Service]\nExecStart=/test-launcher\n", encoding="utf-8")
-    verifier.write_bytes(MANIFEST_PATH.read_bytes())
+    openssl = tmp_path / "openssl"
+    openssl.write_text(
+        f"""#!{sys.executable}
+import sys
+from pathlib import Path
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+arguments = sys.argv[1:]
+key = load_pem_public_key(Path(arguments[arguments.index("-inkey") + 1]).read_bytes())
+message = Path(arguments[arguments.index("-in") + 1]).read_bytes()
+signature = Path(arguments[arguments.index("-sigfile") + 1]).read_bytes()
+try:
+    key.verify(signature, message)
+except Exception:
+    raise SystemExit(1)
+""",
+        encoding="utf-8",
+    )
+    openssl.chmod(0o755)
+    verifier.write_text(
+        MANIFEST_PATH.read_text(encoding="utf-8").replace(
+            'OPENSSL = Path("/usr/bin/openssl")',
+            f"OPENSSL = Path({str(openssl)!r})",
+        ),
+        encoding="utf-8",
+    )
     launcher_text = LAUNCHER_PATH.read_text(encoding="utf-8")
     replacements = {
         "/opt/opencomputer/hermes-releases": str(release_root),

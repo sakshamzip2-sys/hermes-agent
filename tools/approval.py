@@ -1979,9 +1979,18 @@ def _get_cron_approval_mode() -> str:
 
 def _get_permissions_ask_mode() -> str:
     """Return whether ``permissions.ask`` prompts or acts as a hard deny."""
-    mode = str(
-        _get_approval_config().get("permissions_ask_mode", "approve")
-    ).lower().strip()
+    try:
+        from hermes_cli.config import load_config
+
+        config = load_config()
+        approvals = config.get("approvals", {})
+        if not isinstance(approvals, dict):
+            return "deny"
+        mode = str(approvals.get("permissions_ask_mode", "approve")).lower().strip()
+    except Exception:
+        # This setting is the floor beneath yolo/off for unattended profiles.
+        # A broken or unreadable config must not silently remove that floor.
+        return "deny"
     return "deny" if mode == "deny" else "approve"
 
 

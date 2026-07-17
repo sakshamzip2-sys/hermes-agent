@@ -588,7 +588,7 @@ def _wait_for_crash(pid: int) -> None:
     if os.WIFEXITED(status):
         assert os.WEXITSTATUS(status) in {91, 92}
     else:
-        assert os.WTERMSIG(status) == signal.SIGKILL
+        assert os.WTERMSIG(status) == signal.SIGKILL  # windows-footgun: ok - POSIX crash test
 
 
 def _crash_activation(
@@ -598,7 +598,7 @@ def _crash_activation(
     *,
     previous_commit: str,
 ) -> None:
-    pid = os.fork()
+    pid = os.fork()  # windows-footgun: ok - POSIX crash-recovery test
     if pid == 0:
         _patch_activation_runtime(previous_commit)
         signature_install = final_release / release.release_manifest.SIGNATURE_NAME
@@ -645,7 +645,7 @@ def _crash_activation(
 
             def crash_after_ledger(path, payload):
                 real_ledger(path, payload)
-                os.kill(os.getpid(), signal.SIGKILL)
+                os.kill(os.getpid(), signal.SIGKILL)  # windows-footgun: ok - POSIX crash test
 
             release._write_ledger = crash_after_ledger
         else:
@@ -982,7 +982,7 @@ def test_durable_recovery_survives_a_second_process_crash(
         previous_commit=previous_commit,
     )
 
-    pid = os.fork()
+    pid = os.fork()  # windows-footgun: ok - POSIX crash-recovery test
     if pid == 0:
         _patch_activation_runtime(previous_commit)
         real_restore = release._restore_snapshot

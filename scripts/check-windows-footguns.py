@@ -566,7 +566,8 @@ def main(argv: list[str]) -> int:
         return 0
 
     if args.all:
-        # Scan main Python packages + scripts
+        # Scan main Python packages + scripts. CI pairs this with --diff so every
+        # changed Python file, including tests and root entrypoints, is covered.
         roots = [
             REPO_ROOT / "hermes_cli",
             REPO_ROOT / "gateway",
