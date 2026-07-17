@@ -1988,6 +1988,15 @@ def _get_permissions_ask_mode() -> str:
                 raw_config = fast_safe_load(handle) or {}
             if not isinstance(raw_config, dict):
                 return "deny"
+            raw_approvals = raw_config.get("approvals")
+            if raw_approvals is not None:
+                if not isinstance(raw_approvals, dict):
+                    return "deny"
+                if "permissions_ask_mode" in raw_approvals:
+                    raw_mode = str(
+                        raw_approvals["permissions_ask_mode"]
+                    ).lower().strip()
+                    return raw_mode if raw_mode in {"approve", "deny"} else "deny"
         config = load_config()
         approvals = config.get("approvals", {})
         if not isinstance(approvals, dict):
