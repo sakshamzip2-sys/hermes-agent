@@ -29,7 +29,7 @@ def require_owned_directory(path: Path, *, create: bool = False) -> Path:
     if (
         not stat.S_ISDIR(metadata.st_mode)
         or stat.S_ISLNK(metadata.st_mode)
-        or metadata.st_uid != os.geteuid()
+        or metadata.st_uid != os.geteuid()  # windows-footgun: ok - POSIX publisher
         or metadata.st_mode & 0o022
     ):
         fail(f"unsafe publication directory: {path}")
@@ -79,7 +79,7 @@ def load_index(path: Path) -> dict[str, object]:
     if (
         not stat.S_ISREG(metadata.st_mode)
         or stat.S_ISLNK(metadata.st_mode)
-        or metadata.st_uid != os.geteuid()
+        or metadata.st_uid != os.geteuid()  # windows-footgun: ok - POSIX publisher
         or stat.S_IMODE(metadata.st_mode) != 0o600
         or metadata.st_nlink != 1
     ):
@@ -186,7 +186,7 @@ def publish(args: argparse.Namespace) -> None:
         metadata = os.fstat(lock_descriptor)
         if (
             not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != os.geteuid()
+            or metadata.st_uid != os.geteuid()  # windows-footgun: ok - POSIX publisher
             or stat.S_IMODE(metadata.st_mode) != 0o600
             or metadata.st_nlink != 1
         ):

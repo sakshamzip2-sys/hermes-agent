@@ -253,7 +253,9 @@ async def test_agent_launch_rejects_protected_persona_before_dispatch(monkeypatc
     monkeypatch.setattr(
         supervisor,
         "dispatch",
-        lambda *_args, **_kwargs: pytest.fail("protected persona must not dispatch"),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            supervisor.ProtectedPersonaError("protected persona")
+        ),
     )
 
     class Request:

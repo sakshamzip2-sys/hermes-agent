@@ -20,6 +20,13 @@ DEFAULT_VERSIONS_ROOT = Path("/opt/opencomputer/deploy-controls")
 DEFAULT_CURRENT_LINK = Path("/opt/opencomputer/deploy-control")
 INSTALLER_SOURCE = "scripts/eng_deploy_control_install.py"
 GIT_BIN = Path("/usr/bin/git")
+_TRUSTED_GIT_OPTIONS = (
+    "--no-replace-objects",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+)
 _DIR_FLAGS = (
     os.O_RDONLY
     | getattr(os, "O_DIRECTORY", 0)
@@ -42,16 +49,34 @@ CONTROL_FILES = {
 }
 
 
-def _run(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+def _git_env() -> dict[str, str]:
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    environment["GIT_NO_REPLACE_OBJECTS"] = "1"
-    kwargs.setdefault("env", environment)
-    return subprocess.run(args, check=True, stdin=subprocess.DEVNULL, **kwargs)
+    environment.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+        }
+    )
+    return environment
+
+
+def _run_git(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+    if "env" in kwargs:
+        raise TypeError("Git trust-boundary environment is fixed")
+    return subprocess.run(
+        [os.fspath(GIT_BIN), *_TRUSTED_GIT_OPTIONS, *args],
+        check=True,
+        stdin=subprocess.DEVNULL,
+        env=_git_env(),
+        **kwargs,
+    )
 
 
 def _git_bytes(repo: Path, commit: str, source: str) -> bytes:
-    return _run(
-        [os.fspath(GIT_BIN), "-C", os.fspath(repo), "show", f"{commit}:{source}"],
+    return _run_git(
+        ["-C", os.fspath(repo), "show", f"{commit}:{source}"],
         capture_output=True,
     ).stdout
 
@@ -72,7 +97,7 @@ def _verify_running_installer(repo: Path, commit: str) -> None:
 def _validate_directory_metadata(metadata: os.stat_result, path: Path, *, leaf: bool = True) -> None:
     if not stat.S_ISDIR(metadata.st_mode):
         raise ValueError(f"unsafe destination ancestor is not a directory: {path}")
-    if metadata.st_uid not in {0, os.geteuid()}:
+    if metadata.st_uid not in {0, os.geteuid()}:  # windows-footgun: ok - POSIX control install
         raise ValueError(f"unsafe destination directory owner: {path}")
     writable = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
     trusted_sticky_ancestor = (
@@ -151,7 +176,7 @@ def _read_file_at(directory_fd: int, name: str, *, mode: int) -> bytes:
         metadata = os.fstat(fd)
         if (
             not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != os.geteuid()
+            or metadata.st_uid != os.geteuid()  # windows-footgun: ok - POSIX control install
             or stat.S_IMODE(metadata.st_mode) != mode
         ):
             raise ValueError(f"unsafe installed control file: {name}")
@@ -182,7 +207,7 @@ def _validate_release(
     try:
         metadata = os.fstat(release_fd)
         if (
-            metadata.st_uid != os.geteuid()
+            metadata.st_uid != os.geteuid()  # windows-footgun: ok - POSIX control install
             or stat.S_IMODE(metadata.st_mode) != 0o555
         ):
             raise ValueError("installed control version has unsafe ownership or mode")
@@ -249,7 +274,7 @@ def _current_link_target(parent_fd: int, name: str) -> str | None:
         metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return None
-    if not stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != os.geteuid():
+    if not stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != os.geteuid():  # windows-footgun: ok - POSIX control install
         raise ValueError("current deploy-control path is not a trusted symlink")
     return os.readlink(name, dir_fd=parent_fd)
 
@@ -283,9 +308,8 @@ def install_control(
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("commit must be a full lowercase Git SHA")
     repo = repo.resolve(strict=True)
-    observed = _run(
+    observed = _run_git(
         [
-            os.fspath(GIT_BIN),
             "-C",
             os.fspath(repo),
             "rev-parse",
@@ -340,7 +364,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    if os.geteuid() != 0 and (
+    if os.geteuid() != 0 and (  # windows-footgun: ok - POSIX control install
         args.versions_root == DEFAULT_VERSIONS_ROOT
         or args.current_link == DEFAULT_CURRENT_LINK
     ):

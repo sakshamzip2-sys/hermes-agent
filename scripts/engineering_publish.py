@@ -671,7 +671,7 @@ class _DurableTransaction:
         except OSError:
             raise PublishError(_UNSAFE_TRANSACTION) from None
         metadata = os.fstat(self.parent_fd)
-        expected_owner = 0 if os.geteuid() == 0 else os.geteuid()
+        expected_owner = 0 if os.geteuid() == 0 else os.geteuid()  # windows-footgun: ok - POSIX publisher
         if (
             not stat.S_ISDIR(metadata.st_mode)
             or metadata.st_mode & 0o022
@@ -706,7 +706,7 @@ class _DurableTransaction:
             or linked.st_nlink != 1
             or opened.st_nlink != 1
             or (linked.st_dev, linked.st_ino) != (opened.st_dev, opened.st_ino)
-            or linked.st_uid not in {0, self.parent_owner, os.geteuid()}
+            or linked.st_uid not in {0, self.parent_owner, os.geteuid()}  # windows-footgun: ok - POSIX publisher
             or stat.S_IMODE(linked.st_mode) != 0o600
         ):
             raise PublishError(_UNSAFE_TRANSACTION)
@@ -735,7 +735,7 @@ class _DurableTransaction:
             raise PublishError(_UNSAFE_TRANSACTION) from None
 
     def _controlled_owner(self, uid: int) -> bool:
-        return uid in {0, self.parent_owner, os.geteuid()}
+        return uid in {0, self.parent_owner, os.geteuid()}  # windows-footgun: ok - POSIX publisher
 
     def _validate_controlled_dir(self, metadata: os.stat_result) -> None:
         if (
@@ -762,7 +762,7 @@ class _DurableTransaction:
             not stat.S_ISREG(before.st_mode)
             or before.st_nlink != 1
             or before.st_mode & 0o077
-            or before.st_uid not in {0, self.parent_owner, os.geteuid()}
+            or before.st_uid not in {0, self.parent_owner, os.geteuid()}  # windows-footgun: ok - POSIX publisher
         ):
             raise PublishError(_UNSAFE_TRANSACTION)
         try:

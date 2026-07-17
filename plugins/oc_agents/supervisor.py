@@ -18,8 +18,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import db
+from .worker import is_protected_profile_name
 
 logger = logging.getLogger("hermes.plugins.oc_agents.supervisor")
+
+
+class ProtectedPersonaError(PermissionError):
+    """Raised when untrusted metadata tries to select an operational profile."""
 
 
 def _hermes_entry() -> str:
@@ -54,6 +59,10 @@ def dispatch(
     (``persona_id``/``persona_name``) and an optional ``system_prompt`` the
     worker applies so the background agent runs *as* that persona.
     """
+    if isinstance(meta, dict) and is_protected_profile_name(meta.get("persona_name")):
+        raise ProtectedPersonaError(
+            "protected operational personas cannot be launched through background dispatch"
+        )
     session_id = db.new_session_id()
     log_path = str(db.logs_dir() / f"{session_id}.log")
     resolved_cwd = cwd or os.getcwd()

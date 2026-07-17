@@ -273,6 +273,22 @@ def test_worker_rejects_persona_derived_protected_profile_before_agent_build(
     assert "protected profile" in (session["error"] or "")
 
 
+@pytest.mark.parametrize("persona_name", ["Engineering", "engineering ops", "Security"])
+def test_supervisor_rejects_protected_persona_before_creating_session(
+    agents_db, monkeypatch, persona_name
+):
+    monkeypatch.setattr(
+        db,
+        "create_session",
+        lambda **_kwargs: pytest.fail("protected persona must not create a session"),
+    )
+
+    with pytest.raises(
+        supervisor.ProtectedPersonaError, match="protected operational personas"
+    ):
+        supervisor.dispatch("deploy", meta={"persona_name": persona_name})
+
+
 @pytest.mark.parametrize("profile_name", ["../engineering", "root"])
 def test_worker_rejects_invalid_or_reserved_profile_before_agent_build(
     agents_db, monkeypatch, tmp_path, profile_name

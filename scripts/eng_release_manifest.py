@@ -413,7 +413,7 @@ def assert_secure_runtime_paths(
     verifier: Path,
     unit: Path,
 ) -> None:
-    expected_uid = os.geteuid()
+    expected_uid = os.geteuid()  # windows-footgun: ok - POSIX release activation
     release_root = release.resolve(strict=True)
     for path in (release, *release.rglob("*")):
         metadata = path.lstat()

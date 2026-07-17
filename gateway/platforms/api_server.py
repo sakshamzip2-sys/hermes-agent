@@ -5731,13 +5731,6 @@ class APIServerAdapter(BasePlatformAdapter):
         persona_id = data.get("persona_id")
         persona_name = (data.get("persona_name") or "").strip()
         system_prompt = (data.get("system_prompt") or "").strip()
-        from plugins.oc_agents.worker import is_protected_profile_name
-
-        if persona_name and is_protected_profile_name(persona_name):
-            return web.json_response(
-                {"error": "protected operational personas cannot be launched from this endpoint"},
-                status=403,
-            )
         meta: dict = {}
         if persona_id is not None or persona_name:
             meta["persona_id"] = persona_id
@@ -5749,6 +5742,11 @@ class APIServerAdapter(BasePlatformAdapter):
 
             session_id = _agents_sup.dispatch(
                 prompt, name=name, model=model, meta=meta or None
+            )
+        except _agents_sup.ProtectedPersonaError:
+            return web.json_response(
+                {"error": "protected operational personas cannot be launched from this endpoint"},
+                status=403,
             )
         except Exception:  # noqa: BLE001
             logger.exception("parallel-agents: agent launch failed")
