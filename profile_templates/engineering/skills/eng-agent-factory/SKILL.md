@@ -187,7 +187,7 @@ APPROVAL=$(oc kanban --board mint-<slug> create "AGENT-MINT APPROVAL: <slug> @ $
 INSTALL=$(oc kanban --board mint-<slug> create "install: agent_install.sh <slug>" --assignee engineering-ops \
   --skill eng-agent-install --parent "$APPROVAL" --workspace "dir:$FACTORY_WORKTREE" \
   --max-runtime 900 --max-retries 1 --json | jq -r .id)
-MONITOR=$(oc kanban --board mint-<slug> create "monitor: verify installed <slug> vs .factory-manifest.json" \
+MONITOR=$(oc kanban --board mint-<slug> create "monitor: verify installed <slug> vs its active-release receipt" \
   --assignee engineering-ops --skill eng-monitor --parent "$INSTALL" \
   --workspace "dir:$FACTORY_WORKTREE" --max-runtime 1800 \
   --max-retries 1 \
@@ -195,7 +195,7 @@ MONITOR=$(oc kanban --board mint-<slug> create "monitor: verify installed <slug>
 Run the real mechanism: <REPO>/scripts/agent_monitor.sh --slug <slug> --profile-dir \
 <REPO>/profile_templates/<slug> --home <HERMES_HOME> --board <this-board> --open-incident \
 --smoke . It re-hashes the source membrane vs the approved content_hash in \
-<HERMES_HOME>/agents/.factory-manifest.json and, on DRIFT (exit 90), opens an UNASSIGNED \
+<HERMES_HOME>/agents/<slug>.factory.json and, on DRIFT (exit 90), opens an UNASSIGNED \
 incident card for human triage; exit 91 = missing install; exit 92 = the agent no longer \
 loads. Do NOT curl a health endpoint and do NOT open a service incident for a missing \
 endpoint. On any non-zero exit, block this card with the script output and let the human \
@@ -220,8 +220,8 @@ factory incident path re-enters the FACTORY, never eng_deploy.sh." \
   around, never "fixed" by weakening a gate.
 - **monitor** (`engineering-ops`, `eng-monitor`; factory semantics in the card body):
   re-runs `agent_factory_verify.sh --hash --profile-dir <REPO>/profile_templates/<slug>`
-  and compares it to `content_hash` for `<slug>` in `<HERMES_HOME>/agents/
-  .factory-manifest.json` — a mismatch means the source membrane was tampered with
+  and compares it to `content_hash` in `<HERMES_HOME>/agents/<slug>.factory.json` — a
+  mismatch means the source membrane was tampered with
   AFTER approval: block and escalate. Also confirms both installed trees exist
   (`profiles/<slug>/` and `agent-profiles/<slug>/SOUL.md`) plus `agents/<slug>.md`, and
   that the new agent answers with a non-generic identity. For a `messaging`-class agent,

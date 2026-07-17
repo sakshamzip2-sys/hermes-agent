@@ -34,6 +34,7 @@ CONTROL_FILES = {
     "eng_release_manifest.py": ("scripts/eng_release_manifest.py", 0o444),
     "eng_deploy_sign_approval.py": ("scripts/eng_deploy_sign_approval.py", 0o444),
     "agent_install.sh": ("scripts/agent_install.sh", 0o555),
+    "agent_factory_publish.py": ("scripts/agent_factory_publish.py", 0o444),
     "agent_factory_verify.sh": ("scripts/agent_factory_verify.sh", 0o555),
     "factory-keys.yaml": ("profile_templates/engineering-ops/factory-keys.yaml", 0o444),
     "using-your-skills.md": ("scripts/agent_factory_golden/using-your-skills.md", 0o444),

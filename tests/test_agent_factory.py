@@ -18,6 +18,7 @@ plumbing is exercised on the real kanban engine with manual (claim-free) card co
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ SCRIPTS = REPO / "scripts"
 EMIT = SCRIPTS / "agent_factory_emit.sh"
 VERIFY = SCRIPTS / "agent_factory_verify.sh"
 INSTALL = SCRIPTS / "agent_install.sh"
+PUBLISH = SCRIPTS / "agent_factory_publish.py"
 MONITOR = SCRIPTS / "agent_monitor.sh"
 DEPLOY = SCRIPTS / "eng_deploy.sh"
 GOLDEN = SCRIPTS / "agent_factory_golden"
@@ -46,6 +48,7 @@ OPS_CONFIG = REPO / "profile_templates" / "engineering-ops" / "config.yaml"
 FACTORY_KEYS = REPO / "profile_templates" / "engineering-ops" / "factory-keys.yaml"
 FACTORY_CONTROL_SOURCES = {
     "agent_install.sh": (INSTALL, 0o555),
+    "agent_factory_publish.py": (PUBLISH, 0o444),
     "agent_factory_verify.sh": (VERIFY, 0o555),
     "factory-keys.yaml": (FACTORY_KEYS, 0o444),
     "using-your-skills.md": (GOLDEN / "using-your-skills.md", 0o444),
@@ -910,6 +913,103 @@ def test_sandbox_install_succeeds_end_to_end(tmp_path):
     env_file = home / "profiles" / "support-ops" / ".env"
     if env_file.exists():
         assert "OC_ROUTER_API_KEY=" not in env_file.read_text()
+
+    current = home / "agent-releases" / "support-ops" / "current"
+    assert current.is_symlink()
+    release = (current.parent / os.readlink(current)).resolve()
+    expected_links = {
+        home / "profiles" / "support-ops": release / "profile",
+        home / "agent-profiles" / "support-ops": release / "gateway",
+        home / "skills" / "support-ops": release / "skills",
+        home / "agents" / "support-ops.md": release / "card.md",
+        home / "agents" / "support-ops.factory.json": release / "manifest-entry.json",
+    }
+    for public_path, release_path in expected_links.items():
+        assert public_path.is_symlink()
+        assert public_path.resolve() == release_path
+
+
+def test_concurrent_installs_preserve_every_agent_in_shared_index(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    profiles = [
+        _emit(tmp_path / "first", slug="concurrent-one"),
+        _emit(tmp_path / "second", slug="concurrent-two"),
+    ]
+    approvals = [
+        _mk_approval_board(home, profile.name, _hash(profile)) for profile in profiles
+    ]
+    installer = _factory_control(home / ".test-factory-control")
+    processes = []
+    for profile, approval in zip(profiles, approvals, strict=True):
+        processes.append(
+            subprocess.Popen(
+                [
+                    "bash",
+                    str(installer),
+                    "--profile-dir",
+                    str(profile),
+                    "--approval-task",
+                    approval,
+                    "--home",
+                    str(home),
+                    "--sandbox",
+                ],
+                env={**os.environ, "HERMES_HOME": str(home)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
+
+    results = [process.communicate(timeout=30) for process in processes]
+    for process, (stdout, stderr) in zip(processes, results, strict=True):
+        assert process.returncode == 0, stdout + stderr
+    index = json.loads(
+        (home / "agents" / ".factory-manifest.json").read_text(encoding="utf-8")
+    )
+    assert set(index) == {"concurrent-one", "concurrent-two"}
+
+
+def test_killed_publisher_waiting_for_lock_cannot_change_active_release(tmp_path):
+    profile = _emit(tmp_path, slug="crash-safe")
+    home = tmp_path / "home"
+    home.mkdir()
+    approval = _mk_approval_board(home, "crash-safe", _hash(profile))
+    assert _install(profile, approval, home).returncode == 0
+    current = home / "agent-releases" / "crash-safe" / "current"
+    old_target = os.readlink(current)
+    old_soul = (home / "profiles" / "crash-safe" / "SOUL.md").read_bytes()
+
+    lock_path = home / ".agent-factory" / "publication.lock"
+    with lock_path.open("r+b") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        installer = _factory_control(home / ".test-factory-control")
+        process = subprocess.Popen(
+            [
+                "bash",
+                str(installer),
+                "--profile-dir",
+                str(profile),
+                "--approval-task",
+                approval,
+                "--home",
+                str(home),
+                "--sandbox",
+                "--update",
+            ],
+            env={**os.environ, "HERMES_HOME": str(home)},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.25)
+        process.kill()
+        process.communicate(timeout=10)
+
+    assert process.returncode == -9
+    assert os.readlink(current) == old_target
+    assert (home / "profiles" / "crash-safe" / "SOUL.md").read_bytes() == old_soul
 
 
 def test_update_replaces_global_skill_category_exactly(tmp_path):

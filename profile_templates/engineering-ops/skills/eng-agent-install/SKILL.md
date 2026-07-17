@@ -38,9 +38,11 @@ can complete an unassigned card), names YOUR slug, carries the approved
 `sha256:<64hex>`, and — because `HERMES_KANBAN_TASK` is set for you — is a DIRECT
 parent of your card. It then hashes the membrane on disk against the approved hash,
 runs the OS-isolation preflight (production only), and re-runs the static lint gate.
-Only then does it install BOTH trees (`profiles/<slug>/` + `agent-profiles/<slug>/SOUL.md`),
-write the gallery card `agents/<slug>.md` and `.factory-manifest.json`, and (production
-only) inject the risk-class-filtered credentials by name.
+Only then does it stage one complete immutable release and activate the CLI profile,
+gateway profile, global skill category, gallery card, and per-agent manifest through one
+atomic `agent-releases/<slug>/current` pointer switch. The authoritative receipt is
+`agents/<slug>.factory.json`; `.factory-manifest.json` is a locked compatibility index.
+Production installs inject risk-class-filtered credentials by name before activation.
 
 Do NOT improvise a second install path — no manual `cp` into `~/.hermes`, no hand-edited
 config, no direct `.env` writes. Those are not allowlisted and are not your job.
@@ -88,8 +90,9 @@ line. The script injects credentials by name only; keep it that way.
 
 ## Restart matrix (what is live immediately vs after a gateway restart)
 
-- **Zero restart** — gallery card (`agents/<slug>.md`), manifest
-  (`.factory-manifest.json`), and agent-bind: the gateway resolves
+- **Zero restart** — gallery card (`agents/<slug>.md`), active-release receipt
+  (`agents/<slug>.factory.json`), compatibility index (`.factory-manifest.json`), and
+  agent-bind: the gateway resolves
   `agent-profiles/<slug>/SOUL.md` and the pre-written `profiles/<slug>/config.yaml`
   lazily on the first request, so a readonly/readonly-connectors agent is usable at
   once.
@@ -107,11 +110,11 @@ line. The script injects credentials by name only; keep it that way.
 
 ## Update / revoke (same gate, fresh proof)
 
-- `--update` re-installs an already-minted slug — it is gated on a FRESH approval card
-  carrying the NEW hash (a spent approval never authorizes new bytes) and deletes the
-  stale seeded gateway config so it re-seeds.
-- `--revoke` removes both trees and the manifest entry; it still demands a valid
-  approval card naming the slug.
+- `--update` activates a complete new release with one atomic pointer switch. It is
+  gated on a FRESH approval card carrying the NEW hash; a spent approval never
+  authorizes new bytes.
+- `--revoke` removes the active pointer first, then the managed links, release, and
+  compatibility-index entry; it still demands a valid approval card naming the slug.
 
 ## Rules
 

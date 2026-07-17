@@ -37,6 +37,7 @@ def test_installs_versioned_read_only_control_bundle(tmp_path: Path) -> None:
         "scripts/eng_release_manifest.py": b"# manifest helper\n",
         "scripts/eng_deploy_sign_approval.py": b"# approval signer\n",
         "scripts/agent_install.sh": b"#!/bin/sh\nexit 0\n",
+        "scripts/agent_factory_publish.py": b"# publication helper\n",
         "scripts/agent_factory_verify.sh": b"#!/bin/sh\nexit 0\n",
         "profile_templates/engineering-ops/factory-keys.yaml": b"read-only: []\n",
         "scripts/agent_factory_golden/using-your-skills.md": b"# Skills\n",

@@ -87,6 +87,7 @@ if running != root / "agent_install.sh":
     raise SystemExit("running installer is outside the control root")
 required = {
     "agent_install.sh": 0o555,
+    "agent_factory_publish.py": 0o444,
     "agent_factory_verify.sh": 0o555,
     "factory-keys.yaml": 0o444,
     "using-your-skills.md": 0o444,
@@ -126,6 +127,7 @@ PY
 }
 FACTORY_CONTROL_BINDING="$CONTROL_INFO"
 VERIFY="$CONTROL_ROOT/agent_factory_verify.sh"
+PUBLISH_HELPER="$CONTROL_ROOT/agent_factory_publish.py"
 FACTORY_KEYS="$CONTROL_ROOT/factory-keys.yaml"
 
 # Kanban workers receive a profile-local HERMES_HOME. Resolve the one admissible
@@ -354,7 +356,7 @@ EOF
   STAGE_ROOT="$(mktemp -d "$STAGE_PARENT/install.XXXXXXXX")"
   STAGED_PROFILE="$STAGE_ROOT/$SLUG"
   mkdir -m 700 "$STAGED_PROFILE"
-  cleanup_staging() { rm -rf -- "$STAGE_ROOT"; }
+  cleanup_staging() { rm -rf -- "$STAGE_ROOT"; return 0; }
   trap cleanup_staging EXIT HUP INT TERM
   cp -R -- "$PROFILE_DIR/." "$STAGED_PROFILE/"
   PROFILE_DIR="$STAGED_PROFILE"
@@ -447,48 +449,14 @@ fi
 PROFILES_DIR="$HOME_DIR/profiles"
 AGENT_PROFILES_DIR="$HOME_DIR/agent-profiles"
 AGENTS_DIR="$HOME_DIR/agents"
-MANIFEST="$AGENTS_DIR/.factory-manifest.json"
 mkdir -p "$PROFILES_DIR" "$AGENT_PROFILES_DIR" "$AGENTS_DIR"
 
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown; }
 
 # --- REVOKE -----------------------------------------------------------------------
 if [ "$ACTION" = "revoke" ]; then
-  # Unpublish the global-pool skill categories this agent published at install (LOW gap:
-  # an orphaned seed skill left in the global pool after revoke). The categories are the
-  # membrane's own skill dirs; only remove a global category that matches (so we never
-  # delete a category another agent shares — the default category == slug is exclusive).
-  if [ -d "$PROFILES_DIR/$SLUG/skills" ]; then
-    for cat_dir in "$PROFILES_DIR/$SLUG"/skills/*/; do
-      [ -d "$cat_dir" ] || continue
-      cat_name="$(basename "$cat_dir")"
-      # Only unpublish if the global category is exactly this agent's (name == slug or a
-      # slug-prefixed category), never a shared vertical category.
-      case "$cat_name" in
-        "$SLUG"|"$SLUG"-*) rm -rf "$HOME_DIR/skills/$cat_name" 2>/dev/null; echo "agent_install.sh: unpublished global skill category '$cat_name'" ;;
-      esac
-    done
-  fi
-  rm -rf "$PROFILES_DIR/$SLUG" "$AGENT_PROFILES_DIR/$SLUG" "$AGENTS_DIR/$SLUG.md"
-  "$PYTHON_BIN" -I - "$MANIFEST" "$SLUG" <<'PY' 2>/dev/null || true
-import json, os, shutil, sys
-mf, slug = sys.argv[1], sys.argv[2]
-if not os.path.isfile(mf):
-    raise SystemExit(0)
-try:
-    loaded = json.load(open(mf))
-    data = loaded if isinstance(loaded, dict) else {}
-    if not isinstance(loaded, dict):
-        raise ValueError("manifest is not a JSON object")
-except Exception:
-    # Do NOT wipe every other agent's record on a corrupt manifest — back it up and stop.
-    shutil.copy2(mf, mf + ".corrupt")
-    raise SystemExit(0)
-data.pop(slug, None)
-tmp = mf + ".tmp"
-json.dump(data, open(tmp, "w"), indent=2)
-os.replace(tmp, mf)  # atomic
-PY
+  "$PYTHON_BIN" -I "$PUBLISH_HELPER" \
+    --action revoke --home "$HOME_DIR" --slug "$SLUG"
   echo "agent_install.sh: REVOKED '$SLUG' (both trees + manifest entry removed)."
   echo "INSTALL: REVOKED slug=$SLUG ts=$(stamp)"
   exit 0
@@ -499,15 +467,13 @@ CLI_PUBLISH="$(mktemp -d "$PROFILES_DIR/.${SLUG}.publish.XXXXXXXX")"
 GATEWAY_PUBLISH="$(mktemp -d "$AGENT_PROFILES_DIR/.${SLUG}.publish.XXXXXXXX")"
 GLOBAL_SKILL_PUBLISH=""
 AGENT_CARD_PUBLISH=""
-MANIFEST_PUBLISH=""
 cleanup_publish() {
   local path
   for path in "$CLI_PUBLISH" "$GATEWAY_PUBLISH" "$GLOBAL_SKILL_PUBLISH"; do
     [ -n "$path" ] && rm -rf -- "$path"
   done
-  for path in "$AGENT_CARD_PUBLISH" "$MANIFEST_PUBLISH"; do
-    [ -n "$path" ] && rm -f -- "$path"
-  done
+  [ -n "$AGENT_CARD_PUBLISH" ] && rm -f -- "$AGENT_CARD_PUBLISH"
+  return 0
 }
 trap 'cleanup_publish; cleanup_staging' EXIT HUP INT TERM
 cp -R "$PROFILE_DIR/." "$CLI_PUBLISH/"
@@ -609,141 +575,38 @@ GLOBAL_SKILL_PUBLISH="$(mktemp -d "$GLOBAL_SKILLS/.${SLUG}.publish.XXXXXXXX")"
 cp -R "$PROFILE_DIR/skills/$SLUG/." "$GLOBAL_SKILL_PUBLISH/"
 
 AGENT_CARD_PUBLISH="$(mktemp "$AGENTS_DIR/.${SLUG}.card.XXXXXXXX")"
+INSTALL_STAMP="$(stamp)"
 {
   echo "---"
   echo "name: $SLUG"
   echo "source: agent-factory"
   echo "content_hash: $APPROVED_HASH"
   echo "approval_task: $APPROVAL_TASK"
-  echo "installed_at: $(stamp)"
+  echo "installed_at: $INSTALL_STAMP"
   echo "sandbox: $([ "$SANDBOX" -eq 1 ] && echo true || echo false)"
   echo "---"
   echo
   echo "Manufactured by the engineering agent factory. See profiles/$SLUG/SOUL.md."
 } > "$AGENT_CARD_PUBLISH"
 
-MANIFEST_PUBLISH="$(mktemp "$AGENTS_DIR/.factory-manifest.publish.XXXXXXXX")"
-"$PYTHON_BIN" -I - "$MANIFEST" "$MANIFEST_PUBLISH" "$SLUG" "$APPROVED_HASH" "$APPROVAL_TASK" "$SANDBOX" "$(stamp)" <<'PY'
-import json
-import os
-import shutil
-import sys
+chmod 600 "$AGENT_CARD_PUBLISH"
 
-current, destination, slug, content_hash, approval, sandbox, installed_at = sys.argv[1:8]
-data = {}
-if os.path.isfile(current):
-    try:
-        with open(current, encoding="utf-8") as handle:
-            loaded = json.load(handle)
-        if not isinstance(loaded, dict):
-            raise ValueError("manifest is not a JSON object")
-        data = loaded
-    except Exception as error:
-        shutil.copy2(current, current + ".corrupt")
-        raise SystemExit(f"factory manifest is corrupt; preserved copy: {error}")
-data[slug] = {
-    "content_hash": content_hash,
-    "approval_task": approval,
-    "sandbox": sandbox == "1",
-    "installed_at": installed_at,
-}
-with open(destination, "w", encoding="utf-8") as handle:
-    json.dump(data, handle, indent=2, sort_keys=True)
-    handle.write("\n")
-    handle.flush()
-    os.fsync(handle.fileno())
-PY
-chmod 600 "$AGENT_CARD_PUBLISH" "$MANIFEST_PUBLISH"
-
-cleanup_publish() {
-  local path
-  for path in "$CLI_PUBLISH" "$GATEWAY_PUBLISH" "$GLOBAL_SKILL_PUBLISH"; do
-    [ -n "$path" ] && rm -rf -- "$path"
-  done
-  for path in "$AGENT_CARD_PUBLISH" "$MANIFEST_PUBLISH"; do
-    [ -n "$path" ] && rm -f -- "$path"
-  done
-}
-trap 'cleanup_publish; cleanup_staging' EXIT HUP INT TERM
-
-# Linux production uses renameat2(RENAME_EXCHANGE); Darwin supports renamex_np for
-# regression tests. All fallible copying and manifest generation finished above.
-# Profiles are activated last, after the exact skill category and metadata are visible.
-"$PYTHON_BIN" -I - \
-  "$GLOBAL_SKILL_PUBLISH" "$GLOBAL_SKILLS/$SLUG" \
-  "$AGENT_CARD_PUBLISH" "$AGENTS_DIR/$SLUG.md" \
-  "$MANIFEST_PUBLISH" "$MANIFEST" \
-  "$GATEWAY_PUBLISH" "$AGENT_PROFILES_DIR/$SLUG" \
-  "$CLI_PUBLISH" "$PROFILES_DIR/$SLUG" <<'PY'
-import ctypes
-import os
-import platform
-import shutil
-import stat
-import sys
-
-arguments = sys.argv[1:]
-if len(arguments) % 2:
-    raise SystemExit("publication transaction requires source/destination pairs")
-pairs = list(zip(arguments[::2], arguments[1::2]))
-
-def exchange(source, destination):
-    had_destination = os.path.lexists(destination)
-    if had_destination:
-        source_metadata = os.lstat(source)
-        destination_metadata = os.lstat(destination)
-        source_is_dir = stat.S_ISDIR(source_metadata.st_mode)
-        destination_is_dir = stat.S_ISDIR(destination_metadata.st_mode)
-        if (
-            stat.S_ISLNK(destination_metadata.st_mode)
-            or source_is_dir != destination_is_dir
-            or (not source_is_dir and not stat.S_ISREG(destination_metadata.st_mode))
-        ):
-            raise RuntimeError(f"existing publication path is unsafe: {destination}")
-        libc = ctypes.CDLL(None, use_errno=True)
-        source_b = os.fsencode(source)
-        destination_b = os.fsencode(destination)
-        if platform.system() == "Linux" and hasattr(libc, "renameat2"):
-            result = libc.renameat2(-100, source_b, -100, destination_b, 2)
-        elif platform.system() == "Darwin" and hasattr(libc, "renamex_np"):
-            result = libc.renamex_np(source_b, destination_b, 2)
-        else:
-            raise RuntimeError("atomic directory exchange is unavailable")
-        if result != 0:
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error))
-    else:
-        os.replace(source, destination)
-    parent_fd = os.open(os.path.dirname(destination), os.O_RDONLY)
-    try:
-        os.fsync(parent_fd)
-    finally:
-        os.close(parent_fd)
-    return had_destination
-
-published = []
-try:
-    for source, destination in pairs:
-        had_destination = exchange(source, destination)
-        published.append((source, destination, had_destination))
-except BaseException:
-    # Best-effort rollback uses the same atomic exchange. Even if power is lost, every
-    # visible path remains a complete old or new directory, never missing or partial.
-    for source, destination, had_destination in reversed(published):
-        if had_destination:
-            exchange(source, destination)
-            shutil.rmtree(source, ignore_errors=True)
-        elif os.path.exists(destination):
-            os.replace(destination, source)
-    raise
-else:
-    for source, _destination, had_destination in published:
-        if had_destination:
-            if os.path.isdir(source):
-                shutil.rmtree(source)
-            else:
-                os.unlink(source)
-PY
+PUBLISH_ARGS=(
+  --action "$ACTION"
+  --home "$HOME_DIR"
+  --slug "$SLUG"
+  --cli "$CLI_PUBLISH"
+  --gateway "$GATEWAY_PUBLISH"
+  --skills "$GLOBAL_SKILL_PUBLISH"
+  --card "$AGENT_CARD_PUBLISH"
+  --content-hash "$APPROVED_HASH"
+  --approval-task "$APPROVAL_TASK"
+  --installed-at "$INSTALL_STAMP"
+)
+if [ "$SANDBOX" -eq 1 ]; then
+  PUBLISH_ARGS+=(--sandbox)
+fi
+"$PYTHON_BIN" -I "$PUBLISH_HELPER" "${PUBLISH_ARGS[@]}"
 echo "agent_install.sh: published exact global skill category -> $GLOBAL_SKILLS/$SLUG"
 echo "agent_install.sh: published metadata -> $AGENTS_DIR/$SLUG.md + .factory-manifest.json"
 echo "agent_install.sh: activated gateway tree -> $AGENT_PROFILES_DIR/$SLUG"
