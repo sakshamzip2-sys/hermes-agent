@@ -521,6 +521,7 @@ def _seal_release_directories(root: Path) -> None:
     directories = [root, *(path for path in root.rglob("*") if path.is_dir() and not path.is_symlink())]
     for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
         os.chmod(directory, 0o555)
+        _fsync_directory(directory)
 
 
 def _profile_tree_map(root: Path) -> dict[str, Path]:
@@ -996,6 +997,7 @@ def _prepare(args: argparse.Namespace) -> int:
                         release_python,
                     )
                     _seal_release_files(final_release)
+                    _seal_release_directories(final_release)
                     payload = release_manifest.create_manifest(
                         release=final_release,
                         release_tag=final_release.name,
@@ -1013,7 +1015,7 @@ def _prepare(args: argparse.Namespace) -> int:
                         created_at=args.created_at
                         or datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
                     )
-                    release_manifest.write_manifest(
+                    _write_release_manifest(
                         final_release / release_manifest.MANIFEST_NAME, payload
                     )
                 except BaseException:
@@ -1050,6 +1052,50 @@ def _snapshot_file(path: Path) -> _PathSnapshot:
     ):
         raise RuntimeError(f"release control path ownership, mode, or type is unsafe: {path}")
     return _PathSnapshot(True, path.read_bytes(), stat.S_IMODE(metadata.st_mode))
+
+
+def _write_release_manifest(path: Path, payload: dict[str, object]) -> None:
+    release_root = path.parent
+    metadata = release_root.lstat()
+    if not stat.S_ISDIR(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o555:
+        raise RuntimeError("prepared release root is not sealed")
+    os.chmod(release_root, 0o755)
+    try:
+        release_manifest.write_manifest(path, payload)
+    finally:
+        os.chmod(release_root, 0o555)
+        _fsync_directory(release_root)
+        _fsync_directory(release_root.parent)
+
+
+def _install_release_signature(
+    source: Path, destination: Path, expected_sha256: str
+) -> None:
+    release_root = destination.parent
+    metadata = release_root.lstat()
+    if not stat.S_ISDIR(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o555:
+        raise RuntimeError("prepared release root is not sealed")
+    os.chmod(release_root, 0o755)
+    try:
+        _copy_approved_artifact(source, destination, expected_sha256)
+    finally:
+        os.chmod(release_root, 0o555)
+        _fsync_directory(release_root)
+        _fsync_directory(release_root.parent)
+
+
+def _remove_release_signature(signature: Path, expected_sha256: str) -> None:
+    release_root = signature.parent
+    if _sha256(signature) != expected_sha256:
+        raise RuntimeError("failed release signature changed during recovery")
+    os.chmod(release_root, 0o755)
+    try:
+        signature.unlink()
+        _fsync_directory(release_root)
+    finally:
+        os.chmod(release_root, 0o555)
+        _fsync_directory(release_root)
+        _fsync_directory(release_root.parent)
 
 
 def _restore_file(path: Path, snapshot: _PathSnapshot) -> None:
@@ -1893,14 +1939,16 @@ def _recover_prepared_activation(
         attempt("remove failed deployment ledger", remove_ledger)
     signature_install = final_release / release_manifest.SIGNATURE_NAME
     if signature_install.exists() or signature_install.is_symlink():
-        def remove_signature() -> None:
-            if _sha256(signature_install) != args.signature_sha256:
-                raise RuntimeError("failed release signature changed during recovery")
-            os.chmod(final_release, 0o755)
-            signature_install.unlink()
-            _fsync_directory(final_release)
-
-        attempt("remove failed release signature", remove_signature)
+        attempt(
+            "remove failed release signature",
+            lambda: _remove_release_signature(
+                signature_install, args.signature_sha256
+            ),
+        )
+    attempt(
+        "reseal failed release tree",
+        lambda: _seal_release_directories(final_release),
+    )
     attempt("reload restored systemd configuration", lambda: _run([args.systemctl, "daemon-reload"]))
     attempt("restart restored service", lambda: _run([args.systemctl, "restart", args.service]))
     attempt(
@@ -2244,7 +2292,7 @@ def _activate(args: argparse.Namespace) -> int:
                     pinned_public_key,
                     args.release_public_key_sha256,
                 )
-                _copy_approved_artifact(
+                _install_release_signature(
                     pinned_signature, signature_install, args.signature_sha256
                 )
                 release_manifest.verify_release(
