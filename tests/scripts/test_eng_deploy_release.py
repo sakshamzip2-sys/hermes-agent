@@ -308,6 +308,28 @@ def test_copy_preserves_preexisting_destination(tmp_path: Path) -> None:
     assert destination.read_bytes() == b"operator-owned"
 
 
+def test_signature_install_requires_and_restores_sealed_release_root(
+    tmp_path: Path,
+) -> None:
+    release_root = tmp_path / "release"
+    release_root.mkdir(mode=0o755)
+    signature = tmp_path / "staged.sig"
+    signature.write_bytes(b"signed")
+    signature.chmod(0o400)
+    expected = hashlib.sha256(signature.read_bytes()).hexdigest()
+    destination = release_root / release.release_manifest.SIGNATURE_NAME
+
+    with pytest.raises(RuntimeError, match="release root is not sealed"):
+        release._install_release_signature(signature, destination, expected)
+
+    release_root.chmod(0o555)
+    release._install_release_signature(signature, destination, expected)
+
+    assert destination.read_bytes() == b"signed"
+    assert destination.stat().st_mode & 0o777 == 0o400
+    assert release_root.stat().st_mode & 0o777 == 0o555
+
+
 def test_profile_payload_staging_is_hermetic_and_release_bound(tmp_path: Path) -> None:
     release_root = tmp_path / "release"
     operator_root = release_root / "operator-source"
@@ -553,6 +575,7 @@ def _activation_fixture(tmp_path: Path) -> tuple[argparse.Namespace, Path, dict[
         health_attempts=1,
         profile_roots=_live_profile_roots(tmp_path),
     )
+    final_release.chmod(0o555)
     return args, final_release, old_controls
 
 
@@ -1142,5 +1165,26 @@ def test_prepare_builds_lock_bound_runtime_at_its_final_path(tmp_path: Path) -> 
     metadata = json.loads((runtime / "review-runtime.json").read_text(encoding="utf-8"))
     assert metadata["operator_root"] == str(operator_source)
     assert metadata["python_executable"] == str(python)
-    assert (final_release / release.release_manifest.MANIFEST_NAME).is_file()
+    manifest_path = final_release / release.release_manifest.MANIFEST_NAME
+    assert manifest_path.is_file()
+    assert all(
+        path.stat().st_mode & 0o222 == 0
+        for path in (final_release, *final_release.rglob("*"))
+        if not path.is_symlink()
+    )
+
+    private_key, public_key = _write_keypair(tmp_path)
+    signature = tmp_path / "prepared-release.sig"
+    release.release_manifest.sign_manifest(manifest_path, signature, private_key)
+    signature.chmod(0o400)
+    verified = release.release_manifest.verify_release(
+        release=final_release,
+        manifest_path=manifest_path,
+        signature_path=signature,
+        public_key_path=public_key,
+        launcher=final_release / release.RELEASE_LAUNCHER,
+        verifier=final_release / release.RELEASE_VERIFIER,
+        unit=final_release / release.RELEASE_UNIT,
+    )
+    assert verified["git_commit"] == commit
     assert not (final_release / release.release_manifest.SIGNATURE_NAME).exists()
