@@ -25,12 +25,14 @@ Behaviour:
 
 from __future__ import annotations
 
+import sysconfig
 from pathlib import Path
 from typing import Optional
 
 # Path is resolved relative to this module so it works regardless of cwd —
 # matches the pattern used by ``banner._resolve_repo_dir``.
 _BUILD_SHA_FILE = Path(__file__).parent.parent / ".hermes_build_sha"
+_INSTALLED_BUILD_SHA_FILE = Path(sysconfig.get_paths()["purelib"]) / ".hermes_build_sha"
 
 
 def get_build_sha(short: int = 8) -> Optional[str]:
@@ -40,12 +42,17 @@ def get_build_sha(short: int = 8) -> Optional[str]:
     written by the Dockerfile's ``HERMES_GIT_SHA`` build-arg and contains
     the full 40-character commit hash on a single line.
     """
-    try:
-        if not _BUILD_SHA_FILE.is_file():
-            return None
-        sha = _BUILD_SHA_FILE.read_text(encoding="utf-8").strip()
-    except Exception:
-        return None
-    if not sha:
-        return None
-    return sha[:short] if short and short > 0 else sha
+    # A wheel deployed into an editable Maya checkout writes immutable identity
+    # beside the virtualenv's installed packages; Docker writes it at the project
+    # root. Prefer the installed marker so a stale source-tree file cannot
+    # override the bytes that pip actually installed.
+    for candidate in (_INSTALLED_BUILD_SHA_FILE, _BUILD_SHA_FILE):
+        try:
+            if not candidate.is_file():
+                continue
+            sha = candidate.read_text(encoding="utf-8").strip()
+        except Exception:
+            continue
+        if sha:
+            return sha[:short] if short and short > 0 else sha
+    return None

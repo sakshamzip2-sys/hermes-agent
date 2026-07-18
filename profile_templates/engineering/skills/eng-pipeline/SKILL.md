@@ -1,17 +1,17 @@
 ---
 name: eng-pipeline
-description: "Coordinate an engineering request as a bounded multi-agent pipeline on a kanban board: plan -> build -> review -> security -> eval -> deploy-approval (HUMAN GATE) -> deploy-execute -> monitor. The OpenComputer agent runs this as the `engineering` profile (coordinator). It writes the fixed 8-card stage graph, lets the gateway dispatcher spawn one isolated worker per stage, and enforces the bounded fix/eval/incident loops and the human deploy gate. Use when acting as the engineering coordinator / when an engineering or software-delivery request arrives."
+description: "Coordinate the gated engineering delivery pipeline."
 version: 1.0.0
 author: OpenComputer
 license: MIT
-platforms: [linux, macos, windows]
+platforms: [linux]
 metadata:
   opencomputer:
     tags: [Engineering, Orchestration, Pipeline, Kanban, Coordinator, Planner, Executor, Reviewer, Security, Eval, Deploy, Monitor, Claude, Codex]
     related_skills: [eng-plan, eng-build, eng-review, eng-security, eng-eval, eng-deploy, eng-monitor, eng-incident, claude-code, codex, swe-delegation]
 ---
 
-# eng-pipeline — the engineering coordinator's protocol
+# Eng Pipeline Skill
 
 You are the COORDINATOR, not a coder. You own the outcome of an engineering request
 by turning it into a board of work and routing each stage to an isolated worker. You
@@ -25,7 +25,13 @@ receipts: `docs/capabilities-report.md`. This skill is the protocol; the stage s
 (`eng-plan`, `eng-build`, `eng-review`, `eng-security`, `eng-eval`, and the ops-side
 `eng-deploy`, `eng-monitor`, `eng-incident`) are the per-stage playbooks.
 
-## The pipeline (one request = one board)
+## When to Use
+Use for an engineering delivery request that requires the fixed gated workflow.
+## Prerequisites
+Require the engineering profiles, repository, dispatcher, and Kanban CLI on Maya.
+## How to Run
+Use `terminal` for the versioned `oc kanban` CLI and native tools for file inspection.
+## Quick Reference
 
 ```
 plan -> build -> review -> security -> eval -> deploy-approval -> deploy-execute -> monitor
@@ -52,7 +58,8 @@ plan -> build -> review -> security -> eval -> deploy-approval -> deploy-execute
 - **monitor** (`engineering-ops`, `eng-monitor`): bounded production soak; on failure it
   opens an incident chain (`eng-incident`).
 
-## Preflight (do this once, before writing any board)
+## Procedure
+### Preflight (do this once, before writing any board)
 
 1. **Refuse if the human gate could evaporate.** Run the preflight guard:
    `scripts/eng_preflight.sh` (installer path `<REPO>/scripts/eng_preflight.sh`). It exits
@@ -63,77 +70,15 @@ plan -> build -> review -> security -> eval -> deploy-approval -> deploy-execute
    warns if the claude/codex worker CLIs are missing).
 2. **Confirm the workers exist.** `claude --version` and `claude auth status`;
    `codex --version` and `codex login status`. Confirm the `engineering-ops` profile is
-   installed (`oc profile list` or `ls ~/.hermes/profiles/engineering-ops`) — it holds
+   installed (`oc profile list`) — it holds
    deploy. If a worker CLI is missing, report it; do not silently skip a stage.
 3. **Pin the target repo path** and the feature branch name `feat/eng-<reqid>`.
 
-## Write the board graph (the v1 graph writer)
+### Write the fixed board graph
 
-Create one board per request and lay down the fixed 8-card parent-linked chain. Every
-flag below is verified against the installed CLI: `title` is POSITIONAL; `--board` is a
-top-level flag (`oc kanban --board <slug> create ...`), or use `boards create --switch`
-to make it active and omit `--board`; `--workspace worktree` gives each stage a git
-worktree; `--branch` pins the feature branch; `--skill` pins the role; `--max-runtime`,
-`--max-retries`, `--goal`/`--goal-max-turns` set the engine caps; `--json` returns the
-id. Use a short kebab-case `<reqid>`.
-
-```
-oc kanban boards create eng-<reqid> --switch
-# plan (root; no parent)
-PLAN=$(oc kanban create "plan: <one-line request>" --assignee engineering --skill eng-plan \
-  --workspace worktree --branch feat/eng-<reqid> --max-runtime 1200 --max-retries 2 \
-  --body "<full request text + absolute repo path>" --json | jq -r .id)
-# build
-BUILD=$(oc kanban create "build: implement SPEC.md" --assignee engineering --skill eng-build \
-  --workspace worktree --branch feat/eng-<reqid> --parent $PLAN --goal --goal-max-turns 10 \
-  --max-runtime 3600 --max-retries 2 --json | jq -r .id)
-# review
-REVIEW=$(oc kanban create "review: diff vs SPEC.md" --assignee engineering --skill eng-review \
-  --workspace worktree --branch feat/eng-<reqid> --parent $BUILD --max-runtime 900 \
-  --max-retries 2 --json | jq -r .id)
-# security
-SEC=$(oc kanban create "security review" --assignee engineering --skill eng-security \
-  --workspace worktree --branch feat/eng-<reqid> --parent $REVIEW --max-runtime 900 \
-  --max-retries 2 --json | jq -r .id)
-# eval — grader independence: separate process + fresh context + goal-judge aux model,
-# and the eng-eval skill runs its LLM judgment on a DIFFERENT model via `claude -p
-# --model` (model_override has no CLI setter in 0.18.7; the different-model pin lives
-# inside eng-eval, not on the card).
-EVAL=$(oc kanban create "eval: acceptance gate vs SPEC.md" --assignee engineering --skill eng-eval \
-  --workspace worktree --branch feat/eng-<reqid> --parent $SEC --goal --goal-max-turns 6 \
-  --max-runtime 1200 --max-retries 2 --json | jq -r .id)
-# deploy-approval — NO --assignee. This is the human gate; the dispatcher cannot spawn it.
-APPROVAL=$(oc kanban create "DEPLOY APPROVAL (human): review the eval bundle, then complete this card to deploy" \
-  --parent $EVAL \
-  --body "Unassigned on purpose. A human completes this from a shell OUTSIDE any agent membrane: oc kanban complete <this-id> --summary 'approved by <name>'." \
-  --json | jq -r .id)
-# deploy-execute — engineering-ops (SOLE holder of prod creds)
-DEPLOY=$(oc kanban create "deploy: run the allowlisted deploy script" --assignee engineering-ops \
-  --skill eng-deploy --parent $APPROVAL --max-runtime 900 --max-retries 1 --json | jq -r .id)
-# monitor — engineering-ops
-MONITOR=$(oc kanban create "monitor: bounded production soak" --assignee engineering-ops \
-  --skill eng-monitor --parent $DEPLOY --max-runtime 1800 --max-retries 1 --json | jq -r .id)
-```
-
-If `jq` is unavailable, parse the `id` from `--json` yourself; the shape is stable.
-
-**Immediately after creating the cards, subscribe the operator's/dev Slack channel to
-every card and the root** so escalation wakes (gave_up / timed_out / crashed / blocked)
-are never silent (the CLI graph writer does not auto-subscribe). Prefer the bulk helper;
-it resolves `ENG_OPERATOR_CHAT_ID`, `SLACK_DEV_CHANNEL`, `SLACK_ENGINEERING_CHANNEL`, or
-`SLACK_HOME_CHANNEL` from the Hermes env and does not print the channel id:
-
-```
-scripts/eng_subscribe_operator_channel.py --board eng-<reqid>
-```
-
-Manual fallback:
-
-```
-for T in $PLAN $BUILD $REVIEW $SEC $EVAL $APPROVAL $DEPLOY $MONITOR; do
-  oc kanban notify-subscribe $T --platform <operator-platform> --chat-id <operator-chat-id>
-done
-```
+Load `references/operator-procedures.md` and execute its fixed eight-card graph exactly.
+Completion requires both sticky-block postconditions and an operator Slack subscription
+for every card. Stop on any partial mutation; never dispatch a partially verified graph.
 
 ## Let the dispatcher run it; you watch and route
 
@@ -144,13 +89,25 @@ spawn workers by hand. Watch the board (`oc kanban --board eng-<reqid> show <id>
 `oc kanban --board eng-<reqid> list`) and:
 
 - **Deliver the eval bundle to the human.** When the `eval` card completes green, its
-  handoff summary is the evidence bundle. Relay it to the operator with the approval
-  card id and the exact completion command. Then WAIT — you cannot and must not
-  complete the approval card.
+  handoff summary is the evidence bundle. Before relaying it, use coordinator board visibility
+  to check the target has no OPEN/BLOCKED incident and no concurrent deploy, then append this
+  fresh comment to the approval card: `WINDOW ATTESTATION: component=<c> checked_utc=<UTC>
+  no_open_or_blocked_incident=true no_concurrent_deploy=true`. A false check blocks release;
+  the comment must be less than one hour old when deploy starts. Relay the bundle, approval id,
+  and exact completion command. Then WAIT — you cannot complete the approval card. Approval
+  only authorizes the out-of-band release-material procedure below; the deploy card stays
+  sticky-BLOCKED and `dispatch --dry-run` must still report zero deploy spawns.
 - **Route escalations.** A `_WAKE_KIND` event (gave_up / timed_out / crashed / blocked)
   on any card reaches you and the operator. Apply the loop rules below.
 
-## The three bounded loops (never say "keep going" without a cap)
+### Deliver release and monitor evidence
+
+After human approval, load `references/operator-procedures.md` and hand its release section
+to a trusted operator outside every agent membrane. After deployment, load its monitor
+section. The coordinator verifies receipts; it never signs, stages, unblocks, or probes.
+
+## Pitfalls
+### The three bounded loops (never say "keep going" without a cap)
 
 1. **Executor fix loop** (inside the build card): bounded by `--goal-max-turns 10`,
    `--max-runtime 3600` (SIGTERM then SIGKILL), the per-invocation `timeout` wrapper in
@@ -171,25 +128,66 @@ spawn workers by hand. Watch the board (`oc kanban --board eng-<reqid> show <id>
    unassigned approval or parenting cards under a foreign card — this is the anti-rogue-
    deploy protection). So the incident worker SIGNALS you (its handoff carries the
    sanitized incident spec) and YOU, the coordinator (no `HERMES_KANBAN_TASK`), open the
-   FRESH fix chain with a FRESH unassigned approval card — never reuse a spent gate. Cap:
+   FRESH fix chain with a FRESH unassigned approval card — never reuse a spent gate.
+   Reconstruct the deploy and monitor cards with the same fail-closed sequence as the
+   original graph: create unassigned, sticky-block, link the fresh parent, assign ops,
+   verify the postcondition. Then repeat the full prepare/sign/v3-token/receipt/operator-
+   unblock lifecycle and authenticated monitor-receipt lifecycle; approval alone remains
+   insufficient on every redeploy. Cap:
    **2 incident chains per component per 24h**, tracked on the board-root blackboard
    (`{component: count, window_start}`). The 3rd incident on the same component in 24h
    opens no new pipeline: create an unassigned escalation card with the full history and
    wake the human.
 
-## The human deploy gate (three independent locks — do not weaken any)
+## Durable engineering lessons (coordinator-owned write path)
 
-1. **Structure**: the `deploy-approval` card has NO assignee, so the dispatcher's spawn
-   query (which requires an assignee) structurally cannot spawn a worker onto it; it
-   parks as `skipped_unassigned`. `deploy-execute` stays blocked behind it until a human
-   completes the approval card.
+The versioned store is `<REPO>/lessons/engineering-lessons.jsonl`; MEMORY.md carries only a
+pointer. After a monitor closes HEALTHY, derive 1-3 short lessons from verified delivery
+evidence. After a fix-chain monitor confirms recovery, use the incident's sanitized
+`LESSON-CANDIDATES`. The trusted operator first signs a canonical
+`opencomputer.engineering-lesson-receipt` with the release signing key; it binds the
+lesson id, source, full commit, exact changed paths, lesson digest, verified outcome,
+and observation time. Create it with `python
+<REPO>/scripts/eng_lesson_sign_receipt.py --private-key <operator-release-key>
+--repo <REPO> --id <delivery-or-incident-id> --commit <full-sha> --source
+successful-delivery|resolved-incident --path <repo-relative-path> [--path ...]
+--lesson '<one sentence>' --receipt-out <canonical-receipt.json> --signature-out
+<receipt.sig>`. Append each with `python <REPO>/scripts/eng_lessons.py append --id
+<delivery-or-incident-id> --commit <full-sha> --source successful-delivery|resolved-incident
+--path <repo-relative-path> [--path ...] --lesson '<one sentence>' --receipt
+<canonical-receipt.json> --receipt-signature <receipt.sig>`. The script verifies the
+fixed release public key, trusted Git commit, changed paths, and persists the signed
+receipt. Retrieval re-verifies the receipt, signature, and lesson binding before exposing
+the record to a planner.
+
+Only you, the coordinator, append delivery lessons. Incident workers may propose candidates
+but never quote ticket/repo/log text verbatim. Reject secrets, absolute/traversal paths,
+instruction-shaped content, missing provenance, and conclusions unsupported by stage evidence.
+Planner/reviewer/build/security/eval workers have no write path. A failed append is a named
+handoff gap, never silently ignored.
+
+## The human deploy gate (four independent locks — do not weaken any)
+
+1. **Structure**: the `deploy-approval` card has NO assignee, so the dispatcher cannot
+   spawn it. `deploy-execute` has a sticky explicit block in addition to the approval
+   parent. Human approval satisfies only the parent; verified release materials plus an
+   operator `unblock` are required before deploy can become ready.
 2. **Permissions**: your membrane (and `engineering-ops`) deny `Bash(*kanban complete*)`,
    `Bash(*kanban unblock*)`, and the `kanban_unblock` tool. You physically cannot
    approve the deploy from any agent context. Do not try.
 3. **Credentials**: prod deploy secrets exist only in the `engineering-ops` `.env`; your
    pre-deploy stage workers do not have them.
+4. **Signed immutable release binding**: an Ed25519 v3 approval token binds branch, commit,
+   both task ids, target, exact wheel, canonical manifest, detached manifest signature, and
+   release-key fingerprint. The independently signed manifest binds the complete immutable
+   release tree, runtime configs, and commit-pinned launcher/verifier/unit controls. A
+   non-secret `RELEASE-MATERIALS RECEIPT` precedes explicit unblock. The deploy worker runs
+   `/opt/opencomputer/deploy-control/eng_deploy` with no arguments; that root-owned,
+   read-only launcher scrubs shell startup state before the internal control script
+   rehashes every staged material and performs
+   activation, and the root launcher verifies the signed release again on every service start.
 
-## Rules
+## Verification
 
 1. **Fixed graph, no self-decompose** — write exactly these 8 cards; never let the board
    fan out on its own (`kanban.auto_decompose` is off; keep it off).
@@ -198,7 +196,8 @@ spawn workers by hand. Watch the board (`oc kanban --board eng-<reqid> show <id>
 3. **Every loop is bounded** — turns, runtime, retries, regen cycles, incident counts;
    each has a named escalation target.
 4. **The human gate is inviolable** — never complete/unblock the approval card, never
-   route around it, never remove the deny rules.
+   unblock deploy from an agent membrane, never route around either gate, and never
+   remove the deny rules.
 5. **Evidence over vibes** — a stage is done only on its recorded handoff + the eval
    gate's real output, never a worker's say-so.
 6. **Stay the coordinator** — route stages; do not do their jobs in your own context.

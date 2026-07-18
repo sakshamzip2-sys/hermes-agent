@@ -14,11 +14,70 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import sys
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import db
+
+
+PROTECTED_PROFILE_NAMES = frozenset({"engineering", "engineering-ops", "security"})
+
+
+def normalize_persona_profile_name(value: object) -> str:
+    return str(value or "").strip().lower().replace(" ", "-")
+
+
+def is_protected_profile_name(value: object) -> bool:
+    return normalize_persona_profile_name(value) in PROTECTED_PROFILE_NAMES
+
+
+def _infer_profile_name(meta: Dict[str, Any] | None) -> Optional[str]:
+    if not isinstance(meta, dict):
+        return None
+    explicit = str(meta.get("profile_name") or "").strip()
+    if explicit:
+        label = normalize_persona_profile_name(explicit)
+        source = "explicit"
+    else:
+        label = normalize_persona_profile_name(meta.get("persona_name"))
+        source = "persona-derived"
+    if not label:
+        return None
+    if label in PROTECTED_PROFILE_NAMES:
+        raise RuntimeError(
+            f"{source} selection of protected profile {label!r} is forbidden"
+        )
+    return label
+
+
+def _activate_profile_home(profile_name: str) -> str:
+    """Validate and activate an untrusted profile name for this worker."""
+    from hermes_cli.profiles import (
+        get_profile_dir,
+        normalize_profile_name,
+        validate_profile_name,
+    )
+
+    canonical_name = normalize_profile_name(profile_name)
+    validate_profile_name(canonical_name)
+    profile_dir = get_profile_dir(canonical_name)
+
+    try:
+        profile_stat = profile_dir.lstat()
+    except OSError as exc:
+        raise RuntimeError(
+            f"requested profile {canonical_name!r} is unavailable: {exc}"
+        ) from exc
+    if not stat.S_ISDIR(profile_stat.st_mode):
+        raise RuntimeError(
+            f"requested profile {canonical_name!r} is not a real, non-symlink directory"
+        )
+
+    os.environ["HERMES_HOME"] = str(profile_dir)
+    return canonical_name
 
 
 def _bg_clarify_callback(question: str, choices=None) -> str:
@@ -104,13 +163,14 @@ def _build_headless_agent(row: Dict[str, Any]):
         except Exception:
             toolsets = None
 
-    session_db = None
-    try:
-        from hermes_state import SessionDB
+    from hermes_state import SessionDB
 
-        session_db = SessionDB()
-    except Exception:
-        session_db = None
+    profile_home = os.environ.get("HERMES_HOME", "").strip()
+    session_db = (
+        SessionDB(db_path=Path(profile_home) / "state.db")
+        if profile_home
+        else SessionDB()
+    )
 
     # Honour the same fallback chain as a normal CLI/oneshot turn so a rate-
     # limited or unavailable model degrades gracefully instead of failing.
@@ -266,6 +326,31 @@ def run_worker(session_id: str) -> int:
     row = db.get_session(session_id)
     if row is None:
         return 2
+
+    try:
+        import json
+        _meta = json.loads(row.get("meta") or "null")
+    except Exception:
+        _meta = None
+    try:
+        _profile_name = _infer_profile_name(_meta)
+    except Exception as exc:  # noqa: BLE001 -- profile metadata is untrusted
+        db.finish_session(
+            session_id,
+            db.STATE_FAILED,
+            error=f"profile selection failed: {type(exc).__name__}: {exc}",
+        )
+        return 1
+    if _profile_name:
+        try:
+            _activate_profile_home(_profile_name)
+        except Exception as exc:  # noqa: BLE001 -- profile metadata is untrusted
+            db.finish_session(
+                session_id,
+                db.STATE_FAILED,
+                error=f"profile selection failed: {type(exc).__name__}: {exc}",
+            )
+            return 1
 
     db.set_pid(session_id, os.getpid())
     log_path = row.get("log_path") or str(db.logs_dir() / f"{session_id}.log")

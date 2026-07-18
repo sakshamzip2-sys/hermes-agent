@@ -132,6 +132,34 @@ def test_router_is_lazy_reads_index_not_bodies(index):
     assert "# Cron scheduling" not in cron["description"]  # body heading not leaked
 
 
+def test_folded_yaml_description_is_parsed_without_reading_body(tmp_path):
+    skill_dir = tmp_path / "folded-description"
+    skill_dir.mkdir()
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text(
+        "---\n"
+        "name: folded-description\n"
+        "description: >-\n"
+        "  Use when the user wants to schedule a recurring report.\n"
+        "  Includes daily and weekly schedules.\n"
+        "destructive: true\n"
+        "---\n"
+        "# BODY_MARKER_MUST_NOT_BE_INDEXED\n",
+        encoding="utf-8",
+    )
+
+    rec = route._parse_frontmatter(skill_md)
+
+    assert rec is not None
+    assert rec["name"] == "folded-description"
+    assert rec["description"] == (
+        "Use when the user wants to schedule a recurring report. "
+        "Includes daily and weekly schedules."
+    )
+    assert rec["destructive"] == "true"
+    assert "BODY_MARKER" not in rec["description"]
+
+
 def test_destructive_intent_requires_confirmation():
     # The router never SILENTLY fires a destructive skill: a destructive verb in
     # the intent + a destructive-capable chosen skill => requires_confirmation.

@@ -1903,8 +1903,18 @@ class APIServerAdapter(BasePlatformAdapter):
 
     async def _handle_health(self, request: "web.Request") -> "web.Response":
         """GET /health — simple health check."""
+        from hermes_cli.build_info import get_build_sha
+
+        git_commit = get_build_sha(short=0)
+        if not isinstance(git_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", git_commit):
+            git_commit = None
         return web.json_response(
-            {"status": "ok", "platform": "open-computer", "version": _hermes_version()}
+            {
+                "status": "ok",
+                "platform": "open-computer",
+                "version": _hermes_version(),
+                "git_commit": git_commit,
+            }
         )
 
     async def _handle_health_detailed(self, request: "web.Request") -> "web.Response":
@@ -5732,6 +5742,11 @@ class APIServerAdapter(BasePlatformAdapter):
 
             session_id = _agents_sup.dispatch(
                 prompt, name=name, model=model, meta=meta or None
+            )
+        except _agents_sup.ProtectedPersonaError:
+            return web.json_response(
+                {"error": "protected operational personas cannot be launched from this endpoint"},
+                status=403,
             )
         except Exception:  # noqa: BLE001
             logger.exception("parallel-agents: agent launch failed")

@@ -232,6 +232,7 @@ def _run() -> Dict[str, Any]:
                 label=label,
                 phase=title,
                 model=model_of(step),
+                provider=(step.get("provider") or None),
                 cwd=cwd,
             )
         else:
@@ -249,6 +250,7 @@ def _run() -> Dict[str, Any]:
                     label=label,
                     phase=title,
                     model=model_of(step),
+                    provider=(step.get("provider") or None),
                     cwd=cwd,
                 )
 

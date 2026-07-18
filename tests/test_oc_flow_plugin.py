@@ -8,7 +8,10 @@ the resume cache, structured output, and the CLI — is exercised deterministica
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+import sys
 import threading
+from types import SimpleNamespace
 from pathlib import Path
 from typing import List
 
@@ -22,7 +25,7 @@ from plugins.oc_flow.executor import (
     resolve_default_runner,
     run_agent_task,
 )
-from plugins.oc_flow.runtime import extract_meta, run_flow
+from plugins.oc_flow.runtime import FlowRuntime, extract_meta, run_flow
 
 
 @pytest.fixture()
@@ -132,6 +135,269 @@ result({"a": a, "b": b})
     assert {log["message"] for log in db.list_logs(out.run_id)} >= {"starting"}
 
 
+def test_agent_profile_name_reaches_runner(flow_db):
+    seen_profiles = []
+
+    def capture_profile(spec: AgentSpec) -> AgentResult:
+        seen_profiles.append((spec.extra or {}).get("profile_name"))
+        return AgentResult(text="ok", ok=True)
+
+    src = 'result(agent("profile task", profile_name="engineering"))\n'
+    out = run_flow(source=src, agent_runner=capture_profile)
+
+    assert out.status == "completed", out.error
+    assert seen_profiles == ["engineering"]
+
+
+@pytest.fixture()
+def profile_root(tmp_path, monkeypatch):
+    root = tmp_path / "hermes"
+    (root / "profiles").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    return root
+
+
+def _run_with_fake_agent(monkeypatch, profile_name: str) -> tuple[AgentResult, list[dict]]:
+    constructions = []
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            constructions.append(kwargs)
+
+        def run_conversation(self, prompt, *, task_id):
+            return {"final_response": "ok"}
+
+    monkeypatch.setitem(sys.modules, "run_agent", SimpleNamespace(AIAgent=FakeAgent))
+    monkeypatch.setattr(
+        "plugins.oc_flow.executor._resolve_runtime",
+        lambda model, provider: ("test-model", {}, {}),
+    )
+    result = run_agent_task(
+        AgentSpec(prompt="profile task", toolsets=[], extra={"profile_name": profile_name})
+    )
+    return result, constructions
+
+
+def _assert_profile_setup_fails(monkeypatch, profile_name: str) -> AgentResult:
+    result, constructions = _run_with_fake_agent(monkeypatch, profile_name)
+    assert result.ok is False
+    assert (result.error or "").startswith("profile setup failed:")
+    assert constructions == []
+    return result
+
+
+def test_run_agent_task_rejects_profile_traversal_before_agent_construction(
+    profile_root, monkeypatch
+):
+    result = _assert_profile_setup_fails(monkeypatch, "../engineering")
+    assert "Invalid profile name" in (result.error or "")
+
+
+def test_run_agent_task_rejects_absolute_profile_path_before_agent_construction(
+    profile_root, monkeypatch
+):
+    result = _assert_profile_setup_fails(
+        monkeypatch, str(profile_root / "profiles" / "engineering")
+    )
+    assert "Invalid profile name" in (result.error or "")
+
+
+def test_run_agent_task_rejects_missing_profile_before_agent_construction(
+    profile_root, monkeypatch
+):
+    result = _assert_profile_setup_fails(monkeypatch, "engineering")
+    assert "does not exist" in (result.error or "")
+
+
+def test_run_agent_task_rejects_default_profile_before_agent_construction(
+    profile_root, monkeypatch
+):
+    result = _assert_profile_setup_fails(monkeypatch, "default")
+    assert "outside" in (result.error or "")
+
+
+def test_run_agent_task_rejects_symlink_profile_before_agent_construction(
+    profile_root, monkeypatch
+):
+    actual = profile_root / "profiles" / "actual"
+    actual.mkdir()
+    (profile_root / "profiles" / "engineering").symlink_to(actual, target_is_directory=True)
+
+    result = _assert_profile_setup_fails(monkeypatch, "engineering")
+    assert "symlink" in (result.error or "")
+
+
+def test_run_agent_task_rejects_profile_lookup_outside_root_before_construction(
+    profile_root, monkeypatch
+):
+    escaped = profile_root / "escaped"
+    escaped.mkdir()
+    monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda name: escaped)
+
+    result = _assert_profile_setup_fails(monkeypatch, "engineering")
+    assert "outside" in (result.error or "")
+
+
+def test_run_agent_task_fails_closed_when_profile_override_setup_errors(
+    profile_root, monkeypatch
+):
+    (profile_root / "profiles" / "engineering").mkdir()
+
+    def fail_override(path):
+        raise RuntimeError("override unavailable")
+
+    monkeypatch.setattr("hermes_constants.set_hermes_home_override", fail_override)
+    result = _assert_profile_setup_fails(monkeypatch, "engineering")
+    assert "override unavailable" in (result.error or "")
+
+
+def test_run_agent_task_uses_profile_state_db_despite_stale_import_default(
+    profile_root, monkeypatch
+):
+    profile_home = profile_root / "profiles" / "engineering"
+    profile_home.mkdir()
+    stale_default = profile_root / "state.db"
+    constructed_dbs = []
+    constructed_agents = []
+
+    class FakeSessionDB:
+        def __init__(self, db_path=None):
+            self.db_path = db_path
+            constructed_dbs.append(db_path)
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            constructed_agents.append(kwargs)
+
+        def run_conversation(self, prompt, *, task_id):
+            return {"final_response": "ok"}
+
+    import hermes_state
+
+    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", stale_default)
+    monkeypatch.setattr(hermes_state, "SessionDB", FakeSessionDB)
+    monkeypatch.setitem(sys.modules, "run_agent", SimpleNamespace(AIAgent=FakeAgent))
+    monkeypatch.setattr(
+        "plugins.oc_flow.executor._resolve_runtime",
+        lambda model, provider: ("test-model", {}, {}),
+    )
+
+    result = run_agent_task(
+        AgentSpec(prompt="profile task", toolsets=[], extra={"profile_name": "engineering"})
+    )
+
+    assert result.ok is True, result.error
+    assert stale_default != profile_home / "state.db"
+    assert constructed_dbs == [profile_home / "state.db"]
+    assert constructed_agents[0]["session_db"].db_path == profile_home / "state.db"
+
+
+def test_run_agent_task_fails_closed_when_profile_state_db_construction_fails(
+    profile_root, monkeypatch
+):
+    profile_home = profile_root / "profiles" / "engineering"
+    profile_home.mkdir()
+    constructed_agents = []
+
+    class FailingSessionDB:
+        def __init__(self, db_path=None):
+            raise RuntimeError(f"cannot open {db_path}")
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            constructed_agents.append(kwargs)
+
+    import hermes_state
+
+    monkeypatch.setattr(hermes_state, "SessionDB", FailingSessionDB)
+    monkeypatch.setitem(sys.modules, "run_agent", SimpleNamespace(AIAgent=FakeAgent))
+    monkeypatch.setattr(
+        "plugins.oc_flow.executor._resolve_runtime",
+        lambda model, provider: ("test-model", {}, {}),
+    )
+
+    result = run_agent_task(
+        AgentSpec(prompt="profile task", toolsets=[], extra={"profile_name": "engineering"})
+    )
+
+    assert result.ok is False
+    assert result.error == (
+        f"profile session database setup failed: cannot open {profile_home / 'state.db'}"
+    )
+    assert constructed_agents == []
+
+
+def test_run_agent_task_keeps_unscoped_session_db_behavior(monkeypatch):
+    calls = []
+    constructed_agents = []
+
+    class FakeSessionDB:
+        def __init__(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            constructed_agents.append(kwargs)
+
+        def run_conversation(self, prompt, *, task_id):
+            return {"final_response": "ok"}
+
+    import hermes_state
+
+    monkeypatch.setattr(hermes_state, "SessionDB", FakeSessionDB)
+    monkeypatch.setitem(sys.modules, "run_agent", SimpleNamespace(AIAgent=FakeAgent))
+    monkeypatch.setattr(
+        "plugins.oc_flow.executor._resolve_runtime",
+        lambda model, provider: ("test-model", {}, {}),
+    )
+
+    result = run_agent_task(AgentSpec(prompt="unscoped task", toolsets=[]))
+
+    assert result.ok is True, result.error
+    assert calls == [((), {})]
+    assert isinstance(constructed_agents[0]["session_db"], FakeSessionDB)
+
+
+def test_run_agent_task_uses_ambient_profile_override_state_db(tmp_path, monkeypatch):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    profile_home = tmp_path / "profiles" / "engineering"
+    profile_home.mkdir(parents=True)
+    constructed_dbs = []
+    constructed_agents = []
+
+    class FakeSessionDB:
+        def __init__(self, db_path=None):
+            self.db_path = db_path
+            constructed_dbs.append(db_path)
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            constructed_agents.append(kwargs)
+
+        def run_conversation(self, prompt, *, task_id):
+            return {"final_response": "ok"}
+
+    import hermes_state
+
+    monkeypatch.setattr(hermes_state, "SessionDB", FakeSessionDB)
+    monkeypatch.setitem(sys.modules, "run_agent", SimpleNamespace(AIAgent=FakeAgent))
+    monkeypatch.setattr(
+        "plugins.oc_flow.executor._resolve_runtime",
+        lambda model, provider: ("test-model", {}, {}),
+    )
+
+    token = set_hermes_home_override(profile_home)
+    try:
+        result = run_agent_task(AgentSpec(prompt="ambient profile task", toolsets=[]))
+    finally:
+        reset_hermes_home_override(token)
+
+    assert result.ok is True, result.error
+    assert constructed_dbs == [profile_home / "state.db"]
+    assert constructed_agents[0]["session_db"].db_path == profile_home / "state.db"
+
+
 def test_parallel_fanout(flow_db):
     src = """
 results = parallel([(lambda i=i: agent(f"task {i}")) for i in range(5)])
@@ -141,6 +407,30 @@ result(results)
     assert out.status == "completed", out.error
     assert out.result == [f"echo:task {i}" for i in range(5)]
     assert out.agent_count == 5
+
+
+def test_parallel_preserves_separate_context_per_submission():
+    marker = ContextVar("oc_flow_parallel_test", default="main-fallback")
+    token = marker.set("engineering")
+    runtime = FlowRuntime("parallel-context-test", max_concurrency=2)
+
+    def task(value):
+        inherited = marker.get()
+        marker.set(value)
+        return inherited, marker.get()
+
+    try:
+        out = runtime.parallel([
+            lambda: task("worker-a"),
+            lambda: task("worker-b"),
+        ])
+        assert out == [
+            ("engineering", "worker-a"),
+            ("engineering", "worker-b"),
+        ]
+        assert marker.get() == "engineering"
+    finally:
+        marker.reset(token)
 
 
 def test_pipeline_stages_chain(flow_db):
@@ -154,6 +444,30 @@ result(out)
     # Each item flows stage1 -> stage2 independently.
     assert out.result == ["echo:stage2 echo:stage1 x", "echo:stage2 echo:stage1 y"]
     assert out.agent_count == 4
+
+
+def test_pipeline_preserves_separate_context_per_item():
+    marker = ContextVar("oc_flow_pipeline_test", default="main-fallback")
+    token = marker.set("engineering")
+    runtime = FlowRuntime("pipeline-context-test", max_concurrency=2)
+
+    def stage_one(item):
+        inherited = marker.get()
+        marker.set(f"worker-{item}")
+        return inherited
+
+    def stage_two(inherited, item):
+        return inherited, marker.get(), item
+
+    try:
+        out = runtime.pipeline(["a", "b"], stage_one, stage_two)
+        assert out == [
+            ("engineering", "worker-a", "a"),
+            ("engineering", "worker-b", "b"),
+        ]
+        assert marker.get() == "engineering"
+    finally:
+        marker.reset(token)
 
 
 def test_pipeline_stage_receives_item_and_index(flow_db):
@@ -288,15 +602,17 @@ def test_parallel_is_actually_concurrent(flow_db):
     assert active["max"] <= 4, "parallel() exceeded the concurrency cap"
 
 
-def test_cache_key_includes_cwd_and_max_iterations():
+def test_cache_key_includes_cwd_profile_and_max_iterations():
     from plugins.oc_flow.runtime import _sha
 
     base = _sha(AgentSpec(prompt="p"))
     with_cwd = _sha(AgentSpec(prompt="p", extra={"cwd": "/tmp/wt1"}))
+    with_profile_a = _sha(AgentSpec(prompt="p", extra={"profile_name": "engineering"}))
+    with_profile_b = _sha(AgentSpec(prompt="p", extra={"profile_name": "research"}))
     with_iter = _sha(AgentSpec(prompt="p", max_iterations=99))
-    # Specs that differ only by cwd or max_iterations must hash differently,
-    # or resume could serve one agent's result to a materially different one.
-    assert len({base, with_cwd, with_iter}) == 3
+    # Specs that differ only by cwd, profile, or max_iterations must hash
+    # differently, or resume could cross an isolation boundary.
+    assert len({base, with_cwd, with_profile_a, with_profile_b, with_iter}) == 5
 
 
 def test_resume_serves_latest_value_per_spec(flow_db):

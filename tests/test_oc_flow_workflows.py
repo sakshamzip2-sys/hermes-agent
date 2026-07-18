@@ -482,6 +482,46 @@ def test_parallel_does_not_thread_output(flow_db, tmp_path):
     assert {a["label"] for a in agents} == {"A", "B"}
 
 
+def test_standard_parallel_workflow_preserves_ambient_profile_context(flow_db, tmp_path):
+    from hermes_constants import (
+        get_hermes_home,
+        reset_hermes_home_override,
+        set_hermes_home_override,
+    )
+
+    profile_home = tmp_path / "profiles" / "engineering"
+    profile_home.mkdir(parents=True)
+    spec = workflows.validate_spec(
+        {
+            "mode": "parallel",
+            "steps": [
+                {"agent_name": "A", "prompt": "a"},
+                {"agent_name": "B", "prompt": "b"},
+            ],
+        }
+    )
+    spec_file = tmp_path / "profile-context-spec.json"
+    spec_file.write_text(json.dumps(spec), encoding="utf-8")
+    seen_homes = []
+
+    def capture_home(spec: AgentSpec) -> AgentResult:
+        seen_homes.append(get_hermes_home())
+        return AgentResult(text=f"OUTPUT_OF[{spec.label}]", ok=True)
+
+    token = set_hermes_home_override(profile_home)
+    try:
+        outcome = run_flow(
+            script_path=str(workflows._RUNNER_PATH),
+            args={"spec_file": str(spec_file)},
+            agent_runner=capture_home,
+        )
+    finally:
+        reset_hermes_home_override(token)
+
+    assert outcome.status == "completed", outcome.error
+    assert seen_homes == [profile_home, profile_home]
+
+
 def test_runner_fails_loudly_on_unreadable_spec(flow_db, tmp_path):
     # A spec_file that can't be read must mark the run failed, not silently
     # complete with zero steps and no output.

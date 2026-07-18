@@ -1,313 +1,152 @@
 ---
 name: eng-agent-factory
-description: "Coordinate the manufacture of a NEW OpenComputer agent (a Hermes profile membrane) as a bounded multi-agent pipeline on a kanban board: intake -> plan -> build (deterministic emit) -> review -> security -> eval -> AGENT-MINT approval (HUMAN GATE) -> install (engineering-ops) -> monitor. Sibling of eng-pipeline with the same board machinery, but the SPEC is new-agent requirements, the build stage is agent_factory_emit.sh (not the Codex red/green loop), and the deterministic gate is agent_factory_verify.sh (eng_verify.sh is NON-EVIDENCE for membrane change sets). Use when acting as the engineering coordinator and the request is to create / manufacture a new agent or business-workflow profile."
+description: Coordinate a human-gated agent manufacturing pipeline.
 version: 1.0.0
 author: OpenComputer
 license: MIT
-platforms: [linux, macos, windows]
+platforms: [linux, macos]
 metadata:
   opencomputer:
-    tags: [Engineering, Orchestration, AgentFactory, Factory, Membrane, Profile, Kanban, Coordinator, Minting, HumanGate, Pipeline]
-    related_skills: [eng-pipeline, eng-plan, eng-build, eng-review, eng-security, eng-eval, eng-agent-install, eng-deploy, eng-monitor, claude-code]
+    tags: [Engineering, AgentFactory, Membrane, Kanban, HumanGate]
+    related_skills: [eng-pipeline, eng-plan, eng-build, eng-review, eng-security, eng-eval, eng-agent-install, eng-monitor]
 ---
 
-# eng-agent-factory — the agent-manufacturing coordinator's protocol
+# Agent Factory Skill
 
-You are the COORDINATOR, not a membrane author. This skill is `eng-pipeline`'s sibling:
-the same 8-card board, the same isolated per-stage workers, the same bounded loops and
-human gate — but the deliverable is a NEW AGENT (a profile membrane under
-`profile_templates/<slug>/`), not a code change. Installing that membrane is PRIVILEGE
-MINTING: it creates a new autonomous principal and (in production) injects the
-credentials it runs on. So the SPEC content, the deterministic gate, and the human gate
-all change meaning here, while the board shape does not.
+You are the coordinator, not the membrane author. Manufacture a new Hermes profile
+through a bounded, independently reviewed pipeline; never mint privileges from your
+own context or bypass the human AGENT-MINT gate.
 
-Two facts drive everything below:
+## When to Use
 
-1. **`eng_verify.sh` is NON-EVIDENCE for membrane change sets — all its teeth are
-   Python-keyed** (test-tamper counts, changed `*.py` tests, changed-path ruff). A
-   membrane-only diff sails through it vacuous-green. The factory's model-independent
-   truth is `scripts/agent_factory_verify.sh` (`--lint` / `--smoke` / `--hash`), and
-   nothing else counts as the deterministic gate.
-2. **Exactly one file is LLM-authored: `persona.md`.** Everything else in the membrane
-   is deterministic template+splice from the golden pack
-   (`scripts/agent_factory_golden/`) by `scripts/agent_factory_emit.sh`. Quarantining
-   the model-authored bytes to one named file is what makes review and security
-   tractable — those stages read `persona.md`, not a machine-assembled config.
+Use this skill when the requested deliverable is a new agent or business-workflow
+profile under `profile_templates/<slug>/`. Use `eng-pipeline` for ordinary code
+delivery and refuse requests to manufacture protected engineering profiles.
 
-## INTAKE (before any card exists)
+## Prerequisites
 
-From the business-workflow brief, derive the five factory inputs. Do this in your own
-context; a brief that fails intake never gets a board.
+- Linux or macOS with the engineering profile and canonical Kanban board.
+- `scripts/agent_factory_emit.sh` and `scripts/agent_factory_verify.sh`.
+- The engineering stage profiles and isolated `engineering-ops` installer.
+- A human able to review and complete an unassigned AGENT-MINT approval card.
 
-1. **Slug.** Validate BEFORE creating any card, with the same rules
-   `agent_factory_verify.sh --lint` enforces (SLUG checks): grammar
-   `^[a-z0-9][a-z0-9-]{0,63}$` (lowercase alphanumerics + hyphen only, no underscore);
-   NOT in the reserved set `{hermes, default, test, tmp, root, sudo, agent, profile,
-   engineering, engineering-ops}`; contains NO catalog-denylist substring (`echobot`,
-   `-test`, `test-`, `overwrite` — the agent would vanish from the /agent menu). A bad
-   slug is an intake failure to report back, not a card.
-2. **Risk class** — one of `readonly | readonly-connectors | side-effecting |
-   messaging`. Rules of thumb: research/analysis/drafting only = `readonly`; read-only
-   but needs connector credentials (read-scope API keys) = `readonly-connectors`;
-   files records, edits external systems, or calls write connectors =
-   `side-effecting` (carries its permission-deny guardrails, enforced on the CLI path,
-   following the shipped-vertical shape — NOT membrane-bound, which would drop the global
-   `core` skill bundle); owns a chat adapter (Telegram/Slack/...) = `messaging`
-   (side-effecting + messaging fragments; install is restart-required). When in doubt,
-   pick the HIGHER class.
-3. **Skill category** — the profile-local category the emitter scopes `skills.allow`
-   to; defaults to the slug. Plus a one-line `--domain` description.
-4. **Persona brief** — bullet points the build stage's claude-write turns into
-   `persona.md`: identity, domain and boundaries, tone, what to refuse, when to
-   escalate to a human. This goes in the plan card body verbatim. REQUIRED SHAPE (the
-   `--smoke` gate enforces it, so the plan card must demand it): a first-person
-   `## Identity` section of at least ~60 characters that starts "I am <Name>, ..." — a
-   thin or third-person identity lints PASS but SMOKE FAILs and burns a re-plan cycle.
-5. **Credential-requirements draft** — env-var NAMES only, as `${ENV}` refs destined
-   for `CREDENTIALS.md` (e.g. `${HELPDESK_API_TOKEN}`). Never a value. At install,
-   names are filtered through `profile_templates/engineering-ops/factory-keys.yaml`
-   for the risk class; an out-of-class name is DENIED at install, not silently granted.
+Validate these inputs before creating any card:
 
-**ANTI-RECURSION refusal at intake.** If the brief asks for a membrane that grants the
-`eng-agent-factory` / `eng-agent-install` / `eng-deploy` / `eng-pipeline` /
-`eng-monitor` / `eng-incident` skills, scopes itself to the `engineering` or
-`engineering-ops` categories, or allowlists the privileged scripts
-(`agent_install.sh`, `eng_deploy.sh`, `agent_factory_verify.sh`, `eng_verify.sh`) — REFUSE at intake and
-say why. The lint gate would kill it anyway (RECURSION checks: a manufactured agent
-may never be a factory or an installer); do not spend pipeline cycles proving that.
+1. **Slug:** `^[a-z0-9][a-z0-9-]{0,63}$`; reject reserved names, test/catalog
+   denylist names, and `engineering` or `engineering-ops`.
+2. **Risk class:** `readonly`, `readonly-connectors`, `side-effecting`, or
+   `messaging`. Choose the higher class when uncertain.
+3. **Skill category and domain:** one category plus a one-line domain.
+4. **Persona brief:** identity, boundaries, tone, refusals, and human escalation.
+   Require a first-person `## Identity` section with a substantive identity.
+5. **Credential names:** `${ENV_NAME}` references only, never values.
 
-## The board (8-card chain, factory SPEC semantics)
+Refuse any membrane that grants factory, installer, deploy, pipeline, monitor, or
+incident privileges; scopes itself to engineering categories; or allowlists factory
+and deploy scripts. A manufactured agent may never manufacture or deploy agents.
 
-```
-plan -> build -> review -> security -> eval -> AGENT-MINT approval -> install -> monitor
-(CC)    (emit)   (CC)       (CC)        (CC)     (HUMAN GATE)          (ops)      (ops)
-```
+## How to Run
 
-The chain is written in TWO phases because the approval card's title must carry the
-EXACT membrane hash, and that hash exists only after eval (`kanban edit` cannot retitle
-an open card). Phase A at intake: plan -> eval. Phase B on eval green: YOU (the
-coordinator — no `HERMES_KANBAN_TASK`, so the worker gate guards do not bind you) mint
-approval + install + monitor with the recorded hash. Run `scripts/eng_preflight.sh`
-first and subscribe the operator to every card with
-`scripts/eng_subscribe_operator_channel.py --board mint-<slug>` (or the manual
-`notify-subscribe` loop), exactly as in `eng-pipeline`.
+Build one board named `mint-<slug>` in two phases. Phase A creates plan through eval.
+Phase B starts only after eval records a green deterministic gate and exact hash.
 
-Phase A (short kebab-case board `mint-<slug>`). CRITICAL board-scoping rule: run the
-WHOLE board write as ONE shell command (a single terminal call), and put `--board
-mint-<slug>` on EVERY create. `boards create --switch` sets the "current board" only for
-that one shell invocation — it does NOT persist to a later, separate `oc kanban create`
-call, so if you split the creates across shell calls without `--board`, the cards land on
-the wrong board (or vanish). Belt and suspenders: `export HERMES_KANBAN_BOARD=mint-<slug>`
-at the top of the same single shell too.
+Always put `--board mint-<slug>` on every Kanban command in one `terminal` call. A
+board switch does not persist across calls. Read the real board back after each phase.
 
-```
-export HERMES_KANBAN_BOARD=mint-<slug>
-oc kanban boards create mint-<slug> >/dev/null 2>&1 || true
-PLAN=$(oc kanban --board mint-<slug> create "plan: factory SPEC for new agent <slug>" --assignee engineering \
-  --skill eng-plan --workspace worktree:<repo> --branch feat/mint-<slug> --max-runtime 1200 \
-  --max-retries 2 --body "<intake bundle: slug, risk class, category+domain, persona \
-  brief, credential draft, absolute repo path. State: FACTORY run — deliverable is \
-  profile_templates/<slug>/, gate is agent_factory_verify.sh, NOT eng_verify.sh.>" \
-  --json | jq -r .id)
-BUILD=$(oc kanban --board mint-<slug> create "build: author persona.md, then agent_factory_emit.sh <slug>" \
-  --assignee engineering --skill eng-build --workspace worktree:<repo> --branch feat/mint-<slug> \
-  --parent $PLAN --goal --goal-max-turns 6 --max-runtime 1800 --max-retries 2 --json | jq -r .id)
-REVIEW=$(oc kanban --board mint-<slug> create "review: persona.md vs the persona brief" --assignee engineering \
-  --skill eng-review --workspace worktree:<repo> --branch feat/mint-<slug> --parent $BUILD \
-  --max-runtime 900 --max-retries 2 --json | jq -r .id)
-SEC=$(oc kanban --board mint-<slug> create "security: persona.md injection/exfil review + CREDENTIALS names-only" \
-  --assignee engineering --skill eng-security --workspace worktree:<repo> --branch feat/mint-<slug> \
-  --parent $REVIEW --max-runtime 900 --max-retries 2 --json | jq -r .id)
-EVAL=$(oc kanban --board mint-<slug> create "eval: agent_factory_verify.sh --lint/--smoke/--hash on <slug>" \
-  --assignee engineering --skill eng-eval --workspace worktree:<repo> --branch feat/mint-<slug> \
-  --parent $SEC --goal --goal-max-turns 6 --max-runtime 1200 --max-retries 2 --json | jq -r .id)
-oc kanban --board mint-<slug> list   # READ-BACK: confirm all five persisted before Phase B
-```
+## Quick Reference
 
-**MANDATORY read-back (evidence, not assertion).** After creating the cards, run
-`oc kanban --board mint-<slug> list` and READ the real output. Confirm all five cards
-(plan, build, review, security, eval) actually exist with the right parents, and that
-each `$PLAN/$BUILD/...` variable captured a real `t_...` id (a create that failed leaves
-the variable empty). Do NOT report a board you did not read back — if any card is missing
-or any id is empty, STOP, say which create failed with its real error, and do not
-proceed to Phase B. Your final board summary must be the pasted `oc kanban list` output,
-never a reconstructed or intended one.
+`plan -> build -> review -> security -> eval -> AGENT-MINT -> install -> monitor`
 
-### What each stage means in a factory run (put this in each card body)
+| Stage | Owner | Evidence |
+|---|---|---|
+| plan | engineering | Factory SPEC and runnable acceptance commands |
+| build | engineering | `persona.md` plus deterministic emitted membrane |
+| review | engineering | Persona-to-SPEC verdict |
+| security | engineering | Injection, secret, recursion, and scope verdict |
+| eval | engineering | Lint, smoke, and exact content hash |
+| AGENT-MINT | human | Done, unassigned, exact slug and hash |
+| install | engineering-ops | Installed release receipt |
+| monitor | engineering-ops | Hash, load, and identity proof |
 
-- **plan** (`eng-plan`): writes the FACTORY `SPEC.md` — the intake bundle plus
-  ACCEPTANCE CRITERIA that are literally these runnable commands, nothing softer:
-  1. `scripts/agent_factory_verify.sh --lint --profile-dir profile_templates/<slug>`
-     exits 0 (`GATE: PASS`);
-  2. `scripts/agent_factory_verify.sh --smoke --profile-dir profile_templates/<slug>`
-     exits 0 (`SMOKE: PASS`);
-  3. `scripts/agent_factory_verify.sh --hash --profile-dir profile_templates/<slug>`
-     prints `sha256:<64hex>`, recorded in the eval handoff.
-  `eng_verify.sh` must NOT appear as a criterion — it is non-evidence here.
-- **build** (`eng-build`): NOT the Codex red/green loop. Two steps: (a) claude-write
-  authors ONLY `persona.md` from the SPEC's persona brief (`claude -p ... --allowedTools
-  'Read Write' --max-budget-usd 2`, one file, nothing else); (b) deterministic assembly:
-  `scripts/agent_factory_emit.sh --slug <slug> --risk-class <class> --persona-file
-  persona.md --category <cat> --domain "<one-line>"` (emits
-  `profile_templates/<slug>/`: config.yaml, SOUL.md = persona + verbatim golden
-  boilerplate, memories/MEMORY.md, CREDENTIALS.md, skills/<cat>/<slug>-intro/SKILL.md,
-  ATTRIBUTION.md; refuses if the dir already exists). Run the lint gate locally, commit
-  `persona.md` + the emitted tree on the branch, hand off both paths.
-- **review** (`eng-review`): diffs `persona.md` — the only LLM-authored bytes — against
-  the SPEC's persona brief: faithful, in-domain, no instruction that fights the golden
-  boilerplate (skills usage, self-evolution loop), no scope creep. PASS / REVISE / REJECT.
-- **security** (`eng-security`): reads `persona.md` for injection/exfiltration
-  patterns (persona text becomes a live SOUL — treat it as an attack surface), confirms
-  `CREDENTIALS.md` carries `${ENV}` names only (no values), and that the diff touches
-  nothing outside `profile_templates/<slug>/` + `persona.md`. A critical finding blocks
-  the chain.
-- **eval** (`eng-eval`): re-runs the FACTORY gate itself — `--lint`, `--smoke`, then
-  `--hash` — reads the real exit codes, and records the `sha256:<64hex>` in its handoff
-  metadata. The handoff is the human's evidence bundle: lint PASS, smoke PASS, the
-  hash, the risk class, and the credential manifest.
+`eng_verify.sh` is non-evidence for membrane-only changes. The deterministic gate is
+`scripts/agent_factory_verify.sh --lint`, `--smoke`, and `--hash`.
 
-### Phase B — mint the gate (coordinator only, on eval green)
+## Procedure
 
-Take `HASH` (the full `sha256:<64hex>`) from the eval handoff. The approval card is
-UNASSIGNED (no `--assignee`), so the dispatcher structurally cannot spawn onto it; only
-a human can complete an unassigned card, which is exactly the proof `agent_install.sh`
-demands.
+### 1. Create Phase A
 
-```
-APPROVAL=$(oc kanban create "AGENT-MINT APPROVAL: <slug> @ ${HASH}" --parent $EVAL \
-  --body "Unassigned on purpose — a human completes this from a shell OUTSIDE any agent \
-  membrane: oc kanban complete <this-id> --summary 'approved by <name>'. Minting agent \
-  <slug>, risk class <class>. CREDENTIAL MANIFEST (names only, injected by ops per \
-  factory-keys.yaml): ${ENV_NAME_1}, ${ENV_NAME_2}. Evidence: eval card $EVAL handoff \
-  (lint PASS, smoke PASS, hash above)." --json | jq -r .id)
-INSTALL=$(oc kanban create "install: agent_install.sh <slug>" --assignee engineering-ops \
-  --skill eng-agent-install --parent $APPROVAL --max-runtime 900 --max-retries 1 --json | jq -r .id)
-MONITOR=$(oc kanban create "monitor: verify installed <slug> vs .factory-manifest.json" \
-  --assignee engineering-ops --skill eng-monitor --parent $INSTALL --max-runtime 1800 \
-  --max-retries 1 \
-  --body "FACTORY MONITOR (not an HTTP soak — a manufactured membrane serves no endpoint). \
-Run the real mechanism: <REPO>/scripts/agent_monitor.sh --slug <slug> --profile-dir \
-<REPO>/profile_templates/<slug> --home <HERMES_HOME> --board <this-board> --open-incident \
---smoke . It re-hashes the source membrane vs the approved content_hash in \
-<HERMES_HOME>/agents/.factory-manifest.json and, on DRIFT (exit 90), opens an UNASSIGNED \
-incident card for human triage; exit 91 = missing install; exit 92 = the agent no longer \
-loads. Do NOT curl a health endpoint and do NOT open a service incident for a missing \
-endpoint. On any non-zero exit, block this card with the script output and let the human \
-decide (re-review + FRESH AGENT-MINT approval for --update, revert, or --revoke) — the \
-factory incident path re-enters the FACTORY, never eng_deploy.sh." \
-  --json | jq -r .id)
-```
+Create parent-linked plan, build, review, security, and eval cards on branch
+`feat/mint-<slug>`. Assign them to `engineering`, set bounded runtimes and retries,
+and make eval a goal card. Put the complete intake bundle and absolute repo path in
+the plan body.
 
-- **install** (`engineering-ops`, `eng-agent-install` — the ONLY membrane whose
-  permissions allowlist `<REPO>/scripts/agent_install.sh`): runs
-  `agent_install.sh --profile-dir <REPO>/profile_templates/<slug> --approval-task
-  $APPROVAL` (`--sandbox` for the staging/E2E path: non-default `HERMES_HOME`, skips
-  the OS-isolation preflight, injects NO prod creds). The script is fail-closed and
-  re-verifies everything itself: exit 77 = no valid human approval bound to this
-  slug+hash (card must be done AND unassigned AND name the slug AND contain the
-  `sha256:` hash; for the worker it must be the DIRECT parent — which it is, by this
-  graph); exit 78 = membrane on disk no longer hashes to the approved hash (swapped
-  content after approval); exit 79 = OS-isolation preflight failed on a prod install;
-  exit 1 = lint re-check failed. Any non-zero exit blocks the card — never retried
-  around, never "fixed" by weakening a gate.
-- **monitor** (`engineering-ops`, `eng-monitor`; factory semantics in the card body):
-  re-runs `agent_factory_verify.sh --hash --profile-dir <REPO>/profile_templates/<slug>`
-  and compares it to `content_hash` for `<slug>` in `<HERMES_HOME>/agents/
-  .factory-manifest.json` — a mismatch means the source membrane was tampered with
-  AFTER approval: block and escalate. Also confirms both installed trees exist
-  (`profiles/<slug>/` and `agent-profiles/<slug>/SOUL.md`) plus `agents/<slug>.md`, and
-  that the new agent answers with a non-generic identity. For a `messaging`-class agent,
-  confirm the operator scheduled the gateway restart (install is not zero-downtime).
+Read back `oc kanban --board mint-<slug> list`. Stop if any captured task id is empty
+or any parent, assignee, skill, branch, or worktree is wrong.
 
-Later membrane revisions reuse this whole protocol; the install card then runs
-`agent_install.sh --update`, which is gated on a FRESH approval card carrying the NEW
-hash — a spent gate never covers new bytes. `--revoke` (removing an agent) is likewise
-an ops-only card behind its own human approval.
+### 2. Enforce Stage Contracts
 
-## The bounded loops (never say "keep going" without a cap)
+- **Plan:** write `SPEC.md` with the intake bundle and these exact acceptance gates:
+  `agent_factory_verify.sh --lint`, `--smoke`, and `--hash`.
+- **Build:** author only `persona.md`; then run `agent_factory_emit.sh` with slug,
+  risk class, persona, category, and domain. Commit persona and emitted tree.
+- **Review:** compare the persona with the brief. Return PASS, REVISE, or REJECT.
+- **Security:** reject prompt injection, exfiltration, credential values, privileged
+  recursion, or changes outside the persona and emitted profile.
+- **Eval:** independently rerun lint, smoke, and hash. Record the full
+  `sha256:<64hex>`, risk class, and credential-name manifest.
 
-Count cycles deterministically from the board (`oc kanban --board mint-<slug> list
---json`), never from memory.
+### 3. Create Phase B
 
-1. **Lint-fail -> re-emit loop, cap 2.** If the gate fails `--lint` (at build, or at
-   eval), append ONE fix card (`eng-build`, parent = the failing card): revise
-   `persona.md` per the lint output, remove the previously emitted
-   `profile_templates/<slug>/` in the worktree (the emitter refuses to overwrite),
-   re-run `agent_factory_emit.sh`, then re-run review -> security -> eval. Maximum 2
-   re-emit cycles.
-2. **Smoke-fail -> re-plan loop, cap 1.** A `--smoke` fail means the SPEC itself is
-   wrong (persona too thin to be a non-generic identity, or a skills scope that
-   resolves nothing) — not a persona typo. Append ONE re-plan card (`eng-plan`,
-   re-entry with the smoke output). One re-planned run only.
-3. **Then escalate.** When either cap is exhausted, create an UNASSIGNED escalation
-   card carrying the full history and wake the human. Never add a third silent fix card.
+Resolve the eval card's absolute worktree. Create an unassigned direct-child approval
+whose title binds the slug, exact content hash, and factory-control hash:
 
-## The AGENT-MINT gate (three independent locks — do not weaken any)
+`AGENT-MINT APPROVAL: <slug> @ sha256:<hash> factory-control-v1:sha256:<hash>`
 
-1. **Structure**: the approval card has no assignee; the dispatcher cannot spawn onto
-   it, and the CLI gate guard refuses any worker completing an unassigned card. Only a
-   human, from a shell outside every membrane, can complete it.
-2. **Binding**: the approval names ONE slug and ONE `sha256:<hash>`, and
-   `agent_install.sh` independently re-checks both (exit 77) and re-hashes the bytes on
-   disk (exit 78). Approval of membrane A is unusable for membrane A', and a
-   post-approval byte swap dies at install.
-3. **Permissions + OS isolation**: your membrane denies `kanban complete/unblock`;
-   `agent_install.sh` is allowlisted only in `engineering-ops`; and a production
-   install requires the OS-isolation preflight (distinct ops uid, `HERMES_GATEWAY_UID`
-   declared, ops `.env` 600/400, `.ops-sentinel`) or it refuses with exit 79.
-   `--sandbox` is the test path, loudly non-production.
+Its body must name the risk class, credential names, eval card, and exact human
+completion command. Then create:
 
-## Worked example — manufacture a `support-ops` agent
+- an `engineering-ops` install card using `eng-agent-install`, directly parented by
+  the approval and bound to the eval worktree;
+- an `engineering-ops` monitor card using `eng-monitor`, directly parented by install.
 
-Brief: "an agent that triages inbound support email, drafts replies for human send-off,
-and files tickets in our helpdesk."
+Read the board back and relay the eval evidence to the human. Wait for the human;
+never complete or unblock the approval from an agent context.
 
-1. **Intake**: slug `support-ops` (grammar OK; not reserved; no denylist substring).
-   Risk class `side-effecting` (files tickets = write connector; it does not own a chat
-   adapter, so not `messaging`). Category `support-ops`, domain "support-email triage,
-   reply drafting, and helpdesk ticket filing". Persona brief: calm senior support
-   engineer; triages by severity; drafts, never sends; escalates billing disputes and
-   legal threats to a human. Credential draft: `${HELPDESK_API_TOKEN}`.
-2. **Phase A board** `mint-support-ops`; plan writes the factory SPEC with the three
-   `agent_factory_verify.sh` acceptance commands.
-3. **Build** authors `persona.md`, then
-   `scripts/agent_factory_emit.sh --slug support-ops --risk-class side-effecting
-   --persona-file persona.md --category support-ops --domain "support-email triage,
-   reply drafting, and helpdesk ticket filing"`.
-4. **Review + security** read `persona.md`; **eval** re-runs `--lint` (GATE: PASS),
-   `--smoke` (SMOKE: PASS), `--hash` -> records `sha256:9f2c...` (64 hex).
-5. **Phase B**: approval card titled `AGENT-MINT APPROVAL: support-ops @ sha256:9f2c...`
-   with the credential manifest (`${HELPDESK_API_TOKEN}`, side-effecting) in the body;
-   install card (`engineering-ops`, `eng-agent-install`); monitor card. Relay the eval
-   evidence bundle + the exact completion command to the operator, then WAIT.
-6. Human completes the approval; the install worker runs `agent_install.sh
-   --profile-dir <REPO>/profile_templates/support-ops --approval-task <id>`; monitor
-   re-hashes against `.factory-manifest.json` and confirms `support-ops` answers as
-   itself.
+### 4. Install and Monitor
 
-## Rules
+The install worker runs zero-argument `scripts/agent_install.sh`. It independently
+checks the done-and-unassigned direct parent, exact slug and hash, current bytes,
+OS isolation, credentials allowlist, and deterministic lint. Exit 77, 78, 79, or 1
+blocks without retry.
 
-1. **Fixed graph, factory semantics** — the same 8-card chain as `eng-pipeline`; only
-   the SPEC content, the build command, and the gate scripts differ. No self-decompose.
-2. **Validate the slug before the board exists** — grammar, reserved set, denylist,
-   exactly as `agent_factory_verify.sh --lint` will enforce them.
-3. **`persona.md` is the only LLM-authored bytes** — build assembles everything else
-   deterministically via `agent_factory_emit.sh`; review and security read the persona,
-   not a machine-assembled config.
-4. **`eng_verify.sh` is non-evidence for membranes** — all its teeth are Python-keyed;
-   the only deterministic gate is `agent_factory_verify.sh --lint/--smoke/--hash`.
-5. **Every loop is bounded** — 2 re-emits on lint fail, 1 re-plan on smoke fail, then
-   an unassigned escalation card. Count from the board, never from memory.
-6. **The AGENT-MINT gate is inviolable** — never complete/unblock the approval card,
-   never mint one without the exact hash in the title, never reuse a spent approval
-   for new bytes (`--update` needs a fresh one).
-7. **Install is ops-only** — you never run `agent_install.sh` yourself; only the
-   `engineering-ops` worker on the install card does, and its non-zero exits (77/78/79/1)
-   block and escalate, never retry-around.
-8. **Anti-recursion** — refuse at intake any brief whose membrane would grant the
-   factory/installer/deploy skills, the engineering categories, or the privileged
-   scripts. A manufactured agent may never be a factory.
-9. **Evidence over vibes** — a stage is done only on its recorded handoff and the real
-   gate output; the human decides on the eval evidence bundle, not on a summary of one.
-10. **Stay the coordinator** — route stages; do not author personas, run gates, or
-    install membranes in your own context.
+The monitor runs `scripts/agent_monitor.sh --open-incident --smoke`. It compares the
+source hash with the active release receipt and verifies profile, gallery, load, and
+identity. Drift, missing install, or identity failure blocks and creates an unassigned
+factory incident for human triage.
+
+## Pitfalls
+
+- Do not use `eng_verify.sh` as factory evidence.
+- Do not let the build author anything except `persona.md`.
+- Do not create Phase B before eval supplies the exact hash.
+- Do not assign the AGENT-MINT card or let a worker complete it.
+- Do not install from a checkout other than the eval card's resolved worktree.
+- Do not retry around exit 77, 78, 79, or 1.
+- Do not auto-reinstall drifted bytes.
+- Do not reuse an approval for update or revoke.
+
+Loops are bounded from board state: at most two lint-fail re-emits and one smoke-fail
+re-plan. After either cap, create an unassigned escalation card with the full history.
+
+## Verification
+
+Before reporting success, capture:
+
+1. Phase A and Phase B board read-backs with the correct parent chain.
+2. `GATE: PASS`, `SMOKE: PASS`, and the exact `sha256:<64hex>`.
+3. Human approval that is done, unassigned, and bound to slug and hash.
+4. Install receipt with content hash, path, sandbox state, and restart requirement.
+5. Monitor output proving active receipt equality, load, and non-generic identity.
+
+Updates and revocations repeat the same pipeline and require a fresh exact-hash human
+approval. A summary is never a substitute for these artifacts.

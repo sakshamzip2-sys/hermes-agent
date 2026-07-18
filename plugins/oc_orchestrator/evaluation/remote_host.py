@@ -41,8 +41,55 @@ _IDENTITY_RE = re.compile(
     r"(?m)^OC_EVAL_IDENTITY ([a-f0-9]{40}) ([a-f0-9]{40}) ([a-f0-9]{64})$"
 )
 _OPERATOR_SHA_RE = re.compile(r"(?m)^OC_OPERATOR_HARNESS_SHA256 ([a-f0-9]{64})$")
+_TRUSTED_GIT_OPTIONS = (
+    "--no-replace-objects",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+)
 
-_REMOTE_SETUP_SCRIPT = r"""
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep scoped platform bearer credentials on their original request."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
+
+
+class _NoProxyHandler(urllib.request.ProxyHandler):
+    """Explicit direct-connection handler retained in the opener chain."""
+
+    def __init__(self) -> None:
+        super().__init__({})
+
+    def http_open(self, request):  # noqa: ANN001
+        return None
+
+    def https_open(self, request):  # noqa: ANN001
+        return None
+
+
+_PLATFORM_OPENER = urllib.request.build_opener(
+    _NoProxyHandler(),
+    _NoRedirectHandler(),
+)
+
+_TRUSTED_GIT_SHELL = r"""
+git_trusted() {
+  /usr/bin/env -i \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_CONFIG_SYSTEM=/dev/null \
+    GIT_NO_REPLACE_OBJECTS=1 \
+    GIT_OPTIONAL_LOCKS=0 \
+    /usr/bin/git --no-replace-objects \
+      -c core.hooksPath=/dev/null \
+      -c core.fsmonitor=false "$@"
+}
+"""
+
+_REMOTE_SETUP_SCRIPT = _TRUSTED_GIT_SHELL + r"""
 set -eu
 root=$1
 bundle_sha=$2
@@ -61,13 +108,13 @@ actual_bundle=$(sha256sum "$bundle" | awk '{print $1}') || exit 90
 actual_operator=$(sha256sum "$operator_tar" | awk '{print $1}') || exit 90
 [ "$actual_operator" = "$operator_sha" ] || { echo "operator harness digest mismatch"; exit 90; }
 
-git clone --no-checkout "$bundle" "$checkout" >/dev/null 2>&1 || exit 90
-git -C "$checkout" checkout --detach "$commit_sha" >/dev/null 2>&1 || exit 90
-actual_commit=$(git -C "$checkout" rev-parse HEAD) || exit 90
-actual_tree=$(git -C "$checkout" rev-parse 'HEAD^{tree}') || exit 90
+git_trusted clone --no-checkout "$bundle" "$checkout" >/dev/null 2>&1 || exit 90
+git_trusted -C "$checkout" checkout --detach "$commit_sha" >/dev/null 2>&1 || exit 90
+actual_commit=$(git_trusted -C "$checkout" rev-parse HEAD) || exit 90
+actual_tree=$(git_trusted -C "$checkout" rev-parse 'HEAD^{tree}') || exit 90
 [ "$actual_commit" = "$commit_sha" ] || { echo "commit mismatch"; exit 90; }
 [ "$actual_tree" = "$tree_sha" ] || { echo "tree mismatch"; exit 90; }
-git -C "$checkout" merge-base --is-ancestor "$base_sha" "$actual_commit" || exit 90
+git_trusted -C "$checkout" merge-base --is-ancestor "$base_sha" "$actual_commit" || exit 90
 
 [ -x /opt/opencomputer-eval/.venv/bin/python ] || {
   echo "eval image is missing the fixed operator venv"
@@ -81,12 +128,13 @@ printf 'OC_OPERATOR_HARNESS_SHA256 %s\n' "$actual_operator"
 printf 'OC_EVAL_IDENTITY %s %s %s\n' "$actual_commit" "$actual_tree" "$actual_bundle"
 """
 
-_REMOTE_SUITE_SCRIPT = r"""
+_REMOTE_SUITE_SCRIPT = _TRUSTED_GIT_SHELL + r"""
 set -eu
 root=$1
 base_sha=$2
 commit_sha=$3
 suite=$4
+operator_sha=$5
 checkout="$root/candidate"
 operator="$root/operator"
 cd "$checkout" || exit 90
@@ -112,19 +160,57 @@ run_and_record() {
   record_rc "$rc"
 }
 
-run_operator_pytest() {
-  label=$1
-  shift
-  echo "OC_EVAL_OPERATOR_PYTEST_UNTRUSTED remote_sandbox cannot prove same-process pytest evidence for candidate-executing operator tests; run a trusted external evaluator or out-of-process operator checks ($label)"
-  return 91
+verify_checkout_clean() {
+  actual_commit=$(git_trusted -C "$checkout" rev-parse HEAD) || return 90
+  actual_tree=$(git_trusted -C "$checkout" rev-parse 'HEAD^{tree}') || return 90
+  [ "$actual_commit" = "$commit_sha" ] || return 90
+  expected_tree=$(git_trusted -C "$checkout" rev-parse "$commit_sha^{tree}") || return 90
+  [ "$actual_tree" = "$expected_tree" ] || return 90
+  [ -z "$(git_trusted -C "$checkout" status --porcelain=v1 --untracked-files=all)" ] || return 90
 }
 
-# Supplemental candidate-test gate. Candidate-owned pytest code can forge or
-# suppress its own in-process evidence, so the remote host mirrors the local
-# sandbox: keep the changed tests visible, but fail closed unless an external
-# trusted evaluator or operator-authored tests prove them.
+# Candidate-executing remote checks are delegated to a root-owned image component.
+# The SSH shell never treats candidate stdout, pytest output, or an in-repo helper as
+# trusted evidence. The image gate must isolate the candidate, run the committed
+# operator harness including behavioral smoke, and emit exactly one parent-owned receipt.
+run_trusted_operator_gate() {
+  label=$1
+  runner=/opt/opencomputer-eval/bin/oc-eval-gate
+  if [ ! -f "$runner" ] || [ -L "$runner" ]; then
+    echo "OC_EVAL_TRUSTED_GATE_UNAVAILABLE $label"
+    return 91
+  fi
+  owner=$(stat -c '%u' "$runner" 2>/dev/null || echo invalid)
+  mode=$(stat -c '%a' "$runner" 2>/dev/null || echo invalid)
+  if [ "$owner" != 0 ] || [ "$mode" != 555 ]; then
+    echo "OC_EVAL_TRUSTED_GATE_UNSAFE $label"
+    return 91
+  fi
+  verify_checkout_clean || return 90
+  set +e
+  gate_output=$(
+    "$runner" \
+      --checkout "$checkout" \
+      --operator "$operator" \
+      --operator-sha256 "$operator_sha" \
+      --suite "$label" \
+      --behavioral 2>&1
+  )
+  rc=$?
+  set -e
+  printf '%s\n' "$gate_output"
+  [ "$rc" -eq 0 ] || return "$rc"
+  receipt="OC_EVAL_TRUSTED_GATE $label $operator_sha PASS"
+  [ "$(printf '%s\n' "$gate_output" | grep -Fxc "$receipt")" -eq 1 ] || return 90
+  verify_checkout_clean || return 90
+  return 0
+}
+
+# Candidate-owned pytest code can forge or suppress its own in-process evidence.
+# Keep changed tests visible but do not execute them; this is a named evidence
+# gap rather than an operator-check failure.
 run_candidate_tests() {
-  changed=$(git -C "$checkout" diff --name-only "$base_sha" "$commit_sha" -- 'tests/' \
+  changed=$(git_trusted -C "$checkout" diff --name-only "$base_sha" "$commit_sha" -- 'tests/' \
     | grep -E '(^|/)(test_[^/]*|[^/]*_test)\.py$' || true)
   [ -z "$changed" ] && return 0
   echo "## candidate-tests"
@@ -132,38 +218,25 @@ run_candidate_tests() {
   for rel in $changed; do
     printf '%s\n' "$checkout/$rel"
   done
-  echo "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED remote_sandbox cannot prove candidate-owned pytest evidence; run a trusted external evaluator or operator-authored tests"
-  return 91
+  echo "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED PASS-WITH-NAMED-GAPS candidate-owned tests were not executed and do not count as trusted evidence; run a trusted external evaluator or operator-authored tests"
+  return 0
 }
 
 case "$suite" in
   opencomputer.release)
-    run_and_record run_operator_pytest opencomputer-release -c "$operator/pyproject.toml" \
-      --rootdir="$operator" --import-mode=importlib -o "pythonpath=$checkout" \
-      "$operator/tests" -q --tb=short
+    run_and_record run_trusted_operator_gate opencomputer.release
     echo "## ruff"
     run_and_record /opt/opencomputer-eval/.venv/bin/ruff check --no-cache --config "$operator/pyproject.toml" "$checkout"
     run_and_record run_candidate_tests
     ;;
   opencomputer.engineering)
-    run_and_record run_operator_pytest opencomputer-engineering -c "$operator/pyproject.toml" \
-      --rootdir="$operator" --import-mode=importlib -o "pythonpath=$checkout" \
-      "$operator/tests" -q --tb=short
+    run_and_record run_trusted_operator_gate opencomputer.engineering
     echo "## ruff"
     run_and_record /opt/opencomputer-eval/.venv/bin/ruff check --no-cache --config "$operator/pyproject.toml" "$checkout"
     run_and_record run_candidate_tests
     ;;
   opencomputer.evaluator)
-    run_and_record run_operator_pytest opencomputer-evaluator -c "$operator/pyproject.toml" \
-      --rootdir="$operator" --import-mode=importlib -o "pythonpath=$checkout" \
-      "$operator/tests/test_candidate_evaluation.py" \
-      "$operator/tests/test_candidate_local_host.py" \
-      "$operator/tests/test_candidate_remote_host.py" \
-      "$operator/tests/test_eng_eval_cli.py" \
-      "$operator/tests/test_engineering_dynamic_workflow.py" \
-      "$operator/tests/test_engineering_review_workflow.py" \
-      "$operator/tests/test_engineering_profile.py" \
-      "$operator/tests/test_eval_harness.py" -q --tb=short
+    run_and_record run_trusted_operator_gate opencomputer.evaluator
     echo "## ruff"
     run_and_record /opt/opencomputer-eval/.venv/bin/ruff check --no-cache --config "$operator/pyproject.toml" \
       "$checkout/plugins/oc_orchestrator/evaluation" "$checkout/scripts"
@@ -217,6 +290,23 @@ def _file_sha256(path: Path) -> str:
         while chunk := handle.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _git_environment() -> dict[str, str]:
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+        }
+    )
+    return environment
+
+
+def _git_command(git_executable: str, *arguments: str) -> tuple[str, ...]:
+    return (git_executable, *_TRUSTED_GIT_OPTIONS, *arguments)
 
 
 def _parse_setup_identity(
@@ -718,6 +808,7 @@ class PlatformSshBundleHost:
             request.candidate.base_sha,
             request.candidate.commit_sha,
             request.suite,
+            session.operator_sha256,
         )
         try:
             completed = subprocess.run(
@@ -763,7 +854,7 @@ class PlatformSshBundleHost:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with _PLATFORM_OPENER.open(request, timeout=30) as response:
                 raw = response.read(_MAX_RESPONSE_BYTES + 1)
                 status = response.status
         except urllib.error.HTTPError as exc:
@@ -838,7 +929,7 @@ class PlatformSshBundleHost:
 
     def _write_operator_archive(self, destination: Path) -> None:
         status = subprocess.run(
-            (
+            _git_command(
                 self.git_executable,
                 "-C",
                 str(self.operator_root),
@@ -848,6 +939,7 @@ class PlatformSshBundleHost:
             ),
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env=_git_environment(),
             timeout=30,
             check=False,
         )
@@ -858,7 +950,7 @@ class PlatformSshBundleHost:
         if status.stdout:
             raise RuntimeError("operator harness checkout must be clean before remote evaluation")
         completed = subprocess.run(
-            (
+            _git_command(
                 self.git_executable,
                 "-C",
                 str(self.operator_root),
@@ -869,6 +961,7 @@ class PlatformSshBundleHost:
             ),
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env=_git_environment(),
             text=True,
             timeout=120,
             check=False,

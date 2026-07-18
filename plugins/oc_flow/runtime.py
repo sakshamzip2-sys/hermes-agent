@@ -4,7 +4,7 @@ A *flow* is a plain Python script that orchestrates many subagents. The script
 runs in a namespace where these helpers are injected:
 
     agent(prompt, *, label=, phase=, model=, provider=, toolsets=, schema=,
-          max_iterations=, cwd=)   -> the subagent's return value
+          max_iterations=, cwd=, profile_name=) -> the subagent's return value
     parallel([thunk, ...])         -> list of results (None for a failed thunk)
     pipeline(items, stage1, ...)   -> each item flows through all stages
                                        independently (no barrier between stages)
@@ -30,6 +30,7 @@ Why content-addressed resume:
 from __future__ import annotations
 
 import ast
+from contextvars import copy_context
 import hashlib
 import json
 import logging
@@ -56,8 +57,8 @@ class FlowStopped(Exception):
 def _sha(spec: AgentSpec) -> str:
     # Every field that changes what the subagent actually does must be in the
     # key, or resume could serve one agent's cached result to a different one.
-    # In particular cwd (worktree isolation) and max_iterations are part of the
-    # spec's identity.
+    # In particular cwd (worktree isolation), profile_name (profile isolation),
+    # and max_iterations are part of the spec's identity.
     payload = json.dumps(
         {
             "prompt": spec.prompt,
@@ -68,6 +69,7 @@ def _sha(spec: AgentSpec) -> str:
             "label": spec.label,
             "max_iterations": spec.max_iterations,
             "cwd": (spec.extra or {}).get("cwd"),
+            "profile_name": (spec.extra or {}).get("profile_name"),
         },
         sort_keys=True,
         default=str,
@@ -200,6 +202,7 @@ class FlowRuntime:
         schema: Optional[Dict[str, Any]] = None,
         max_iterations: Optional[int] = None,
         cwd: Optional[str] = None,
+        profile_name: Optional[str] = None,
         worktree: bool = False,
     ) -> Any:
         if self._stop.is_set():
@@ -214,7 +217,14 @@ class FlowRuntime:
             toolsets=toolsets,
             schema=schema,
             max_iterations=max_iterations,
-            extra={"cwd": cwd} if cwd else {},
+            extra={
+                key: value
+                for key, value in (
+                    ("cwd", cwd),
+                    ("profile_name", profile_name),
+                )
+                if value
+            },
         )
         # Hash on the LOGICAL spec (user cwd, not the ephemeral worktree path),
         # so resume stays a cache hit even though each run gets a fresh worktree.
@@ -320,7 +330,10 @@ class FlowRuntime:
 
         workers = min(self._max_concurrency, len(thunks))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ocflow") as pool:
-            futures = [pool.submit(_wrap, i, fn) for i, fn in enumerate(thunks)]
+            futures = [
+                pool.submit(copy_context().run, _wrap, i, fn)
+                for i, fn in enumerate(thunks)
+            ]
             for f in futures:
                 f.result()
         return results
@@ -353,7 +366,10 @@ class FlowRuntime:
         workers = min(self._max_concurrency, len(items))
         results: List[Any] = [None] * len(items)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ocflow-pl") as pool:
-            futures = {pool.submit(_run_chain, i, it): i for i, it in enumerate(items)}
+            futures = {
+                pool.submit(copy_context().run, _run_chain, i, it): i
+                for i, it in enumerate(items)
+            }
             for f, i in futures.items():
                 results[i] = f.result()
         return results

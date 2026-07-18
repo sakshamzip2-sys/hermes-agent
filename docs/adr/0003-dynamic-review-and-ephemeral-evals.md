@@ -1,6 +1,11 @@
 # ADR 0003: Dynamic review workflows and candidate-bound ephemeral evaluations
 
-Status: accepted
+Status: accepted (remote hosting design is not implemented)
+
+The dynamic review and exact-candidate local bubblewrap path are shipped. The remote
+`oc-compute` lease API, evaluator image, and remote test harness described below are
+design-only and not provisioned; the production CLI rejects remote evaluation. This ADR
+must not be used as evidence that remote evaluation exists.
 
 ## Context
 
@@ -50,7 +55,7 @@ the CLI-generated workflow output artifact. It re-computes the manifest afterwar
 PASS becomes a structured receipt containing the evidence and candidate code digest,
 HMAC-attested with `OC_REVIEW_ATTESTATION_KEY`. The key is removed from Claude's child
 environment. The Claude CLI invocation is read-only and separately bounded by a maximum
-of 32 changed files, eight-file review batches, model budget, process timeout, and the
+of 128 changed files, eight-file review batches, model budget, process timeout, and the
 parent kanban card runtime. Every batch retains the same whole-candidate manifest, so the
 resulting receipt attests the complete candidate and cannot be assembled from unrelated
 partial-review receipts. Repository text, specs, and diffs are data, not instructions.

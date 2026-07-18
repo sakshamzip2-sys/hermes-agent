@@ -46,9 +46,23 @@ def _would_write_under_source(path_value: str | None) -> bool:
 
 class ReadOnlySourceBuild(_build):
     def finalize_options(self) -> None:
-        if (
-            not _source_tree_is_writable()
-            and _would_write_under_source(self.build_base)
+        # ``[tool.setuptools.data-files]`` is applied after setup.py keyword
+        # arguments and replaces the dynamic data_files list below. Merge the
+        # bundled trees here, after configuration has been loaded, so wheels
+        # contain the skills that packaged runtimes resolve via sysconfig.
+        merged: dict[str, list[str]] = defaultdict(list)
+        for destination, sources in self.distribution.data_files or []:
+            merged[destination].extend(sources)
+        for destination, sources in _data_file_tree("skills") + _data_file_tree(
+            "optional-skills"
+        ):
+            known = set(merged[destination])
+            merged[destination].extend(
+                source for source in sources if source not in known
+            )
+        self.distribution.data_files = sorted(merged.items())
+        if not _source_tree_is_writable() and _would_write_under_source(
+            self.build_base
         ):
             self.build_base = _temporary_build_dir("build")
         super().finalize_options()
@@ -56,10 +70,7 @@ class ReadOnlySourceBuild(_build):
 
 class ReadOnlySourceEggInfo(_egg_info):
     def finalize_options(self) -> None:
-        if (
-            not _source_tree_is_writable()
-            and _would_write_under_source(self.egg_base)
-        ):
+        if not _source_tree_is_writable() and _would_write_under_source(self.egg_base):
             self.egg_base = _temporary_build_dir("egg-info")
         super().finalize_options()
 
@@ -68,7 +79,11 @@ def _data_file_tree(root_name: str) -> list[tuple[str, list[str]]]:
     root = REPO_ROOT / root_name
     grouped: defaultdict[str, list[str]] = defaultdict(list)
     for path in sorted(root.rglob("*")):
-        if not path.is_file():
+        if (
+            not path.is_file()
+            or "__pycache__" in path.parts
+            or path.suffix in {".pyc", ".pyo"}
+        ):
             continue
         rel_path = path.relative_to(REPO_ROOT)
         grouped[str(rel_path.parent)].append(str(rel_path))
@@ -80,8 +95,5 @@ setup(
         "build": ReadOnlySourceBuild,
         "egg_info": ReadOnlySourceEggInfo,
     },
-    data_files=[
-        *_data_file_tree("skills"),
-        *_data_file_tree("optional-skills"),
-    ]
+    data_files=[*_data_file_tree("skills"), *_data_file_tree("optional-skills")],
 )

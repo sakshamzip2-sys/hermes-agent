@@ -14,6 +14,7 @@ METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
 METADATA_KEYS = {
     "schema_version",
     "operator_root",
+    "python_executable",
     "git_executable",
     "claude_executable",
     "bwrap_executable",
@@ -36,13 +37,7 @@ PRESERVED_ENV = {
     "OC_REVIEW_ATTESTATION_KEY",
     "TERM",
     "TZ",
-    "OC_EVAL_API_TOKEN",
-    "OC_EVAL_SSH_KEY_FILE",
 }
-# OC_EVAL_API_URL is deliberately NOT preserved: the eval API URL is
-# authoritative operator policy read from trusted profile config, never from the
-# caller environment, so a scoped eval token cannot be redirected to an
-# attacker-controlled endpoint.
 
 
 def fail() -> None:
@@ -59,13 +54,44 @@ def regular_file(
     if not path.is_absolute() or path.is_symlink():
         return False
     metadata = path.lstat()
-    owners = {os.geteuid()} if owner_only else {0, os.geteuid()}
-    unsafe_mode = 0o077 if owner_only else 0o022
+    effective_uid = os.geteuid()
+    if metadata.st_uid == 0:
+        # A named-user ACL changes the synthetic group mode bits to the ACL
+        # mask. Test the dropped principal's effective access instead of
+        # rejecting a safe read-only ACL merely because that mask is rwx.
+        safely_owned = bool(
+            metadata.st_gid == 0
+            and not metadata.st_mode & stat.S_IWOTH
+            and (effective_uid == 0 or not os.access(path, os.W_OK))
+        )
+    else:
+        unsafe_mode = 0o077 if owner_only else 0o022
+        safely_owned = bool(
+            metadata.st_uid == effective_uid and not metadata.st_mode & unsafe_mode
+        )
     return bool(
         stat.S_ISREG(metadata.st_mode)
-        and metadata.st_uid in owners
-        and not metadata.st_mode & unsafe_mode
+        and safely_owned
         and (not executable or metadata.st_mode & 0o111)
+    )
+
+
+def trusted_directory(path: Path, *, owner_only: bool = False) -> bool:
+    if not path.is_absolute() or path.is_symlink():
+        return False
+    metadata = path.lstat()
+    if not stat.S_ISDIR(metadata.st_mode):
+        return False
+    effective_uid = os.geteuid()
+    if metadata.st_uid == 0:
+        return bool(
+            metadata.st_gid == 0
+            and not metadata.st_mode & stat.S_IWOTH
+            and (effective_uid == 0 or not os.access(path, os.W_OK))
+        )
+    unsafe_mode = 0o077 if owner_only else 0o022
+    return bool(
+        metadata.st_uid == effective_uid and not metadata.st_mode & unsafe_mode
     )
 
 
@@ -79,12 +105,7 @@ def trusted_executable(value: object) -> bool:
         or path.parent.is_symlink()
     ):
         return False
-    parent = path.parent.stat()
-    return bool(
-        stat.S_ISDIR(parent.st_mode)
-        and parent.st_uid in {0, os.geteuid()}
-        and not parent.st_mode & 0o022
-    )
+    return trusted_directory(path.parent)
 
 
 def trusted_python(path: Path) -> bool:
@@ -96,12 +117,7 @@ def trusted_python(path: Path) -> bool:
             return False
     elif not stat.S_ISREG(link.st_mode):
         return False
-    parent = path.parent.stat()
-    if (
-        not stat.S_ISDIR(parent.st_mode)
-        or parent.st_uid not in {0, os.geteuid()}
-        or parent.st_mode & 0o022
-    ):
+    if not trusted_directory(path.parent):
         return False
     return trusted_executable(os.fspath(path.resolve(strict=True)))
 
@@ -110,14 +126,14 @@ try:
     if any(os.environ.get(key) for key in UNSAFE_PRELAUNCH_ENV):
         fail()
     launcher = Path(__file__).absolute()
-    if launcher.is_symlink() or not regular_file(launcher):
-        fail()
-    runtime_dir = launcher.parent.resolve(strict=True)
-    runtime_metadata = runtime_dir.stat()
+    runtime_dir = launcher.parent
+    profile_home = runtime_dir.parent
     if (
-        runtime_dir.is_symlink()
-        or runtime_metadata.st_uid != os.geteuid()
-        or runtime_metadata.st_mode & 0o022
+        runtime_dir.resolve(strict=True) != runtime_dir
+        or profile_home.resolve(strict=True) != profile_home
+        or not trusted_directory(profile_home, owner_only=True)
+        or not trusted_directory(runtime_dir, owner_only=True)
+        or not regular_file(launcher, owner_only=True, executable=True)
     ):
         fail()
 
@@ -171,24 +187,15 @@ try:
         fail()
 
     runner = operator_root / "scripts" / "eng_eval.py"
-    python = operator_root / ".venv" / "bin" / "python"
-    runner_parent = runner.parent.stat()
+    python_value = payload.get("python_executable")
+    if not isinstance(python_value, str):
+        fail()
+    python = Path(python_value)
     if (
         runner.resolve(strict=True) != runner
         or not regular_file(runner)
-        or runner_parent.st_uid not in {0, os.geteuid()}
-        or runner_parent.st_mode & 0o022
+        or not trusted_directory(runner.parent)
         or not trusted_python(python)
-    ):
-        fail()
-
-    profile_home = runtime_dir.parent
-    profile_metadata = profile_home.stat()
-    if (
-        profile_home.is_symlink()
-        or not stat.S_ISDIR(profile_metadata.st_mode)
-        or profile_metadata.st_uid != os.geteuid()
-        or profile_metadata.st_mode & 0o022
     ):
         fail()
 

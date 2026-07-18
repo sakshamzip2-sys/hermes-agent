@@ -629,6 +629,49 @@ _SANE_PATH = (
     "/opt/homebrew/bin:/opt/homebrew/sbin:"
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
+_TRUSTED_STARTUP_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+_TRUSTED_STARTUP_BLOCKLIST = frozenset(
+    {
+        "BASH_ENV",
+        "BASHOPTS",
+        "BASH_XTRACEFD",
+        "ENV",
+        "CDPATH",
+        "GLOBIGNORE",
+        "IFS",
+        "PROMPT_COMMAND",
+        "PS0",
+        "PS4",
+        "SHELLOPTS",
+        "GLIBC_TUNABLES",
+    }
+)
+
+
+def _clean_trusted_startup_environment(run_env: dict) -> None:
+    """Remove inherited pre-command execution hooks for a fixed ops entrypoint."""
+    if _IS_WINDOWS:
+        raise RuntimeError("trusted startup environment requires POSIX")
+    for key in tuple(run_env):
+        if (
+            key in _TRUSTED_STARTUP_BLOCKLIST
+            or key.startswith("BASH_FUNC_")
+            or key.startswith("LD_")
+            or key.startswith("DYLD_")
+            or (isinstance(run_env[key], str) and run_env[key].lstrip().startswith("() {"))
+        ):
+            run_env.pop(key, None)
+    run_env["PATH"] = _TRUSTED_STARTUP_PATH
+
+
+def _find_trusted_bash() -> str:
+    """Resolve Bash without caller-controlled PATH or SHELL input."""
+    if _IS_WINDOWS:
+        raise RuntimeError("trusted startup environment requires POSIX")
+    for candidate in ("/usr/bin/bash", "/bin/bash"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise RuntimeError("trusted startup environment requires an absolute Bash executable")
 
 # Cached directory containing the ``hermes`` console-script.
 # ``_SENTINEL`` distinguishes "not resolved yet" from a resolved ``None``.
@@ -799,7 +842,7 @@ def _path_env_key(run_env: dict) -> str | None:
     return None
 
 
-def _make_run_env(env: dict) -> dict:
+def _make_run_env(env: dict, *, trusted_startup_environment: bool = False) -> dict:
     """Build a run environment with a sane PATH and provider-var stripping."""
     try:
         from tools.env_passthrough import is_env_passthrough as _is_passthrough
@@ -840,6 +883,9 @@ def _make_run_env(env: dict) -> dict:
         run_env.pop(_marker, None)
 
     _apply_windows_msys_bash_env_defaults(run_env)
+
+    if trusted_startup_environment:
+        _clean_trusted_startup_environment(run_env)
 
     return run_env
 
@@ -935,10 +981,18 @@ class LocalEnvironment(BaseEnvironment):
     CWD persists via file-based read after each command.
     """
 
-    def __init__(self, cwd: str = "", timeout: int = 60, env: dict = None):
+    def __init__(
+        self,
+        cwd: str = "",
+        timeout: int = 60,
+        env: dict = None,
+        *,
+        trusted_startup_environment: bool = False,
+    ):
         if cwd:
             cwd = os.path.expanduser(cwd)
         super().__init__(cwd=cwd or os.getcwd(), timeout=timeout, env=env)
+        self._trusted_startup_environment = trusted_startup_environment
         self.init_session()
 
     def get_temp_dir(self) -> str:
@@ -997,19 +1051,26 @@ class LocalEnvironment(BaseEnvironment):
     def _run_bash(self, cmd_string: str, *, login: bool = False,
                   timeout: int = 120,
                   stdin_data: str | None = None) -> subprocess.Popen:
-        bash = _find_bash()
+        bash = _find_trusted_bash() if self._trusted_startup_environment else _find_bash()
         # For login-shell invocations (used by init_session to build the
         # environment snapshot), prepend sources for the user's bashrc /
         # custom init files so tools registered outside bash_profile
         # (nvm, asdf, pyenv, …) end up on PATH in the captured snapshot.
         # Non-login invocations are already sourcing the snapshot and
         # don't need this.
-        if login:
+        if login and not self._trusted_startup_environment:
             init_files = _resolve_shell_init_files()
             if init_files:
                 cmd_string = _prepend_shell_init(cmd_string, init_files)
-        args = [bash, "-l", "-c", cmd_string] if login else [bash, "-c", cmd_string]
-        run_env = _make_run_env(self.env)
+        args = (
+            [bash, "-l", "-c", cmd_string]
+            if login and not self._trusted_startup_environment
+            else [bash, "-c", cmd_string]
+        )
+        run_env = _make_run_env(
+            self.env,
+            trusted_startup_environment=self._trusted_startup_environment,
+        )
 
         # Recover when the cwd has been deleted out from under us — usually by
         # a previous tool call that ran ``rm -rf`` on its own working dir

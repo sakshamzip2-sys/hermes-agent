@@ -2202,6 +2202,60 @@ class TestApprovalTimeoutIsNotConsent:
         )
 
 
+def test_permissions_ask_mode_fails_closed_on_real_malformed_config(
+    tmp_path, monkeypatch
+):
+    from hermes_cli import config as config_module
+    from tools import approval as approval_module
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("approvals: [\n", encoding="utf-8")
+    monkeypatch.setattr(config_module, "get_config_path", lambda: config_path)
+
+    assert approval_module._get_permissions_ask_mode() == "deny"
+
+
+def test_permissions_ask_mode_preserves_raw_deny_when_config_merge_fails(
+    tmp_path, monkeypatch
+):
+    from hermes_cli import config as config_module
+    from tools import approval as approval_module
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "max_turns: 5\n"
+        "agent: malformed-but-valid-yaml\n"
+        "approvals:\n"
+        "  permissions_ask_mode: deny\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_module, "get_config_path", lambda: config_path)
+
+    assert approval_module._get_permissions_ask_mode() == "deny"
+
+
+def test_permissions_ask_mode_honors_managed_deny_over_raw_approve(
+    tmp_path, monkeypatch
+):
+    from hermes_cli import config as config_module
+    from tools import approval as approval_module
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "approvals:\n"
+        "  permissions_ask_mode: approve\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_module, "get_config_path", lambda: config_path)
+    monkeypatch.setattr(
+        config_module,
+        "load_config",
+        lambda: {"approvals": {"permissions_ask_mode": "deny"}},
+    )
+
+    assert approval_module._get_permissions_ask_mode() == "deny"
+
+
 class TestTirithImportErrorFailOpenPolicy:
     """Regression guard for #20733.
 

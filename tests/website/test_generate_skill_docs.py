@@ -114,3 +114,17 @@ def test_bundled_catalog_explains_missing_local_skills(gen_module):
     result = gen_module.build_catalog_md_bundled([])
     assert "respects local deletions and user edits" in result
     assert "oc skills reset <name> --restore" in result
+
+
+def test_derive_skill_meta_supports_nested_subcategories(gen_module, tmp_path):
+    """Nested skill groups are flattened into a stable Docusaurus subcategory."""
+    source_dir = tmp_path / "skills"
+    skill_path = (
+        source_dir / "software-development" / "quality" / "testing" / "tdd" / "SKILL.md"
+    )
+
+    result = gen_module.derive_skill_meta(skill_path, source_dir, "bundled")
+
+    assert result["category"] == "software-development"
+    assert result["sub"] == "quality-testing"
+    assert result["slug"] == "tdd"

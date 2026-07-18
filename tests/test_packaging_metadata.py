@@ -1,4 +1,5 @@
 import ast
+from collections import defaultdict
 import re
 import tomllib
 from pathlib import Path
@@ -123,6 +124,32 @@ def test_manifest_includes_bundled_skills():
 
     assert "graft skills" in manifest
     assert "graft optional-skills" in manifest
+
+
+def test_wheel_skill_data_files_exclude_generated_bytecode(tmp_path):
+    """The wheel collector must ignore runtime caches in bundled skill trees."""
+    source = ast.parse((REPO_ROOT / "setup.py").read_text(encoding="utf-8"))
+    function = next(
+        node
+        for node in source.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_data_file_tree"
+    )
+    namespace = {
+        "Path": Path,
+        "defaultdict": defaultdict,
+        "REPO_ROOT": tmp_path,
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "setup.py", "exec"), namespace)
+
+    skill = tmp_path / "skills" / "fixture"
+    cache = skill / "__pycache__"
+    cache.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("fixture\n", encoding="utf-8")
+    (skill / "helper.pyc").write_bytes(b"bytecode")
+    (cache / "helper.cpython-311.pyc").write_bytes(b"cached bytecode")
+
+    files = [path for _, paths in namespace["_data_file_tree"]("skills") for path in paths]
+    assert files == ["skills/fixture/SKILL.md"]
 
 
 def test_bundled_plugin_manifests_ship_in_both_wheel_and_sdist():

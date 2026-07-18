@@ -22,8 +22,10 @@ import json
 import logging
 import os
 import re
+import stat
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger("hermes.plugins.oc_flow.executor")
@@ -138,117 +140,202 @@ def _default_toolsets(cfg: Dict[str, Any]) -> Optional[List[str]]:
         return None
 
 
+def _resolve_profile_home(profile_name: str) -> Path:
+    from hermes_cli.profiles import (
+        _get_profiles_root,
+        get_profile_dir,
+        normalize_profile_name,
+        validate_profile_name,
+    )
+
+    canonical_name = normalize_profile_name(profile_name)
+    validate_profile_name(canonical_name)
+    profiles_root = _get_profiles_root()
+    profile_dir = get_profile_dir(canonical_name)
+
+    try:
+        root_resolved = profiles_root.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("configured profile root does not exist or is inaccessible") from exc
+
+    try:
+        metadata = profile_dir.lstat()
+    except OSError as exc:
+        raise ValueError(f"profile {canonical_name!r} does not exist or is inaccessible") from exc
+    if stat.S_ISLNK(metadata.st_mode):
+        raise ValueError(f"profile {canonical_name!r} must not be a symlink")
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise ValueError(f"profile {canonical_name!r} is not a directory")
+
+    try:
+        resolved = profile_dir.resolve(strict=True)
+        relative = resolved.relative_to(root_resolved)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"profile {canonical_name!r} resolves outside the configured profile root"
+        ) from exc
+    if not relative.parts:
+        raise ValueError(
+            f"profile {canonical_name!r} must resolve strictly inside the configured profile root"
+        )
+    return resolved
+
+
+def _with_profile_home(profile_name: Optional[str]):
+    if not profile_name:
+        return None, None, None
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    profile_home = _resolve_profile_home(profile_name)
+    token = set_hermes_home_override(str(profile_home))
+    return profile_home, token, reset_hermes_home_override
+
+
 def run_agent_task(spec: AgentSpec) -> AgentResult:
     """Build a headless ``AIAgent`` and run one conversation for ``spec``."""
-    # Non-interactive: auto-approve tool/shell prompts (a prompt would hang).
     os.environ.setdefault("HERMES_YOLO_MODE", "1")
     os.environ.setdefault("HERMES_ACCEPT_HOOKS", "1")
-    # Sandbox-by-default: this headless path auto-approves, so it must NOT run
-    # model-authored code on the host. 'auto' resolves to docker/modal when present
-    # and only downgrades to local with a logged warning. An inherited TERMINAL_ENV
-    # (e.g. gateway-resolved docker) wins via setdefault.
     os.environ.setdefault("TERMINAL_ENV", "auto")
 
+    profile_name = str((spec.extra or {}).get("profile_name") or "").strip() or None
     try:
-        from run_agent import AIAgent
+        profile_home, _profile_token, _reset_profile_home = _with_profile_home(profile_name)
     except Exception as exc:  # noqa: BLE001
-        return AgentResult(ok=False, error=f"AIAgent import failed: {exc}")
-
+        return AgentResult(ok=False, error=f"profile setup failed: {exc}")
     try:
-        effective_model, runtime, cfg = _resolve_runtime(spec.model, spec.provider)
-    except Exception as exc:  # noqa: BLE001
-        return AgentResult(ok=False, error=f"provider resolution failed: {exc}")
+        scoped_home = profile_home
+        if scoped_home is None:
+            from hermes_constants import get_hermes_home_override
 
-    toolsets = spec.toolsets if spec.toolsets is not None else _default_toolsets(cfg)
+            ambient_home = get_hermes_home_override()
+            scoped_home = Path(ambient_home) if ambient_home else None
 
-    prompt = spec.prompt
-    if spec.schema:
-        prompt = prompt + _schema_instruction(spec.schema)
-
-    task_id = "flow-" + uuid.uuid4().hex[:10]
-
-    # Apply any cwd / env overrides (Phase-4 worktree isolation wires in here).
-    cwd = spec.extra.get("cwd")
-    if cwd:
         try:
-            from tools.terminal_tool import register_task_env_overrides
-
-            register_task_env_overrides(task_id, {"cwd": cwd})
+            from run_agent import AIAgent
         except Exception as exc:  # noqa: BLE001
-            logger.debug("oc_flow: cwd override failed: %s", exc)
+            return AgentResult(ok=False, error=f"AIAgent import failed: {exc}")
 
-    try:
-        session_db = None
         try:
-            from hermes_state import SessionDB
+            effective_model, runtime, cfg = _resolve_runtime(spec.model, spec.provider)
+        except Exception as exc:  # noqa: BLE001
+            return AgentResult(ok=False, error=f"provider resolution failed: {exc}")
 
-            session_db = SessionDB()
-        except Exception:
-            session_db = None
+        toolsets = spec.toolsets if spec.toolsets is not None else _default_toolsets(cfg)
 
-        agent_kwargs: Dict[str, Any] = {
-            "api_key": runtime.get("api_key"),
-            "base_url": runtime.get("base_url"),
-            "provider": runtime.get("provider"),
-            "api_mode": runtime.get("api_mode"),
-            "model": effective_model,
-            "enabled_toolsets": toolsets,
-            "max_iterations": spec.max_iterations or _flow_max_iterations(cfg),
-            "quiet_mode": True,
-            "platform": "cli",
-            "session_db": session_db,
-            "credential_pool": runtime.get("credential_pool"),
-            "skip_context_files": True,
-            "skip_memory": True,
-        }
-        agent = AIAgent(**agent_kwargs)
-        # Suppress any interactive/streaming display in headless mode (same
-        # attributes oneshot.py sets on its agent).
-        for _attr in ("suppress_status_output", "stream_delta_callback", "tool_gen_callback"):
+        prompt = spec.prompt
+        if spec.schema:
+            prompt = prompt + _schema_instruction(spec.schema)
+
+        task_id = "flow-" + uuid.uuid4().hex[:10]
+
+        cwd = spec.extra.get("cwd")
+        if cwd:
             try:
-                setattr(agent, _attr, True if _attr == "suppress_status_output" else None)
+                from tools.terminal_tool import register_task_env_overrides
+
+                register_task_env_overrides(task_id, {"cwd": cwd})
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("oc_flow: cwd override failed: %s", exc)
+
+        try:
+            session_db = None
+            try:
+                from hermes_state import SessionDB
+
+                session_db = (
+                    SessionDB(db_path=scoped_home / "state.db")
+                    if scoped_home is not None
+                    else SessionDB()
+                )
+            except Exception as exc:
+                if scoped_home is not None:
+                    return AgentResult(
+                        ok=False,
+                        error=f"profile session database setup failed: {exc}",
+                    )
+                session_db = None
+
+            agent_kwargs: Dict[str, Any] = {
+                "api_key": runtime.get("api_key"),
+                "base_url": runtime.get("base_url"),
+                "provider": runtime.get("provider"),
+                "api_mode": runtime.get("api_mode"),
+                "model": effective_model,
+                "enabled_toolsets": toolsets,
+                "max_iterations": spec.max_iterations or _flow_max_iterations(cfg),
+                "quiet_mode": True,
+                "platform": "cli",
+                "session_db": session_db,
+                "credential_pool": runtime.get("credential_pool"),
+                "skip_context_files": True,
+                "skip_memory": True,
+            }
+            agent = AIAgent(**agent_kwargs)
+            for _attr in ("suppress_status_output", "stream_delta_callback", "tool_gen_callback"):
+                try:
+                    setattr(agent, _attr, True if _attr == "suppress_status_output" else None)
+                except Exception:
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            return AgentResult(ok=False, error=f"agent construction failed: {exc}")
+
+        def _run_once(p: str) -> Dict[str, Any]:
+            result = agent.run_conversation(p, task_id=task_id)
+            return result or {}
+
+        try:
+            result = _run_once(prompt)
+        except Exception as exc:  # noqa: BLE001
+            return AgentResult(ok=False, error=f"{type(exc).__name__}: {exc}", model=effective_model)
+
+        text = _final_text(result)
+        api_calls = int(result.get("api_calls") or 0)
+        out_tokens = _output_tokens(result)
+
+        if not spec.schema:
+            return AgentResult(text=text, ok=True, api_calls=api_calls, output_tokens=out_tokens, model=effective_model)
+
+        try:
+            structured = _extract_json(text)
+            return AgentResult(
+                text=text,
+                structured=structured,
+                ok=True,
+                api_calls=api_calls,
+                output_tokens=out_tokens,
+                model=effective_model,
+            )
+        except Exception:
+            try:
+                retry = _run_once(
+                    "Your previous response was not valid JSON. Respond again with ONLY "
+                    "the JSON value conforming to the schema — no prose, no fences."
+                )
+                rtext = _final_text(retry)
+                structured = _extract_json(rtext)
+                return AgentResult(
+                    text=rtext,
+                    structured=structured,
+                    ok=True,
+                    api_calls=api_calls + int(retry.get("api_calls") or 0),
+                    output_tokens=out_tokens + _output_tokens(retry),
+                    model=effective_model,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return AgentResult(
+                    text=text,
+                    ok=False,
+                    error=f"structured-output parse failed: {exc}",
+                    api_calls=api_calls,
+                    output_tokens=out_tokens,
+                    model=effective_model,
+                )
+    finally:
+        if _profile_token is not None and _reset_profile_home is not None:
+            try:
+                _reset_profile_home(_profile_token)
             except Exception:
                 pass
-    except Exception as exc:  # noqa: BLE001
-        return AgentResult(ok=False, error=f"agent construction failed: {exc}")
-
-    def _run_once(p: str) -> Dict[str, Any]:
-        result = agent.run_conversation(p, task_id=task_id)
-        return result or {}
-
-    try:
-        result = _run_once(prompt)
-    except Exception as exc:  # noqa: BLE001
-        return AgentResult(ok=False, error=f"{type(exc).__name__}: {exc}", model=effective_model)
-
-    text = _final_text(result)
-    api_calls = int(result.get("api_calls") or 0)
-    out_tokens = _output_tokens(result)
-
-    if not spec.schema:
-        return AgentResult(text=text, ok=True, api_calls=api_calls, output_tokens=out_tokens, model=effective_model)
-
-    # Structured output: parse, with one corrective retry.
-    try:
-        structured = _extract_json(text)
-        return AgentResult(text=text, structured=structured, ok=True,
-                           api_calls=api_calls, output_tokens=out_tokens, model=effective_model)
-    except Exception:
-        try:
-            retry = _run_once(
-                "Your previous response was not valid JSON. Respond again with ONLY "
-                "the JSON value conforming to the schema — no prose, no fences."
-            )
-            rtext = _final_text(retry)
-            structured = _extract_json(rtext)
-            return AgentResult(text=rtext, structured=structured, ok=True,
-                               api_calls=api_calls + int(retry.get("api_calls") or 0),
-                               output_tokens=out_tokens + _output_tokens(retry), model=effective_model)
-        except Exception as exc:  # noqa: BLE001
-            return AgentResult(text=text, ok=False, error=f"structured-output parse failed: {exc}",
-                               api_calls=api_calls, output_tokens=out_tokens, model=effective_model)
-
-
 def _flow_max_iterations(cfg: Dict[str, Any]) -> int:
     flow_cfg = cfg.get("flow") if isinstance(cfg, dict) else None
     if isinstance(flow_cfg, dict):

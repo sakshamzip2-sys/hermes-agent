@@ -278,7 +278,7 @@ def derive_skill_meta(skill_path: Path, source_dir: Path, source_kind: str) -> d
     """Extract category + skill slug from filesystem layout.
 
     skills/<cat>/<skill>/SKILL.md           -> cat=<cat>, slug=<skill>
-    skills/<cat>/<sub>/<skill>/SKILL.md     -> cat=<cat>, sub=<sub>, slug=<skill>
+    skills/<cat>/<sub...>/<skill>/SKILL.md  -> cat=<cat>, sub=<sub...>, slug=<skill>
     optional-skills/<cat>/<skill>/SKILL.md  -> cat=<cat>, slug=<skill>
     """
     rel = skill_path.parent.relative_to(source_dir)
@@ -291,8 +291,10 @@ def derive_skill_meta(skill_path: Path, source_dir: Path, source_kind: str) -> d
     elif len(parts) == 2:
         category, slug = parts
         sub = None
-    elif len(parts) == 3:
-        category, sub, slug = parts
+    elif len(parts) >= 3:
+        category = parts[0]
+        sub = "-".join(parts[1:-1])
+        slug = parts[-1]
     else:
         raise ValueError(f"Unexpected skill layout: {skill_path}")
     return {

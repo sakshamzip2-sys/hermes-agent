@@ -30,8 +30,15 @@ from plugins.oc_orchestrator.evaluation.core import ReviewContext  # noqa: E402
 
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-_MAX_CHANGED_FILES = 32
+_MAX_CHANGED_FILES = 128
 _FILE_BATCH_SIZE = 8
+_TRUSTED_GIT_OPTIONS = (
+    "--no-replace-objects",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+)
 _EVALUATION_SUITE = "opencomputer.engineering"
 _CLAUDE_TOOLS = {"Workflow", "Read", "Glob", "Grep", "Bash"}
 _MANIFEST_JSON_TOKEN = "__OC_REVIEW_MANIFEST_JSON__"
@@ -41,6 +48,7 @@ _RUNTIME_METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
 _RUNTIME_METADATA_KEYS = {
     "schema_version",
     "operator_root",
+    "python_executable",
     "git_executable",
     "claude_executable",
     "bwrap_executable",
@@ -173,7 +181,6 @@ def _load_operator_runtime() -> ReviewRuntime:
     if (
         operator_root.is_symlink()
         or canonical_operator_root != operator_root
-        or canonical_operator_root != REPO_ROOT.resolve()
     ):
         raise ValueError("engineering operator root is not the pinned checkout")
     operator_metadata = operator_root.stat()
@@ -205,17 +212,16 @@ def _load_operator_runtime() -> ReviewRuntime:
     )
     ssh_executable = _trusted_executable(payload.get("ssh_executable"), label="SSH executable")
     scp_executable = _trusted_executable(payload.get("scp_executable"), label="SCP executable")
-    root_result = subprocess.run(
-        (os.fspath(git_executable), "-C", os.fspath(operator_root), "rev-parse", "--show-toplevel"),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=30,
+    root_result = _git(
+        operator_root,
+        "rev-parse",
+        "--show-toplevel",
         check=False,
+        executable=git_executable,
     )
     if root_result.returncode != 0:
         raise ValueError("engineering operator checkout could not be verified")
-    actual_root = Path(root_result.stdout.strip()).resolve()
+    actual_root = Path(root_result.stdout.decode().strip()).resolve()
     if actual_root != operator_root.resolve():
         raise ValueError("engineering operator checkout root is invalid")
 
@@ -259,6 +265,21 @@ def _canonical_json(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
+def _git_env() -> dict[str, str]:
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    environment.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+        }
+    )
+    return environment
+
+
 def _load_profile_env(profile_home: Path, allowed_keys: set[str]) -> dict[str, str]:
     path = profile_home / ".env"
     if not path.exists():
@@ -291,10 +312,11 @@ def _git(
     executable: str | Path = "git",
 ) -> subprocess.CompletedProcess[bytes]:
     result = subprocess.run(
-        (os.fspath(executable), *args),
+        (os.fspath(executable), *_TRUSTED_GIT_OPTIONS, *args),
         cwd=repo,
         stdin=subprocess.DEVNULL,
         capture_output=True,
+        env=_git_env(),
         timeout=120,
         check=False,
     )
@@ -387,6 +409,8 @@ def build_manifest(
         repo,
         "diff",
         "--binary",
+        "--no-ext-diff",
+        "--no-textconv",
         f"{base_sha}...{head_sha}",
         executable=git_executable,
     ).stdout
@@ -443,7 +467,11 @@ def render_workflow(
         raise ValueError("workflow template does not contain exactly one candidate binding")
     manifest_json = _canonical_json(manifest).decode("utf-8")
     escaped_manifest = json.dumps(manifest_json, ensure_ascii=True)[1:-1]
-    escaped_git = json.dumps(os.fspath(git_executable), ensure_ascii=True)[1:-1]
+    git_command = (
+        f"{os.fspath(git_executable)} --no-replace-objects "
+        "-c core.hooksPath=/dev/null -c core.fsmonitor=false"
+    )
+    escaped_git = json.dumps(git_command, ensure_ascii=True)[1:-1]
     return (
         template.replace(_MANIFEST_JSON_TOKEN, escaped_manifest)
         .replace(_MANIFEST_SHA_TOKEN, manifest["manifestSha256"])
@@ -665,6 +693,26 @@ def _write_receipt(receipt: Any, destination: Path) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_WORKFLOW_BUDGETS = {"review": 4.0, "security": 5.0}
+_MAX_WORKFLOW_TIMEOUT = 600
+
+
+def _validated_workflow_limits(
+    kind: str, requested_budget: float | None, requested_timeout: int
+) -> tuple[float, int]:
+    budget_limit = _WORKFLOW_BUDGETS[kind]
+    budget = budget_limit if requested_budget is None else requested_budget
+    if not 0 < budget <= budget_limit:
+        raise ValueError(
+            f"{kind} workflow budget must be between 0 and {budget_limit:g} USD"
+        )
+    if not 0 < requested_timeout <= _MAX_WORKFLOW_TIMEOUT:
+        raise ValueError(
+            f"{kind} workflow timeout must be between 1 and {_MAX_WORKFLOW_TIMEOUT} seconds"
+        )
+    return budget, requested_timeout
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True)
@@ -689,9 +737,9 @@ def main() -> int:
             spec=args.spec,
             git_executable=runtime.git_executable,
         )
-        budget = args.max_budget_usd or (4.0 if args.kind == "review" else 5.0)
-        if not 0 < budget <= 10:
-            raise ValueError("review workflow budget must be between 0 and 10 USD")
+        budget, workflow_timeout = _validated_workflow_limits(
+            args.kind, args.max_budget_usd, args.timeout
+        )
         attestation_key = os.environ.get("OC_REVIEW_ATTESTATION_KEY")
         if not attestation_key:
             raise ValueError("OC_REVIEW_ATTESTATION_KEY is required")
@@ -727,9 +775,9 @@ def main() -> int:
                 "Read",
                 "Glob",
                 "Grep",
-                f"Bash({runtime.git_executable} -C * diff*)",
-                f"Bash({runtime.git_executable} -C * show*)",
-                f"Bash({runtime.git_executable} -C * status*)",
+                f"Bash({runtime.git_executable} --no-replace-objects -c core.hooksPath=/dev/null -c core.fsmonitor=false -C * diff --no-ext-diff --no-textconv*)",
+                f"Bash({runtime.git_executable} --no-replace-objects -c core.hooksPath=/dev/null -c core.fsmonitor=false -C * show --no-ext-diff --no-textconv*)",
+                f"Bash({runtime.git_executable} --no-replace-objects -c core.hooksPath=/dev/null -c core.fsmonitor=false -C * status*)",
                 "--permission-mode",
                 "dontAsk",
                 "--setting-sources",
@@ -754,6 +802,10 @@ def main() -> int:
                     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
                     "HOME": os.fspath(runtime.profile_home),
                     "HERMES_HOME": os.fspath(runtime.profile_home),
+                    "GIT_NO_REPLACE_OBJECTS": "1",
+                    "GIT_OPTIONAL_LOCKS": "0",
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_SYSTEM": os.devnull,
                     "LANG": os.environ.get("LANG", "C.UTF-8"),
                     "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
                     "PATH": os.pathsep.join(
@@ -769,7 +821,7 @@ def main() -> int:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=args.timeout,
+                timeout=workflow_timeout,
                 check=False,
             )
             if completed.returncode != 0:

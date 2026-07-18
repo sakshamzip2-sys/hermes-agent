@@ -802,6 +802,23 @@ class TestHealthEndpoint:
             assert data["version"] != ""
 
     @pytest.mark.asyncio
+    async def test_health_reports_full_immutable_git_commit(self, adapter):
+        app = _create_app(adapter)
+        with patch("hermes_cli.build_info.get_build_sha", return_value="a" * 40):
+            async with TestClient(TestServer(app)) as cli:
+                data = await (await cli.get("/health")).json()
+                assert data["git_commit"] == "a" * 40
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", [None, "", "abc123", "G" * 40])
+    async def test_health_never_publishes_malformed_git_identity(self, adapter, value):
+        app = _create_app(adapter)
+        with patch("hermes_cli.build_info.get_build_sha", return_value=value):
+            async with TestClient(TestServer(app)) as cli:
+                data = await (await cli.get("/health")).json()
+                assert data["git_commit"] is None
+
+    @pytest.mark.asyncio
     async def test_v1_health_alias_returns_ok(self, adapter):
         """GET /v1/health should return the same response as /health."""
         app = _create_app(adapter)

@@ -25,8 +25,9 @@
 # protocol and the human deploy gate. The provider is pinned to OC-router so the CLI
 # launch (`oc -p engineering`) routes a claude-* model correctly; a bare `model:`
 # string would lose the provider and auto-route claude-* to the anthropic endpoint.
-# SECRET: the api_key is NOT committed here. Supply it in your installed
-# ~/.hermes/profiles/engineering/config.yaml, or run through the gateway which has it.
+# SECRET: the api_key is NOT committed here. The runtime derives the scoped
+# `TRYOPENCOMPUTER_API_KEY` name from this host; store it in the installed
+# profile's `.env`, verify resolution, and never add an inline YAML key.
 model:
   default: claude-opus-4-8
   provider: custom
@@ -37,6 +38,53 @@ model:
 
 agent:
   reasoning_effort: xhigh
+
+# Pipeline workers use Hermes' built-in MEMORY.md + session_search only. External
+# providers are intentionally disabled here to keep lessons profile-local and auditable.
+memory:
+  provider: ""
+
+# Engineering delivery must be deterministic and reviewable. These plugins are
+# part of OpenComputer's default loadout, so an explicit deny-list is required:
+# removing them from plugins.enabled would not disable them. The duplicate
+# feature flags below keep behavior fail-closed even if a future loader changes.
+plugins:
+  disabled:
+    - dream_orchestrator
+    - dreaming
+    - outcomes
+    - playbook_synthesizer
+    - proactivity
+    - self_evolution
+
+dreaming:
+  enabled: false
+
+outcomes:
+  enabled: false
+  judge_enabled: false
+
+playbook_synthesizer:
+  enabled: false
+
+proactivity:
+  enabled: false
+
+self_evolution:
+  enabled: false
+  schedule: ""
+  feed_up: false
+
+dream_orchestrator:
+  enabled: false
+  schedule: ""
+  targets:
+    local: false
+    honcho: false
+    gbrain: false
+  cross_feed:
+    enabled: false
+    dry_run: true
 
 personalities:
   plan-first: "Plan-first mode: insist on a complete SPEC.md from the planner card before the build card runs. Do not open the build stage until acceptance criteria are concrete and the technical approach is explicit."
@@ -144,10 +192,9 @@ hooks:
 cron:
   model: claude-haiku-4-5
 
-# Candidate evaluation is bubblewrap-contained and cost-free by default; it
-# fails closed when bubblewrap or an active virtualenv is unavailable. Remote
-# execution is an explicit, tightly bounded opt-in and still ends at an
-# unassigned human approval card; this profile has no production release action.
+# Candidate evaluation is bubblewrap-contained and cost-free. It fails closed
+# when bubblewrap or an active virtualenv is unavailable. Remote evaluation is
+# not shipped because its platform route and evaluator image are not provisioned.
 engineering_eval:
   environment: local_sandbox
   evidence_root: evals
@@ -161,10 +208,3 @@ engineering_eval:
     - claude-opus-4-8
   ttl_seconds: 1800
   max_cost_micros: 250000
-  remote:
-    enabled: false
-    api_url: ""
-    api_token_env: OC_EVAL_API_TOKEN
-    ttl_seconds: 1800
-    max_cost_micros: 250000
-    ssh_key_file_env: OC_EVAL_SSH_KEY_FILE

@@ -1,0 +1,1 @@
+{"commit":"4d76ea2d1d81e110a3b1210f21f203f74beaa461","id":"INC-APPROVAL-MANAGED-DENY-20260717","lesson_sha256":"26bdd2579572036bbe1608042171709936c5863d018822a937c24b1e94ca038d","observed_at":"2026-07-17T06:14:56+00:00","paths":["tools/approval.py"],"schema":"opencomputer.engineering-lesson-receipt","source":"resolved-incident","status":"resolved","version":2}

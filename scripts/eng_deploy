@@ -1,0 +1,34 @@
+#!/bin/sh
+# Trusted zero-argument launcher for the immutable engineering deploy control.
+#
+# Keep every operation before exec as a shell builtin. An absolute, non-interactive
+# /bin/sh avoids PATH lookup and does not process BASH_ENV; the loader boundary for
+# /bin/sh itself must be supplied by a trusted service/process environment.
+
+if [ "$#" -ne 0 ]; then
+  printf '%s\n' 'eng_deploy: REFUSE - arguments are not accepted.' >&2
+  exit 64
+fi
+
+case "$0" in
+  /opt/opencomputer/deploy-control/eng_deploy) ;;
+  *)
+    printf '%s\n' 'eng_deploy: REFUSE - launcher is not the fixed control-plane copy.' >&2
+    exit 77
+    ;;
+esac
+
+# These variables can alter an interpreter or dynamic loader before the target
+# script executes. Clearing them here is intentionally earlier than any Bash code.
+unset BASH_ENV BASHOPTS BASH_XTRACEFD ENV CDPATH GLOBIGNORE IFS
+unset PROMPT_COMMAND PS0 PS4 SHELLOPTS
+unset LD_AUDIT LD_DEBUG LD_DEBUG_OUTPUT LD_DYNAMIC_WEAK LD_HWCAP_MASK
+unset LD_LIBRARY_PATH LD_ORIGIN_PATH LD_PRELOAD LD_PROFILE LD_SHOW_AUXV
+unset LD_USE_LOAD_BIAS GLIBC_TUNABLES
+unset DYLD_FRAMEWORK_PATH DYLD_FALLBACK_FRAMEWORK_PATH
+unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+exec /bin/bash --noprofile --norc /opt/opencomputer/deploy-control/eng_deploy.sh

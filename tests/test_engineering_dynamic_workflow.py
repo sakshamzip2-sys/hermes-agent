@@ -30,6 +30,7 @@ def test_versioned_review_workflow_has_bounded_adversarial_fanout():
     assert "pipeline(" in text
     assert text.count("agent(") >= 3
     assert "MAX_CHANGED_FILES" in text
+    assert "const MAX_CHANGED_FILES = 128" in text
     assert "FILE_BATCH_SIZE" in text
     assert "REVIEW_JOBS" in text
     assert "FILE_BATCHES.map" in text
@@ -37,43 +38,44 @@ def test_versioned_review_workflow_has_bounded_adversarial_fanout():
     assert "synth" in text.lower()
     assert "unverified" in text.lower()
     assert text.count("Repository path: ${inventory.worktree}") >= 2
+    assert "diff/show subcommand" in text
+    assert "--no-ext-diff --no-textconv" in text
     assert "Edit" not in text
     assert "Write" not in text
 
 
-def test_review_and_security_skills_invoke_workflow_read_only_with_budgets():
+def test_review_and_security_skills_invoke_operator_workflow_read_only_with_budgets():
     for skill_name in ("eng-review", "eng-security"):
         text = (ENG / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
-        assert "ultracode:" in text
-        assert "engineering-review.js" in text
+        assert '"$HERMES_HOME/runtime/eng_review_workflow"' in text
+        assert "--model claude-opus-4-8" in text
         assert "Workflow" in text
         assert "--max-budget-usd" in text
-        assert "Read Glob Grep" in text
-        assert " Edit" not in text
-        assert " Write" not in text
+        assert "read-only" in text.lower()
+        assert "--repo <worktree>" in text
 
 
-def test_eval_profile_defaults_remote_execution_off_and_bounded():
+def test_eval_profile_exposes_only_the_shipped_local_environment():
     config = yaml.safe_load((ENG / "config.yaml").read_text(encoding="utf-8"))
     eval_config = config["engineering_eval"]
 
     assert eval_config["environment"] == "local_sandbox"
-    assert eval_config["remote"]["enabled"] is False
-    assert 300 <= eval_config["remote"]["ttl_seconds"] <= 7200
-    assert eval_config["remote"]["max_cost_micros"] > 0
-    assert eval_config["remote"]["api_token_env"] == "OC_EVAL_API_TOKEN"
+    assert "remote" not in eval_config
 
 
-def test_eval_skill_requires_exact_candidate_cleanup_and_evidence_digest():
+def test_eval_skill_requires_exact_candidate_identity_cleanup_and_evidence_digest():
     text = (ENG / "skills" / "eng-eval" / "SKILL.md").read_text(encoding="utf-8")
     low = text.lower()
 
-    assert "candidate digest" in low
+    assert "--base <full-base-sha>" in text
+    assert "--head <full-head-sha>" in text
+    assert "--expected-spec-sha256 <planner-spec-sha256>" in text
+    assert "wrong commit/tree/spec/model/suite/workflow" in low
     assert "cleanup" in low
-    assert "evidence" in low
+    assert "evidence digest" in low
     assert "ready_for_human_approval" in text
     assert "scripts/eng_eval.py" in text
-    assert "production promotion" in low
+    assert "no deploy/promotion action" in low
 
 
 def test_engineering_runtime_launchers_are_operator_pinned():
@@ -90,6 +92,7 @@ def test_engineering_runtime_launchers_are_operator_pinned():
 
 
 def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: Path):
+    tmp_path.chmod(0o700)
     seed = tmp_path / "seed"
     operator = tmp_path / "operator"
     subprocess.run(("git", "init", str(seed)), check=True, capture_output=True)
@@ -115,6 +118,7 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
     scripts.mkdir()
     runtime = tmp_path / "runtime"
     runtime.mkdir()
+    runtime.chmod(0o700)
     (runtime / "operator-root").write_text(f"{operator}\n", encoding="utf-8")
     (runtime / "operator-root").chmod(0o600)
     trusted_claude = runtime / "claude"
@@ -131,6 +135,7 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
             {
                 "schema_version": 1,
                 "operator_root": str(operator),
+                "python_executable": str(python),
                 "git_executable": str(git_executable),
                 "claude_executable": str(trusted_claude),
                 "bwrap_executable": str(runtime / "bwrap"),
@@ -151,7 +156,7 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
         runner.write_text("import sys\nprint(sys.argv[-1])\n", encoding="utf-8")
         launcher = runtime / launcher_name
         launcher.write_text((ENG / "runtime" / launcher_name).read_text(encoding="utf-8"))
-        launcher.chmod(0o755)
+        launcher.chmod(0o700)
         completed = subprocess.run(
             (str(launcher), "worktree-ok"),
             capture_output=True,
@@ -186,6 +191,7 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
 
 
 def test_eval_launcher_preserves_review_attestation_key(tmp_path: Path):
+    tmp_path.chmod(0o700)
     seed = tmp_path / "seed"
     operator = tmp_path / "operator"
     subprocess.run(("git", "init", str(seed)), check=True, capture_output=True)
@@ -214,6 +220,7 @@ def test_eval_launcher_preserves_review_attestation_key(tmp_path: Path):
     )
     runtime = tmp_path / "runtime"
     runtime.mkdir()
+    runtime.chmod(0o700)
     (runtime / "operator-root").write_text(f"{operator}\n", encoding="utf-8")
     (runtime / "operator-root").chmod(0o600)
     for name in ("claude", "bwrap", "ssh", "scp"):
@@ -226,6 +233,7 @@ def test_eval_launcher_preserves_review_attestation_key(tmp_path: Path):
             {
                 "schema_version": 1,
                 "operator_root": str(operator),
+                "python_executable": str(python),
                 "git_executable": str(Path(shutil.which("git") or "").resolve(strict=True)),
                 "claude_executable": str(runtime / "claude"),
                 "bwrap_executable": str(runtime / "bwrap"),
@@ -238,7 +246,7 @@ def test_eval_launcher_preserves_review_attestation_key(tmp_path: Path):
     metadata_path.chmod(0o600)
     launcher = runtime / "eng_eval"
     launcher.write_text((ENG / "runtime" / "eng_eval").read_text(encoding="utf-8"))
-    launcher.chmod(0o755)
+    launcher.chmod(0o700)
     environment = {**os.environ, "OC_REVIEW_ATTESTATION_KEY": "attestation-present"}
 
     completed = subprocess.run(
@@ -256,6 +264,7 @@ def test_eval_launcher_preserves_review_attestation_key(tmp_path: Path):
 def test_eval_launcher_does_not_forward_caller_supplied_api_url(tmp_path: Path):
     """OC_EVAL_API_URL from the caller environment must never reach the runtime;
     the eval API URL is trusted profile config only."""
+    tmp_path.chmod(0o700)
     seed = tmp_path / "seed"
     operator = tmp_path / "operator"
     subprocess.run(("git", "init", str(seed)), check=True, capture_output=True)
@@ -284,6 +293,7 @@ def test_eval_launcher_does_not_forward_caller_supplied_api_url(tmp_path: Path):
     )
     runtime = tmp_path / "runtime"
     runtime.mkdir()
+    runtime.chmod(0o700)
     (runtime / "operator-root").write_text(f"{operator}\n", encoding="utf-8")
     (runtime / "operator-root").chmod(0o600)
     for name in ("claude", "bwrap", "ssh", "scp"):
@@ -296,6 +306,7 @@ def test_eval_launcher_does_not_forward_caller_supplied_api_url(tmp_path: Path):
             {
                 "schema_version": 1,
                 "operator_root": str(operator),
+                "python_executable": str(python),
                 "git_executable": str(Path(shutil.which("git") or "").resolve(strict=True)),
                 "claude_executable": str(runtime / "claude"),
                 "bwrap_executable": str(runtime / "bwrap"),
@@ -308,7 +319,7 @@ def test_eval_launcher_does_not_forward_caller_supplied_api_url(tmp_path: Path):
     metadata_path.chmod(0o600)
     launcher = runtime / "eng_eval"
     launcher.write_text((ENG / "runtime" / "eng_eval").read_text(encoding="utf-8"))
-    launcher.chmod(0o755)
+    launcher.chmod(0o700)
     environment = {**os.environ, "OC_EVAL_API_URL": "https://attacker.example"}
 
     completed = subprocess.run(

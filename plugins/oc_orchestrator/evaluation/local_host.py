@@ -8,6 +8,7 @@ import os
 import re
 import resource
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -62,12 +63,14 @@ _SUITES: dict[str, tuple[tuple[str, ...], ...]] = {
     ),
 }
 _MAX_CAPTURE_BYTES = 2 * 1024 * 1024
+_TRUSTED_GIT_OPTIONS = (
+    "--no-replace-objects",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+)
 
-# Supplemental candidate-test gate. It runs the candidate's own acceptance tests
-# under the OPERATOR pytest config (-c /operator/pyproject.toml), so the candidate
-# controls neither the config, the success interpretation, nor the operator suite.
-# It is NOT part of _SUITES (the authoritative operator suite) and can only add
-# checks after it, never replace or suppress it.
 _CANDIDATE_PYTEST = (
     "@python",
     "-I",
@@ -75,13 +78,32 @@ _CANDIDATE_PYTEST = (
     "pytest",
     "-c",
     "/operator/pyproject.toml",
-    "--rootdir=/operator",
+    "--rootdir=/workspace",
     "--import-mode=importlib",
     "-o",
     "pythonpath=/workspace",
+    "-p",
+    "no:cacheprovider",
 )
+
 _TEST_FILE_RE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test)\.py$")
-_JUNIT_DIR = ".oc-eval-junit"
+
+
+def _git_environment() -> dict[str, str]:
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+        }
+    )
+    return environment
+
+
+def _git_command(git_executable: str, *arguments: str) -> tuple[str, ...]:
+    return (git_executable, *_TRUSTED_GIT_OPTIONS, *arguments)
 
 
 @dataclass(frozen=True)
@@ -110,9 +132,17 @@ def _build_operator_snapshot(source: Path, *, git_executable: str) -> _OperatorS
     mismatch), matching the remote harness archive.
     """
     status = subprocess.run(
-        (git_executable, "-C", os.fspath(source), "status", "--porcelain=v1", "-z"),
+        _git_command(
+            git_executable,
+            "-C",
+            os.fspath(source),
+            "status",
+            "--porcelain=v1",
+            "-z",
+        ),
         stdin=subprocess.DEVNULL,
         capture_output=True,
+        env=_git_environment(),
         timeout=120,
         check=False,
     )
@@ -121,9 +151,17 @@ def _build_operator_snapshot(source: Path, *, git_executable: str) -> _OperatorS
     if status.stdout:
         raise RuntimeError("operator harness checkout must be clean before local evaluation")
     head = subprocess.run(
-        (git_executable, "-C", os.fspath(source), "rev-parse", "HEAD", "HEAD^{tree}"),
+        _git_command(
+            git_executable,
+            "-C",
+            os.fspath(source),
+            "rev-parse",
+            "HEAD",
+            "HEAD^{tree}",
+        ),
         stdin=subprocess.DEVNULL,
         capture_output=True,
+        env=_git_environment(),
         text=True,
         timeout=60,
         check=False,
@@ -146,7 +184,7 @@ def _build_operator_snapshot(source: Path, *, git_executable: str) -> _OperatorS
         try:
             archive = parent / "operator.tar"
             build = subprocess.run(
-                (
+                _git_command(
                     git_executable,
                     "-C",
                     os.fspath(source),
@@ -157,6 +195,7 @@ def _build_operator_snapshot(source: Path, *, git_executable: str) -> _OperatorS
                 ),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
+                env=_git_environment(),
                 timeout=300,
                 check=False,
             )
@@ -363,9 +402,16 @@ class LocalBundleHost:
             if artifact_digest != request.candidate.artifact_sha256:
                 raise ValueError("copied candidate artifact digest does not match the request")
             clone = subprocess.run(
-                (self._git_executable, "clone", "--no-checkout", str(bundle_copy), str(checkout)),
+                _git_command(
+                    self._git_executable,
+                    "clone",
+                    "--no-checkout",
+                    str(bundle_copy),
+                    str(checkout),
+                ),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
+                env=_git_environment(),
                 text=True,
                 timeout=120,
                 check=False,
@@ -373,10 +419,16 @@ class LocalBundleHost:
             if clone.returncode != 0:
                 raise RuntimeError(f"bundle clone failed: {clone.stderr.strip()}")
             checkout_result = subprocess.run(
-                (self._git_executable, "checkout", "--detach", request.candidate.commit_sha),
+                _git_command(
+                    self._git_executable,
+                    "checkout",
+                    "--detach",
+                    request.candidate.commit_sha,
+                ),
                 cwd=checkout,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
+                env=_git_environment(),
                 text=True,
                 timeout=60,
                 check=False,
@@ -385,7 +437,7 @@ class LocalBundleHost:
                 raise RuntimeError(f"candidate checkout failed: {checkout_result.stderr.strip()}")
             commit, tree = self._verify_checkout(checkout, request)
             candidate_tests = self._candidate_changed_tests(checkout, request)
-            (checkout / ".venv").mkdir()
+            self._assert_checkout_immutable(checkout, request)
         except BaseException:
             shutil.rmtree(root, ignore_errors=True)
             raise
@@ -415,30 +467,40 @@ class LocalBundleHost:
         # at /operator, aligning local evidence with the remote harness proof.
         outputs: list[str] = [f"OC_OPERATOR_HARNESS_SHA256 {self._operator_sha256}"]
         for index, raw_command in enumerate(commands):
+            gate_checkout = checkout
+            self._assert_checkout_immutable(gate_checkout, request)
             return_code, output = self._run_sandboxed(
-                checkout,
+                gate_checkout,
                 root,
                 raw_command,
                 request,
                 evidence_label=f"operator-{index}",
             )
+            self._assert_checkout_immutable(gate_checkout, request)
+            self._assert_checkout_immutable(checkout, request)
             exit_codes.append(return_code)
             outputs.append(f"## operator-check\n$ {' '.join(raw_command)}\n{output}")
-        candidate_command = self._candidate_test_command(lease.id)
-        if candidate_command is not None:
-            # Candidate-owned pytest code runs in the same interpreter that
-            # writes pytest evidence. A malicious test can therefore forge any
-            # in-process JUnit/report file and os._exit(0) before pytest emits
-            # its real summary. The local sandbox keeps candidate tests visible
-            # in evidence, but it must not treat them as a tamper-proof pass
-            # signal.
-            exit_codes.append(91)
+        candidate_tests = self._candidate_tests.get(lease.id) or ()
+        if candidate_tests:
+            candidate_checkout = self._fresh_gate_checkout(root, request, "candidate-tests")
+            self._assert_checkout_immutable(candidate_checkout, request)
+            return_code, output = self._run_candidate_tests_sandboxed(
+                candidate_checkout,
+                root,
+                candidate_tests,
+                request,
+            )
+            self._assert_checkout_immutable(candidate_checkout, request)
+            self._assert_checkout_immutable(checkout, request)
+            exit_codes.append(return_code)
+            verdict = "PASS-UNTRUSTED" if return_code == 0 else "FAIL"
             outputs.append(
                 "## candidate-tests\n"
-                "$ " + " ".join(candidate_command) + "\n"
-                "OC_EVAL_CANDIDATE_TESTS_UNTRUSTED "
-                "local_sandbox cannot prove candidate-owned pytest evidence; "
-                "run a trusted remote evaluator or operator-authored tests"
+                + f"$ pytest {' '.join(candidate_tests)}\n{output}\n"
+                + f"OC_EVAL_CANDIDATE_TESTS_UNTRUSTED {verdict} "
+                "candidate-owned tests ran in the networkless local sandbox; a nonzero "
+                "exit fails evaluation, while a zero exit is supplemental untrusted "
+                "evidence and cannot prove acceptance without the operator-owned gates"
             )
         observed = self._observed[lease.id]
         return HostExecution(
@@ -482,6 +544,27 @@ class LocalBundleHost:
                     f"{output}\nOC_EVAL_PYTEST_EVIDENCE_INVALID {evidence_error}",
                 )
             output = f"{output}\nOC_EVAL_PYTEST_JUNIT {junit_path.name} verified"
+        return return_code, output
+
+    def _run_candidate_tests_sandboxed(
+        self,
+        checkout: Path,
+        root: Path,
+        candidate_tests: tuple[str, ...],
+        request: EvaluationRequest,
+    ) -> tuple[int, str]:
+        """Run changed candidate tests as a mandatory but untrusted sandbox gate."""
+        command = self._resolve_operator_command(
+            (*_CANDIDATE_PYTEST, *(f"/workspace/{path}" for path in candidate_tests))
+        )
+        sandbox_command = self._sandbox_command(checkout, command)
+        return_code, output = _run(
+            sandbox_command,
+            cwd=root,
+            timeout=request.policy.ttl_seconds,
+        )
+        if output.lstrip().startswith("bwrap:"):
+            raise RuntimeError(f"local candidate-test sandbox failed: {output.strip()}")
         return return_code, output
 
     def release(self, lease: HostLease) -> CleanupReceipt:
@@ -542,7 +625,7 @@ class LocalBundleHost:
         supplemental gate, never weaken the operator gate.
         """
         result = subprocess.run(
-            (
+            _git_command(
                 self._git_executable,
                 "-C",
                 os.fspath(checkout),
@@ -554,26 +637,29 @@ class LocalBundleHost:
             ),
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env=_git_environment(),
             timeout=60,
             check=False,
         )
         if result.returncode != 0:
             raise RuntimeError("candidate change set could not be determined")
         names = [item.decode("utf-8", errors="replace") for item in result.stdout.split(b"\0") if item]
-        return tuple(
-            name
-            for name in names
-            if name.startswith("tests/")
-            and _TEST_FILE_RE.search(name)
-            and (checkout / name).is_file()
-        )
-
-    def _candidate_test_command(self, lease_id: str) -> tuple[str, ...] | None:
-        tests = self._candidate_tests.get(lease_id) or ()
-        if not tests:
-            return None
-        targets = tuple(f"/workspace/{name}" for name in tests)
-        return (*_CANDIDATE_PYTEST, *targets, "-q", "--tb=short")
+        selected: list[str] = []
+        for name in names:
+            if not name.startswith("tests/") or not _TEST_FILE_RE.search(name):
+                continue
+            path = checkout / name
+            try:
+                metadata = path.lstat()
+            except FileNotFoundError:
+                # Deleted tests remain review evidence but cannot be executed.
+                continue
+            if not stat.S_ISREG(metadata.st_mode):
+                raise RuntimeError(f"candidate test is not a regular file: {name}")
+            if not _is_relative_to(path.resolve(), checkout.resolve()):
+                raise RuntimeError(f"candidate test escaped the checkout: {name}")
+            selected.append(name)
+        return tuple(selected)
 
     def _resolve_operator_command(self, command: tuple[str, ...]) -> tuple[str, ...]:
         if not command:
@@ -605,10 +691,11 @@ class LocalBundleHost:
             ("tree", "HEAD^{tree}"),
         ):
             result = subprocess.run(
-                (self._git_executable, "rev-parse", revision),
+                _git_command(self._git_executable, "rev-parse", revision),
                 cwd=checkout,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
+                env=_git_environment(),
                 text=True,
                 timeout=30,
                 check=False,
@@ -621,10 +708,17 @@ class LocalBundleHost:
         if values["tree"] != request.candidate.tree_sha:
             raise ValueError("checked-out tree does not match the candidate")
         base = subprocess.run(
-            (self._git_executable, "merge-base", "--is-ancestor", request.candidate.base_sha, "HEAD"),
+            _git_command(
+                self._git_executable,
+                "merge-base",
+                "--is-ancestor",
+                request.candidate.base_sha,
+                "HEAD",
+            ),
             cwd=checkout,
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env=_git_environment(),
             text=True,
             timeout=30,
             check=False,
@@ -632,6 +726,79 @@ class LocalBundleHost:
         if base.returncode != 0:
             raise ValueError("candidate base is missing or is not an ancestor of head")
         return values["commit"], values["tree"]
+
+    def _assert_checkout_immutable(
+        self, checkout: Path, request: EvaluationRequest
+    ) -> None:
+        """Prove candidate execution changed neither Git identity nor worktree bytes."""
+        self._verify_checkout(checkout, request)
+        status = subprocess.run(
+            _git_command(
+                self._git_executable,
+                "-C",
+                os.fspath(checkout),
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+            ),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=_git_environment(),
+            timeout=60,
+            check=False,
+        )
+        if status.returncode != 0 or status.stdout:
+            raise RuntimeError("candidate checkout changed during evaluation")
+
+    def _fresh_gate_checkout(
+        self, root: Path, request: EvaluationRequest, label: str
+    ) -> Path:
+        """Materialize fresh committed bytes for each candidate-executing gate."""
+        gate_root = root / "gates"
+        gate_root.mkdir(mode=0o700, exist_ok=True)
+        checkout = gate_root / _safe_evidence_label(label)
+        if checkout.exists():
+            raise RuntimeError("candidate gate checkout already exists")
+        clone = subprocess.run(
+            _git_command(
+                self._git_executable,
+                "clone",
+                "--no-checkout",
+                os.fspath(root / "inputs" / "candidate.bundle"),
+                os.fspath(checkout),
+            ),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=_git_environment(),
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if clone.returncode != 0:
+            raise RuntimeError(f"candidate gate clone failed: {clone.stderr.strip()}")
+        checked_out = subprocess.run(
+            _git_command(
+                self._git_executable,
+                "-C",
+                os.fspath(checkout),
+                "checkout",
+                "--detach",
+                request.candidate.commit_sha,
+            ),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=_git_environment(),
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if checked_out.returncode != 0:
+            raise RuntimeError(
+                f"candidate gate checkout failed: {checked_out.stderr.strip()}"
+            )
+        self._assert_checkout_immutable(checkout, request)
+        return checkout
 
     def _sandbox_command(self, checkout: Path, command: tuple[str, ...]) -> tuple[str, ...]:
         if not self._sandbox_binary:
@@ -642,7 +809,7 @@ class LocalBundleHost:
             and executable.parent.name == "bin"
             and executable.parent.parent.resolve() == self._active_venv
         ):
-            command = (f"/workspace/.venv/bin/{executable.name}", *command[1:])
+            command = (f"/opt/oc-eval-venv/bin/{executable.name}", *command[1:])
         runtime_binds = self._python_runtime_binds()
         sandbox = [
             self._sandbox_binary,
@@ -669,18 +836,26 @@ class LocalBundleHost:
             "/dev",
             "--tmpfs",
             "/tmp",
+            "--tmpfs",
+            "/scratch",
+            "--dir",
+            "/scratch/home",
+            "--dir",
+            "/scratch/tmp",
+            "--dir",
+            "/scratch/cache",
             "--dir",
             "/etc",
             "--dir",
             "/home",
             "--dir",
             "/home/eval",
-            "--bind",
+            "--ro-bind",
             str(checkout),
             "/workspace",
             "--ro-bind",
             str(self._active_venv),
-            "/workspace/.venv",
+            "/opt/oc-eval-venv",
             "--ro-bind",
             str(self.operator_root),
             "/operator",
@@ -694,10 +869,16 @@ class LocalBundleHost:
                 "--clearenv",
                 "--setenv",
                 "HOME",
-                "/home/eval",
+                "/scratch/home",
+                "--setenv",
+                "TMPDIR",
+                "/scratch/tmp",
+                "--setenv",
+                "XDG_CACHE_HOME",
+                "/scratch/cache",
                 "--setenv",
                 "PATH",
-                "/workspace/.venv/bin:/usr/local/bin:/usr/bin:/bin",
+                "/opt/oc-eval-venv/bin:/usr/local/bin:/usr/bin:/bin",
                 "--setenv",
                 "TZ",
                 "UTC",

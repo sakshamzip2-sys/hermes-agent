@@ -32,10 +32,12 @@ The installer substitutes `<REPO>` in both configs with the absolute repo root (
 resolve). Both profiles are self-contained (`.no-bundled-skills`): they ship their own
 `claude-code`, `codex`, and `eng-*` stage skills.
 
-The refresh form is opt-in and non-destructive. It replaces only the engineering
-runtime launchers, owner-only executable metadata, operator-root pin, and versioned
-review workflow, plus the operator-owned `eng-review`/`eng-security`/`eng-eval` skill
-contracts. It preserves installed `SOUL.md`, memories, secrets, unrelated profiles, and
+The refresh form is opt-in and scoped to the engineering control plane. It replaces the
+engineering runtime launchers, owner-only executable metadata, operator-root pin, versioned
+review workflow, all six engineering stage skills (`eng-pipeline`, `eng-plan`, `eng-build`,
+`eng-review`, `eng-security`, and `eng-eval`), and all three engineering-ops skills
+(`eng-deploy`, `eng-monitor`, and `eng-incident`). It preserves installed `SOUL.md`, memories,
+secrets, unrelated profiles, and
 operator config; the only config migration restores a missing `engineering_eval` block
 from the template or adds `engineering_eval.review_models` when an older block lacks
 that key. Run it after changing the operator checkout or the installed
@@ -45,13 +47,14 @@ is installed, it leaves the runtime launcher disabled without metadata and print
 same refresh command needed to activate it.
 
 **Before first use, wire these (never committed in the templates):**
-1. **Model key** — add your OC-router `api_key` under the `model:` block of the installed
-   `~/.hermes/profiles/engineering/config.yaml` (and `engineering-ops`), or run through the
-   gateway which already has it. On an isolated profile home the profile reads its OWN
-   config, so it will NOT inherit the base `~/.hermes/config.yaml` key — copy the key in.
-2. **Production deploy** — replace `scripts/eng_deploy.sh`'s REAL-DEPLOY block with your
-   real deploy command, and put its credentials in
-   `~/.hermes/profiles/engineering-ops/.env` **only**. Never in the `engineering` membrane.
+1. **Model key** — put `TRYOPENCOMPUTER_API_KEY=<router-key>` in each isolated profile's
+   root-owned, mode-`0600` `.env`. Never put the key in `config.yaml`, and never grant the
+   sandbox worker read access to the `.env`. An isolated profile does not inherit the base
+   profile's secret, so configure and test each profile separately without printing the value.
+2. **Production deploy** — do not edit `scripts/eng_deploy.sh` or an installed control copy.
+   Install the immutable deploy control plane from the exact reviewed commit, then build and
+   sign the exact-commit release as described in [Engineering Pipeline](engineering-pipeline.md).
+   Production credentials belong only in the root-owned engineering-ops secret boundary.
 3. **Worker CLIs** — `claude` (and optionally `codex`) installed and authed on the host
    (`npm install -g @anthropic-ai/claude-code @openai/codex`). The worker `claude` calls
    need Anthropic auth; on a VM without a `claude.ai` login you can route them through the
@@ -70,19 +73,14 @@ same refresh command needed to activate it.
    review wrapper uses it only after Claude exits and removes it from Claude's child
    environment. Do not commit it. This blocks stale/cross-candidate receipt replay; it
    does not replace OS isolation from a fully hostile same-uid process.
-6. **Mandatory isolated eval** — the default is the local sandbox; only the remote host is
-   optional. Leave `engineering_eval.remote.enabled: false` unless explicitly opting in.
-   For remote mode, configure the dedicated eval API URL and put only its
-   scoped bearer value in `OC_EVAL_API_TOKEN`; put the matching SSH key path in
-   `OC_EVAL_SSH_KEY_FILE`. The engineering profile must never receive a raw cloud token.
-   The fixed image needs SSH with the operator-pinned host key plus `git`, `bash`,
-   `sha256sum`, and `/opt/opencomputer-eval/.venv`. The trusted evaluator generates its
-   own bundle and artifact; there is no caller-supplied request or input path.
-   Local mode requires Linux bubblewrap and an active virtualenv; it has no network,
+6. **Mandatory isolated eval** — the shipped evaluator is the local sandbox only. Remote
+   evaluation is an unprovisioned design and `scripts/eng_eval.py` rejects any non-local
+   environment. Local mode requires Linux bubblewrap and an active virtualenv; it has no network,
    receives a cleared environment, and can write only its disposable checkout. The
-   pytest/Ruff harness is read from the operator checkout (`/operator`) while the code
-   under test is the candidate checkout (`/workspace`), so candidate-owned `conftest.py`,
-   `pyproject.toml`, or test deletions cannot redefine the gate.
+   static/Ruff harness is read from an immutable operator snapshot (`/operator`) while
+   the code under test is the candidate checkout (`/workspace`). Changed candidate tests
+   run separately as mandatory rejection evidence: failure blocks, while success does not
+   prove behavior. The human gate must record any behavior not covered by trusted evidence.
 
 ## Invoke
 
@@ -98,11 +96,11 @@ same refresh command needed to activate it.
 
 | Stage | Membrane · skill | Worker | Bounds |
 |---|---|---|---|
-| plan | engineering · `eng-plan` | Claude Code, read-only → `SPEC.md` (tasks + runnable acceptance commands + approach) | budget $2, runtime 1200s, retries 2 |
+| plan | engineering · `eng-plan` | Claude Code, read-only → `SPEC.md` (tasks + runnable acceptance commands + approach) | budget $3 aggregate, runtime 1200s, retries 2 |
 | build | engineering · `eng-build` | Codex `exec --full-auto` under `timeout`, bounded fix loop; Claude-write fallback | goal-max-turns 10, runtime 3600s (SIGTERM/SIGKILL), retries 2 |
-| review | engineering · `eng-review` | Bounded dynamic Claude workflow: independent lenses, adversarial verification, held-out synthesis | budget $4, runtime 900s, retries 2 |
-| security | engineering · `eng-security` | Same read-only workflow as a security gate; critical/high or missing evidence blocks | budget $5, runtime 900s, retries 2 |
-| eval | engineering · `eng-eval` | Mandatory exact-candidate sandbox; optional ephemeral VM host | goal-max-turns 6, runtime 1200s local or explicit remote TTL, retries 2 |
+| review | engineering · `eng-review` | Bounded dynamic Claude workflow: independent lenses, adversarial verification, held-out synthesis | budget $4, runtime 600s, retries 2 |
+| security | engineering · `eng-security` | Same read-only workflow as a security gate; critical/high or missing evidence blocks | budget $5, runtime 600s, retries 2 |
+| eval | engineering · `eng-eval` | Mandatory exact-candidate local sandbox; static/Ruff trusted gates plus candidate-test rejection signal | goal-max-turns 6, runtime 1200s, retries 2 |
 | deploy-approval | (unassigned) | **A human** | — the gate — |
 | deploy-execute | engineering-ops · `eng-deploy` | Runs the one allowlisted deploy script | runtime 900s, retries 1 (no auto-retry) |
 | monitor | engineering-ops · `eng-monitor` | Bounded production soak; opens an incident chain on real failure | soak 1800s |
@@ -113,25 +111,23 @@ The installed profile launchers resolve the operator checkout's
 The metadata file pins absolute trusted executables for Git, Claude, bubblewrap, SSH,
 and SCP, and the launchers derive the profile home from their own runtime directory
 rather than caller `HERMES_HOME` or PATH. The review wrapper pins and hashes the
-candidate, renders those values into the template, strips its attestation key, and
+candidate, renders those values into the template, disables candidate diff/textconv
+drivers, strips its attestation key, and
 re-checks the candidate afterward. It signs only the CLI-generated workflow artifact
 after proving the exact Workflow tool call, script bytes, completion event, restricted
 tool surface, and minimum agent fan-out. Dynamic work remains inside the review card.
 
 ## Candidate-bound isolated evaluation
 
-Remote hosting is an optional extension of the mandatory eval card, not a ninth delivery
-stage. The trusted runtime builds and binds the exact commit/tree/bundle/artifact plus
-independent review/security evidence. It uploads an operator-owned harness archive
-beside the candidate bundle, then runs operator pytest/Ruff config against the candidate
-checkout. `scripts/eng_eval.py` writes a durable report under the configured evidence
-root. A usable receipt requires `ready_for_human_approval=true` and provider-confirmed
-cleanup. It still parks at the same unassigned human approval card.
-
-The dedicated `oc-compute` eval boundary selects the image, server type, region, client
-key, host public key, and bootstrap from operator policy. Callers cannot send cloud-init
-or arbitrary user data, and SSH never uses first-use trust.
-Failed deletion remains pending and is reconciled until provider absence is confirmed.
+The shipped local runtime binds the exact commit/tree/bundle/artifact plus independent
+review/security evidence. It runs an operator-owned static source smoke and pinned Ruff
+configuration without importing candidate code. Changed candidate tests run in a fresh
+networkless checkout and are treated as untrusted rejection signals. Broader behavioral
+proof must come from the separate Maya test gate and be cited by the human approval.
+`scripts/eng_eval.py` writes a durable report under the configured evidence root. A usable
+receipt requires `ready_for_human_approval=true` and confirmed local cleanup. It still
+parks at the same unassigned human approval card. The remote API/image design in ADR-0003
+is not deployed or exposed by the production CLI.
 
 ## The three bounded loops
 

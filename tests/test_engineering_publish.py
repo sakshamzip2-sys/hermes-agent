@@ -16,11 +16,20 @@ import errno
 import importlib.util
 import os
 import shutil
+import signal
 import socket
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Engineering publication requires POSIX dir_fd and signals",
+        allow_module_level=True,
+    )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MODULE_PATH = REPO_ROOT / "scripts" / "engineering_publish.py"
@@ -30,8 +39,71 @@ engineering_publish = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(engineering_publish)
 
 Publisher = engineering_publish.Publisher
+UnsafeTarget = engineering_publish.UnsafeTarget
+run_transaction = engineering_publish.run_transaction
+DurableTransaction = engineering_publish._DurableTransaction
 SKILLS = engineering_publish.SKILLS
 DIRECTORIES = engineering_publish.DIRECTORIES
+OPS_SKILLS = engineering_publish.PROFILE_SKILLS["engineering-ops"]
+
+CRASH_DRIVER = r"""
+import importlib.util
+import os
+import signal
+import sys
+
+module_path, phase, engineering, engineering_staging, operations, operations_staging = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("engineering_publish_crash", module_path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+if phase == "after-first-profile":
+    real_publish = module.Publisher.publish
+    def crash_after_first_profile(self, *args, **kwargs):
+        result = real_publish(self, *args, **kwargs)
+        if self.profile_kind == "engineering":
+            os._exit(71)
+        return result
+    module.Publisher.publish = crash_after_first_profile
+elif phase == "before-commit":
+    def crash_before_commit(self):
+        os._exit(72)
+    module._DurableTransaction.mark_committed = crash_before_commit
+elif phase == "after-commit":
+    real_mark_committed = module._DurableTransaction.mark_committed
+    def crash_after_commit(self):
+        result = real_mark_committed(self)
+        os.kill(os.getpid(), signal.SIGKILL)
+        return result
+    module._DurableTransaction.mark_committed = crash_after_commit
+elif phase == "during-recovery":
+    real_rename = module.os.rename
+    def crash_during_recovery(src, dst, *args, **kwargs):
+        result = real_rename(src, dst, *args, **kwargs)
+        if str(src).startswith(".") and ".rollback." in str(src):
+            os._exit(73)
+        return result
+    module.os.rename = crash_during_recovery
+elif phase == "during-absence-recovery":
+    real_unlink = module.os.unlink
+    def crash_during_absence_recovery(path, *args, **kwargs):
+        result = real_unlink(path, *args, **kwargs)
+        if ".rollback." in str(path):
+            os._exit(74)
+        return result
+    module.os.unlink = crash_during_absence_recovery
+
+publishers = (
+    module.Publisher(engineering, engineering_staging, with_config=True),
+    module.Publisher(
+        operations,
+        operations_staging,
+        with_config=False,
+        profile_kind="engineering-ops",
+    ),
+)
+raise SystemExit(module.run_transaction(publishers))
+"""
 
 # Canonical staged content/mode per destination-relative leaf. _build_staging
 # writes exactly this, and the success assertions read it back.
@@ -42,9 +114,17 @@ STAGED_SPEC = {
     "runtime/review-runtime.json": (b'{"staged":1}\n', 0o600),
     "skills/eng-review/workflows/engineering-review.js": (b"staged workflow\n", 0o644),
     "skills/eng-pipeline/SKILL.md": (b"staged eng-pipeline\n", 0o644),
+    "skills/eng-plan/SKILL.md": (b"staged eng-plan\n", 0o644),
+    "skills/eng-build/SKILL.md": (b"staged eng-build\n", 0o644),
     "skills/eng-review/SKILL.md": (b"staged eng-review\n", 0o644),
     "skills/eng-security/SKILL.md": (b"staged eng-security\n", 0o644),
     "skills/eng-eval/SKILL.md": (b"staged eng-eval\n", 0o644),
+    "skills/eng-pipeline/references/operator-procedures.md": (b"staged operator procedures\n", 0o644),
+    "skills/eng-review/references/checklist.md": (b"staged review checklist\n", 0o644),
+    "skills/eng-eval/references/checklist.md": (b"staged eval checklist\n", 0o644),
+    "skills/eng-deploy/SKILL.md": (b"staged eng-deploy\n", 0o644),
+    "skills/eng-monitor/SKILL.md": (b"staged eng-monitor\n", 0o644),
+    "skills/eng-incident/SKILL.md": (b"staged eng-incident\n", 0o644),
     "config.yaml": (b"model: staged\n", 0o640),
 }
 
@@ -63,11 +143,11 @@ def _write(path: Path, data: bytes, mode: int) -> None:
 
 
 def _build_staging(dest: Path, name: str = ".engineering-control-plane.test",
-                   with_config: bool = True) -> Path:
+                   with_config: bool = True, profile_kind: str = "engineering") -> Path:
     """Create a staging tree mirroring what install_profiles.sh stages."""
     staging = dest / name
     staging.mkdir(parents=True)
-    for src_rel, dest_rel in engineering_publish._publications(with_config):
+    for src_rel, dest_rel in engineering_publish._publications(with_config, profile_kind):
         content, mode = STAGED_SPEC[dest_rel]
         target = staging / src_rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -96,10 +176,34 @@ def _seed_operator(dest: Path, with_dirs: bool = True, with_config: bool = True)
         skill_dir = dest / "skills" / skill
         skill_dir.mkdir(parents=True, exist_ok=True)
         _write(skill_dir / "SKILL.md", f"OPERATOR {skill}\n".encode(), 0o644)
+    for relpath in (
+        "skills/eng-pipeline/references/operator-procedures.md",
+        "skills/eng-review/references/checklist.md",
+        "skills/eng-eval/references/checklist.md",
+    ):
+        target = dest / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _write(target, f"OPERATOR {target.name}\n".encode(), 0o644)
     # An operator-owned skill outside the refresh manifest must survive untouched.
-    operator_skill = dest / "skills" / "eng-plan"
+    operator_skill = dest / "skills" / "operator-custom"
     operator_skill.mkdir(parents=True, exist_ok=True)
-    _write(operator_skill / "SKILL.md", b"OPERATOR eng-plan (owned)\n", 0o644)
+    _write(operator_skill / "SKILL.md", b"OPERATOR custom skill\n", 0o644)
+    _write(dest / "operator-notes.md", b"OPERATOR notes\n", 0o600)
+    return dest
+
+
+def _seed_ops_operator(dest: Path) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    _write(dest / "SOUL.md", b"operator ops soul\n", 0o644)
+    _write(dest / "config.yaml", b"model: operator ops\n", 0o640)
+    for skill in OPS_SKILLS:
+        skill_dir = dest / "skills" / skill
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        _write(skill_dir / "SKILL.md", f"OPERATOR {skill}\n".encode(), 0o644)
+    custom = dest / "skills" / "operator-custom"
+    custom.mkdir(parents=True)
+    _write(custom / "SKILL.md", b"OPERATOR ops custom skill\n", 0o644)
+    _write(dest / "operator-notes.md", b"OPERATOR ops notes\n", 0o600)
     return dest
 
 
@@ -135,6 +239,40 @@ def _rollback_temps(root: Path) -> list[str]:
     return found
 
 
+def _transaction_debris(parent: Path) -> list[Path]:
+    return [
+        path
+        for path in parent.rglob("*")
+        if ".rollback." in path.name
+        or path.name.startswith(".engineering-publish.transaction")
+    ]
+
+
+def _run_pair_process(
+    phase: str,
+    engineering: Path,
+    engineering_staging: Path,
+    operations: Path,
+    operations_staging: Path,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            CRASH_DRIVER,
+            str(MODULE_PATH),
+            phase,
+            str(engineering),
+            str(engineering_staging),
+            str(operations),
+            str(operations_staging),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
 def _assert_published(dest: Path, with_config: bool = True) -> None:
     for _src_rel, dest_rel in engineering_publish._publications(with_config):
         content, mode = STAGED_SPEC[dest_rel]
@@ -146,9 +284,26 @@ def _assert_published(dest: Path, with_config: bool = True) -> None:
 
 def _assert_operator_preserved(dest: Path) -> None:
     assert (dest / "SOUL.md").read_bytes() == b"operator soul\n"
-    assert (dest / "skills" / "eng-plan" / "SKILL.md").read_bytes() == (
-        b"OPERATOR eng-plan (owned)\n"
-    )
+    assert (dest / "skills" / "operator-custom" / "SKILL.md").read_bytes() == b"OPERATOR custom skill\n"
+    assert (dest / "operator-notes.md").read_bytes() == b"OPERATOR notes\n"
+
+
+def _assert_ops_operator_preserved(dest: Path) -> None:
+    assert (dest / "SOUL.md").read_bytes() == b"operator ops soul\n"
+    assert (dest / "config.yaml").read_bytes() == b"model: operator ops\n"
+    assert (dest / "skills" / "operator-custom" / "SKILL.md").read_bytes() == b"OPERATOR ops custom skill\n"
+    assert (dest / "operator-notes.md").read_bytes() == b"OPERATOR ops notes\n"
+
+
+def _assert_ops_published(dest: Path) -> None:
+    for _source, destination in engineering_publish._publications(
+        False,
+        "engineering-ops",
+    ):
+        content, mode = STAGED_SPEC[destination]
+        target = dest / destination
+        assert target.read_bytes() == content
+        assert stat.S_IMODE(target.stat().st_mode) == mode
 
 
 # --------------------------------------------------------------------------- #
@@ -206,6 +361,531 @@ def test_no_live_profile_paths_referenced(tmp_path):
     publisher = Publisher(dest, _build_staging(dest), with_config=True)
     assert str(tmp_path) in publisher.dest
     assert str(tmp_path) in publisher.staging
+
+
+def test_profile_manifests_cover_every_stage_skill():
+    engineering_destinations = {
+        destination for _source, destination in engineering_publish._publications(False, "engineering")
+    }
+    ops_destinations = {
+        destination for _source, destination in engineering_publish._publications(False, "engineering-ops")
+    }
+
+    assert {
+        f"skills/{skill}/SKILL.md" for skill in engineering_publish.PROFILE_SKILLS["engineering"]
+    }.issubset(engineering_destinations)
+    assert {
+        f"skills/{skill}/SKILL.md" for skill in engineering_publish.PROFILE_SKILLS["engineering-ops"]
+    } == ops_destinations
+
+
+def test_engineering_ops_publishes_all_and_preserves_operator_files(tmp_path):
+    dest = _seed_ops_operator(tmp_path / "engineering-ops")
+    staging = _build_staging(
+        dest,
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+
+    result = Publisher(
+        dest,
+        staging,
+        with_config=False,
+        profile_kind="engineering-ops",
+    ).run()
+
+    assert result == 0
+    for _source, destination in engineering_publish._publications(False, "engineering-ops"):
+        content, mode = STAGED_SPEC[destination]
+        target = dest / destination
+        assert target.read_bytes() == content
+        assert stat.S_IMODE(target.lstat().st_mode) == mode
+    _assert_ops_operator_preserved(dest)
+    assert _rollback_temps(dest) == []
+
+
+@pytest.mark.parametrize("fail_step", range(1, len(OPS_SKILLS) + 1))
+def test_engineering_ops_failure_rolls_back_every_skill(
+    tmp_path,
+    monkeypatch,
+    fail_step,
+):
+    dest = _seed_ops_operator(tmp_path / "engineering-ops")
+    before = _snapshot(dest)
+    staging = _build_staging(
+        dest,
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    real_move = Publisher._atomic_move
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == fail_step:
+            raise OSError(errno.EIO, "injected ops move failure")
+        return real_move(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", flaky)
+
+    result = Publisher(
+        dest,
+        staging,
+        with_config=False,
+        profile_kind="engineering-ops",
+    ).run()
+
+    assert result == 1
+    assert calls["n"] == fail_step
+    assert _snapshot(dest, exclude=(staging.name,)) == before
+    assert _rollback_temps(dest) == []
+
+
+def test_two_profile_transaction_commits_only_after_both_publish(tmp_path):
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+
+    result = run_transaction((
+        Publisher(engineering, engineering_staging, with_config=True),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    ))
+
+    assert result == 0
+    _assert_published(engineering)
+    for _source, destination in engineering_publish._publications(False, "engineering-ops"):
+        assert (operations / destination).read_bytes() == STAGED_SPEC[destination][0]
+    assert _rollback_temps(engineering) == []
+    assert _rollback_temps(operations) == []
+
+
+def test_two_profile_second_publish_failure_restores_existing_bytes(
+    tmp_path,
+    monkeypatch,
+):
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_before = _snapshot(engineering)
+    operations_before = _snapshot(operations)
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    real_move = Publisher._atomic_move
+    ops_calls = {"n": 0}
+
+    def fail_second_profile(self, *args, **kwargs):
+        if self.profile_kind == "engineering-ops":
+            ops_calls["n"] += 1
+            if ops_calls["n"] == 2:
+                raise OSError(errno.EIO, "injected second-profile failure")
+        return real_move(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", fail_second_profile)
+
+    result = run_transaction((
+        Publisher(engineering, engineering_staging, with_config=True),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    ))
+
+    assert result == 1
+    assert ops_calls["n"] == 2
+    assert _snapshot(engineering, exclude=(engineering_staging.name,)) == engineering_before
+    assert _snapshot(operations, exclude=(operations_staging.name,)) == operations_before
+    assert _rollback_temps(engineering) == []
+    assert _rollback_temps(operations) == []
+
+
+def test_two_profile_second_publish_failure_restores_prior_absence(
+    tmp_path,
+    monkeypatch,
+):
+    engineering = _seed_operator(
+        tmp_path / "engineering",
+        with_dirs=False,
+        with_config=False,
+    )
+    operations = tmp_path / "engineering-ops"
+    operations.mkdir()
+    _write(operations / "SOUL.md", b"operator ops soul\n", 0o644)
+    engineering_before = _snapshot(engineering)
+    operations_before = _snapshot(operations)
+    engineering_staging = _build_staging(
+        engineering,
+        name=".eng-staging",
+        with_config=False,
+    )
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    real_move = Publisher._atomic_move
+
+    def fail_operations(self, *args, **kwargs):
+        if self.profile_kind == "engineering-ops":
+            raise OSError(errno.EIO, "injected second-profile failure")
+        return real_move(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", fail_operations)
+
+    result = run_transaction((
+        Publisher(engineering, engineering_staging, with_config=False),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    ))
+
+    assert result == 1
+    assert _snapshot(engineering, exclude=(engineering_staging.name,)) == engineering_before
+    assert _snapshot(operations, exclude=(operations_staging.name,)) == operations_before
+    assert _rollback_temps(engineering) == []
+    assert _rollback_temps(operations) == []
+
+
+def test_two_profile_restore_failure_preserves_durable_recovery_state(
+    tmp_path,
+    monkeypatch,
+    capfd,
+):
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    original = (engineering / "runtime" / "eng_eval").read_bytes()
+    real_move = Publisher._atomic_move
+    real_rename = engineering_publish.os.rename
+
+    def fail_second_profile(self, *args, **kwargs):
+        if self.profile_kind == "engineering-ops":
+            raise OSError(errno.EIO, "injected second-profile failure")
+        return real_move(self, *args, **kwargs)
+
+    def fail_engineering_restore(src, dst, *args, **kwargs):
+        if str(src).startswith(".eng_eval.rollback."):
+            raise OSError(errno.EIO, "injected rollback restore failure")
+        return real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "_atomic_move", fail_second_profile)
+    monkeypatch.setattr(engineering_publish.os, "rename", fail_engineering_restore)
+
+    result = run_transaction((
+        Publisher(engineering, engineering_staging, with_config=True),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    ))
+
+    assert result == 1
+    error = capfd.readouterr().err
+    assert "recovery incomplete" in error
+    assert "rolled back to the pre-refresh state" not in error
+    slots = [Path(path) for path in _rollback_temps(engineering)]
+    matching = [path for path in slots if ".eng_eval.rollback." in path.name]
+    assert len(matching) == 1
+    assert matching[0].read_bytes() == original
+    assert not (engineering / "runtime" / "eng_eval").exists()
+    assert (engineering_staging / "runtime" / "eng_eval").read_bytes() == (
+        STAGED_SPEC["runtime/eng_eval"][0]
+    )
+    assert (tmp_path / ".engineering-publish.transaction.json").is_file()
+
+    monkeypatch.undo()
+    retry = run_transaction((
+        Publisher(engineering, engineering_staging, with_config=True),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    ))
+    assert retry == 0
+    _assert_published(engineering)
+    _assert_ops_published(operations)
+    assert _transaction_debris(tmp_path) == []
+
+
+def test_interrupt_before_durable_commit_restores_both_profiles(
+    tmp_path,
+    monkeypatch,
+):
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+
+    engineering_before = _snapshot(engineering, exclude=(engineering_staging.name,))
+    operations_before = _snapshot(operations, exclude=(operations_staging.name,))
+    def interrupt_before_commit(self):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(DurableTransaction, "mark_committed", interrupt_before_commit)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_transaction((
+            Publisher(engineering, engineering_staging, with_config=True),
+            Publisher(
+                operations,
+                operations_staging,
+                with_config=False,
+                profile_kind="engineering-ops",
+            ),
+        ))
+
+    assert _snapshot(engineering, exclude=(engineering_staging.name,)) == engineering_before
+    assert _snapshot(operations, exclude=(operations_staging.name,)) == operations_before
+    assert _transaction_debris(tmp_path) == []
+
+
+def test_root_transaction_rejects_non_root_owned_profiles_parent(tmp_path, monkeypatch):
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    publishers = (
+        Publisher(engineering, engineering_staging, with_config=True),
+        Publisher(
+            operations,
+            operations_staging,
+            with_config=False,
+            profile_kind="engineering-ops",
+        ),
+    )
+    parent_metadata = list(tmp_path.stat())
+    parent_metadata[4] = 65534
+    monkeypatch.setattr(engineering_publish.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        engineering_publish.os,
+        "fstat",
+        lambda _fd: os.stat_result(parent_metadata),
+    )
+
+    with pytest.raises(engineering_publish.PublishError, match="transaction state is unsafe"):
+        DurableTransaction(publishers)
+
+
+def _paired_crash_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    engineering = _seed_operator(tmp_path / "engineering")
+    operations = _seed_ops_operator(tmp_path / "engineering-ops")
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    return engineering, engineering_staging, operations, operations_staging
+
+
+def test_sigkill_after_first_profile_and_again_during_recovery_is_idempotent(
+    tmp_path,
+):
+    pair = _paired_crash_fixture(tmp_path)
+
+    first = _run_pair_process("after-first-profile", *pair)
+    assert first.returncode == 71
+    assert (tmp_path / ".engineering-publish.transaction.json").is_file()
+
+    recovery_crash = _run_pair_process("during-recovery", *pair)
+    assert recovery_crash.returncode == 73
+    assert (tmp_path / ".engineering-publish.transaction.json").is_file()
+
+    recovered = _run_pair_process("normal", *pair)
+    assert recovered.returncode == 0, recovered.stderr
+    _assert_published(pair[0])
+    _assert_ops_published(pair[2])
+    assert _transaction_debris(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("phase", "crash_returncode"),
+    (
+        ("before-commit", 72),
+        ("after-commit", -signal.SIGKILL),  # windows-footgun: ok - POSIX crash test
+    ),
+)
+def test_crash_around_durable_commit_recovers_coherent_new_pair(
+    tmp_path,
+    phase,
+    crash_returncode,
+):
+    pair = _paired_crash_fixture(tmp_path)
+
+    crashed = _run_pair_process(phase, *pair)
+    assert crashed.returncode == crash_returncode
+    assert (tmp_path / ".engineering-publish.transaction.json").is_file()
+
+    recovered = _run_pair_process("normal", *pair)
+    assert recovered.returncode == 0, recovered.stderr
+    _assert_published(pair[0])
+    _assert_ops_published(pair[2])
+    assert _transaction_debris(tmp_path) == []
+
+
+def test_absent_files_and_directories_recover_idempotently_after_process_exit(
+    tmp_path,
+):
+    engineering = _seed_operator(
+        tmp_path / "engineering",
+        with_dirs=False,
+        with_config=False,
+    )
+    operations = tmp_path / "engineering-ops"
+    operations.mkdir()
+    _write(operations / "SOUL.md", b"operator ops soul\n", 0o644)
+    engineering_staging = _build_staging(engineering, name=".eng-staging")
+    operations_staging = _build_staging(
+        operations,
+        name=".ops-staging",
+        with_config=False,
+        profile_kind="engineering-ops",
+    )
+    pair = (engineering, engineering_staging, operations, operations_staging)
+
+    crashed = _run_pair_process("before-commit", *pair)
+    assert crashed.returncode == 72
+    recovery_crash = _run_pair_process("during-absence-recovery", *pair)
+    assert recovery_crash.returncode == 74
+
+    recovered = _run_pair_process("normal", *pair)
+    assert recovered.returncode == 0, recovered.stderr
+    _assert_published(engineering)
+    _assert_ops_published(operations)
+    assert _transaction_debris(tmp_path) == []
+
+
+def test_symlink_transaction_journal_is_rejected_without_deletion(tmp_path):
+    pair = _paired_crash_fixture(tmp_path)
+    crashed = _run_pair_process("after-first-profile", *pair)
+    assert crashed.returncode == 71
+    journal = tmp_path / ".engineering-publish.transaction.json"
+    attacker = tmp_path / "attacker-journal"
+    attacker.write_text("not a journal")
+    journal.unlink()
+    journal.symlink_to(attacker)
+    before = _snapshot(tmp_path)
+
+    retry = _run_pair_process("normal", *pair)
+
+    assert retry.returncode == 1
+    assert str(tmp_path) not in retry.stderr
+    assert journal.is_symlink()
+    assert _snapshot(tmp_path) == before
+
+
+def test_non_regular_transaction_backup_is_rejected_without_deletion(tmp_path):
+    pair = _paired_crash_fixture(tmp_path)
+    crashed = _run_pair_process("after-first-profile", *pair)
+    assert crashed.returncode == 71
+    backups = [
+        path for path in tmp_path.rglob("*") if ".rollback." in path.name
+    ]
+    assert backups
+    poisoned = backups[0]
+    poisoned.unlink()
+    os.mkfifo(poisoned)
+    before = _snapshot(tmp_path)
+
+    retry = _run_pair_process("normal", *pair)
+
+    assert retry.returncode == 1
+    assert "recovery incomplete" in retry.stderr
+    assert str(tmp_path) not in retry.stderr
+    assert stat.S_ISFIFO(poisoned.lstat().st_mode)
+    assert _snapshot(tmp_path) == before
+
+
+def test_hardlinked_transaction_backup_is_rejected_without_deletion(tmp_path):
+    pair = _paired_crash_fixture(tmp_path)
+    crashed = _run_pair_process("after-first-profile", *pair)
+    assert crashed.returncode == 71
+    poisoned = next(
+        path for path in tmp_path.rglob("*") if ".rollback." in path.name
+    )
+    alias = tmp_path / "attacker-backup-alias"
+    os.link(poisoned, alias)
+    before = _snapshot(tmp_path)
+
+    retry = _run_pair_process("normal", *pair)
+
+    assert retry.returncode == 1
+    assert "recovery incomplete" in retry.stderr
+    assert poisoned.stat().st_nlink == 2
+    assert _snapshot(tmp_path) == before
+
+
+def test_replaced_profile_root_does_not_redirect_journal_recovery(tmp_path):
+    pair = _paired_crash_fixture(tmp_path)
+    crashed = _run_pair_process("before-commit", *pair)
+    assert crashed.returncode == 72
+    displaced = tmp_path / "displaced-operations"
+    pair[2].rename(displaced)
+    replacement = _seed_ops_operator(pair[2])
+    before = _snapshot(replacement)
+
+    retry = _run_pair_process("normal", *pair)
+
+    assert retry.returncode == 1
+    assert str(tmp_path) not in retry.stderr
+    assert _snapshot(replacement) == before
+    assert (tmp_path / ".engineering-publish.transaction.json").is_file()
+
+
+def test_writable_profiles_parent_is_rejected_before_journal_creation(tmp_path):
+    dest = _seed_operator(tmp_path / "engineering")
+    staging = _build_staging(dest)
+    before = _snapshot(dest, exclude=(staging.name,))
+    os.chmod(tmp_path, 0o777)
+    try:
+        result = Publisher(dest, staging, with_config=True).run()
+    finally:
+        os.chmod(tmp_path, 0o700)
+
+    assert result == 1
+    assert _snapshot(dest, exclude=(staging.name,)) == before
+    assert _transaction_debris(tmp_path) == []
 
 
 # --------------------------------------------------------------------------- #
@@ -591,14 +1271,8 @@ def test_stale_rollback_slot_restored_when_leaf_missing(tmp_path):
     assert _rollback_temps(dest) == [], "stale slot survived the sweep"
 
 
-def test_stale_rollback_slot_dropped_when_leaf_present(tmp_path):
-    """A redundant slot (leaf already present) is removed, leaf left untouched.
-
-    Reproduces the state a run interrupted *after* the staged move but *before*
-    its commit unlink would leave -- new content at the leaf and a superseded
-    operator original in the slot -- and proves the sweep drops the slot without
-    disturbing the published leaf.
-    """
+def test_stale_rollback_slot_with_leaf_present_fails_closed(tmp_path):
+    """An ambiguous target plus original backup preserves both and fails closed."""
     dest = tmp_path / "engineering"
     _seed_operator(dest)
     staging = _build_staging(dest)
@@ -610,12 +1284,13 @@ def test_stale_rollback_slot_dropped_when_leaf_present(tmp_path):
 
     publisher = Publisher(dest, staging, with_config=True)
     try:
-        _drive_to_sweep(publisher)
+        with pytest.raises(UnsafeTarget):
+            _drive_to_sweep(publisher)
     finally:
         publisher.close()
 
-    assert leaf.read_bytes() == b"already-published\n", "present leaf must be untouched"
-    assert _rollback_temps(dest) == [], "redundant slot survived the sweep"
+    assert leaf.read_bytes() == b"already-published\n"
+    assert slot.read_bytes() == b"superseded operator\n"
 
 
 def test_stale_rollback_slot_recovered_on_next_full_run(tmp_path):

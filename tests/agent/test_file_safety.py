@@ -62,6 +62,15 @@ class TestEnvFileReadBlocking:
         error = get_read_block_error("/opt/myapp/.env")
         assert error is not None
 
+    def test_blocked_env_symlink_keeps_lexical_name_guard(self, tmp_path):
+        """A .env symlink cannot evade the basename guard via its target name."""
+        target = tmp_path / "gateway.env"
+        target.write_text("placeholder", encoding="utf-8")
+        link = tmp_path / ".env"
+        link.symlink_to(target)
+
+        assert get_read_block_error(str(link)) is not None
+
     def test_allowed_env_example(self):
         """"The .env.example file is explicitly allowed — it's documentation, not a secret."""
         error = get_read_block_error("/tmp/project/.env.example")

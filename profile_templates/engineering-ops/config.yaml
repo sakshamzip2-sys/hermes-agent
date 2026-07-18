@@ -8,8 +8,8 @@
 # runs with THIS home's `.env` secret scope — a different scope from `engineering`.
 #
 # It owns two stages: deploy-execute (runs one allowlisted deploy script AFTER the
-# human completes the unassigned deploy-approval card) and monitor (a bounded
-# production soak that opens an incident chain on failure). It never plans, builds,
+# human completes the unassigned deploy-approval card) and monitor (grades a bounded,
+# authenticated outside soak receipt and requests an incident on failure). It never plans, builds,
 # reviews, or grades.
 #
 # Self-contained (.no-bundled-skills): bundles claude-code (for reasoning about logs)
@@ -21,8 +21,8 @@
 #
 # SECRET: production deploy credentials are NOT committed here. After install, add them
 # to the runtime ~/.hermes/profiles/engineering-ops/.env ONLY — never to this template,
-# and never to the `engineering` membrane. The model api_key is likewise supplied at
-# runtime or via the gateway.
+# and never to the `engineering` membrane. Store the router credential as
+# `TRYOPENCOMPUTER_API_KEY` in this profile's `.env`; never use an inline YAML key.
 model:
   default: claude-opus-4-8
   provider: custom
@@ -34,13 +34,67 @@ model:
 agent:
   reasoning_effort: xhigh
 
+# The ops membrane is deliberately non-autonomous. These plugins are enabled by
+# the product default set unless explicitly denied here.
+plugins:
+  disabled:
+    - dream_orchestrator
+    - dreaming
+    - outcomes
+    - playbook_synthesizer
+    - proactivity
+    - self_evolution
+
+dreaming:
+  enabled: false
+
+outcomes:
+  enabled: false
+  judge_enabled: false
+
+playbook_synthesizer:
+  enabled: false
+
+proactivity:
+  enabled: false
+
+self_evolution:
+  enabled: false
+  schedule: ""
+  feed_up: false
+
+dream_orchestrator:
+  enabled: false
+  schedule: ""
+  targets:
+    local: false
+    honcho: false
+    gbrain: false
+  cross_feed:
+    enabled: false
+    dry_run: true
+
 personalities:
   cautious-deploy: "Cautious-deploy mode: confirm the approval card was completed by a human before running the deploy script; run exactly the one allowlisted script; capture its full output as the handoff; never improvise a second deploy path."
-  soak: "Soak mode: watch production health for the bounded window, correlate health probes with watch-pattern hits, and only open an incident on a real, sustained failure — not a single transient blip."
+  soak: "Soak mode: grade the authenticated bounded probe sequence, distinguish transients from sustained failure, and request coordinator incident handling only on deterministic evidence."
 
 skills:
   bundles:
     - core
+
+# Terminal is retained for fixed reviewed entrypoints; monitor consumes kanban receipts
+# without shell. The no_mcp sentinel prevents inherited MCP servers from widening this
+# credential-bearing profile.
+platform_toolsets:
+  cli:
+    - terminal
+    - no_mcp
+
+terminal:
+  # The only unattended command is the fixed deploy launcher. Start even the
+  # terminal's outer shell with system PATH and no inherited startup/loader hooks.
+  backend: local
+  trusted_startup_environment: true
 
 # Money backstop on this membrane's own Hermes-side token spend.
 spend_limits:
@@ -56,30 +110,25 @@ kanban:
 
 approvals:
   mode: smart
+  # This turns permissions.ask into a hard deny in every context, including
+  # gateway workers and yolo/off sessions. It enforces the shell allowlist.
+  permissions_ask_mode: deny
   destructive_slash_confirm: true
 
 # Permission engine. The deploy stage is the ONLY place a production deploy runs, and it
 # runs exactly one allowlisted script. deny > allow, so the human-gate denies hold here
 # too: no worker in this membrane can complete/unblock a kanban card (the approval card
 # is completed by a human outside any membrane), and destructive git is denied. Replace
-# <REPO>/scripts/eng_deploy.sh with your real deploy entrypoint at adoption; keep it a
-# SINGLE, reviewed script, not an open shell.
+# The trusted operator installs the reviewed control bundle under /opt. The worker never
+# executes deploy code from a mutable development checkout.
 permissions:
   mode: normal
   allow:
-    # The one allowlisted deploy entrypoint. Adopters point this at their real deploy
-    # script; the installer substitutes <REPO>. Keep it a single reviewed command.
-    - Bash(<REPO>/scripts/eng_deploy.sh*)
-    # The one allowlisted AGENT-INSTALL entrypoint (agent factory, ADR-0002). Installing a
-    # manufactured agent is privilege minting + credential injection, so it runs only via
-    # this single reviewed script, only in engineering-ops, and only behind the human gate
-    # (the script itself re-checks the done+unassigned approval + content hash, exit 77/78,
-    # and refuses a prod install without OS isolation, exit 79).
-    - Bash(<REPO>/scripts/agent_install.sh*)
-    # The AGENT-MONITOR entrypoint (factory monitor + incident loopback): re-hashes an
-    # installed membrane vs the approval manifest and opens an unassigned incident card on
-    # drift. Read-mostly (hash + create-card); never installs or completes a gate.
-    - Bash(<REPO>/scripts/agent_monitor.sh*)
+    # The one root-owned, read-only deploy entrypoint. Keep it argument-free.
+    - Bash(/opt/opencomputer/deploy-control/eng_deploy)
+    # The installer derives its exact profile and approval from the current card's
+    # canonical direct parent. Never widen this to agent_install.sh*.
+    - Bash(/opt/opencomputer/deploy-control/agent_install.sh)
   deny:
     # Human deploy gate — defense in depth (primary locks are the unassigned card +
     # the CLI-layer ownership guard in hermes_cli/kanban.py). Wildcards catch the
@@ -95,7 +144,15 @@ permissions:
     - Bash(*rm*-rf*)
     - Bash(*rm *-r *-f*)
     - Bash(*git clean*-fd*)
-  ask: []
+  # This credential-bearing membrane is not an open root shell. The exact zero-argument
+  # deploy and agent-install entrypoints are the only bypasses. Parameterized agent
+  # installation remains behind fresh external approval: a prefix wildcard would also
+  # allow shell chaining.
+  # Deploy monitoring consumes an outside-monitor receipt; factory monitoring is run by
+  # trusted operator automation and also arrives as a receipt. Every other shell command
+  # therefore fails closed in an unattended worker.
+  ask:
+    - Bash(*)
 
 tools:
   tool_search:

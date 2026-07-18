@@ -22,6 +22,12 @@ def _mk_profile(base, slug, with_db=True):
     return d
 
 
+def _set_dreaming_enabled(profile, enabled):
+    (profile / "config.yaml").write_text(
+        f"dreaming:\n  enabled: {str(enabled).lower()}\n", encoding="utf-8"
+    )
+
+
 def test_runs_global_plus_each_profile_with_state_db(tmp_path, monkeypatch):
     _mk_profile(tmp_path, "finance")
     _mk_profile(tmp_path, "deep-research")
@@ -74,3 +80,64 @@ def test_no_profiles_still_runs_global(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "run_dream_cycle", fake_cycle)
     asyncio.run(run_dream_cycle_all_profiles(force=True))
     assert calls["n"] == 1
+
+
+def test_explicit_profile_opt_out_skips_only_that_profile(tmp_path, monkeypatch):
+    disabled = _mk_profile(tmp_path, "engineering")
+    _set_dreaming_enabled(disabled, False)
+    _mk_profile(tmp_path, "finance")  # no override: inherits global behavior
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    seen = []
+
+    async def fake_cycle(*, force=False, config=None, db_path=None, store=None):
+        seen.append(get_hermes_home_override())
+        return DreamRunSummary()
+
+    monkeypatch.setattr(runner, "run_dream_cycle", fake_cycle)
+    asyncio.run(run_dream_cycle_all_profiles(force=True))
+
+    assert len(seen) == 2, seen
+    assert seen[0] is None, "the main agent must keep its global dream cycle"
+    assert str(seen[1]).endswith("agent-profiles/finance"), seen
+    assert not any("engineering" in (str(home) or "") for home in seen)
+
+
+def test_explicit_profile_opt_in_keeps_global_behavior(tmp_path, monkeypatch):
+    enabled = _mk_profile(tmp_path, "engineering")
+    _set_dreaming_enabled(enabled, True)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    seen = []
+
+    async def fake_cycle(*, force=False, config=None, db_path=None, store=None):
+        seen.append(get_hermes_home_override())
+        return DreamRunSummary()
+
+    monkeypatch.setattr(runner, "run_dream_cycle", fake_cycle)
+    asyncio.run(run_dream_cycle_all_profiles(force=True))
+
+    assert len(seen) == 2, seen
+    assert seen[0] is None
+    assert str(seen[1]).endswith("agent-profiles/engineering")
+
+
+def test_malformed_profile_config_fails_closed(tmp_path, monkeypatch):
+    malformed = _mk_profile(tmp_path, "engineering")
+    (malformed / "config.yaml").write_text("dreaming: [\n", encoding="utf-8")
+    _mk_profile(tmp_path, "finance")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    seen = []
+
+    async def fake_cycle(*, force=False, config=None, db_path=None, store=None):
+        seen.append(get_hermes_home_override())
+        return DreamRunSummary()
+
+    monkeypatch.setattr(runner, "run_dream_cycle", fake_cycle)
+    asyncio.run(run_dream_cycle_all_profiles(force=True))
+
+    assert len(seen) == 2, seen
+    assert seen[0] is None
+    assert str(seen[1]).endswith("agent-profiles/finance"), seen
+    assert not any("engineering" in (str(home) or "") for home in seen)

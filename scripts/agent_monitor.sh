@@ -2,10 +2,10 @@
 # agent_monitor.sh — the AGENT FACTORY's monitor + incident-loopback mechanism.
 #
 # The factory's monitor card advertises post-approval tamper detection ("re-hash <slug>
-# vs .factory-manifest.json"). This is the SCRIPT that makes it real, not prose: it
+# vs its active-release receipt"). This is the SCRIPT that makes it real, not prose: it
 # re-computes the canonical hash of the source membrane and compares it to the hash a
-# human approved (recorded in the install manifest). On DRIFT — the bytes changed after
-# the human approved them — it opens an INCIDENT. Because installing an agent is privilege
+# human approved (recorded in the per-agent release receipt). On DRIFT — the bytes
+# changed after the human approved them — it opens an INCIDENT. Because installing an agent is privilege
 # minting, a drift must ESCALATE TO A HUMAN (an unassigned incident card), never
 # auto-remediate: only a human decides to re-approve the new bytes, revert, or revoke.
 #
@@ -42,7 +42,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 VERIFY="$SCRIPT_DIR/agent_factory_verify.sh"
 [ -z "$SLUG" ] && { echo "agent_monitor.sh: --slug is required" >&2; exit 64; }
 
-MANIFEST="$HOME_DIR/agents/.factory-manifest.json"
+MANIFEST="$HOME_DIR/agents/$SLUG.factory.json"
 
 # --- 1. installed? ----------------------------------------------------------------
 missing=""
@@ -60,7 +60,7 @@ import json, os, sys
 mf, slug = sys.argv[1], sys.argv[2]
 try:
     d = json.load(open(mf)) if os.path.isfile(mf) else {}
-    print((d.get(slug) or {}).get("content_hash", "") if isinstance(d, dict) else "")
+    print(d.get("content_hash", "") if isinstance(d, dict) else "")
 except Exception:
     print("")
 PY

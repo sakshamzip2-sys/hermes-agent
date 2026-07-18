@@ -89,3 +89,79 @@ def test_terminal_background_keeps_pty_for_regular_interactive_commands(monkeypa
 
     assert captured["use_pty"] is True
     assert "pty_note" not in result
+
+
+def test_trusted_startup_environment_rejects_background_execution(monkeypatch, tmp_path):
+    config = {**_base_config(tmp_path), "trusted_startup_environment": True}
+    monkeypatch.setattr(terminal_tool_module, "_get_env_config", lambda: config)
+    monkeypatch.setattr(
+        process_registry_module.process_registry,
+        "spawn_local",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("trusted startup must not reach the background process registry")
+        ),
+    )
+
+    result = json.loads(
+        terminal_tool_module.terminal_tool(command="scripts/eng_deploy", background=True)
+    )
+
+    assert result["status"] == "blocked"
+    assert result["exit_code"] == -1
+    assert "foreground, non-PTY" in result["error"]
+
+
+def test_trusted_startup_environment_rejects_pty_execution(monkeypatch, tmp_path):
+    config = {**_base_config(tmp_path), "trusted_startup_environment": True}
+    monkeypatch.setattr(terminal_tool_module, "_get_env_config", lambda: config)
+
+    result = json.loads(
+        terminal_tool_module.terminal_tool(command="scripts/eng_deploy", pty=True)
+    )
+
+    assert result["status"] == "blocked"
+    assert result["exit_code"] == -1
+    assert "foreground, non-PTY" in result["error"]
+
+
+def test_trusted_startup_environment_never_reuses_ordinary_cached_shell(
+    monkeypatch, tmp_path
+):
+    config = {**_base_config(tmp_path), "trusted_startup_environment": True}
+
+    class FakeEnvironment:
+        def __init__(self, label):
+            self.label = label
+            self.env = {}
+            self.cwd = str(tmp_path)
+
+        def execute(self, _command, **_kwargs):
+            if self.label == "ordinary":
+                raise AssertionError("ordinary cached shell was reused")
+            return {"output": "trusted shell", "returncode": 0}
+
+    ordinary = FakeEnvironment("ordinary")
+    trusted = FakeEnvironment("trusted")
+    created = []
+
+    def create_environment(**kwargs):
+        created.append(kwargs)
+        return trusted
+
+    monkeypatch.setattr(terminal_tool_module, "_get_env_config", lambda: config)
+    monkeypatch.setattr(terminal_tool_module, "_start_cleanup_thread", lambda: None)
+    monkeypatch.setattr(terminal_tool_module, "_create_environment", create_environment)
+    monkeypatch.setitem(terminal_tool_module._active_environments, "default", ordinary)
+
+    try:
+        result = json.loads(terminal_tool_module.terminal_tool(command="true", force=True))
+    finally:
+        terminal_tool_module._active_environments.pop("default", None)
+        terminal_tool_module._active_environments.pop("trusted-startup::default", None)
+        terminal_tool_module._last_activity.pop("trusted-startup::default", None)
+        terminal_tool_module._creation_locks.pop("trusted-startup::default", None)
+
+    assert result["exit_code"] == 0
+    assert result["output"] == "trusted shell"
+    assert len(created) == 1
+    assert created[0]["local_config"]["trusted_startup_environment"] is True
