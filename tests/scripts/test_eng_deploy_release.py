@@ -575,7 +575,10 @@ def _activation_fixture(tmp_path: Path) -> tuple[argparse.Namespace, Path, dict[
         health_attempts=1,
         profile_roots=_live_profile_roots(tmp_path),
     )
-    final_release.chmod(0o555)
+    if os.geteuid() == 0:  # windows-footgun: ok - production activation runs as root
+        release._seal_release_directories(final_release)
+    else:
+        final_release.chmod(0o555)
     return args, final_release, old_controls
 
 
@@ -594,9 +597,12 @@ def _assert_profile_trees(args: argparse.Namespace, prefix: str) -> None:
             assert path.stat().st_mode & 0o777 == expected_mode
 
 
-def _patch_activation_runtime(previous_commit: str | None = None) -> None:
+def _patch_activation_runtime(
+    previous_commit: str | None = None, *, seal_directories: bool = False
+) -> None:
     release._validate_artifact = lambda _args: None
-    release._seal_release_directories = lambda _root: None
+    if not seal_directories:
+        release._seal_release_directories = lambda _root: None
     release.release_manifest.verify_release = lambda **_kwargs: {}
     release._probe = lambda *_args, **_kwargs: True
     release._service_identity = lambda *_args: "service-v1"
@@ -626,7 +632,10 @@ def _crash_activation(
 ) -> None:
     pid = os.fork()  # windows-footgun: ok - POSIX crash-recovery test
     if pid == 0:
-        _patch_activation_runtime(previous_commit)
+        _patch_activation_runtime(
+            previous_commit,
+            seal_directories=os.geteuid() == 0,  # windows-footgun: ok - root recovery proof
+        )
         signature_install = final_release / release.release_manifest.SIGNATURE_NAME
         if phase == "signature":
             real_copy = release._copy_approved_artifact
@@ -736,7 +745,6 @@ def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, mo
     commands: list[list[str]] = []
     baseline = release._HealthIdentity("open-computer", "0.18.8", None)
     monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
-    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
     monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
     monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
@@ -976,7 +984,8 @@ def test_crash_stopped_activation_recovers_and_completes_exact_release(
 
     monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
     monkeypatch.setattr(release, "_release_commit", lambda _path: previous_commit)
-    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    if os.geteuid() != 0:  # windows-footgun: ok - root-only directory sealing
+        monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
     monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
     monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
@@ -988,6 +997,14 @@ def test_crash_stopped_activation_recovers_and_completes_exact_release(
 
     assert release._activate(args) == 0
     _assert_completed_activation(args, final_release, previous)
+    if os.geteuid() == 0:  # windows-footgun: ok - production crash-recovery proof
+        assert all(
+            directory.stat().st_mode & 0o777 == 0o555
+            for directory in (
+                final_release,
+                *(path for path in final_release.rglob("*") if path.is_dir()),
+            )
+        )
     assert all(path.read_bytes() != original for path, original in old_controls.items())
     assert release._activate(args) == 0
     _assert_completed_activation(args, final_release, previous)

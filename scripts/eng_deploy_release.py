@@ -521,6 +521,7 @@ def _seal_release_directories(root: Path) -> None:
     directories = [root, *(path for path in root.rglob("*") if path.is_dir() and not path.is_symlink())]
     for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
         os.chmod(directory, 0o555)
+        _fsync_directory(directory)
 
 
 def _profile_tree_map(root: Path) -> dict[str, Path]:
@@ -1063,6 +1064,7 @@ def _write_release_manifest(path: Path, payload: dict[str, object]) -> None:
         release_manifest.write_manifest(path, payload)
     finally:
         os.chmod(release_root, 0o555)
+        _fsync_directory(release_root)
         _fsync_directory(release_root.parent)
 
 
@@ -1078,6 +1080,7 @@ def _install_release_signature(
         _copy_approved_artifact(source, destination, expected_sha256)
     finally:
         os.chmod(release_root, 0o555)
+        _fsync_directory(release_root)
         _fsync_directory(release_root.parent)
 
 
@@ -1091,6 +1094,7 @@ def _remove_release_signature(signature: Path, expected_sha256: str) -> None:
         _fsync_directory(release_root)
     finally:
         os.chmod(release_root, 0o555)
+        _fsync_directory(release_root)
         _fsync_directory(release_root.parent)
 
 
