@@ -1,0 +1,11 @@
+[Unit]
+Description=Run OpenComputer dead-man readiness heartbeat every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=true
+Unit=opencomputer-heartbeat.service
+
+[Install]
+WantedBy=timers.target

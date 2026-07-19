@@ -1,0 +1,32 @@
+[Unit]
+Description=OpenComputer liveness and deep-readiness gate for dead-man heartbeat
+After=network-online.target hermes-gateway.service
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/root/ops/heartbeat.sh --env-file /root/ops/heartbeat.env --watchdog /root/ops/watchdog.sh --watchdog-env-file /root/ops/watchdog.env
+TimeoutStartSec=1min
+User=root
+UMask=0077
+StateDirectory=opencomputer-watchdog
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=-/var/lib/opencomputer-watchdog

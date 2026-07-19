@@ -1,0 +1,29 @@
+[Unit]
+Description=Create encrypted off-host OpenComputer state backup
+After=hermes-gateway.service hermes-opencli-browser.service network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/root/ops/backup-hermes-state.sh --output-dir /var/backups/opencomputer/ciphertext --quiesce-service hermes-opencli-browser.service --quiesce-service hermes-gateway.service
+TimeoutStartSec=30min
+User=root
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=-/var/backups/opencomputer -/run/opencomputer-ops -/run/systemd
