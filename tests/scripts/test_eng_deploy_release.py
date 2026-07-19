@@ -846,6 +846,111 @@ def test_failed_first_activation_restores_original_controls(tmp_path: Path, monk
     assert not list(args.ledger_root.glob("*.json")) if args.ledger_root.exists() else True
 
 
+def test_failed_first_activation_accepts_restarted_service_with_same_unit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    args, _final_release, _old_controls = _activation_fixture(tmp_path)
+    baseline = release._HealthIdentity("open-computer", "0.18.8", None)
+    show_calls = 0
+    restart_calls = 0
+
+    def run(command: list[str], **_kwargs) -> subprocess.CompletedProcess:
+        nonlocal restart_calls, show_calls
+        if command[1:4] == ["is-active", "--quiet", args.service]:
+            return subprocess.CompletedProcess(command, 0)
+        if command[1] == "show":
+            show_calls += 1
+            stdout = (
+                "ExecStart={ path=/old/python ; argv[]=/old/python -m gateway ; "
+                "ignore_errors=no ; start_time=[now] ; stop_time=[n/a] ; "
+                f"pid={100 + show_calls} ; code=(null) ; status=0/0 }}\n"
+                "FragmentPath=/etc/systemd/system/hermes-gateway.service\n"
+                "DropInPaths=/etc/systemd/system/hermes-gateway.service.d/old.conf\n"
+            )
+            return subprocess.CompletedProcess(command, 0, stdout=stdout)
+        if command[1:3] == ["restart", args.service]:
+            restart_calls += 1
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release, "_capture_health_identity", lambda _url: baseline)
+    monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(release, "_run", run)
+
+    def reject_stale_runtime_config(**_kwargs) -> None:
+        raise release.release_manifest.ManifestError(
+            "runtime config digest mismatch: /root/.hermes/config.yaml"
+        )
+
+    monkeypatch.setattr(
+        release.release_manifest,
+        "verify_release",
+        reject_stale_runtime_config,
+    )
+
+    with pytest.raises(
+        release.release_manifest.ManifestError,
+        match="runtime config digest mismatch",
+    ):
+        release._activate(args)
+
+    assert show_calls == 2
+    assert restart_calls == 1
+    assert not list(args.ledger_root.glob(".*activation*"))
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("start_time=[before]", "start_time=[after]"),
+        ("stop_time=[before]", "stop_time=[after]"),
+        ("pid=101", "pid=202"),
+        ("code=(exited)", "code=(killed)"),
+        ("status=0/0", "status=1/FAILURE"),
+    ],
+)
+def test_service_identity_normalization_ignores_process_metadata(
+    old: str, new: str
+) -> None:
+    identity = (
+        "ExecStart={ path=/old/python ; argv[]=/old/python -m gateway ; "
+        "ignore_errors=no ; start_time=[before] ; stop_time=[before] ; "
+        "pid=101 ; code=(exited) ; status=0/0 }\n"
+        "FragmentPath=/etc/systemd/system/hermes-gateway.service\n"
+        "DropInPaths=/etc/systemd/system/hermes-gateway.service.d/old.conf\n"
+    )
+
+    assert release._same_service_identity(identity.replace(old, new), identity)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("path=/old/python", "path=/attacker/python"),
+        ("argv[]=/old/python -m gateway", "argv[]=/attacker/python -m gateway"),
+        ("ignore_errors=no", "ignore_errors=yes"),
+        (
+            "FragmentPath=/etc/systemd/system/hermes-gateway.service",
+            "FragmentPath=/tmp/attacker.service",
+        ),
+        ("old.conf", "attacker.conf"),
+    ],
+)
+def test_service_identity_normalization_retains_configuration(
+    old: str, new: str
+) -> None:
+    identity = (
+        "ExecStart={ path=/old/python ; argv[]=/old/python -m gateway ; "
+        "ignore_errors=no ; start_time=[before] ; stop_time=[n/a] ; "
+        "pid=101 ; code=(null) ; status=0/0 }\n"
+        "FragmentPath=/etc/systemd/system/hermes-gateway.service\n"
+        "DropInPaths=/etc/systemd/system/hermes-gateway.service.d/old.conf\n"
+    )
+
+    assert not release._same_service_identity(identity.replace(old, new), identity)
+
+
 def test_failed_first_activation_rejects_changed_systemd_identity(
     tmp_path: Path, monkeypatch
 ) -> None:
