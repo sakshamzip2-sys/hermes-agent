@@ -1,0 +1,29 @@
+[Unit]
+Description=Rotate high-volume OpenComputer container logs
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/sbin/logrotate -s /var/lib/opencomputer/logrotate.status /etc/logrotate.d/docker-containers
+TimeoutStartSec=2min
+User=root
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+RestrictAddressFamilies=
+ReadWritePaths=-/var/lib/docker/containers -/var/lib/opencomputer

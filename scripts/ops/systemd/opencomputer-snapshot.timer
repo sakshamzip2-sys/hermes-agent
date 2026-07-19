@@ -1,0 +1,11 @@
+[Unit]
+Description=Create nightly bounded Hetzner snapshot for Maya
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+Unit=opencomputer-snapshot.service
+
+[Install]
+WantedBy=timers.target

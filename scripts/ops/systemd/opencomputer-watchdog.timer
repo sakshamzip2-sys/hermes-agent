@@ -1,0 +1,12 @@
+[Unit]
+Description=Run OpenComputer production watchdog every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Persistent=true
+Unit=opencomputer-watchdog.service
+
+[Install]
+WantedBy=timers.target

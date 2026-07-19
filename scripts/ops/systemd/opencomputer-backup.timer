@@ -1,0 +1,11 @@
+[Unit]
+Description=Create nightly encrypted OpenComputer state backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+Unit=opencomputer-backup.service
+
+[Install]
+WantedBy=timers.target

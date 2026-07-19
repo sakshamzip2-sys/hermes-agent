@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for runaway OpenComputer container logs every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+Persistent=true
+Unit=opencomputer-container-log-guard.service
+
+[Install]
+WantedBy=timers.target
