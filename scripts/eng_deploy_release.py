@@ -47,8 +47,11 @@ DEFAULT_UNIT_INSTALL = Path(
 )
 DEFAULT_PUBLIC_KEY = Path("/root/.hermes/release-manifest/public-key.pem")
 DEFAULT_LEDGER_ROOT = Path("/var/lib/opencomputer/deploy-ledger")
+DEFAULT_LAZY_INSTALL_ROOT = Path("/var/lib/opencomputer/hermes-lazy-packages")
 DEFAULT_LOCK = Path("/run/lock/opencomputer-hermes-deploy.lock")
 DEFAULT_UV_BIN = Path("/root/.local/uv-runner/bin/uv")
+DEFAULT_SERVICE = "hermes-gateway.service"
+DEFAULT_HEALTH_URL = "http://127.0.0.1:8642/health"
 DEFAULT_PROFILE_ROOTS = (
     Path("/root/.hermes/profiles"),
     Path("/root/.hermes/agent-profiles"),
@@ -60,6 +63,7 @@ DEFAULT_REVIEW_EXECUTABLES = {
     "ssh_executable": Path("/usr/bin/ssh"),
     "scp_executable": Path("/usr/bin/scp"),
 }
+RELEASE_UV = Path("control/uv")
 GIT_BIN = Path("/usr/bin/git")
 _TRUSTED_GIT_OPTIONS = (
     "--no-replace-objects",
@@ -71,6 +75,13 @@ _TRUSTED_GIT_OPTIONS = (
 ALLOWED_HEALTH_HOSTS = {"127.0.0.1", "localhost", "::1"}
 HEALTH_PORT = 8642
 HEALTH_PATH = "/health"
+LAZY_ABI_STAMP = ".python-abi"
+LAZY_INSTALL_LOCK = ".install.lock"
+LAZY_RETIRED_MARKER = ".retired"
+LAZY_GENERATIONS = ".generations"
+LAZY_GENERATION_LEASE = ".generation.lease"
+LAZY_GENERATION_RE = re.compile(r"^[0-9a-f]{32}$")
+LAZY_ABI_STAMP_RE = re.compile(r"^[0-9]+\.[0-9]+:[^\x00\r\n]{0,512}$")
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -156,6 +167,42 @@ def _assert_secure_owned_path(path: Path, *, directory: bool) -> os.stat_result:
     if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise RuntimeError(f"deployment path is group/world writable: {path}")
     return metadata
+
+
+def _assert_secure_owned_path_components(
+    path: Path, *, allow_missing_leaf: bool = False
+) -> None:
+    if not path.is_absolute() or Path(os.path.abspath(path)) != path:
+        raise RuntimeError(f"deployment path is not absolute and normalized: {path}")
+    current = Path(path.anchor)
+    for index, component in enumerate(path.parts[1:]):
+        current /= component
+        leaf = index == len(path.parts[1:]) - 1
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            if allow_missing_leaf and leaf:
+                return
+            raise
+        if stat.S_ISLNK(metadata.st_mode):
+            raise RuntimeError(f"deployment path contains a symlink: {current}")
+        if metadata.st_uid not in {0, _effective_uid()}:
+            raise RuntimeError(f"deployment path has an unsafe owner: {current}")
+        sticky_root_directory = (
+            stat.S_ISDIR(metadata.st_mode)
+            and metadata.st_uid == 0
+            and bool(metadata.st_mode & stat.S_ISVTX)
+            and not leaf
+        )
+        if (
+            metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            and not sticky_root_directory
+        ):
+            raise RuntimeError(
+                f"deployment path is group/world writable: {current}"
+            )
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise RuntimeError(f"deployment path component is not a directory: {current}")
 
 
 @contextlib.contextmanager
@@ -407,6 +454,10 @@ def _same_service_identity(observed: str, expected: str) -> bool:
     return _stable_service_identity(observed) == _stable_service_identity(expected)
 
 
+class _HealthProbeUnavailable(RuntimeError):
+    pass
+
+
 def _probe(
     url: str,
     commit: str | None,
@@ -414,9 +465,12 @@ def _probe(
     *,
     expected_identity: _HealthIdentity | None = None,
 ) -> bool:
+    received_response = False
+    last_unavailable: BaseException | None = None
     for attempt in range(attempts):
         try:
             status, payload = _read_health(url)
+            received_response = True
             if status == 200 and payload.get("status") == "ok":
                 identity_matches = expected_identity is None or (
                     _health_identity(payload) == expected_identity
@@ -425,10 +479,23 @@ def _probe(
                     commit is None or payload.get("git_commit") == commit
                 ):
                     return True
-        except Exception:
-            pass
+        except urllib.error.HTTPError:
+            received_response = True
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+        ) as exc:
+            last_unavailable = exc
+        except (RuntimeError, ValueError, TypeError, UnicodeError):
+            received_response = True
         if attempt + 1 < attempts:
             time.sleep(10)
+    if not received_response:
+        raise _HealthProbeUnavailable(
+            "health endpoint was unavailable for every verification attempt"
+        ) from last_unavailable
     return False
 
 
@@ -484,7 +551,12 @@ def _optional_current_release(link: Path, release_root: Path) -> Path | None:
 
 
 def _prune_releases(
-    root: Path, active: Path, *, protected: tuple[Path, ...] = (), keep: int = 3
+    root: Path,
+    active: Path,
+    *,
+    protected: tuple[Path, ...] = (),
+    keep: int = 3,
+    lazy_root: Path | None = None,
 ) -> None:
     releases = sorted(
         (item for item in root.iterdir() if item.is_dir() and not item.name.startswith(".")),
@@ -499,6 +571,225 @@ def _prune_releases(
         if release in retained:
             continue
         shutil.rmtree(release)
+    if lazy_root is not None:
+        _prune_lazy_install_targets(
+            lazy_root, retained_release_names={release.name for release in retained}
+        )
+
+
+def _open_lazy_install_lock(
+    root: Path, release_name: str, *, blocking: bool
+) -> int:
+    lock_path = root / f".{release_name}{LAZY_INSTALL_LOCK}"
+    fd = os.open(
+        lock_path,
+        os.O_RDWR
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
+    try:
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != _effective_uid()
+            or metadata.st_nlink != 1
+            or metadata.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
+        ):
+            raise RuntimeError("unsafe install-lock metadata")
+        operation = fcntl.LOCK_EX
+        if not blocking:
+            operation |= fcntl.LOCK_NB
+        fcntl.flock(fd, operation)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _close_locked_fd(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _try_lock_lazy_generations(target: Path) -> list[int] | None:
+    generations = target / LAZY_GENERATIONS
+    if not (generations.exists() or generations.is_symlink()):
+        return []
+    locked: list[int] = []
+    try:
+        _assert_secure_owned_path(generations, directory=True)
+        for generation in generations.iterdir():
+            if LAZY_GENERATION_RE.fullmatch(generation.name) is None:
+                raise RuntimeError("unexpected lazy-generation entry")
+            _assert_secure_owned_path(generation, directory=True)
+            lease = generation / LAZY_GENERATION_LEASE
+            lease_fd = os.open(
+                lease,
+                os.O_RDWR
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+            )
+            try:
+                metadata = os.fstat(lease_fd)
+                if (
+                    not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_uid != _effective_uid()
+                    or metadata.st_nlink != 1
+                    or metadata.st_mode & (stat.S_IRWXG | stat.S_IRWXO)
+                ):
+                    raise RuntimeError("unsafe generation-lease metadata")
+                fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException:
+                os.close(lease_fd)
+                raise
+            locked.append(lease_fd)
+        return locked
+    except (BlockingIOError, FileNotFoundError, OSError, RuntimeError):
+        for fd in locked:
+            _close_locked_fd(fd)
+        return None
+
+
+def _unretire_lazy_install_target(root: Path, release_name: str) -> None:
+    if re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{16}", release_name) is None:
+        raise RuntimeError("invalid lazy-store release name")
+    _assert_secure_owned_path(root, directory=True)
+    lock_fd = _open_lazy_install_lock(root, release_name, blocking=True)
+    generation_fds: list[int] = []
+    try:
+        retired = root / f".{release_name}{LAZY_RETIRED_MARKER}"
+        if not (retired.exists() or retired.is_symlink()):
+            return
+        metadata = _assert_secure_owned_path(retired, directory=False)
+        if metadata.st_nlink != 1 or metadata.st_size > 1024:
+            raise RuntimeError("unsafe lazy-store retirement marker metadata")
+        if retired.read_text(encoding="ascii").strip() != release_name:
+            raise RuntimeError("lazy-store retirement marker does not match release")
+        target = root / release_name
+        if target.exists() or target.is_symlink():
+            _assert_secure_owned_path(target, directory=True)
+            locked_generations = _try_lock_lazy_generations(target)
+            if locked_generations is None:
+                raise RuntimeError(
+                    "retired lazy store still has active or unverifiable generations"
+                )
+            generation_fds = locked_generations
+            _remove_secure_path(target, directory=True)
+        retired.unlink()
+        _fsync_directory(root)
+    finally:
+        for generation_fd in generation_fds:
+            _close_locked_fd(generation_fd)
+        _close_locked_fd(lock_fd)
+
+
+def _prune_lazy_install_targets(
+    root: Path, *, retained_release_names: set[str]
+) -> None:
+    if not (root.exists() or root.is_symlink()):
+        return
+    _assert_secure_owned_path(root, directory=True)
+    for target in root.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{40}-[0-9a-f]{16}", target.name):
+            continue
+        _assert_secure_owned_path(target, directory=True)
+        if target.name in retained_release_names:
+            continue
+        marker = target / LAZY_ABI_STAMP
+        try:
+            fd = os.open(
+                marker,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+            )
+            try:
+                metadata = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_uid != _effective_uid()
+                    or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                    or metadata.st_size > 1024
+                ):
+                    raise RuntimeError("unsafe marker metadata")
+                marker_value = os.read(fd, 1025).decode("utf-8").strip()
+            finally:
+                os.close(fd)
+            if LAZY_ABI_STAMP_RE.fullmatch(marker_value) is None:
+                raise RuntimeError("invalid marker value")
+        except (FileNotFoundError, OSError, RuntimeError, UnicodeDecodeError) as exc:
+            print(
+                "release: WARNING: preserving unverified lazy package target "
+                f"{target}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        lock_fd = -1
+        try:
+            lock_fd = _open_lazy_install_lock(
+                root, target.name, blocking=False
+            )
+        except (BlockingIOError, OSError, RuntimeError) as exc:
+            print(
+                "release: WARNING: preserving busy or unverifiable lazy package "
+                f"target {target}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        generation_fds = _try_lock_lazy_generations(target)
+        if generation_fds is None:
+            _close_locked_fd(lock_fd)
+            print(
+                "release: WARNING: preserving lazy package target with active or "
+                f"unverifiable generations {target}",
+                file=sys.stderr,
+            )
+            continue
+        try:
+            retired = root / f".{target.name}{LAZY_RETIRED_MARKER}"
+            if retired.exists() or retired.is_symlink():
+                _assert_secure_owned_path(retired, directory=False)
+            else:
+                retired_fd = os.open(
+                    retired,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                )
+                try:
+                    os.fchmod(retired_fd, 0o600)
+                    payload = memoryview(f"{target.name}\n".encode("ascii"))
+                    while payload:
+                        written = os.write(retired_fd, payload)
+                        if written <= 0:
+                            raise OSError(
+                                "short write while publishing lazy-store retirement"
+                            )
+                        payload = payload[written:]
+                    os.fsync(retired_fd)
+                finally:
+                    os.close(retired_fd)
+                _fsync_directory(root)
+            _remove_secure_path(target, directory=True)
+            staging_pattern = re.compile(
+                rf"^\.{re.escape(target.name)}\.install-[0-9a-f]{{32}}$"
+            )
+            for staging in root.iterdir():
+                if staging_pattern.fullmatch(staging.name) is None:
+                    continue
+                _assert_secure_owned_path(staging, directory=True)
+                _remove_secure_path(staging, directory=True)
+        finally:
+            for generation_fd in generation_fds:
+                _close_locked_fd(generation_fd)
+            _close_locked_fd(lock_fd)
 
 
 def _validate_artifact(args: argparse.Namespace) -> None:
@@ -939,6 +1230,13 @@ def _prepare(args: argparse.Namespace) -> int:
                     "PYTHONDONTWRITEBYTECODE": "1",
                     "PYTHONNOUSERSITE": "1",
                 }
+                for inherited in (
+                    "PYTHONPATH",
+                    "PYTHONHOME",
+                    "PYTHONSTARTUP",
+                    "PYTHONINSPECT",
+                ):
+                    env.pop(inherited, None)
                 try:
                     _run(
                         [
@@ -970,13 +1268,28 @@ def _prepare(args: argparse.Namespace) -> int:
                         env=env,
                     )
                     _write_identity(release_python, args.commit)
+                    smoke_root = temporary_root / "smoke"
+                    smoke_root.mkdir(mode=0o700)
                     _run(
                         [
                             os.fspath(release_python),
+                            "-I",
                             "-c",
-                            "import gateway.platforms.api_server, hermes_cli.main",
+                            (
+                                "import pathlib, sys\n"
+                                "import gateway.platforms.api_server as gateway_module\n"
+                                "import hermes_cli.main as cli_module\n"
+                                "root = pathlib.Path(sys.argv[1]).resolve()\n"
+                                "for module in (gateway_module, cli_module):\n"
+                                "    source = pathlib.Path(module.__file__).resolve()\n"
+                                "    if not source.is_relative_to(root):\n"
+                                "        raise SystemExit("
+                                "f'prepare smoke imported outside release: {source}')\n"
+                            ),
+                            os.fspath(final_release),
                         ],
                         env=env,
+                        cwd=smoke_root,
                     )
                     hermes = final_release / "bin" / "hermes"
                     if not _entrypoint_is_bound(hermes, release_python):
@@ -991,6 +1304,7 @@ def _prepare(args: argparse.Namespace) -> int:
                     launcher = control_dir / RELEASE_LAUNCHER.name
                     verifier = control_dir / RELEASE_VERIFIER.name
                     unit = control_dir / RELEASE_UNIT.name
+                    release_uv = final_release / RELEASE_UV
                     control_sources = {
                         launcher: worktree
                         / "scripts"
@@ -1001,6 +1315,7 @@ def _prepare(args: argparse.Namespace) -> int:
                         / "scripts"
                         / "release"
                         / "hermes-gateway-release.conf",
+                        release_uv: args.uv_bin,
                     }
                     for destination, source in control_sources.items():
                         _assert_secure_owned_path(source, directory=False)
@@ -1008,6 +1323,7 @@ def _prepare(args: argparse.Namespace) -> int:
                     os.chmod(launcher, 0o555)
                     os.chmod(verifier, 0o444)
                     os.chmod(unit, 0o444)
+                    os.chmod(release_uv, 0o555)
                     operator_source = final_release / "operator-source"
                     _materialize_operator_source(args.repo, args.commit, operator_source)
                     for bytecode in final_release.rglob("*.py[co]"):
@@ -1113,10 +1429,17 @@ def _install_release_signature(
         _fsync_directory(release_root.parent)
 
 
-def _remove_release_signature(signature: Path, expected_sha256: str) -> None:
+def _remove_failed_release_signature(signature: Path) -> None:
     release_root = signature.parent
-    if _sha256(signature) != expected_sha256:
-        raise RuntimeError("failed release signature changed during recovery")
+    _assert_secure_owned_path(release_root, directory=True)
+    metadata = signature.lstat()
+    if metadata.st_uid != _effective_uid():
+        raise RuntimeError("failed release signature has an unsafe owner")
+    if stat.S_ISREG(metadata.st_mode):
+        if metadata.st_nlink != 1:
+            raise RuntimeError("failed release signature has unsafe hard links")
+    elif not stat.S_ISLNK(metadata.st_mode):
+        raise RuntimeError("failed release signature has an unsafe type")
     os.chmod(release_root, 0o755)
     try:
         signature.unlink()
@@ -1166,19 +1489,26 @@ def _release_commit(path: Path) -> str:
 def _write_ledger(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.unlink(missing_ok=True)
+    fd = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o444,
+    )
     try:
         with os.fdopen(fd, "wb", closefd=False) as handle:
             handle.write(data)
             handle.flush()
+            os.fchmod(handle.fileno(), 0o444)
             os.fsync(handle.fileno())
+        os.link(temporary, path, follow_symlinks=False)
+        _fsync_directory(path.parent)
     finally:
         os.close(fd)
-    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
+        if temporary.exists() or temporary.is_symlink():
+            temporary.unlink()
+            _fsync_directory(path.parent)
 
 
 class _ProfileTarget(NamedTuple):
@@ -1188,29 +1518,24 @@ class _ProfileTarget(NamedTuple):
     mode: int
 
 
-def _profile_targets(
+def _profile_target_layout(
     payload_root: Path, profile_roots: tuple[Path, ...]
 ) -> list[_ProfileTarget]:
     targets: list[_ProfileTarget] = []
     for root in profile_roots:
-        _assert_secure_owned_path(root, directory=True)
         for profile, skills in PROFILE_SKILLS.items():
             skills_root = root / profile / "skills"
-            _assert_secure_owned_path(root / profile, directory=True)
-            _assert_secure_owned_path(skills_root, directory=True)
             for skill in skills:
                 source = payload_root / profile / "skills" / skill
-                metadata = _assert_secure_owned_path(source, directory=True)
                 targets.append(
                     _ProfileTarget(
                         source,
                         skills_root / skill,
                         True,
-                        stat.S_IMODE(metadata.st_mode),
+                        0,
                     )
                 )
         runtime_root = root / "engineering" / "runtime"
-        _assert_secure_owned_path(runtime_root, directory=True)
         for name, mode in (
             ("eng_review_workflow", 0o555),
             ("eng_eval", 0o555),
@@ -1218,8 +1543,24 @@ def _profile_targets(
             ("review-runtime.json", 0o600),
         ):
             source = payload_root / "engineering" / "runtime" / name
-            _assert_secure_owned_path(source, directory=False)
             targets.append(_ProfileTarget(source, runtime_root / name, False, mode))
+    return targets
+
+
+def _profile_targets(
+    payload_root: Path, profile_roots: tuple[Path, ...]
+) -> list[_ProfileTarget]:
+    for root in profile_roots:
+        _assert_secure_owned_path(root, directory=True)
+        for profile in PROFILE_SKILLS:
+            _assert_secure_owned_path(root / profile, directory=True)
+            _assert_secure_owned_path(root / profile / "skills", directory=True)
+        _assert_secure_owned_path(root / "engineering" / "runtime", directory=True)
+    targets: list[_ProfileTarget] = []
+    for item in _profile_target_layout(payload_root, profile_roots):
+        metadata = _assert_secure_owned_path(item.source, directory=item.directory)
+        mode = stat.S_IMODE(metadata.st_mode) if item.directory else item.mode
+        targets.append(item._replace(mode=mode))
     return targets
 
 
@@ -1375,6 +1716,96 @@ def _activation_binding(
             for item in profile_targets
         ],
     }
+
+
+def _recovery_binding(
+    journal: dict[str, object],
+    args: argparse.Namespace,
+    final_release: Path,
+    profile_roots: tuple[Path, ...],
+) -> tuple[dict[str, object], list[_ProfileTarget]]:
+    """Recover the root-owned transaction binding without reading candidate files."""
+    binding = journal.get("binding")
+    if not isinstance(binding, dict):
+        raise RuntimeError("activation journal binding is invalid")
+    binding_sha256 = journal.get("binding_sha256")
+    if (
+        not isinstance(binding_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", binding_sha256)
+        or _binding_digest(binding) != binding_sha256
+    ):
+        raise RuntimeError("activation journal binding digest is invalid")
+    exact = {
+        "schema_version": 1,
+        "git_commit": args.commit,
+        "artifact_basename": args.artifact.name,
+        "artifact_sha256": args.artifact_sha256,
+        "manifest_sha256": args.manifest_sha256,
+        "signature_sha256": args.signature_sha256,
+        "release_public_key_sha256": args.release_public_key_sha256,
+        "signature_source": os.fspath(args.signature),
+        "public_key": os.fspath(args.public_key),
+        "release_root": os.fspath(args.release_root),
+        "release": os.fspath(final_release),
+        "current_link": os.fspath(args.current_link),
+        "previous_link": os.fspath(args.previous_link),
+        "ledger_root": os.fspath(args.ledger_root),
+        "service": args.service,
+        "health_url": args.health_url,
+    }
+    if set(binding) != {*exact, "tree_sha256", "controls", "profiles"} or any(
+        binding.get(key) != value for key, value in exact.items()
+    ):
+        raise RuntimeError("activation journal binding does not match the approved deployment")
+    if not isinstance(binding.get("tree_sha256"), str) or not re.fullmatch(
+        r"[0-9a-f]{64}", str(binding["tree_sha256"])
+    ):
+        raise RuntimeError("activation journal tree digest is invalid")
+
+    expected_controls = (
+        (args.launcher_install, final_release / RELEASE_LAUNCHER, 0o555),
+        (args.verifier_install, final_release / RELEASE_VERIFIER, 0o555),
+        (args.unit_install, final_release / RELEASE_UNIT, 0o444),
+    )
+    controls = binding.get("controls")
+    if not isinstance(controls, list) or len(controls) != len(expected_controls):
+        raise RuntimeError("activation journal control binding is invalid")
+    for item, (target, source, mode) in zip(
+        controls, expected_controls, strict=True
+    ):
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"target", "source", "digest", "mode"}
+            or item.get("target") != os.fspath(target)
+            or item.get("source") != os.fspath(source)
+            or item.get("mode") != mode
+            or not isinstance(item.get("digest"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", str(item["digest"]))
+        ):
+            raise RuntimeError("activation journal control binding is invalid")
+
+    profile_targets = _profile_target_layout(
+        final_release / "profile-control", profile_roots
+    )
+    profiles = binding.get("profiles")
+    if not isinstance(profiles, list) or len(profiles) != len(profile_targets):
+        raise RuntimeError("activation journal profile binding is invalid")
+    for item, expected in zip(profiles, profile_targets, strict=True):
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"target", "source", "directory", "digest", "mode"}
+            or item.get("target") != os.fspath(expected.target)
+            or item.get("source") != os.fspath(expected.source)
+            or item.get("directory") is not expected.directory
+            or not isinstance(item.get("digest"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", str(item["digest"]))
+            or not isinstance(item.get("mode"), int)
+            or not 0 <= int(item["mode"]) <= 0o7777
+            or int(item["mode"]) & (stat.S_IWGRP | stat.S_IWOTH)
+            or (not expected.directory and item["mode"] != expected.mode)
+        ):
+            raise RuntimeError("activation journal profile binding is invalid")
+    return binding, profile_targets
 
 
 def _transaction_paths(
@@ -1740,14 +2171,25 @@ def _restore_snapshot(
         (str(entry["digest"]), int(entry["mode"])) if existed else None
     )
     candidate_state = _candidate_state(candidate)
+    owned_symlink = False
     try:
         current_state = _path_state(target, directory=directory)
     except FileNotFoundError:
         current_state = None
+    except RuntimeError:
+        metadata = target.lstat()
+        if stat.S_ISLNK(metadata.st_mode) and metadata.st_uid == _effective_uid():
+            current_state = None
+            owned_symlink = True
+        else:
+            raise
     if current_state not in {None, old_state, candidate_state}:
         raise RuntimeError(f"refusing to replace ambiguous transaction path: {target}")
 
     backup = backup_root / str(entry["backup"])
+    if owned_symlink:
+        target.unlink()
+        _fsync_directory(target.parent)
     if existed:
         if _path_state(backup, directory=directory) != old_state:
             raise RuntimeError(f"activation backup changed: {backup}")
@@ -1793,7 +2235,7 @@ def _restore_snapshot(
         raise RuntimeError(f"activation rollback did not restore exact state: {target}")
 
 
-def _link_resolved(path: Path) -> Path | None:
+def _link_resolved(path: Path, *, strict: bool = True) -> Path | None:
     try:
         metadata = path.lstat()
     except FileNotFoundError:
@@ -1801,7 +2243,7 @@ def _link_resolved(path: Path) -> Path | None:
     if not stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != _effective_uid():
         raise RuntimeError(f"release link has unsafe type or owner: {path}")
     raw = Path(os.readlink(path))
-    return (raw if raw.is_absolute() else path.parent / raw).resolve(strict=True)
+    return (raw if raw.is_absolute() else path.parent / raw).resolve(strict=strict)
 
 
 def _restore_activation_links(
@@ -1810,8 +2252,8 @@ def _restore_activation_links(
     previous: Path | None,
     previous_link: _LinkSnapshot,
 ) -> None:
-    current = _link_resolved(args.current_link)
-    allowed_current = {final_release.resolve(strict=True), previous}
+    current = _link_resolved(args.current_link, strict=False)
+    allowed_current = {final_release.resolve(strict=False), previous}
     if current not in allowed_current:
         raise RuntimeError("current release link has an ambiguous transaction target")
     if previous is None:
@@ -1892,7 +2334,14 @@ def _clear_journal(journal_path: Path, backup_root: Path) -> None:
     _fsync_directory(journal_path.parent)
 
 
-def _recover_prepared_activation(
+def _reseal_failed_release(final_release: Path) -> None:
+    if not (final_release.exists() or final_release.is_symlink()):
+        return
+    _assert_secure_owned_path(final_release, directory=True)
+    _seal_release_directories(final_release)
+
+
+def _recover_uncommitted_activation(
     args: argparse.Namespace,
     final_release: Path,
     binding: dict[str, object],
@@ -1916,7 +2365,7 @@ def _recover_prepared_activation(
         )
         _clear_journal(journal_path, backup_root)
         return
-    if phase != "prepared":
+    if phase not in {"prepared", "health_verified"}:
         raise RuntimeError("activation recovery requested for a committed transaction")
     transaction_id = str(journal["binding_sha256"])
     errors: list[str] = []
@@ -1962,24 +2411,19 @@ def _recover_prepared_activation(
         ),
     )
     if ledger_path.exists() or ledger_path.is_symlink():
-        def remove_ledger() -> None:
-            if _read_secure_json(ledger_path, mode=0o444) != journal["ledger"]:
-                raise RuntimeError("refusing to remove an ambiguous deployment ledger")
-            ledger_path.unlink()
-            _fsync_directory(ledger_path.parent)
-
-        attempt("remove failed deployment ledger", remove_ledger)
+        _verify_ledger(ledger_path, journal["ledger"])
+        raise RuntimeError(
+            "committed deployment ledger prevents activation rollback"
+        )
     signature_install = final_release / release_manifest.SIGNATURE_NAME
     if signature_install.exists() or signature_install.is_symlink():
         attempt(
             "remove failed release signature",
-            lambda: _remove_release_signature(
-                signature_install, args.signature_sha256
-            ),
+            lambda: _remove_failed_release_signature(signature_install),
         )
     attempt(
         "reseal failed release tree",
-        lambda: _seal_release_directories(final_release),
+        lambda: _reseal_failed_release(final_release),
     )
     attempt("reload restored systemd configuration", lambda: _run([args.systemctl, "daemon-reload"]))
     attempt("restart restored service", lambda: _run([args.systemctl, "restart", args.service]))
@@ -1996,6 +2440,105 @@ def _recover_prepared_activation(
     _clear_journal(journal_path, backup_root)
 
 
+class _CandidateActivationInvalid(RuntimeError):
+    pass
+
+
+def _verify_candidate_integrity(
+    args: argparse.Namespace,
+    final_release: Path,
+    binding: dict[str, object],
+) -> None:
+    signature_install = final_release / release_manifest.SIGNATURE_NAME
+    try:
+        _assert_secure_owned_path(signature_install, directory=False)
+        signature_sha256 = _sha256(signature_install)
+    except (FileNotFoundError, RuntimeError) as exc:
+        raise _CandidateActivationInvalid(
+            "deployed release signature is unavailable or unsafe"
+        ) from exc
+    if signature_sha256 != args.signature_sha256:
+        raise _CandidateActivationInvalid(
+            "deployed release signature does not match approval"
+        )
+    try:
+        current_release = _current_release(args.current_link, args.release_root)
+        expected_release = final_release.resolve(strict=True)
+    except (FileNotFoundError, RuntimeError) as exc:
+        raise _CandidateActivationInvalid(
+            "current release selection is unavailable or unsafe"
+        ) from exc
+    if current_release != expected_release:
+        raise _CandidateActivationInvalid(
+            "current release link does not select the approved release"
+        )
+    for item in binding["controls"]:
+        target = Path(item["target"])
+        try:
+            observed = _path_state(target, directory=False)
+        except (FileNotFoundError, RuntimeError) as exc:
+            raise _CandidateActivationInvalid(
+                f"deployed release control is unavailable or unsafe: {target}"
+            ) from exc
+        if observed != _candidate_state(item):
+            raise _CandidateActivationInvalid(
+                f"deployed release control changed: {target}"
+            )
+    for item in binding["profiles"]:
+        target = Path(item["target"])
+        try:
+            observed = _path_state(
+                target, directory=bool(item["directory"])
+            )
+        except (FileNotFoundError, RuntimeError) as exc:
+            raise _CandidateActivationInvalid(
+                f"deployed profile control is unavailable or unsafe: {target}"
+            ) from exc
+        if observed != _candidate_state(item):
+            raise _CandidateActivationInvalid(
+                f"deployed profile control changed: {target}"
+            )
+    try:
+        release_manifest.verify_release(
+            release=final_release,
+            manifest_path=final_release / release_manifest.MANIFEST_NAME,
+            signature_path=signature_install,
+            public_key_path=args.public_key,
+            launcher=args.launcher_install,
+            verifier=args.verifier_install,
+            unit=args.unit_install,
+        )
+        release_manifest.assert_secure_runtime_paths(
+            release=final_release,
+            manifest_path=final_release / release_manifest.MANIFEST_NAME,
+            signature_path=signature_install,
+            public_key_path=args.public_key,
+            launcher=args.launcher_install,
+            verifier=args.verifier_install,
+            unit=args.unit_install,
+        )
+    except release_manifest.ReleaseIntegrityViolation as exc:
+        raise _CandidateActivationInvalid(
+            "candidate activation validation failed"
+        ) from exc
+
+
+def _verify_candidate_runtime(
+    args: argparse.Namespace, *, expected_service_identity: str | None
+) -> None:
+    observed_identity = _service_identity(args.systemctl, args.service)
+    if expected_service_identity is not None and not _same_service_identity(
+        observed_identity, expected_service_identity
+    ):
+        raise _CandidateActivationInvalid(
+            "candidate systemd service identity changed"
+        )
+    if not _probe(args.health_url, args.commit, attempts=args.health_attempts):
+        raise _CandidateActivationInvalid(
+            "candidate release lost commit-bound health"
+        )
+
+
 def _verify_candidate_activation(
     args: argparse.Namespace,
     final_release: Path,
@@ -2003,43 +2546,28 @@ def _verify_candidate_activation(
     *,
     expected_service_identity: str | None,
 ) -> None:
-    signature_install = final_release / release_manifest.SIGNATURE_NAME
-    _assert_secure_owned_path(signature_install, directory=False)
-    if _sha256(signature_install) != args.signature_sha256:
-        raise RuntimeError("deployed release signature does not match approval")
-    if _current_release(args.current_link, args.release_root) != final_release.resolve(
-        strict=True
-    ):
-        raise RuntimeError("current release link does not select the approved release")
-    for item in binding["controls"]:
-        target = Path(item["target"])
-        if _path_state(target, directory=False) != _candidate_state(item):
-            raise RuntimeError(f"deployed release control changed: {target}")
-    for item in binding["profiles"]:
-        target = Path(item["target"])
-        if _path_state(target, directory=bool(item["directory"])) != _candidate_state(item):
-            raise RuntimeError(f"deployed profile control changed: {target}")
-    release_manifest.verify_release(
-        release=final_release,
-        manifest_path=final_release / release_manifest.MANIFEST_NAME,
-        signature_path=signature_install,
-        public_key_path=args.public_key,
-        launcher=args.launcher_install,
-        verifier=args.verifier_install,
-        unit=args.unit_install,
+    _verify_candidate_integrity(args, final_release, binding)
+    _verify_candidate_runtime(
+        args, expected_service_identity=expected_service_identity
     )
-    observed_identity = _service_identity(args.systemctl, args.service)
-    if expected_service_identity is not None and not _same_service_identity(
-        observed_identity, expected_service_identity
-    ):
-        raise RuntimeError("candidate systemd service identity changed")
-    if not _probe(args.health_url, args.commit, attempts=args.health_attempts):
-        raise RuntimeError("candidate release lost commit-bound health")
 
 
 def _verify_ledger(path: Path, expected: dict[str, object]) -> None:
     if _read_secure_json(path, mode=0o444) != expected:
         raise RuntimeError("deployment ledger does not match the approved activation")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != _effective_uid()
+            or stat.S_IMODE(metadata.st_mode) != 0o444
+        ):
+            raise RuntimeError("deployment ledger ownership, mode, or type is unsafe")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_directory(path.parent)
 
 
 def _cleanup_committed_debris(
@@ -2096,12 +2624,12 @@ def _finalize_activation(
     )
     if phase not in {"health_verified", "completed"}:
         raise RuntimeError("activation finalization requested before commit-bound health")
-    _verify_candidate_activation(
+    _verify_candidate_integrity(args, final_release, binding)
+    _verify_candidate_runtime(
         args,
-        final_release,
-        binding,
         expected_service_identity=str(journal["candidate_service_identity"]),
     )
+    _verify_candidate_integrity(args, final_release, binding)
     if previous is not None:
         observed_previous = _link_resolved(args.previous_link)
         allowed = {
@@ -2138,6 +2666,32 @@ def _finalize_activation(
         binding, controls, profiles, str(journal["binding_sha256"])
     )
     _clear_journal(journal_path, backup_root)
+
+
+def _finalize_or_recover_invalid_candidate(
+    args: argparse.Namespace,
+    final_release: Path,
+    binding: dict[str, object],
+    profile_targets: list[_ProfileTarget],
+    journal: dict[str, object],
+) -> None:
+    try:
+        _finalize_activation(
+            args, final_release, binding, profile_targets, journal
+        )
+    except _CandidateActivationInvalid:
+        journal_path, _backup_root, ledger_path = _transaction_paths(
+            args, final_release
+        )
+        current_journal = _read_secure_json(journal_path, mode=0o600)
+        if current_journal.get("phase") == "health_verified":
+            if ledger_path.exists() or ledger_path.is_symlink():
+                _verify_ledger(ledger_path, current_journal["ledger"])
+            else:
+                _recover_uncommitted_activation(
+                    args, final_release, binding, profile_targets, current_journal
+                )
+        raise
 
 
 def _completed_ledger_matches(
@@ -2179,8 +2733,119 @@ def _completed_ledger_matches(
     return True
 
 
+def _validate_production_activation_authority(args: argparse.Namespace) -> None:
+    if _effective_uid() != 0:
+        raise SystemExit("release: production activation requires root")
+    fixed = {
+        "release_root": DEFAULT_RELEASE_ROOT,
+        "lock_path": DEFAULT_LOCK,
+        "public_key": DEFAULT_PUBLIC_KEY,
+        "current_link": DEFAULT_CURRENT_LINK,
+        "previous_link": DEFAULT_PREVIOUS_LINK,
+        "launcher_install": DEFAULT_LAUNCHER_INSTALL,
+        "verifier_install": DEFAULT_VERIFIER_INSTALL,
+        "unit_install": DEFAULT_UNIT_INSTALL,
+        "ledger_root": DEFAULT_LEDGER_ROOT,
+        "lazy_install_root": DEFAULT_LAZY_INSTALL_ROOT,
+        "systemctl": "/usr/bin/systemctl",
+        "service": DEFAULT_SERVICE,
+        "health_url": DEFAULT_HEALTH_URL,
+    }
+    for field, expected in fixed.items():
+        if getattr(args, field) != expected:
+            raise SystemExit(
+                f"release: caller-selected activation {field.replace('_', ' ')} is forbidden"
+            )
+    if getattr(args, "profile_roots", DEFAULT_PROFILE_ROOTS) != DEFAULT_PROFILE_ROOTS:
+        raise SystemExit(
+            "release: caller-selected activation profile roots are forbidden"
+        )
+
+
 def _activate(args: argparse.Namespace) -> int:
-    _validate_artifact(args)
+    _validate_production_activation_authority(args)
+    return _activate_impl(args)
+
+
+def _activate_for_test(args: argparse.Namespace) -> int:
+    """Exercise activation transactions against isolated test paths."""
+    isolated_root = args.release_root.parent.resolve(strict=True)
+    if isolated_root == isolated_root.parent:
+        raise RuntimeError("test activation root cannot be a filesystem root")
+    isolated_paths = (
+        args.artifact,
+        args.release_root,
+        args.lock_path,
+        args.signature,
+        args.public_key,
+        args.current_link,
+        args.previous_link,
+        args.launcher_install,
+        args.verifier_install,
+        args.unit_install,
+        args.ledger_root,
+        args.lazy_install_root,
+        *args.profile_roots,
+    )
+    if any(
+        not path.resolve(strict=False).is_relative_to(isolated_root)
+        for path in isolated_paths
+    ):
+        raise RuntimeError("test activation paths must share one isolated root")
+    production_paths = {
+        DEFAULT_RELEASE_ROOT,
+        DEFAULT_LOCK,
+        DEFAULT_PUBLIC_KEY,
+        DEFAULT_CURRENT_LINK,
+        DEFAULT_PREVIOUS_LINK,
+        DEFAULT_LAUNCHER_INSTALL,
+        DEFAULT_VERIFIER_INSTALL,
+        DEFAULT_UNIT_INSTALL,
+        DEFAULT_LEDGER_ROOT,
+        DEFAULT_LAZY_INSTALL_ROOT,
+        *DEFAULT_PROFILE_ROOTS,
+    }
+    if any(path in production_paths for path in isolated_paths):
+        raise RuntimeError("test activation cannot use a production path")
+    systemctl_path = Path(args.systemctl)
+    if (
+        not systemctl_path.is_absolute()
+        or not systemctl_path.resolve(strict=True).is_relative_to(isolated_root)
+        or args.service == DEFAULT_SERVICE
+    ):
+        raise RuntimeError("test activation cannot control the production service")
+    return _activate_impl(args)
+
+
+def _prune_verified_activation(
+    args: argparse.Namespace, final_release: Path, previous: Path | None = None
+) -> None:
+    try:
+        if previous is None:
+            previous = _optional_current_release(
+                args.previous_link, args.release_root
+            )
+        protected = (previous,) if previous is not None else ()
+        _prune_releases(
+            args.release_root,
+            final_release,
+            protected=protected,
+            lazy_root=args.lazy_install_root,
+        )
+    except Exception as exc:
+        print(
+            f"release: WARNING: release retention cleanup failed: {exc}",
+            file=sys.stderr,
+        )
+
+
+def _activate_impl(args: argparse.Namespace) -> int:
+    if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
+        raise SystemExit("release: commit must be a full lowercase Git SHA")
+    if not re.fullmatch(r"[0-9a-f]{64}", args.artifact_sha256):
+        raise SystemExit("release: artifact digest must be lowercase SHA-256")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.whl", args.artifact.name):
+        raise SystemExit("release: unsafe wheel basename")
     for name, digest in (
         ("manifest", args.manifest_sha256),
         ("signature", args.signature_sha256),
@@ -2191,11 +2856,6 @@ def _activate(args: argparse.Namespace) -> int:
     if not re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", args.service):
         raise SystemExit("release: unsafe systemd service name")
     _validate_health_url(args.health_url)
-    for path in (
-        args.signature,
-        args.public_key,
-    ):
-        _assert_secure_owned_path(path, directory=False)
     args.release_root.mkdir(parents=True, exist_ok=True, mode=0o755)
     _assert_secure_owned_path(args.release_root, directory=True)
     for mutable_path in (
@@ -2209,57 +2869,110 @@ def _activate(args: argparse.Namespace) -> int:
             raise SystemExit("release: mutable activation paths must be absolute")
         _assert_secure_owned_path(mutable_path.parent, directory=True)
     final_release = args.release_root / _release_name(args.commit, args.artifact_sha256)
-    _assert_secure_owned_path(final_release, directory=True)
-    launcher_template = final_release / RELEASE_LAUNCHER
-    verifier_template = final_release / RELEASE_VERIFIER
-    unit_template = final_release / RELEASE_UNIT
-    for path in (launcher_template, verifier_template, unit_template):
-        _assert_secure_owned_path(path, directory=False)
-    manifest_path = final_release / release_manifest.MANIFEST_NAME
-    _assert_secure_owned_path(manifest_path, directory=False)
-    if _sha256(manifest_path) != args.manifest_sha256:
-        raise SystemExit("release: prepared manifest digest does not match signed approval")
-    if _sha256(args.signature) != args.signature_sha256:
-        raise SystemExit("release: manifest signature digest does not match signed approval")
-    if _sha256(args.public_key) != args.release_public_key_sha256:
-        raise SystemExit("release: manifest public key digest does not match signed approval")
-    payload = release_manifest._read_canonical_manifest(manifest_path)
-    if payload.get("git_commit") != args.commit:
-        raise SystemExit("release: manifest commit does not match approved commit")
-    if payload.get("wheel_sha256") != args.artifact_sha256:
-        raise SystemExit("release: manifest wheel digest does not match approved artifact")
-    if payload.get("artifact_basename") != args.artifact.name:
-        raise SystemExit("release: manifest wheel basename does not match approved artifact")
-
     profile_roots = getattr(args, "profile_roots", DEFAULT_PROFILE_ROOTS)
-    profile_targets = _profile_targets(final_release / "profile-control", profile_roots)
-    binding = _activation_binding(args, final_release, payload, profile_targets)
-    transaction_id = _binding_digest(binding)
 
     with _deployment_lock(args.lock_path):
         args.ledger_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         _assert_secure_owned_path(args.ledger_root, directory=True)
+        if args.lazy_install_root.exists() or args.lazy_install_root.is_symlink():
+            _assert_secure_owned_path_components(args.lazy_install_root)
+        else:
+            _assert_secure_owned_path_components(args.lazy_install_root.parent)
+            args.lazy_install_root.mkdir(mode=0o700)
+        _assert_secure_owned_path_components(args.lazy_install_root)
+        _assert_secure_owned_path(args.lazy_install_root, directory=True)
+        os.chmod(args.lazy_install_root, 0o700)
+        _fsync_directory(args.lazy_install_root)
+        _fsync_directory(args.lazy_install_root.parent)
         journal_path, _backup_root, ledger_path = _transaction_paths(args, final_release)
 
         if journal_path.exists() or journal_path.is_symlink():
             journal = _read_secure_json(journal_path, mode=0o600)
+            binding, profile_targets = _recovery_binding(
+                journal, args, final_release, profile_roots
+            )
             phase = journal.get("phase")
-            if phase in {"prepared", "rolled_back"}:
-                _recover_prepared_activation(
+            if ledger_path.exists() or ledger_path.is_symlink():
+                expected_ledger = journal.get("ledger")
+                if not isinstance(expected_ledger, dict):
+                    raise RuntimeError(
+                        "activation journal ledger payload is invalid"
+                    )
+                _verify_ledger(ledger_path, expected_ledger)
+                if phase not in {"health_verified", "completed"}:
+                    journal["candidate_service_identity"] = _service_identity(
+                        args.systemctl, args.service
+                    )
+                    journal["phase"] = "health_verified"
+                    _atomic_json(journal_path, journal, 0o600)
+                _finalize_or_recover_invalid_candidate(
                     args, final_release, binding, profile_targets, journal
                 )
-            elif phase in {"health_verified", "completed"}:
-                _finalize_activation(
-                    args, final_release, binding, profile_targets, journal
-                )
+                _prune_verified_activation(args, final_release)
                 print(
                     "release: DEPLOYED-VERIFIED "
                     f"commit={args.commit} artifact_sha256={args.artifact_sha256} "
-                    f"tree_sha256={payload['tree_sha256']}"
+                    f"tree_sha256={binding['tree_sha256']}"
+                )
+                return 0
+            if phase in {"prepared", "rolled_back"}:
+                _recover_uncommitted_activation(
+                    args, final_release, binding, profile_targets, journal
+                )
+            elif phase in {"health_verified", "completed"}:
+                _finalize_or_recover_invalid_candidate(
+                    args, final_release, binding, profile_targets, journal
+                )
+                _prune_verified_activation(args, final_release)
+                print(
+                    "release: DEPLOYED-VERIFIED "
+                    f"commit={args.commit} artifact_sha256={args.artifact_sha256} "
+                    f"tree_sha256={binding['tree_sha256']}"
                 )
                 return 0
             else:
                 raise RuntimeError("activation journal phase is invalid")
+
+        _validate_artifact(args)
+        for path in (args.signature, args.public_key):
+            _assert_secure_owned_path(path, directory=False)
+        _assert_secure_owned_path(final_release, directory=True)
+        launcher_template = final_release / RELEASE_LAUNCHER
+        verifier_template = final_release / RELEASE_VERIFIER
+        unit_template = final_release / RELEASE_UNIT
+        for path in (launcher_template, verifier_template, unit_template):
+            _assert_secure_owned_path(path, directory=False)
+        manifest_path = final_release / release_manifest.MANIFEST_NAME
+        _assert_secure_owned_path(manifest_path, directory=False)
+        if _sha256(manifest_path) != args.manifest_sha256:
+            raise SystemExit(
+                "release: prepared manifest digest does not match signed approval"
+            )
+        if _sha256(args.signature) != args.signature_sha256:
+            raise SystemExit(
+                "release: manifest signature digest does not match signed approval"
+            )
+        if _sha256(args.public_key) != args.release_public_key_sha256:
+            raise SystemExit(
+                "release: manifest public key digest does not match signed approval"
+            )
+        payload = release_manifest._read_canonical_manifest(manifest_path)
+        if payload.get("git_commit") != args.commit:
+            raise SystemExit("release: manifest commit does not match approved commit")
+        if payload.get("wheel_sha256") != args.artifact_sha256:
+            raise SystemExit(
+                "release: manifest wheel digest does not match approved artifact"
+            )
+        if payload.get("artifact_basename") != args.artifact.name:
+            raise SystemExit(
+                "release: manifest wheel basename does not match approved artifact"
+            )
+
+        profile_targets = _profile_targets(
+            final_release / "profile-control", profile_roots
+        )
+        binding = _activation_binding(args, final_release, payload, profile_targets)
+        transaction_id = _binding_digest(binding)
 
         if ledger_path.exists() or ledger_path.is_symlink():
             if not _completed_ledger_matches(
@@ -2268,6 +2981,7 @@ def _activate(args: argparse.Namespace) -> int:
                 raise SystemExit(
                     "release: deployment ledger exists for a different or incomplete activation"
                 )
+            _prune_verified_activation(args, final_release)
             print(
                 "release: DEPLOYED-VERIFIED "
                 f"commit={args.commit} artifact_sha256={args.artifact_sha256} "
@@ -2366,6 +3080,9 @@ def _activate(args: argparse.Namespace) -> int:
                 profile_transaction.publish()
                 _seal_release_directories(final_release)
                 _run([args.systemctl, "daemon-reload"])
+                _unretire_lazy_install_target(
+                    args.lazy_install_root, final_release.name
+                )
                 _atomic_symlink(final_release, args.current_link)
                 _run([args.systemctl, "restart", args.service])
                 if not _probe(
@@ -2379,14 +3096,16 @@ def _activate(args: argparse.Namespace) -> int:
                 )
                 journal["phase"] = "health_verified"
                 _atomic_json(journal_path, journal, 0o600)
-            _finalize_activation(
+            _finalize_or_recover_invalid_candidate(
                 args, final_release, binding, profile_targets, journal
             )
+        except _CandidateActivationInvalid:
+            raise
         except BaseException as deploy_error:
             try:
                 current_journal = _read_secure_json(journal_path, mode=0o600)
                 if current_journal.get("phase") in {"prepared", "rolled_back"}:
-                    _recover_prepared_activation(
+                    _recover_uncommitted_activation(
                         args,
                         final_release,
                         binding,
@@ -2400,14 +3119,7 @@ def _activate(args: argparse.Namespace) -> int:
                 ) from deploy_error
             raise
 
-        try:
-            protected = (previous,) if previous is not None else ()
-            _prune_releases(args.release_root, final_release, protected=protected)
-        except Exception as exc:
-            print(
-                f"release: WARNING: release retention cleanup failed: {exc}",
-                file=sys.stderr,
-            )
+        _prune_verified_activation(args, final_release, previous)
 
     print(
         "release: DEPLOYED-VERIFIED "
@@ -2454,6 +3166,9 @@ def _parser() -> argparse.ArgumentParser:
     activate.add_argument("--verifier-install", default=DEFAULT_VERIFIER_INSTALL, type=Path)
     activate.add_argument("--unit-install", default=DEFAULT_UNIT_INSTALL, type=Path)
     activate.add_argument("--ledger-root", default=DEFAULT_LEDGER_ROOT, type=Path)
+    activate.add_argument(
+        "--lazy-install-root", default=DEFAULT_LAZY_INSTALL_ROOT, type=Path
+    )
     activate.add_argument("--systemctl", default="/usr/bin/systemctl")
     activate.add_argument("--health-attempts", type=int, default=6)
     return parser
@@ -2463,10 +3178,6 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "prepare":
         return _prepare(args)
-    if args.public_key != DEFAULT_PUBLIC_KEY:
-        raise SystemExit("release: caller-selected manifest trust anchors are forbidden")
-    if args.systemctl != "/usr/bin/systemctl":
-        raise SystemExit("release: caller-selected systemctl path is forbidden")
     return _activate(args)
 
 

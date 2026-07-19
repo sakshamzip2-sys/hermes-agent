@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import subprocess
@@ -155,8 +156,30 @@ def test_signed_manifest_verifies_and_tree_tampering_fails_closed(tmp_path: Path
     )
     assert verified["tree_sha256"] == manifest.tree_sha256(release)
 
+    valid_signature = signature_path.read_bytes()
+    signature_mode = signature_path.stat().st_mode & 0o777
+    signature_path.chmod(0o600)
+    signature_path.write_bytes(b"invalid-signature")
+    with pytest.raises(
+        manifest.ReleaseIntegrityViolation,
+        match="release manifest signature is invalid",
+    ):
+        manifest.verify_release(
+            release=release,
+            manifest_path=manifest_path,
+            signature_path=signature_path,
+            public_key_path=public_key,
+            launcher=launcher,
+            verifier=verifier,
+            unit=unit,
+        )
+    signature_path.write_bytes(valid_signature)
+    signature_path.chmod(signature_mode)
+
     (release / "bin" / "python").write_bytes(b"tampered-runtime")
-    with pytest.raises(manifest.ManifestError, match="release tree digest mismatch"):
+    with pytest.raises(
+        manifest.ReleaseIntegrityMismatch, match="release tree digest mismatch"
+    ):
         manifest.verify_release(
             release=release,
             manifest_path=manifest_path,
@@ -204,7 +227,9 @@ def test_manifest_binds_external_python_symlink_target(tmp_path: Path) -> None:
 
     runtime_target.write_bytes(b"python-runtime-v2")
     assert manifest.tree_sha256(release) != payload["tree_sha256"]
-    with pytest.raises(manifest.ManifestError, match="release tree digest mismatch"):
+    with pytest.raises(
+        manifest.ReleaseIntegrityMismatch, match="release tree digest mismatch"
+    ):
         manifest.verify_release(
             release=release,
             manifest_path=manifest_path,
@@ -227,6 +252,49 @@ def test_manifest_binds_every_external_symlink_target(tmp_path: Path) -> None:
     external.write_bytes(b"tool-v2")
 
     assert manifest.tree_sha256(release) != before
+
+
+def test_manifest_symlink_metadata_io_error_remains_transient(
+    tmp_path: Path, monkeypatch
+) -> None:
+    release, _wheel, _config = _prepared_release(tmp_path)
+    external = tmp_path / "external-tool"
+    external.write_bytes(b"tool-v1")
+    link = release / "bin" / "external-tool"
+    link.symlink_to(external)
+    real_resolve = Path.resolve
+
+    def fail_link_resolve(path: Path, *, strict: bool = False) -> Path:
+        if path == link:
+            raise OSError(errno.EIO, "injected transient metadata failure")
+        return real_resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_link_resolve)
+    with pytest.raises(OSError) as caught:
+        manifest.tree_sha256(release)
+    assert caught.value.errno == errno.EIO
+
+
+def test_manifest_symlink_loop_oserror_is_integrity_violation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    release, _wheel, _config = _prepared_release(tmp_path)
+    external = tmp_path / "external-tool"
+    external.write_bytes(b"tool-v1")
+    link = release / "bin" / "external-tool"
+    link.symlink_to(external)
+    real_resolve = Path.resolve
+
+    def fail_link_resolve(path: Path, *, strict: bool = False) -> Path:
+        if path == link:
+            raise OSError(errno.ELOOP, "injected symlink loop")
+        return real_resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_link_resolve)
+    with pytest.raises(
+        manifest.ReleaseIntegrityViolation, match="symlink target is unsafe"
+    ):
+        manifest.tree_sha256(release)
 
 
 def test_manifest_rejects_external_directory_symlink(tmp_path: Path) -> None:
@@ -283,7 +351,23 @@ def test_manifest_rejects_noncanonical_json_and_changed_runtime_config(tmp_path:
     signature_path.unlink()
     manifest.sign_manifest(manifest_path, signature_path, private_key)
     config.write_text("model: changed\n", encoding="utf-8")
-    with pytest.raises(manifest.ManifestError, match="runtime config digest mismatch"):
+    with pytest.raises(
+        manifest.ReleaseIntegrityMismatch, match="runtime config digest mismatch"
+    ):
+        manifest.verify_release(
+            release=release,
+            manifest_path=manifest_path,
+            signature_path=signature_path,
+            public_key_path=public_key,
+            launcher=launcher,
+            verifier=verifier,
+            unit=unit,
+        )
+
+    config.unlink()
+    with pytest.raises(
+        manifest.ReleaseIntegrityViolation, match="runtime config is unavailable"
+    ):
         manifest.verify_release(
             release=release,
             manifest_path=manifest_path,

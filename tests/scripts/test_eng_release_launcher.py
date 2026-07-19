@@ -40,7 +40,30 @@ def test_launcher_verifies_before_exec_and_refuses_tampered_runtime(tmp_path: Pa
     (release / "bin").mkdir(parents=True)
     marker = tmp_path / "executed"
     runtime = release / "bin" / "python"
-    runtime.write_text(f"#!/bin/sh\nprintf executed > {marker}\n", encoding="utf-8")
+    runtime.write_text(
+        f"""#!{sys.executable}
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, {str(ROOT)!r})
+from tools import lazy_deps
+
+target = Path(os.environ["HERMES_LAZY_INSTALL_TARGET"])
+assert os.environ["HERMES_DISABLE_LAZY_INSTALLS"] == "1"
+target.mkdir(parents=True)
+(target / ".python-abi").write_text(lazy_deps._python_abi_tag(), encoding="utf-8")
+package = target / "synthetic_optional_backend"
+package.mkdir()
+(package / "__init__.py").write_text("INSTALLED = True\\n", encoding="utf-8")
+import hermes_bootstrap
+
+assert str(target) in sys.path
+assert lazy_deps._allow_lazy_installs()
+Path({str(marker)!r}).write_text(str(target), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
     runtime.chmod(0o755)
     artifact_dir = release / "artifact"
     artifact_dir.mkdir()
@@ -51,6 +74,10 @@ def test_launcher_verifies_before_exec_and_refuses_tampered_runtime(tmp_path: Pa
 
     current = tmp_path / "current"
     current.symlink_to(release)
+    lazy_root = tmp_path / "lazy-packages"
+    trusted_uv = tmp_path / "trusted-uv"
+    trusted_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    trusted_uv.chmod(0o700)
     control_root = tmp_path / "control"
     control_root.mkdir()
     launcher = control_root / "launch-hermes-release.sh"
@@ -93,6 +120,8 @@ except Exception:
         "/opt/opencomputer/bin/launch-hermes-release.sh": str(launcher),
         "/etc/systemd/system/hermes-gateway.service.d/50-opencomputer-release.conf": str(unit),
         "/root/.hermes/release-manifest/public-key.pem": str(public_key),
+        "/var/lib/opencomputer/hermes-lazy-packages": str(lazy_root),
+        "/root/.local/uv-runner/bin/uv": str(trusted_uv),
     }
     for original, replacement in replacements.items():
         launcher_text = launcher_text.replace(original, replacement)
@@ -106,6 +135,9 @@ except Exception:
     (release_control / launcher.name).write_bytes(launcher.read_bytes())
     (release_control / verifier.name).write_bytes(verifier.read_bytes())
     (release_control / "hermes-gateway-release.conf").write_bytes(unit.read_bytes())
+    release_uv = release_control / "uv"
+    release_uv.write_bytes(trusted_uv.read_bytes())
+    release_uv.chmod(0o555)
     key = Ed25519PrivateKey.generate()
     private_key = tmp_path / "private.pem"
     private_key.write_bytes(
@@ -161,7 +193,15 @@ except Exception:
 
     healthy = subprocess.run([str(launcher)], capture_output=True, text=True)
     assert healthy.returncode == 0, healthy.stderr
-    assert marker.read_text(encoding="utf-8") == "executed"
+    expected_lazy_target = lazy_root / release.name
+    assert marker.read_text(encoding="utf-8") == str(expected_lazy_target)
+    assert (
+        expected_lazy_target / "synthetic_optional_backend" / "__init__.py"
+    ).read_text(encoding="utf-8") == "INSTALLED = True\n"
+    assert not (release / "optional-package").exists()
+    assert 'HERMES_LAZY_INSTALL_UV="$release/control/uv"' in launcher.read_text(
+        encoding="utf-8"
+    )
     assert "release-manifest: VERIFIED" in healthy.stdout
 
     marker.unlink()
