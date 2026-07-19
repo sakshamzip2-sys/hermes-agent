@@ -501,7 +501,7 @@ def test_watchdog_all_healthy_sends_no_alert(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"disk_percent": 85}, "disk usage is 85%"),
+        ({"disk_percent": 81}, "disk usage is 81%"),
         ({"tailscale_expiry": "2026-07-20T00:00:00Z"}, "tailscale key expires in less than 14 days"),
         ({"inactive_services": ("cloudflared.service",)}, "cloudflared service is not active"),
         ({"cloud_ready": False}, "cloudflared connectivity check failed"),
@@ -523,6 +523,15 @@ def test_watchdog_fakes_each_failure_and_alerts_once(
     assert message in result.stderr
     assert curl_log.read_text(encoding="utf-8").splitlines() == ["cloud", "alert"]
     assert_secret_not_printed(result)
+
+
+def test_watchdog_default_disk_boundary_allows_exactly_80_percent(tmp_path: Path) -> None:
+    env, curl_log, _, _ = watchdog_fakes(tmp_path, disk_percent=80)
+
+    result = run(WATCHDOG, env)
+
+    assert result.returncode == 0, result.stderr
+    assert curl_log.read_text(encoding="utf-8").splitlines() == ["cloud"]
 
 
 def test_watchdog_aggregates_all_failures_into_one_alert(tmp_path: Path) -> None:
@@ -868,7 +877,7 @@ def test_watchdog_post_webhook_crash_boundary_is_at_least_once(tmp_path: Path) -
 
 
 def test_watchdog_persists_incident_resends_and_recovers_once(tmp_path: Path) -> None:
-    env, curl_log, payload_log, argv_log = watchdog_fakes(tmp_path, disk_percent=85)
+    env, curl_log, payload_log, argv_log = watchdog_fakes(tmp_path, disk_percent=81)
     first_epoch = int(env["OPS_NOW_EPOCH"])
 
     first = run(WATCHDOG, env)
@@ -881,8 +890,8 @@ def test_watchdog_persists_incident_resends_and_recovers_once(tmp_path: Path) ->
         {
             "source": "opencomputer-watchdog",
             "status": "alert",
-            "text": "OpenComputer watchdog alert:\n- disk usage is 85% (threshold 85%)",
-            "failures": ["disk usage is 85% (threshold 85%)"],
+            "text": "OpenComputer watchdog alert:\n- disk usage is 81% (threshold 80%)",
+            "failures": ["disk usage is 81% (threshold 80%)"],
             "incident_id": incident_id,
             "first_failure_at": first_epoch,
         }
@@ -893,7 +902,7 @@ def test_watchdog_persists_incident_resends_and_recovers_once(tmp_path: Path) ->
         "version": 1,
         "active": True,
         "incident_id": incident_id,
-        "failures": ["disk usage is 85% (threshold 85%)"],
+        "failures": ["disk usage is 81% (threshold 80%)"],
         "first_failure_at": first_epoch,
         "last_alert_at": first_epoch,
     }
@@ -922,7 +931,7 @@ def test_watchdog_persists_incident_resends_and_recovers_once(tmp_path: Path) ->
         "source": "opencomputer-watchdog",
         "status": "recovery",
         "text": "OpenComputer watchdog recovered: all checks passed",
-        "resolved_failures": ["disk usage is 85% (threshold 85%)"],
+        "resolved_failures": ["disk usage is 81% (threshold 80%)"],
         "incident_id": incident_id,
         "first_failure_at": first_epoch,
         "recovered_at": first_epoch + 301,

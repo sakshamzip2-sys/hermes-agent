@@ -12,7 +12,7 @@ ALERT_URL="${ALERT_URL:-}"
 SLACK_BOT_TOKEN="${SLACK_BOT_TOKEN:-}"
 SLACK_CHANNEL="${SLACK_CHANNEL:-}"
 DISK_PATH="${DISK_PATH:-/}"
-DISK_USED_PERCENT_THRESHOLD="${DISK_USED_PERCENT_THRESHOLD:-85}"
+DISK_USED_PERCENT_THRESHOLD="${DISK_USED_PERCENT_THRESHOLD:-80}"
 TAILSCALE_EXPIRY_WARN_DAYS="${TAILSCALE_EXPIRY_WARN_DAYS:-14}"
 CLOUDFLARED_HEALTH_URL="${CLOUDFLARED_HEALTH_URL:-http://127.0.0.1:20241/ready}"
 CLOUDFLARED_SERVICE="${CLOUDFLARED_SERVICE:-cloudflared.service}"
@@ -589,7 +589,7 @@ read -r _ _ _ _ disk_used _ <<<"$disk_line"
 disk_used="${disk_used%%%}"
 if [[ ! "$disk_used" =~ ^[0-9]+$ ]]; then
   add_failure "disk" "disk usage unavailable"
-elif (( disk_used >= DISK_USED_PERCENT_THRESHOLD )); then
+elif (( disk_used > DISK_USED_PERCENT_THRESHOLD )); then
   add_failure "disk" "disk usage is ${disk_used}% (threshold ${DISK_USED_PERCENT_THRESHOLD}%)"
 fi
 
