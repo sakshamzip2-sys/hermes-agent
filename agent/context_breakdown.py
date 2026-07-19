@@ -13,6 +13,9 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _SKILLS_BLOCK_RE = re.compile(r"<available_skills>.*?</available_skills>", re.DOTALL)
+_SKILL_DISCOVERY_BLOCK_RE = re.compile(
+    r"<skill_discovery>.*?</skill_discovery>", re.DOTALL
+)
 
 _SUBAGENT_TOOL_NAMES = frozenset({"delegate_task"})
 
@@ -101,11 +104,16 @@ def compute_session_context_breakdown(
 
     skills_match = _SKILLS_BLOCK_RE.search(stable)
     skills_index = skills_match.group(0) if skills_match else ""
+    discovery_match = _SKILL_DISCOVERY_BLOCK_RE.search(stable)
+    skill_discovery = discovery_match.group(0) if discovery_match else ""
+    skills_text = "\n\n".join(
+        block for block in (skill_discovery, skills_index) if block
+    )
 
     memory_block, user_block = _memory_blocks(agent)
     memory_text = "\n\n".join(part for part in (memory_block, user_block) if part).strip()
 
-    system_core = _strip_blocks(stable, skills_index)
+    system_core = _strip_blocks(stable, skills_index, skill_discovery)
     system_tail = _strip_blocks(volatile, memory_block, user_block)
     system_prompt_text = "\n\n".join(part for part in (system_core, system_tail) if part).strip()
 
@@ -118,7 +126,7 @@ def compute_session_context_breakdown(
         ("system_prompt", "System prompt", _chars_to_tokens(system_prompt_text)),
         ("tool_definitions", "Tool definitions", _json_tokens(builtin_tools)),
         ("rules", "Rules", _chars_to_tokens(context)),
-        ("skills", "Skills", _chars_to_tokens(skills_index)),
+        ("skills", "Skills", _chars_to_tokens(skills_text)),
         ("mcp", "MCP", _json_tokens(mcp_tools)),
         ("subagent_definitions", "Subagent definitions", _json_tokens(subagent_tools)),
         ("memory", "Memory", _chars_to_tokens(memory_text)),

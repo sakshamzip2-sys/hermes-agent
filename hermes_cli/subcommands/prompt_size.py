@@ -19,8 +19,8 @@ def build_prompt_size_parser(subparsers, *, cmd_prompt_size: Callable) -> None:
         help="Show a byte breakdown of the system prompt + tool schemas",
         description=(
             "Report the fixed prompt budget for a fresh session: system "
-            "prompt total, skills index, memory, user profile, and tool-schema "
-            "JSON. Runs offline (no API call)."
+            "prompt total, lazy skill-discovery guidance, legacy skills index, "
+            "memory, user profile, and tool-schema JSON. Runs offline (no API call)."
         ),
     )
     prompt_size_parser.add_argument(

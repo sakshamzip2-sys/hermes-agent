@@ -2058,6 +2058,7 @@ class PluginManager:
                     "hooks": len(loaded.hooks_registered),
                     "middleware": len(loaded.middleware_registered),
                     "commands": len(loaded.commands_registered),
+                    "skills": len(self.list_plugin_skills(loaded.manifest.name)),
                     "error": loaded.error,
                 }
             )
@@ -2080,6 +2081,23 @@ class PluginManager:
             for qn, e in self._plugin_skills.items()
             if qn.startswith(prefix)
         )
+
+    def list_plugin_skill_metadata(self) -> List[Dict[str, Any]]:
+        """Return stable internal metadata for registered plugin skills.
+
+        Paths are intentionally included for trusted host-side consumers such
+        as ``skill_search`` to apply frontmatter compatibility filters. Model-
+        facing callers must project this data and never return the path.
+        """
+        return [
+            {
+                "name": qualified_name,
+                "description": str(entry.get("description") or ""),
+                "plugin": str(entry.get("plugin") or ""),
+                "path": entry.get("path"),
+            }
+            for qualified_name, entry in sorted(self._plugin_skills.items())
+        ]
 
     def remove_plugin_skill(self, qualified_name: str) -> None:
         """Remove a stale registry entry (silently ignores missing keys)."""

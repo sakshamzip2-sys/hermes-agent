@@ -962,14 +962,17 @@ hermes prompt-size [--platform <name>] [--json]
 Reports the fixed prompt budget for a fresh session — what gets sent on every
 API call *before* any conversation content. Useful when a downstream adapter or
 proxy has a tighter prompt budget than the model's context window, or when you
-want to see which block (skills index, memory, profile) dominates.
+want to see which block (lazy skill discovery, legacy skills index, memory,
+profile) dominates.
 
 It builds the same system prompt the agent would, then breaks it down:
 
 - **System prompt total** — full assembled prompt (identity, guidance, skills
-  index, context files, memory, profile, timestamp).
-- **Skills index** — the `<available_skills>` block. This is often the largest
-  single block when many skills are installed.
+  discovery, context files, memory, profile, timestamp).
+- **Lazy discovery** — the bounded `<skill_discovery>` guidance used by
+  default.
+- **Skills index** — the legacy `<available_skills>` block, present only with
+  `skills.discovery: index` or when a restricted toolset lacks `skill_search`.
 - **Memory** and **user profile** — your `MEMORY.md` / `USER.md` snapshots.
 - **Prompt tiers** — stable / context / volatile, matching how Hermes layers
   the prompt for cache-friendliness.
@@ -990,9 +993,9 @@ hermes prompt-size --json
 ```
 
 :::tip
-The skills index and tool schemas scale with how many skills and tools you have
-enabled. To shrink the prompt, disable unused toolsets (`hermes tools`) or
-uninstall skills you don't need (`hermes skills`). Context files (AGENTS.md,
+In default lazy mode, installed skill count does not increase the system prompt.
+Tool schemas still scale with enabled tools; disable unused toolsets
+(`hermes tools`) to reduce that portion. Context files (AGENTS.md,
 .cursorrules) in your current directory also count toward the total.
 :::
 

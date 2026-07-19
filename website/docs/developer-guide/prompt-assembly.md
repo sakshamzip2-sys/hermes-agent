@@ -85,18 +85,14 @@ would do or plan to do without actually doing it.
 - Name: Alice
 - GitHub: alice-dev
 
-# Layer 7: Skills index
-## Skills (mandatory)
-Before replying, scan the skills below. If one clearly matches
-your task, load it with skill_view(name) and follow its instructions.
-...
-<available_skills>
-  software-development:
-    - code-review: Structured code review workflow
-    - test-driven-development: TDD methodology
-  research:
-    - arxiv: Search and summarize arXiv papers
-</available_skills>
+# Layer 7: Lazy skill discovery
+## Skills (on-demand)
+<skill_discovery>
+Keep ordinary conversation direct. For an actionable task that may
+benefit from a skill, call skill_search once, then skill_view for the
+best relevant match. Use skills_list only for explicit inventory or
+count requests, and plugins_list for plugin inventory.
+</skill_discovery>
 
 # Layer 8: Context files (from project directory)
 # Project Context
@@ -265,9 +261,14 @@ Local memory and user profile data are captured in the system prompt's **volatil
 
 Long files are truncated before injection.
 
-## Skills index
+## Skill discovery
 
-The skills system contributes a compact skills index to the prompt when skills tooling is available.
+The default `skills.discovery: lazy` mode contributes a bounded instruction
+block and searches metadata on demand with `skill_search`; full skill content
+still loads only through `skill_view`. Set `skills.discovery: index` to retain
+the legacy `<available_skills>` catalog. If a restricted toolset omits
+`skill_search`, prompt assembly automatically falls back to the legacy index so
+the agent does not lose skill discovery.
 
 ## Supported prompt customization surfaces
 

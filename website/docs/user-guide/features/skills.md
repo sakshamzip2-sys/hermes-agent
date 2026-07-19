@@ -132,12 +132,24 @@ applies if you have it on.
 Skills use a token-efficient loading pattern:
 
 ```
-Level 0: skills_list()           → [{name, description, category}, ...]   (~3k tokens)
-Level 1: skill_view(name)        → Full content + metadata       (varies)
-Level 2: skill_view(name, path)  → Specific reference file       (varies)
+Level 0: skill_search(query)     → Top matching metadata only    (small)
+Inventory: skills_list()        → All metadata, only on request  (varies)
+Level 1: skill_view(name)        → Full content + metadata        (varies)
+Level 2: skill_view(name, path)  → Specific reference file        (varies)
 ```
 
 The agent only loads the full skill content when it actually needs it.
+
+Lazy discovery is the default:
+
+```yaml
+skills:
+  discovery: lazy
+```
+
+Set `discovery: index` to restore the legacy always-injected catalog. A
+restricted toolset without `skill_search` falls back to that catalog
+automatically.
 
 ## SKILL.md Format
 
@@ -325,7 +337,10 @@ Paths support `~` expansion and `${VAR}` environment variable substitution.
 - **Create locally, update in place**: New agent-created skills are written to `~/.hermes/skills/`. Existing skills are modified where they are found, including skills under `external_dirs`, when the agent uses `skill_manage` actions such as `patch`, `edit`, `write_file`, `remove_file`, or `delete`.
 - **External dirs are not a write-protection boundary**: If an external skill directory is writable by the Hermes process, agent-managed skill updates can change files in that directory. Use filesystem permissions or a separate profile/toolset setup if shared external skills must stay read-only.
 - **Local precedence**: If the same skill name exists in both the local dir and an external dir, the local version wins.
-- **Full integration**: External skills appear in the system prompt index, `skills_list`, `skill_view`, and as `/skill-name` slash commands — no different from local skills.
+- **Full integration**: External skills appear in `skill_search`,
+  `skills_list`, `skill_view`, and as `/skill-name` slash commands — no
+  different from local skills. The default lazy mode does not inject their
+  metadata into every system prompt.
 - **Non-existent paths are silently skipped**: If a configured directory doesn't exist, Hermes ignores it without errors. Useful for optional shared directories that may not be present on every machine.
 
 ### Example

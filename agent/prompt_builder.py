@@ -1514,10 +1514,15 @@ def build_skills_system_prompt(
     available_tools: "set[str] | None" = None,
     available_toolsets: "set[str] | None" = None,
     compact_categories: "frozenset[str] | None" = None,
+    discovery_mode: "str | None" = None,
 ) -> str:
-    """Build a compact skill index for the system prompt.
+    """Build lazy skill guidance or the compatibility skill index.
 
-    Two-layer cache:
+    Lazy discovery is used when configured and ``skill_search`` is available.
+    Restricted toolsets without ``skill_search`` automatically retain the
+    legacy index so skill discovery never disappears.
+
+    The legacy index uses a two-layer cache:
       1. In-process LRU dict keyed by (skills_dir, tools, toolsets, hidden)
       2. Disk snapshot (``.skills_prompt_snapshot.json``) validated by
          mtime/size manifest — survives process restarts
@@ -1535,6 +1540,61 @@ def build_skills_system_prompt(
     visible and loadable via ``skill_view`` / ``skills_list``; only the
     descriptions are dropped, and a footer note explains the demotion.
     """
+    if discovery_mode is None:
+        try:
+            from hermes_cli.config import load_config
+
+            config = load_config()
+            skills_config = (
+                config.get("skills", {})
+                if isinstance(config.get("skills"), dict)
+                else {}
+            )
+            discovery_mode = str(
+                skills_config.get("discovery", "lazy")
+            ).strip().lower()
+        except Exception:
+            discovery_mode = "lazy"
+    if discovery_mode not in {"lazy", "index"}:
+        logger.warning(
+            "Unknown skills.discovery=%r; using lazy discovery", discovery_mode
+        )
+        discovery_mode = "lazy"
+
+    # ``available_tools is None`` is the compatibility/restricted case: direct
+    # callers and toolsets that cannot prove skill_search exists keep the old
+    # byte-identical index. The real agent always passes its resolved tool set.
+    if (
+        discovery_mode == "lazy"
+        and available_tools is not None
+        and "skill_search" in available_tools
+    ):
+        plugin_instruction = (
+            "For plugin inventory questions, call plugins_list; never infer "
+            "installed plugins from skill names or skill counts."
+            if "plugins_list" in available_tools
+            else "Do not infer installed plugins from skill names or skill counts."
+        )
+        return (
+            "## Skills (on-demand)\n"
+            "<skill_discovery>\n"
+            "Skills contain task-specific workflows and instructions. Keep "
+            "ordinary conversation direct: greetings, simple questions, and "
+            "general discussion must not trigger skill discovery.\n"
+            "For an actionable task that may benefit from a skill, call "
+            "skill_search once with the task or topic, then call skill_view "
+            "only for the best relevant match before acting. If the user names "
+            "a skill, call skill_view directly without searching. Use "
+            "skills_list only when the user explicitly asks for the available "
+            "skill inventory, categories, or count. "
+            f"{plugin_instruction}\n"
+            "Follow any loaded skill faithfully. If none of the search results "
+            "are relevant, continue without loading one. Use skill_manage only "
+            "when the user asks to create or change a skill, or when repairing "
+            "a loaded skill is necessary to complete the task.\n"
+            "</skill_discovery>"
+        )
+
     skills_dir = get_skills_dir()
     external_dirs = get_all_skills_dirs()[1:]  # skip local (index 0)
 

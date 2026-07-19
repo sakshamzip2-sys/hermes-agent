@@ -15,6 +15,7 @@ from tools.skills_tool import (
     _get_category_from_path,
     _find_all_skills,
     skill_matches_platform,
+    skill_search,
     skills_list,
     skill_view,
     MAX_DESCRIPTION_LENGTH,
@@ -215,6 +216,198 @@ class TestFindAllSkills:
         names = {s["name"] for s in skills}
         assert "skill-a" in names
         assert "skill-b" in names
+
+
+class TestSkillSearch:
+    def test_relevant_skill_ranks_first(self, monkeypatch):
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [
+                {
+                    "name": "write-release-notes",
+                    "description": "Draft changelogs for releases.",
+                    "category": "writing",
+                },
+                {
+                    "name": "diagnosing-bugs",
+                    "description": "Debug failures and performance regressions.",
+                    "category": "engineering",
+                },
+            ],
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda: []
+        )
+
+        result = json.loads(skill_search("debug a slow regression"))
+
+        assert result["success"] is True
+        assert result["skills"][0]["name"] == "diagnosing-bugs"
+
+    @pytest.mark.parametrize("query", ["", "   ", "words-with-no-catalog-match"])
+    def test_empty_or_irrelevant_query_is_deterministic(self, monkeypatch, query):
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [
+                {
+                    "name": "diagnosing-bugs",
+                    "description": "Debug failures.",
+                    "category": "engineering",
+                }
+            ],
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda: []
+        )
+
+        first = json.loads(skill_search(query))
+        second = json.loads(skill_search(query))
+
+        assert first == second
+        assert first["success"] is True
+        assert first["skills"] == []
+
+    def test_limit_is_clamped_to_twenty(self, monkeypatch):
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [
+                {
+                    "name": f"python-helper-{index}",
+                    "description": "Help with Python development.",
+                    "category": "engineering",
+                }
+                for index in range(30)
+            ],
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda: []
+        )
+
+        result = json.loads(skill_search("python", limit=999))
+
+        assert result["limit"] == 20
+        assert len(result["skills"]) == 20
+
+    def test_category_filter_applies_before_ranking(self, monkeypatch):
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [
+                {
+                    "name": "python-web",
+                    "description": "Build Python web apps.",
+                    "category": "web",
+                },
+                {
+                    "name": "python-data",
+                    "description": "Analyze Python datasets.",
+                    "category": "data",
+                },
+            ],
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda: []
+        )
+
+        result = json.loads(skill_search("python", category="data"))
+
+        assert [skill["name"] for skill in result["skills"]] == ["python-data"]
+
+    def test_search_never_returns_disabled_incompatible_or_out_of_scope_skills(
+        self, tmp_path, monkeypatch
+    ):
+        _make_skill(tmp_path, "allowed-skill", category="allowed")
+        _make_skill(tmp_path, "disabled-skill", category="allowed")
+        _make_skill(
+            tmp_path,
+            "macos-skill",
+            category="allowed",
+            frontmatter_extra="platforms: [macos]\n",
+        )
+        _make_skill(tmp_path, "outside-skill", category="outside")
+        for skill_md in tmp_path.rglob("SKILL.md"):
+            skill_md.write_text(
+                skill_md.read_text().replace(
+                    f"Description for {skill_md.parent.name}.",
+                    "Unique filtering marker.",
+                )
+            )
+
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope",
+            lambda: frozenset({"allowed", "disabled-skill", "macos-skill"}),
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_get_disabled_skill_names",
+            lambda: {"disabled-skill"},
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda: []
+        )
+        skills_tool_module._SKILLS_CACHE.clear()
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skill_search("filtering marker", limit=20))
+
+        assert [skill["name"] for skill in result["skills"]] == ["allowed-skill"]
+
+    def test_plugin_skill_is_searchable_with_qualified_name(
+        self, tmp_path, monkeypatch
+    ):
+        skill_md = tmp_path / "SKILL.md"
+        skill_md.write_text(
+            "---\n"
+            "name: writing-plans\n"
+            "description: Plan implementation work.\n"
+            "platforms: [linux]\n"
+            "---\n",
+            encoding="utf-8",
+        )
+
+        class FakePluginManager:
+            def list_plugin_skill_metadata(self):
+                return [
+                    {
+                        "name": "superpowers:writing-plans",
+                        "description": "Plan implementation work.",
+                        "plugin": "superpowers",
+                        "path": skill_md,
+                    }
+                ]
+
+        monkeypatch.setattr(skills_tool_module, "_find_all_skills", lambda: [])
+        monkeypatch.setattr(
+            "hermes_cli.plugins.discover_plugins", lambda: None
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_plugin_manager",
+            lambda: FakePluginManager(),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins._get_disabled_plugins", lambda: set()
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "skill_matches_platform", lambda _fm: True
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "skill_matches_environment", lambda _fm: True
+        )
+
+        result = json.loads(skill_search("implementation plan"))
+
+        assert result["skills"] == [
+            {
+                "name": "superpowers:writing-plans",
+                "description": "Plan implementation work.",
+                "category": "plugin",
+                "source": "plugin",
+                "plugin": "superpowers",
+            }
+        ]
 
     def test_empty_directory(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):

@@ -423,9 +423,14 @@ skill_view("my-workflow")              # → built-in version (unchanged)
 
 **Key properties:**
 - Plugin skills are **read-only** — they don't enter `~/.hermes/skills/` and can't be edited via `skill_manage`.
-- Plugin skills are **not** listed in the system prompt's `<available_skills>` index — they're opt-in explicit loads.
+- Plugin skills are **not** injected into the system prompt. Enabled,
+  compatible plugin skills are discoverable on demand through `skill_search`
+  and load with their qualified name through `skill_view`.
 - Bare skill names are unaffected — the namespace prevents collisions with built-in skills.
 - When the agent loads a plugin skill, a bundle context banner is prepended listing sibling skills from the same plugin.
+- Plugin inventory is separate from skill inventory: `plugins_list` reports
+  installed plugin metadata and capability counts without exposing paths,
+  configuration values, or secrets.
 
 :::tip Legacy pattern
 The old `shutil.copy2` pattern (copying a skill into `~/.hermes/skills/`) still works but creates name collision risk with built-in skills. Prefer `ctx.register_skill()` for new plugins.

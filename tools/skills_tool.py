@@ -50,6 +50,7 @@ SKILL.md Format (YAML Frontmatter, agentskills.io compatible):
     Full instructions and content here...
 
 Available tools:
+- skill_search: Search skill metadata on demand (progressive disclosure tier 1)
 - skills_list: List skills with metadata (progressive disclosure tier 1)
 - skill_view: Load full skill content (progressive disclosure tier 2-3)
 
@@ -161,6 +162,7 @@ def _skills_dir() -> Path:
 # Anthropic-recommended limits for progressive disclosure efficiency
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024
+MAX_SKILL_SEARCH_RESULTS = 20
 
 # Platform identifiers for the 'platforms' frontmatter field.
 # Maps user-friendly names to sys.platform prefixes.
@@ -829,6 +831,174 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
 def _sort_skills(skills: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Keep every skill listing path ordered the same way."""
     return sorted(skills, key=lambda s: (s.get("category") or "", s["name"]))
+
+
+def _find_plugin_skills() -> List[Dict[str, Any]]:
+    """Return searchable metadata for enabled, compatible plugin skills.
+
+    Plugin paths are used only to read frontmatter for the same platform and
+    environment offer-time filters as local skills. Paths never leave this
+    module or appear in model-facing results.
+    """
+    try:
+        from hermes_cli.plugins import (
+            _get_disabled_plugins,
+            discover_plugins,
+            get_plugin_manager,
+        )
+
+        discover_plugins()
+        disabled_plugins = set(_get_disabled_plugins())
+        entries = get_plugin_manager().list_plugin_skill_metadata()
+    except Exception:
+        logger.debug("Could not discover plugin skills", exc_info=True)
+        return []
+
+    skills: List[Dict[str, Any]] = []
+    for entry in entries:
+        plugin = str(entry.get("plugin") or "")
+        if not plugin or plugin in disabled_plugins:
+            continue
+        path = entry.get("path")
+        frontmatter: Dict[str, Any] = {}
+        try:
+            if path is not None:
+                content = Path(path).read_text(encoding="utf-8")[:4000]
+                frontmatter, _ = _parse_frontmatter(content)
+        except (OSError, UnicodeError):
+            logger.debug("Could not read plugin skill metadata", exc_info=True)
+            continue
+        if not skill_matches_platform(frontmatter):
+            continue
+        if not skill_matches_environment(frontmatter):
+            continue
+        description = str(
+            entry.get("description") or frontmatter.get("description") or ""
+        )
+        if len(description) > MAX_DESCRIPTION_LENGTH:
+            description = description[: MAX_DESCRIPTION_LENGTH - 3] + "..."
+        skills.append(
+            {
+                "name": str(entry.get("name") or ""),
+                "description": description,
+                "category": "plugin",
+                "source": "plugin",
+                "plugin": plugin,
+            }
+        )
+    return [skill for skill in skills if skill["name"]]
+
+
+def skill_search(
+    query: str,
+    limit: int = 5,
+    category: str = None,
+    task_id: str = None,
+) -> str:
+    """Search filtered skill metadata with the existing BM25 catalog scorer."""
+    del task_id  # Reserved for parity with the other skills tools.
+    try:
+        normalized_query = str(query or "").strip()
+        try:
+            normalized_limit = int(limit)
+        except (TypeError, ValueError):
+            normalized_limit = 5
+        normalized_limit = max(1, min(normalized_limit, MAX_SKILL_SEARCH_RESULTS))
+
+        local_skills = [
+            {
+                **skill,
+                "source": skill.get("source") or "skill",
+            }
+            for skill in _find_all_skills()
+        ]
+        all_skills = local_skills + _find_plugin_skills()
+        if category:
+            normalized_category = str(category).strip().lower()
+            all_skills = [
+                skill
+                for skill in all_skills
+                if str(skill.get("category") or "").lower() == normalized_category
+            ]
+
+        if not normalized_query or not all_skills:
+            return json.dumps(
+                {
+                    "success": True,
+                    "query": normalized_query,
+                    "skills": [],
+                    "count": 0,
+                    "limit": normalized_limit,
+                },
+                ensure_ascii=False,
+            )
+
+        # Reuse tool_search's existing BM25 implementation. CatalogEntry is a
+        # generic ranked-document carrier here; schemas are intentionally empty
+        # because skill_search returns compact metadata and skill_view owns full
+        # content disclosure.
+        from tools.tool_search import CatalogEntry, _tokenize, search_catalog
+
+        metadata_by_name = {
+            str(skill["name"]): skill
+            for skill in sorted(all_skills, key=lambda item: str(item["name"]))
+        }
+        catalog = []
+        for name, skill in metadata_by_name.items():
+            description = str(skill.get("description") or "")
+            skill_category = str(skill.get("category") or "")
+            search_text = (
+                f"{name.replace('-', ' ').replace(':', ' ')} "
+                f"{name.replace('-', ' ').replace(':', ' ')} "
+                f"{description} {skill_category}"
+            )
+            catalog.append(
+                CatalogEntry(
+                    name=name,
+                    description=description,
+                    schema={},
+                    source=str(skill.get("source") or "skill"),
+                    source_name=str(skill.get("plugin") or skill_category),
+                    _tokens=_tokenize(search_text),
+                )
+            )
+
+        matches = search_catalog(catalog, normalized_query, normalized_limit)
+        results = []
+        for match in matches:
+            metadata = metadata_by_name[match.name]
+            compact = {
+                "name": match.name,
+                "description": str(metadata.get("description") or ""),
+                "category": metadata.get("category"),
+                "source": metadata.get("source") or "skill",
+            }
+            if metadata.get("plugin"):
+                compact["plugin"] = metadata["plugin"]
+            results.append(compact)
+
+        if results:
+            try:
+                from tools.skill_usage import record_offered
+
+                record_offered({result["name"] for result in results})
+            except Exception:
+                logger.debug("record_offered failed for skill_search", exc_info=True)
+
+        return json.dumps(
+            {
+                "success": True,
+                "query": normalized_query,
+                "skills": results,
+                "count": len(results),
+                "limit": normalized_limit,
+                "hint": "Load the best match with skill_view(name).",
+            },
+            ensure_ascii=False,
+        )
+    except Exception as exc:
+        logger.warning("skill_search failed: %s", exc, exc_info=True)
+        return tool_error(str(exc), success=False)
 
 
 def skills_list(category: str = None, task_id: str = None) -> str:
@@ -1753,6 +1923,35 @@ SKILLS_LIST_SCHEMA = {
     },
 }
 
+SKILL_SEARCH_SCHEMA = {
+    "name": "skill_search",
+    "description": (
+        "Search available skills by task or topic. Returns compact ranked "
+        "metadata only; load the selected skill with skill_view."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Task, workflow, or topic to find a skill for.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum results (default 5, maximum 20).",
+                "default": 5,
+                "minimum": 1,
+                "maximum": MAX_SKILL_SEARCH_RESULTS,
+            },
+            "category": {
+                "type": "string",
+                "description": "Optional exact category filter.",
+            },
+        },
+        "required": ["query"],
+    },
+}
+
 SKILL_VIEW_SCHEMA = {
     "name": "skill_view",
     "description": "Skills allow for loading information about specific tasks and workflows, as well as scripts and templates. Load a skill's full content or access its linked files (references, templates, scripts). First call returns SKILL.md content plus a 'linked_files' dict showing available references/templates/scripts. To access those, call again with file_path parameter.",
@@ -1761,7 +1960,7 @@ SKILL_VIEW_SCHEMA = {
         "properties": {
             "name": {
                 "type": "string",
-                "description": "The skill name (use skills_list to see available skills). For plugin-provided skills, use the qualified form 'plugin:skill' (e.g. 'superpowers:writing-plans').",
+                "description": "The skill name (use skill_search to find relevant skills or skills_list for explicit inventory). For plugin-provided skills, use the qualified form 'plugin:skill' (e.g. 'superpowers:writing-plans').",
             },
             "file_path": {
                 "type": "string",
@@ -1771,6 +1970,20 @@ SKILL_VIEW_SCHEMA = {
         "required": ["name"],
     },
 }
+
+registry.register(
+    name="skill_search",
+    toolset="skills",
+    schema=SKILL_SEARCH_SCHEMA,
+    handler=lambda args, **kw: skill_search(
+        query=args.get("query", ""),
+        limit=args.get("limit", 5),
+        category=args.get("category"),
+        task_id=kw.get("task_id"),
+    ),
+    check_fn=check_skills_requirements,
+    emoji="🔎",
+)
 
 registry.register(
     name="skills_list",

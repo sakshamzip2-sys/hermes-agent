@@ -415,6 +415,61 @@ class TestBuildSkillsSystemPrompt:
         assert "Debug Python scripts" in result
         assert "available_skills" in result
 
+    def test_lazy_discovery_omits_index_and_is_bounded(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skills_dir = tmp_path / "skills" / "coding" / "python-debug"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
+        )
+
+        result = build_skills_system_prompt(
+            available_tools={
+                "skill_search",
+                "skill_view",
+                "skills_list",
+                "plugins_list",
+            },
+        )
+
+        assert "<skill_discovery>" in result
+        assert "<available_skills>" not in result
+        assert len(result.encode("utf-8")) < 2048
+        assert "ordinary conversation" in result
+        assert "plugins_list" in result
+
+    def test_index_mode_remains_legacy_compatible(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skills_dir = tmp_path / "skills" / "coding" / "python-debug"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
+        )
+
+        explicit_index = build_skills_system_prompt(
+            available_tools={"skill_search", "skill_view"},
+            discovery_mode="index",
+        )
+        legacy_fallback = build_skills_system_prompt()
+
+        assert explicit_index == legacy_fallback
+        assert "<available_skills>" in explicit_index
+
+    def test_restricted_toolset_falls_back_to_index(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skills_dir = tmp_path / "skills" / "coding" / "python-debug"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
+        )
+
+        result = build_skills_system_prompt(
+            available_tools={"skill_view", "skills_list"},
+        )
+
+        assert "<available_skills>" in result
+        assert "<skill_discovery>" not in result
+
     def test_deduplicates_skills(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         cat_dir = tmp_path / "skills" / "tools"
@@ -1644,5 +1699,3 @@ class TestParallelToolCallGuidance:
 # =========================================================================
 # Budget warning history stripping
 # =========================================================================
-
-

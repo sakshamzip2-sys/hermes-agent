@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli.prompt_size import (
+    _SKILL_DISCOVERY_BLOCK_RE,
     _SKILLS_BLOCK_RE,
     _build_inspection_agent,
     compute_prompt_breakdown,
@@ -49,13 +50,20 @@ def test_breakdown_keys_and_shape(isolated_home):
         "model",
         "system_prompt",
         "skills_index",
+        "skill_discovery",
         "memory",
         "user_profile",
         "tools",
         "sections",
     }
     assert data["platform"] == "cli"
-    for key in ("system_prompt", "skills_index", "memory", "user_profile"):
+    for key in (
+        "system_prompt",
+        "skills_index",
+        "skill_discovery",
+        "memory",
+        "user_profile",
+    ):
         assert data[key]["bytes"] >= 0
         assert data[key]["chars"] >= 0
     assert data["tools"]["count"] >= 0
@@ -123,8 +131,8 @@ def test_blank_slate_prompt_size_counts_only_minimal_tools(isolated_home):
     assert data["tools"]["count"] == 6
 
 
-def test_skills_index_reflects_installed_skills(isolated_home):
-    """Installing a skill makes the skills-index block non-empty.
+def test_lazy_discovery_is_reported_separately(isolated_home):
+    """Default discovery reports guidance without injecting the skills index.
 
     Note: the skills prompt is cached per-process (in-process LRU + disk
     snapshot), so we seed the skill BEFORE the first build rather than
@@ -132,7 +140,20 @@ def test_skills_index_reflects_installed_skills(isolated_home):
     """
     _seed_skill(isolated_home, "hello", "a demo skill for size testing")
     data = compute_prompt_breakdown("cli")
+    assert data["skills_index"]["bytes"] == 0
+    assert 0 < data["skill_discovery"]["bytes"] < 2048
+
+
+def test_index_mode_is_reported_as_legacy_index(isolated_home):
+    from hermes_cli.config import save_config
+
+    _seed_skill(isolated_home, "hello", "a demo skill for size testing")
+    save_config({"skills": {"discovery": "index"}})
+
+    data = compute_prompt_breakdown("cli")
+
     assert data["skills_index"]["bytes"] > 0
+    assert data["skill_discovery"]["bytes"] == 0
 
 
 def test_memory_and_profile_are_attributed(isolated_home):
@@ -155,11 +176,20 @@ def test_skills_block_regex_matches_tagged_block():
     assert m.group(0).endswith("</available_skills>")
 
 
+def test_skill_discovery_regex_matches_tagged_block():
+    text = "preamble\n<skill_discovery>\nsearch lazily\n</skill_discovery>\ntail"
+    m = _SKILL_DISCOVERY_BLOCK_RE.search(text)
+    assert m is not None
+    assert m.group(0).startswith("<skill_discovery>")
+    assert m.group(0).endswith("</skill_discovery>")
+
+
 def test_render_breakdown_is_plain_text(isolated_home):
     data = compute_prompt_breakdown("cli")
     out = render_breakdown(data)
     assert "System prompt total" in out
     assert "skills index" in out
+    assert "lazy discovery" in out
     assert "Tool schemas" in out
     # Plain text — no JSON braces leaking in.
     assert not out.strip().startswith("{")

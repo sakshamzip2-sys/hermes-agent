@@ -1,9 +1,9 @@
 """Prompt-size diagnostic: ``oc prompt-size``.
 
 Reports a byte/char breakdown of the system prompt the agent would build for
-a fresh session — system prompt total, the ``<available_skills>`` index,
-memory + user profile, and tool-schema JSON. Lets users see where their fixed
-prompt budget goes (issue #34667) without parsing a saved session JSON by hand.
+a fresh session — system prompt total, lazy skill-discovery guidance, the
+legacy ``<available_skills>`` index when enabled, memory + user profile, and
+tool-schema JSON.
 
 The diagnostic builds a real inspection agent (so the numbers match what
 actually ships on the wire) but never makes a network call: it passes dummy
@@ -19,6 +19,9 @@ from typing import Any, Dict, List, Tuple
 
 # The skills index is wrapped in this tag pair inside the stable tier.
 _SKILLS_BLOCK_RE = re.compile(r"<available_skills>.*?</available_skills>", re.DOTALL)
+_SKILL_DISCOVERY_BLOCK_RE = re.compile(
+    r"<skill_discovery>.*?</skill_discovery>", re.DOTALL
+)
 
 
 def _bytes(s: str) -> int:
@@ -60,9 +63,8 @@ def _build_inspection_agent(platform: str) -> Any:
 def compute_prompt_breakdown(platform: str = "cli") -> Dict[str, Any]:
     """Return a dict of prompt-size measurements for a fresh session.
 
-    Keys: ``system_prompt`` (chars/bytes), ``skills_index``, ``memory``,
-    ``user_profile``, ``tools`` (count + json bytes), and ``sections`` (a list
-    of (label, chars, bytes) for the three prompt tiers).
+    Keys include ``system_prompt``, ``skill_discovery``, ``skills_index``,
+    ``memory``, ``user_profile``, ``tools``, and ``sections``.
     """
     from agent.system_prompt import build_system_prompt, build_system_prompt_parts
 
@@ -79,6 +81,8 @@ def compute_prompt_breakdown(platform: str = "cli") -> Dict[str, Any]:
     # when many skills are installed). Measured inside the stable tier.
     skills_match = _SKILLS_BLOCK_RE.search(stable)
     skills_index = skills_match.group(0) if skills_match else ""
+    discovery_match = _SKILL_DISCOVERY_BLOCK_RE.search(stable)
+    skill_discovery = discovery_match.group(0) if discovery_match else ""
 
     # Memory + user profile live in the volatile tier. We re-derive their
     # blocks directly from the memory store so the numbers are attributable
@@ -109,6 +113,10 @@ def compute_prompt_breakdown(platform: str = "cli") -> Dict[str, Any]:
         "platform": platform,
         "model": getattr(agent, "model", "") or "",
         "system_prompt": {"chars": len(full), "bytes": _bytes(full)},
+        "skill_discovery": {
+            "chars": len(skill_discovery),
+            "bytes": _bytes(skill_discovery),
+        },
         "skills_index": {"chars": len(skills_index), "bytes": _bytes(skills_index)},
         "memory": {"chars": len(memory_block), "bytes": _bytes(memory_block)},
         "user_profile": {"chars": len(user_block), "bytes": _bytes(user_block)},
@@ -131,8 +139,10 @@ def render_breakdown(data: Dict[str, Any]) -> str:
     lines.append("")
     lines.append("  Major blocks:")
     si = data["skills_index"]
+    sd = data["skill_discovery"]
     mem = data["memory"]
     up = data["user_profile"]
+    lines.append(f"    lazy discovery     : {sd['bytes']:>8,} B  ({_fmt_kb(sd['bytes'])})")
     lines.append(f"    skills index       : {si['bytes']:>8,} B  ({_fmt_kb(si['bytes'])})")
     lines.append(f"    memory             : {mem['bytes']:>8,} B  ({_fmt_kb(mem['bytes'])})")
     lines.append(f"    user profile       : {up['bytes']:>8,} B  ({_fmt_kb(up['bytes'])})")

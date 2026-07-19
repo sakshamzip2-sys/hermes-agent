@@ -58,3 +58,21 @@ def test_breakdown_uses_measured_context_when_available():
 
     assert data["context_used"] == 42_000
     assert data["context_percent"] == 21
+
+
+def test_breakdown_attributes_lazy_discovery_to_skills():
+    stable = (
+        "base guidance\n"
+        "<skill_discovery>\nsearch skills on demand\n</skill_discovery>"
+    )
+    agent, parts = _make_agent(stable=stable)
+
+    with patch("agent.system_prompt.build_system_prompt_parts", return_value=parts):
+        data = compute_session_context_breakdown(agent, [])
+
+    skills = next(item for item in data["categories"] if item["id"] == "skills")
+    system = next(
+        item for item in data["categories"] if item["id"] == "system_prompt"
+    )
+    assert skills["tokens"] > 0
+    assert skills["tokens"] != system["tokens"]
