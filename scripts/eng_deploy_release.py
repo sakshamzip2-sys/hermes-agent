@@ -378,6 +378,35 @@ def _service_identity(systemctl: str, service: str) -> str:
     ).stdout
 
 
+_TRANSIENT_EXEC_START_FIELDS = frozenset(
+    {"start_time", "stop_time", "pid", "code", "status"}
+)
+
+
+def _stable_service_identity(identity: str) -> str:
+    def stable_exec_start(match: re.Match[str]) -> str:
+        fields = []
+        for raw_field in match.group(1).split(";"):
+            field = raw_field.strip()
+            if not field:
+                continue
+            key = field.partition("=")[0].strip()
+            if key not in _TRANSIENT_EXEC_START_FIELDS:
+                fields.append(field)
+        return "{ " + " ; ".join(fields) + " }"
+
+    lines = []
+    for line in identity.splitlines():
+        if line.startswith("ExecStart="):
+            line = re.sub(r"\{([^{}]*)\}", stable_exec_start, line)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _same_service_identity(observed: str, expected: str) -> bool:
+    return _stable_service_identity(observed) == _stable_service_identity(expected)
+
+
 def _probe(
     url: str,
     commit: str | None,
@@ -1834,7 +1863,10 @@ def _verify_prior_state(
             observed = None
         if observed != expected:
             raise RuntimeError(f"previous deployment state did not recover: {target}")
-    if _service_identity(args.systemctl, args.service) != journal["previous_service_identity"]:
+    if not _same_service_identity(
+        _service_identity(args.systemctl, args.service),
+        str(journal["previous_service_identity"]),
+    ):
         raise RuntimeError("systemd service identity did not recover")
     if not _probe(
         args.health_url,
@@ -1997,7 +2029,9 @@ def _verify_candidate_activation(
         unit=args.unit_install,
     )
     observed_identity = _service_identity(args.systemctl, args.service)
-    if expected_service_identity is not None and observed_identity != expected_service_identity:
+    if expected_service_identity is not None and not _same_service_identity(
+        observed_identity, expected_service_identity
+    ):
         raise RuntimeError("candidate systemd service identity changed")
     if not _probe(args.health_url, args.commit, attempts=args.health_attempts):
         raise RuntimeError("candidate release lost commit-bound health")
