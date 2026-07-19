@@ -12,12 +12,21 @@ verifier=/opt/opencomputer/bin/eng_release_manifest.py
 launcher=/opt/opencomputer/bin/launch-hermes-release.sh
 unit=/etc/systemd/system/hermes-gateway.service.d/50-opencomputer-release.conf
 public_key=/root/.hermes/release-manifest/public-key.pem
+lazy_root=/var/lib/opencomputer/hermes-lazy-packages
 
 release=$(/usr/bin/readlink -f "$current_link")
 case "$release" in
   "$release_root"/*) ;;
   *)
     echo "launch-hermes-release: REFUSE: current release escaped release root" >&2
+    exit 77
+    ;;
+esac
+
+release_name=${release##*/}
+case "$release_name" in
+  ""|*[!A-Za-z0-9._-]*)
+    echo "launch-hermes-release: REFUSE: unsafe release name" >&2
     exit 77
     ;;
 esac
@@ -44,4 +53,9 @@ echo "launch-hermes-release: VERIFIED commit=$commit release=$release"
 cd "$release"
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONNOUSERSITE=1
+export HERMES_DISABLE_LAZY_INSTALLS=1
+HERMES_LAZY_INSTALL_TARGET="$lazy_root/$release_name"
+export HERMES_LAZY_INSTALL_TARGET
+HERMES_LAZY_INSTALL_UV="$release/control/uv"
+export HERMES_LAZY_INSTALL_UV
 exec "$release/bin/python" -m hermes_cli.main gateway run

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import errno
 import hashlib
 import json
 import os
@@ -55,6 +56,33 @@ class ManifestError(RuntimeError):
     """A release manifest or its bound runtime failed verification."""
 
 
+class ReleaseIntegrityViolation(ManifestError):
+    """A prepared release is structurally unavailable or unsafe."""
+
+
+class ReleaseIntegrityMismatch(ReleaseIntegrityViolation):
+    """A verified release artifact differs from its signed manifest."""
+
+
+def _resolve_release_symlink(path: Path) -> Path:
+    try:
+        return path.resolve(strict=True)
+    except FileNotFoundError:
+        raise ReleaseIntegrityViolation(
+            f"release symlink target is unavailable: {path}"
+        ) from None
+    except RuntimeError:
+        raise ReleaseIntegrityViolation(
+            f"release symlink target is unsafe: {path}"
+        ) from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ReleaseIntegrityViolation(
+                f"release symlink target is unsafe: {path}"
+            ) from None
+        raise
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -69,11 +97,8 @@ def _tree_records(root: Path) -> list[bytes]:
 
     def symlink_content(path: Path) -> bytes:
         raw_target = os.fsencode(os.readlink(path))
-        try:
-            resolved = path.resolve(strict=True)
-            target_metadata = resolved.lstat()
-        except (OSError, RuntimeError):
-            raise ManifestError(f"release symlink target is unavailable: {path}") from None
+        resolved = _resolve_release_symlink(path)
+        target_metadata = resolved.lstat()
         if stat.S_ISREG(target_metadata.st_mode):
             target_kind = b"file"
             target_digest = sha256_file(resolved).encode("ascii")
@@ -81,7 +106,9 @@ def _tree_records(root: Path) -> list[bytes]:
             target_kind = b"internal-directory"
             target_digest = b""
         else:
-            raise ManifestError(f"release symlink target is unsafe: {path}")
+            raise ReleaseIntegrityViolation(
+                f"release symlink target is unsafe: {path}"
+            )
         target_path = (
             resolved.relative_to(root).as_posix().encode("utf-8")
             if resolved.is_relative_to(root)
@@ -109,7 +136,9 @@ def _tree_records(root: Path) -> list[bytes]:
             content = symlink_content(path)
             kind = b"symlink"
         else:
-            raise ManifestError(f"unsupported release tree entry: {relative_text}")
+            raise ReleaseIntegrityViolation(
+                f"unsupported release tree entry: {relative_text}"
+            )
         fields = (kind, encoded_path, mode, content)
         records.append(b"".join(len(field).to_bytes(8, "big") + field for field in fields))
 
@@ -132,7 +161,9 @@ def path_sha256(path: Path) -> str:
         return sha256_file(path)
     if stat.S_ISDIR(metadata.st_mode):
         return tree_sha256(path)
-    raise ManifestError(f"runtime config must be a regular file or directory: {path}")
+    raise ReleaseIntegrityViolation(
+        f"runtime config must be a regular file or directory: {path}"
+    )
 
 
 def canonical_bytes(payload: dict[str, Any]) -> bytes:
@@ -417,21 +448,35 @@ def verify_release(
     verifier: Path,
     unit: Path,
 ) -> dict[str, Any]:
-    payload = _read_canonical_manifest(manifest_path)
-    _validate_payload(payload)
+    try:
+        payload = _read_canonical_manifest(manifest_path)
+        _validate_payload(payload)
+    except FileNotFoundError as exc:
+        raise ReleaseIntegrityViolation("release manifest is unavailable") from exc
+    except ManifestError as exc:
+        raise ReleaseIntegrityViolation(str(exc)) from exc
     try:
         verify_manifest_signature(manifest_path, signature_path, public_key_path)
-    except (OSError, ValueError, ManifestError) as exc:
-        raise ManifestError("release manifest signature is invalid") from exc
-    actual_tree = tree_sha256(release)
+    except FileNotFoundError as exc:
+        raise ReleaseIntegrityViolation(
+            "release manifest signature material is unavailable"
+        ) from exc
+    except (ValueError, ManifestError) as exc:
+        raise ReleaseIntegrityViolation(
+            "release manifest signature is invalid"
+        ) from exc
+    try:
+        actual_tree = tree_sha256(release)
+    except FileNotFoundError as exc:
+        raise ReleaseIntegrityViolation("release tree is unavailable") from exc
     if actual_tree != payload["tree_sha256"]:
-        raise ManifestError("release tree digest mismatch")
+        raise ReleaseIntegrityMismatch("release tree digest mismatch")
     python = release / "bin" / "python"
     if not python.exists() or sha256_file(python) != payload["python_executable_sha256"]:
-        raise ManifestError("release Python executable digest mismatch")
+        raise ReleaseIntegrityMismatch("release Python executable digest mismatch")
     artifact = release / "artifact" / payload["artifact_basename"]
     if not artifact.is_file() or sha256_file(artifact) != payload["wheel_sha256"]:
-        raise ManifestError("release wheel digest mismatch")
+        raise ReleaseIntegrityMismatch("release wheel digest mismatch")
     controls = {
         "launcher_sha256": launcher,
         "verifier_sha256": verifier,
@@ -439,23 +484,37 @@ def verify_release(
     }
     for field, path in controls.items():
         if not path.is_file() or sha256_file(path) != payload[field]:
-            raise ManifestError(f"release control digest mismatch: {field}")
+            raise ReleaseIntegrityMismatch(
+                f"release control digest mismatch: {field}"
+            )
     for config_name, expected in payload["runtime_config_digests"].items():
         config = Path(config_name)
         try:
             actual = path_sha256(config)
-        except (OSError, ManifestError) as exc:
-            raise ManifestError(f"runtime config is unavailable: {config_name}") from exc
+        except FileNotFoundError as exc:
+            raise ReleaseIntegrityViolation(
+                f"runtime config is unavailable: {config_name}"
+            ) from exc
+        except ReleaseIntegrityViolation:
+            raise
         if actual != expected:
-            raise ManifestError(f"runtime config digest mismatch: {config_name}")
+            raise ReleaseIntegrityMismatch(
+                f"runtime config digest mismatch: {config_name}"
+            )
     for relative, expected in payload["profile_tree_digests"].items():
         profile_tree = release / "profile-control" / relative
         try:
             actual = path_sha256(profile_tree)
-        except (OSError, ManifestError) as exc:
-            raise ManifestError(f"profile tree is unavailable: {relative}") from exc
+        except FileNotFoundError as exc:
+            raise ReleaseIntegrityViolation(
+                f"profile tree is unavailable: {relative}"
+            ) from exc
+        except ReleaseIntegrityViolation:
+            raise
         if actual != expected:
-            raise ManifestError(f"profile tree digest mismatch: {relative}")
+            raise ReleaseIntegrityMismatch(
+                f"profile tree digest mismatch: {relative}"
+            )
     return payload
 
 
@@ -474,20 +533,21 @@ def assert_secure_runtime_paths(
     for path in (release, *release.rglob("*")):
         metadata = path.lstat()
         if metadata.st_uid != expected_uid:
-            raise ManifestError(f"release entry has unsafe owner: {path}")
+            raise ReleaseIntegrityViolation(
+                f"release entry has unsafe owner: {path}"
+            )
         if stat.S_ISLNK(metadata.st_mode):
-            try:
-                resolved = path.resolve(strict=True)
-                target = resolved.lstat()
-            except (OSError, RuntimeError):
-                raise ManifestError(f"release symlink target is unavailable: {path}") from None
+            resolved = _resolve_release_symlink(path)
+            target = resolved.lstat()
             if not resolved.is_relative_to(release_root):
                 if (
                     not stat.S_ISREG(target.st_mode)
                     or target.st_uid != expected_uid
                     or target.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
                 ):
-                    raise ManifestError(f"external release symlink target is unsafe: {path}")
+                    raise ReleaseIntegrityViolation(
+                        f"external release symlink target is unsafe: {path}"
+                    )
                 current = resolved.parent
                 while True:
                     ancestor = current.lstat()
@@ -496,20 +556,24 @@ def assert_secure_runtime_paths(
                         or ancestor.st_uid != expected_uid
                         or ancestor.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
                     ):
-                        raise ManifestError(
+                        raise ReleaseIntegrityViolation(
                             f"external release symlink ancestor is unsafe: {path}"
                         )
                     if current == current.parent:
                         break
                     current = current.parent
         elif metadata.st_mode & 0o222:
-            raise ManifestError(f"release entry is writable: {path}")
+            raise ReleaseIntegrityViolation(f"release entry is writable: {path}")
     for path in (manifest_path, signature_path, public_key_path, launcher, verifier, unit):
         metadata = path.lstat()
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != expected_uid:
-            raise ManifestError(f"release control has unsafe type or owner: {path}")
+            raise ReleaseIntegrityViolation(
+                f"release control has unsafe type or owner: {path}"
+            )
         if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            raise ManifestError(f"release control is group/world writable: {path}")
+            raise ReleaseIntegrityViolation(
+                f"release control is group/world writable: {path}"
+            )
 
 
 def _parser() -> argparse.ArgumentParser:
