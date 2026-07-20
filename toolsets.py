@@ -535,8 +535,11 @@ TOOLSETS = {
             "web_search", "web_extract",
             # Vision + image generation
             "vision_analyze", "image_generate",
-            # Read-only skill browsing (NOT skill_run / skill_manage)
-            "skill_search", "skills_list", "skill_view", "plugins_list",
+            # Read-only skill browsing (NOT skill_run / skill_manage).
+            # NOT plugins_list: installed-plugin names/versions/enabled-state
+            # are host fingerprinting data, and an arbitrary workspace member
+            # must not be able to enumerate the host's plugins.
+            "skill_search", "skills_list", "skill_view",
             # Voice out
             "text_to_speech",
             # Per-session planning + the bot's own memory + history search

@@ -229,6 +229,15 @@ class TestToolsetConsistency:
         # silently let a platform diverge so far that nothing is shared).
         assert len(core) > 20, f"Suspiciously small shared core: {len(core)} tools"
 
+    def test_slack_safe_excludes_plugins_list(self):
+        """hermes-slack-safe is open to a whole workspace, so installed-plugin
+        names/versions/enabled-state (host fingerprinting data) must not be
+        exposed via plugins_list (ISS-A3). Read-only skill browsing stays."""
+        tools = set(TOOLSETS["hermes-slack-safe"]["tools"])
+        assert "plugins_list" not in tools
+        # The read-only skill-browsing surface is retained.
+        assert {"skill_search", "skills_list", "skill_view"}.issubset(tools)
+
 
 class TestPluginToolsets:
     def test_get_all_toolsets_includes_plugin_toolset(self, monkeypatch):
