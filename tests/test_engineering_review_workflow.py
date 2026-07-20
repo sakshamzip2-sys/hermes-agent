@@ -1200,6 +1200,71 @@ def test_claude_success_kills_detached_descendant_cgroup(tmp_path: Path):
     assert not marker.exists()
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux"
+    or not hasattr(os, "geteuid")
+    or os.geteuid() != 0
+    or not Path("/usr/bin/systemd-run").is_file(),
+    reason="authoritative SIGTERM containment requires root systemd",
+)
+def test_sigterm_unwinds_cleanup_and_kills_review_descendants(tmp_path: Path):
+    started = tmp_path / "review-started"
+    cleanup = tmp_path / "candidate-cleaned"
+    descendant = tmp_path / "descendant-survived"
+    child = tmp_path / "review-child.py"
+    child.write_text(
+        "import subprocess, sys, time\n"
+        f"open({str(started)!r}, 'w').write('started')\n"
+        "subprocess.Popen([sys.executable, '-c', "
+        f"\"import time; time.sleep(2); open({str(descendant)!r}, 'w').write('alive')\"], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+        "stderr=subprocess.DEVNULL, start_new_session=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    harness = tmp_path / "termination-harness.py"
+    harness.write_text(
+        "import os\n"
+        "import scripts.eng_review_workflow as workflow\n"
+        f"child = {str(child)!r}\n"
+        f"cleanup = {str(cleanup)!r}\n"
+        "def fake_main():\n"
+        "    try:\n"
+        "        workflow._run_claude_process(\n"
+        "            [os.sys.executable, child],\n"
+        "            cwd=os.path.dirname(child),\n"
+        "            env=os.environ.copy(),\n"
+        "            timeout=60,\n"
+        "        )\n"
+        "        return 0\n"
+        "    finally:\n"
+        "        open(cleanup, 'w').write('cleaned')\n"
+        "workflow.main = fake_main\n"
+        "raise SystemExit(workflow._run_main_with_signal_cleanup())\n",
+        encoding="utf-8",
+    )
+    process = subprocess.Popen(
+        (sys.executable, str(harness)),
+        cwd=Path(__file__).resolve().parents[1],
+        env=os.environ.copy(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    for _ in range(100):
+        if started.exists():
+            break
+        time.sleep(0.05)
+    assert started.exists()
+
+    process.terminate()
+
+    assert process.wait(timeout=15) == -signal.SIGTERM
+    assert cleanup.read_text(encoding="utf-8") == "cleaned"
+    time.sleep(2.5)
+    assert not descendant.exists()
+
+
 def test_claude_interruption_still_cleans_review_scope(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
