@@ -3293,7 +3293,8 @@ class TestChatCompletionsAgentIncomplete:
             body = json.dumps(data)
             assert raw_secret not in body
             assert raw_secret not in resp.headers.get("X-Hermes-Error", "")
-            assert "OPENAI_API_KEY=" in body
+            assert "OPENAI_API_KEY=" not in body
+            assert data["error"]["message"] == "The model request failed. Please retry shortly."
             assert data["error"]["hermes"]["failed"] is True
 
     @pytest.mark.asyncio
