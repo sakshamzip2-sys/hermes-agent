@@ -616,6 +616,32 @@ def test_reviewer_git_ignores_repository_local_diff_external(tmp_path: Path):
     assert not marker.exists()
 
 
+def test_reviewer_git_ignores_repository_local_order_file(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
+    wrapper = _review_git(tmp_path, repo)
+    subprocess.run(
+        (
+            "git",
+            "-C",
+            repo,
+            "config",
+            "--local",
+            "diff.orderFile",
+            "/definitely-not-a-reviewer-order-file",
+        ),
+        check=True,
+    )
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "diff", "--stat", f"{base}..{head}"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+
+
 def test_reviewer_git_ignores_replace_refs(tmp_path: Path):
     repo, base, approved = _repo(tmp_path)
     original_subject = _git(

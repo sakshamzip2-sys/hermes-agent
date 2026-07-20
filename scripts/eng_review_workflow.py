@@ -691,7 +691,7 @@ def main() -> int:
             "-c",
             "core.excludesFile=/dev/null",
             "-c",
-            "diff.orderFile=",
+            "diff.orderFile=/dev/null",
             "-c",
             "gpg.program=false",
             "-c",
