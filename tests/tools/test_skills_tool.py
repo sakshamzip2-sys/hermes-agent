@@ -898,6 +898,14 @@ class TestSkillView:
             "_get_disabled_skill_names",
             lambda: {"opencomputer-agent"},
         )
+        disabled_checks = []
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_is_skill_disabled",
+            lambda name, platform=None: (
+                disabled_checks.append(name) or name == "opencomputer-agent"
+            ),
+        )
         skills_tool_module._SKILLS_CACHE.clear()
 
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
@@ -915,6 +923,10 @@ class TestSkillView:
             result = json.loads(raw)
             assert result["success"] is False
             assert "disabled" in result["error"].lower()
+        assert disabled_checks == [
+            "opencomputer-agent",
+            "opencomputer-agent",
+        ]
 
     def test_scoped_model_wrapper_honors_legacy_hermes_agent_alias(
         self, tmp_path, monkeypatch

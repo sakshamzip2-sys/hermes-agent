@@ -995,6 +995,7 @@ def _patch_skill(
     Defaults to SKILL.md. Use file_path to patch a supporting file instead.
     Requires a unique match unless replace_all is True.
     """
+    name = canonical_skill_name(name)
     if not old_string:
         return {"success": False, "error": "old_string is required for 'patch'."}
     if new_string is None:
