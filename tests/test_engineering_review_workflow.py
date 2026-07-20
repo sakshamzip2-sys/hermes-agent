@@ -854,7 +854,7 @@ def test_reviewer_child_has_isolated_home_and_only_structured_git_tools(
     assert environment["HOME"] != str(profile_home)
     assert environment["ANTHROPIC_API_KEY"] == "test-only-marker"
     assert environment["MCP_CONNECTION_NONBLOCKING"] == "0"
-    assert environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+    assert environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "0"
     assert "UNRELATED_SECRET" not in environment
 
     command = _build_claude_command(
