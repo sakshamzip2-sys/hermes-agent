@@ -61,6 +61,56 @@ _REGISTRY_BASELINE_CHECKS: "dict | None" = None
 _REGISTRY_BASELINE_ALIASES: "dict | None" = None
 
 
+def _registry_pollution_keys(current: dict, baseline: dict) -> list:
+    """Return the keys of ``current`` that pollute an existing STATIC toolset.
+
+    This is the single definition of "registry pollution" shared by
+    ``pytest_collection_finish`` (post-collection cleanup) and the
+    ``_gateway_cross_file_isolation_guard`` teardown (post-FILE cleanup), so
+    both agree on what may be removed from the process-global registry.
+
+    A key qualifies only when it is ALL of:
+      • absent from ``baseline`` — registered after that snapshot was taken,
+      • owned by a toolset that ``toolsets.py`` defines statically, and
+      • NOT enumerated in that static toolset's ``tools`` list.
+
+    That is exactly the ``read_terminal`` shape (Leak A above): a tool that
+    ``discover_builtin_tools()`` injects into an already-static toolset,
+    expanding ``resolve_toolset('terminal')`` beyond the ``hermes-api-server``
+    composite and breaking the subset inference in ``_get_platform_tools``.
+
+    Everything else is deliberately left in place — tools in purely dynamic
+    toolsets (e.g. ``task_checklist``) and ordinary discovered built-ins.
+    Dropping those would shrink the global registry BELOW the built-in set,
+    which is irreversible in-process: ``discover_builtin_tools()`` only
+    re-imports already-cached modules, so a second call is a no-op and
+    nothing re-registers.  A teardown that removed every key missing from an
+    (often empty) per-file snapshot therefore wiped the registry for every
+    later test file in the same process.
+    """
+    try:
+        from toolsets import TOOLSETS as _TOOLSETS  # type: ignore[assignment]
+        _static_toolsets = set(_TOOLSETS.keys())
+    except Exception:
+        _TOOLSETS = {}
+        _static_toolsets = set()
+
+    _to_remove = []
+    for _k, _entry in current.items():
+        if _k in baseline:
+            continue  # was in the snapshot — keep
+        _ts = getattr(_entry, "toolset", None)
+        if _ts not in _static_toolsets:
+            continue  # purely dynamic toolset — keep (e.g. task_checklist)
+        try:
+            _static_tools = set(_TOOLSETS.get(_ts, {}).get("tools", []))
+            if _k not in _static_tools:
+                _to_remove.append(_k)
+        except Exception:
+            pass
+    return _to_remove
+
+
 # ---------------------------------------------------------------------------
 # Cross-file isolation guard (file-scoped autouse)
 # ---------------------------------------------------------------------------
@@ -182,18 +232,33 @@ def _gateway_cross_file_isolation_guard():
     # ══ TEARDOWN (once per file) ══════════════════════════════════════════
 
     # --- Restore (A) tools.registry --------------------------------------
-    # Remove tools added during this file (e.g. read_terminal) and re-add any
-    # that were dropped, so the next file sees the same registry view.
+    # Remove the tools added during this file that actually cause Leak A (e.g.
+    # read_terminal) and re-add any that were dropped, so the next file sees a
+    # stable registry view.
+    #
+    # NOT "every key missing from registry_snapshot": that snapshot is taken at
+    # FILE start, when the registry is frequently still EMPTY (nothing has
+    # triggered discovery yet).  A test that builds a real agent then populates
+    # the registry via discover_builtin_tools(), and a blanket delete would wipe
+    # all ~62 built-ins for every later file in the process — permanently, since
+    # rediscovery re-imports cached modules and re-registers nothing.  Use the
+    # same surgical rule as pytest_collection_finish instead.
     try:
         if registry_snapshot is not None and registry_ref is not None:
             current = registry_ref._tools
-            # Drop keys added during the file.
-            for _k in list(current.keys()):
-                if _k not in registry_snapshot:
-                    try:
-                        del current[_k]
-                    except Exception:
-                        pass
+            # Drop only the keys that expand a static toolset (Leak A).
+            _polluted = _registry_pollution_keys(current, registry_snapshot)
+            for _k in _polluted:
+                try:
+                    del current[_k]
+                except Exception:
+                    pass
+            if _polluted:
+                try:
+                    from tools.registry import invalidate_check_fn_cache
+                    invalidate_check_fn_cache()
+                except Exception:
+                    pass
             # Restore keys whose identity changed or that were removed.
             for _k, _v in registry_snapshot.items():
                 if current.get(_k) is not _v:
@@ -763,53 +828,14 @@ def pytest_collection_finish(session):
 
         _current = _reg._tools
 
-        # Build the set of toolset names that are represented in the
-        # pre-collection baseline (these are "core" toolsets whose static
-        # entries existed before any collection-time imports ran).
-        _baseline_toolsets = {
-            _v.toolset for _v in _REGISTRY_BASELINE_TOOLS.values()
-        }
-
-        # Also collect toolsets that are defined in the static TOOLSETS dict
-        # in toolsets.py (the canonical "hermes-api-server" composite etc.).
-        _TOOLSETS: dict = {}
-        try:
-            from toolsets import TOOLSETS as _TOOLSETS  # type: ignore[assignment]
-            _static_toolsets = set(_TOOLSETS.keys())
-        except Exception:
-            _static_toolsets = set()
-
-        # Remove only tools that:
-        #   • were NOT in the pre-collection baseline (they were added by
-        #     discover_builtin_tools() during collection), AND
-        #   • belong to a toolset that ALREADY had at least one tool in the
-        #     static TOOLSETS definition (e.g. "terminal" has "terminal" and
-        #     "process" statically but "read_terminal" was injected at
-        #     collection time, making the set a non-subset of hermes-api-server).
-        #
-        # We leave alone tools in toolsets that are ONLY from discover_builtin_tools
-        # (e.g. "task_checklist" toolset is entirely from the dynamic scan) and
-        # tools that are in the pre-collection baseline.
-        _to_remove = []
-        for _k, _entry in _current.items():
-            if _k in _REGISTRY_BASELINE_TOOLS:
-                continue  # was in baseline — keep
-            _ts = _entry.toolset
-            # Only remove if the toolset is one that ALSO appears in the
-            # static toolsets.py TOOLSETS dict AND that toolset's static
-            # definition does NOT list this tool by name.
-            if _ts not in _static_toolsets:
-                continue  # purely dynamic toolset — keep (e.g. task_checklist)
-            # Check if the static toolset definition already enumerates this tool.
-            try:
-                _static_tools = set(_TOOLSETS.get(_ts, {}).get("tools", []))
-                if _k not in _static_tools:
-                    # This tool was injected into an existing static toolset
-                    # by discover_builtin_tools() — it expands the toolset
-                    # beyond the static definition and breaks subset checks.
-                    _to_remove.append(_k)
-            except Exception:
-                pass
+        # Remove only tools that expand an existing static toolset beyond its
+        # toolsets.py definition (e.g. "terminal" has "terminal"/"process"
+        # statically, but "read_terminal" was injected at collection time,
+        # making the set a non-subset of hermes-api-server).  Tools in the
+        # pre-collection baseline, and tools in toolsets that come ONLY from
+        # discover_builtin_tools() (e.g. "task_checklist"), are left alone.
+        # Shared with the per-file guard teardown so both use ONE rule.
+        _to_remove = _registry_pollution_keys(_current, _REGISTRY_BASELINE_TOOLS)
 
         for _k in _to_remove:
             try:
