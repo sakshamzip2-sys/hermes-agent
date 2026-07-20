@@ -315,8 +315,7 @@ def test_bundle_construction_failure_closes_opened_db_and_raises(
     assert runner._profile_session_bundles == {}
 
 
-@pytest.mark.asyncio
-async def test_non_multiplex_handler_and_properties_are_unchanged():
+def test_non_multiplex_scope_and_properties_are_unchanged():
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.config = GatewayConfig(multiplex_profiles=False)
     store = SimpleNamespace()
@@ -325,32 +324,20 @@ async def test_non_multiplex_handler_and_properties_are_unchanged():
     runner.session_store = store
     runner._async_session_store = async_store
     runner._session_db = async_db
-    seen = []
-
-    async def _inner(event):
-        seen.append(event)
+    with runner._profile_session_scope(_source("ignored")) as bundle:
+        assert bundle is None
         assert runner.session_store is store
         assert runner.async_session_store is async_store
         assert runner._session_db is async_db
-        return "legacy-result"
-
-    runner._handle_message_inner = _inner
-    event = SimpleNamespace(source=_source("ignored"))
-
-    assert await runner._handle_message(event) == "legacy-result"
-    assert seen == [event]
+        assert runner._selected_profile_session_bundle() is None
 
 
-@pytest.mark.asyncio
-async def test_partial_mock_config_does_not_enable_multiplex_isolation():
+def test_partial_mock_config_does_not_enable_multiplex_isolation():
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.config = MagicMock()
-    runner._handle_message_inner = MagicMock(
-        side_effect=lambda _event: asyncio.sleep(0, result="legacy-result")
-    )
-    event = SimpleNamespace(source=_source(""))
-
-    assert await runner._handle_message(event) == "legacy-result"
+    with runner._profile_session_scope(_source("")) as bundle:
+        assert bundle is None
+        assert runner._selected_profile_session_bundle() is None
 
 
 def test_secondary_adapter_callback_binds_its_profile(mux_runner):
