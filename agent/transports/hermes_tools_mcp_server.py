@@ -120,6 +120,13 @@ REQUIRED_EXPOSED_TOOLS = frozenset(
     {"skill_search", "skill_view", "skills_list", "plugins_list"}
 )
 
+SERVER_INSTRUCTIONS = (
+    "OpenComputer's tool surface, exposed for use inside a Codex session. "
+    "Use these for capabilities Codex's built-in toolset does not cover: "
+    "web search and extraction, browser automation, vision, image generation, "
+    "skills and plugin discovery, text-to-speech, and kanban handoffs."
+)
+
 
 def _build_server() -> Any:
     """Create the FastMCP server with OpenComputer tools attached. Lazy imports
@@ -140,13 +147,7 @@ def _build_server() -> Any:
 
     mcp = FastMCP(
         "hermes-tools",
-        instructions=(
-            "OpenComputer's tool surface, exposed for use inside a Codex "
-            "session. Use these for capabilities Codex's built-in toolset "
-            "doesn't cover: web search/extract, browser automation, "
-            "subagent delegation, vision, image generation, persistent "
-            "memory, skills, and cross-session search."
-        ),
+        instructions=SERVER_INSTRUCTIONS,
     )
 
     # Pull authoritative OpenComputer tool schemas for the ones we expose, so

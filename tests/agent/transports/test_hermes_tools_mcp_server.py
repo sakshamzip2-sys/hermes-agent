@@ -61,6 +61,19 @@ class TestModuleSurface:
         ):
             assert required in EXPOSED_TOOLS, f"missing {required!r}"
 
+    def test_server_instructions_only_advertise_exposed_capabilities(self):
+        from agent.transports.hermes_tools_mcp_server import SERVER_INSTRUCTIONS
+
+        lowered = SERVER_INSTRUCTIONS.lower()
+        for unavailable in (
+            "subagent delegation",
+            "persistent memory",
+            "cross-session search",
+        ):
+            assert unavailable not in lowered
+        for available in ("browser automation", "skills", "kanban handoffs"):
+            assert available in lowered
+
     @pytest.mark.asyncio
     async def test_lazy_discovery_tools_register_exact_schemas_and_dispatch(
         self, monkeypatch
