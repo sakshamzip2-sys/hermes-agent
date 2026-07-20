@@ -180,6 +180,24 @@ def _trusted_executable(value: Any, *, label: str) -> Path:
     return path
 
 
+def _trusted_python_ancestors(path: Path) -> None:
+    current_euid = _current_euid()
+    for ancestor in (path.parent, *path.parent.parents):
+        ancestor_metadata = ancestor.lstat()
+        sticky_root = bool(
+            ancestor_metadata.st_uid == 0
+            and ancestor_metadata.st_mode & stat.S_ISVTX
+        )
+        if (
+            ancestor.is_symlink()
+            or not stat.S_ISDIR(ancestor_metadata.st_mode)
+            or ancestor_metadata.st_uid not in {0, current_euid}
+            or ancestor_metadata.st_mode & 0o022
+            and not sticky_root
+        ):
+            raise ValueError("Python executable ancestor ownership or mode is unsafe")
+
+
 def _trusted_python(value: Any) -> Path:
     """Validate a venv Python while preserving its environment-selecting symlink."""
     if not isinstance(value, str) or not _SAFE_EXECUTABLE_RE.fullmatch(value):
@@ -210,26 +228,14 @@ def _trusted_python(value: Any) -> Path:
             )
             if current.parent.absolute() != current.parent.resolve(strict=True):
                 raise ValueError("Python executable symlink target path is unsafe")
+            _trusted_python_ancestors(current)
         else:
             raise ValueError("Python executable symlink chain is too deep")
         if stat.S_ISLNK(current.lstat().st_mode):
             raise ValueError("Python executable symlink chain is too deep")
     elif not stat.S_ISREG(metadata.st_mode):
         raise ValueError("Python executable is not a regular file")
-    for ancestor in (path.parent, *path.parent.parents):
-        ancestor_metadata = ancestor.lstat()
-        sticky_root = bool(
-            ancestor_metadata.st_uid == 0
-            and ancestor_metadata.st_mode & stat.S_ISVTX
-        )
-        if (
-            ancestor.is_symlink()
-            or not stat.S_ISDIR(ancestor_metadata.st_mode)
-            or ancestor_metadata.st_uid not in {0, current_euid}
-            or ancestor_metadata.st_mode & 0o022
-            and not sticky_root
-        ):
-            raise ValueError("Python executable ancestor ownership or mode is unsafe")
+    _trusted_python_ancestors(path)
     _trusted_executable(
         os.fspath(path.resolve(strict=True)),
         label="Python executable target",
