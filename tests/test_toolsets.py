@@ -229,6 +229,34 @@ class TestToolsetConsistency:
         # silently let a platform diverge so far that nothing is shared).
         assert len(core) > 20, f"Suspiciously small shared core: {len(core)} tools"
 
+    def test_slack_safe_excludes_plugins_list(self):
+        """hermes-slack-safe is open to a whole workspace, so plugin versions,
+        descriptions, capability counts, and the disabled plugins (host
+        fingerprinting data) must not be exposed via plugins_list (ISS-A3).
+        Read-only skill browsing stays, so the names of enabled plugins that
+        ship skills remain inferable — this is not plugin opacity (ISS-SEC3).
+        """
+        tools = set(TOOLSETS["hermes-slack-safe"]["tools"])
+        assert "plugins_list" not in tools
+        # The read-only skill-browsing surface is retained.
+        assert {"skill_search", "skills_list", "skill_view"}.issubset(tools)
+
+    def test_skill_listing_toolsets_can_also_view_skills(self):
+        """A toolset that can list/search skills must be able to load one.
+
+        build_skills_system_prompt() suppresses the legacy skill index for a
+        tool set without skill_view (ISS-SEC2), so a toolset shipping
+        skill_search/skills_list without skill_view would silently lose skill
+        discovery guidance entirely.
+        """
+        offenders = {
+            name
+            for name, ts in TOOLSETS.items()
+            if {"skill_search", "skills_list"} & set(ts["tools"])
+            and "skill_view" not in set(ts["tools"])
+        }
+        assert not offenders, f"list/search skills without skill_view: {offenders}"
+
 
 class TestPluginToolsets:
     def test_get_all_toolsets_includes_plugin_toolset(self, monkeypatch):

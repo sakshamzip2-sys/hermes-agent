@@ -6,8 +6,13 @@
 #   skills:
 #     bundles: [coding]
 #
-# Each token below matches a skill's category directory, its directory name, or
-# its frontmatter `name` (see agent/skill_utils.resolve_profile_skill_scope).
+# Each token below matches a local/external skill's category directory, its
+# directory name, or its frontmatter `name`; a category token also grants its
+# nested sub-categories. Plugin-provided skills match ONLY on the plugin name
+# (`superpowers`) or the fully-qualified `plugin:skill` name — bare names and
+# the `plugin` category do NOT grant them, so a plugin cannot enter a curated
+# profile by naming a skill after an allow-listed one (see
+# agent/skill_utils.skill_in_profile_scope).
 # Bundles keep the per-profile scope DRY: edit the set here once instead of in
 # every profile's config. User overrides live at ~/.hermes/skill_bundles/coding.yml.
 name: coding

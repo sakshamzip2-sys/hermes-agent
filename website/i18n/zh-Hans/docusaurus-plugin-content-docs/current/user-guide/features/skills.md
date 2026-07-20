@@ -46,12 +46,22 @@ opencomputer chat --toolsets skills -q "Show me the axolotl skill"
 Skills 使用一种节省 token 的加载模式：
 
 ```
-Level 0: skills_list()           → [{name, description, category}, ...]   (~3k tokens)
-Level 1: skill_view(name)        → Full content + metadata       (varies)
-Level 2: skill_view(name, path)  → Specific reference file       (varies)
+Level 0: skill_search(query)     → Top matching metadata only    (small)
+Inventory: skills_list()        → All metadata, only on request  (varies)
+Level 1: skill_view(name)        → Full content + metadata        (varies)
+Level 2: skill_view(name, path)  → Specific reference file        (varies)
 ```
 
 agent 只在真正需要时才加载完整的 skill 内容。
+
+默认启用懒发现（lazy discovery）：
+
+```yaml
+skills:
+  discovery: lazy
+```
+
+设置 `discovery: index` 可恢复旧版的始终注入目录。缺少 `skill_search` 的受限 toolset 会自动回退到该目录。
 
 ## SKILL.md 格式
 
@@ -239,7 +249,7 @@ skills:
 - **本地创建，就地更新**：新的 agent 创建的 skills 写入 `~/.hermes/skills/`。现有 skills 在找到的位置被修改，包括 `external_dirs` 下的 skills，当 agent 使用 `skill_manage` 操作（如 `patch`、`edit`、`write_file`、`remove_file` 或 `delete`）时。
 - **外部目录不是写保护边界**：如果外部 skill 目录对 OpenComputer 进程可写，agent 管理的 skill 更新可以修改该目录中的文件。如果共享的外部 skills 必须保持只读，请使用文件系统权限或单独的 profile/toolset 设置。
 - **本地优先**：如果同一 skill 名称同时存在于本地目录和外部目录中，本地版本优先。
-- **完整集成**：外部 skills 出现在系统提示词索引、`skills_list`、`skill_view` 以及 `/skill-name` 斜杠命令中——与本地 skills 无异。
+- **完整集成**：外部 skills 出现在 `skill_search`、`skills_list`、`skill_view` 以及 `/skill-name` 斜杠命令中——与本地 skills 无异。默认的懒发现模式不会将它们的元数据注入到每个系统提示词中。
 - **不存在的路径会被静默跳过**：如果配置的目录不存在，OpenComputer 会忽略它而不报错。适用于可能不在每台机器上都存在的可选共享目录。
 
 ### 示例

@@ -403,6 +403,36 @@ def load_skill_bundle(name: str) -> Dict[str, Any]:
     return {}
 
 
+class ProfileScopeUnavailableError(RuntimeError):
+    """A profile's scope config EXISTS but could not be read or parsed.
+
+    This is a trust-boundary failure, not a "no scope configured" signal: the
+    curated ``skills.allow`` / ``skills.bundles`` for the active profile are
+    unknown, so nothing may be assumed about what the profile is allowed to
+    reach. Raised by :func:`_active_profile_config`; it never escapes
+    :func:`resolve_profile_skill_scope`, which converts it into the deny-all
+    :data:`PROFILE_SCOPE_UNAVAILABLE` sentinel scope (see that function for why
+    a sentinel rather than a propagating exception).
+    """
+
+
+# A scope token that can never equal (or prefix-match) a real skill name,
+# directory name, or category — categories are path-ish but never contain NUL.
+# ``skill_in_profile_scope`` therefore rejects EVERY skill against a scope
+# holding only this token, while the scope stays truthy (an empty frozenset
+# would read as "no scope" and fail open).
+_SCOPE_UNAVAILABLE_TOKEN = "\x00hermes:profile-scope-unavailable"
+
+#: Deny-all sentinel scope returned when the active profile's scope config
+#: exists but cannot be read or parsed. Truthy, matches nothing.
+PROFILE_SCOPE_UNAVAILABLE: "frozenset[str]" = frozenset({_SCOPE_UNAVAILABLE_TOKEN})
+
+
+def profile_scope_is_unavailable(scope: "frozenset[str] | None") -> bool:
+    """True when ``scope`` is the deny-all "scope could not be read" sentinel."""
+    return bool(scope) and _SCOPE_UNAVAILABLE_TOKEN in scope
+
+
 def _active_profile_config() -> "Dict[str, Any] | None":
     """Resolve the config dict that carries the ACTIVE profile's skill scope.
 
@@ -410,25 +440,65 @@ def _active_profile_config() -> "Dict[str, Any] | None":
     (``gateway.session_context``); read that profile's ``config.yaml`` DIRECTLY
     so scoping does not depend on (or alter) the HERMES_HOME override that the
     gateway also applies. Off the gateway (CLI / cron / tests), fall back to the
-    HERMES_HOME-aware ``load_config()``. Any failure returns ``None`` (default-off).
+    HERMES_HOME-aware ``load_config()``, which returns ``None`` on failure.
+
+    Two failure modes that used to look identical are now kept apart:
+
+    * the gateway session module is simply absent (CLI / cron / tests) — this is
+      LEGITIMATE and falls through to the ``load_config()`` branch;
+    * a per-turn profile ``config.yaml`` exists but cannot be read or parsed —
+      this raises :class:`ProfileScopeUnavailableError`, because degrading it to
+      "no scope" silently deletes the curated-profile trust boundary.
+
+    A profile dir with NO ``config.yaml`` still means "no scope" (``{}``): that
+    is a legitimate unscoped profile, not a failure.
     """
     # 1) Gateway agent-profile turn: an explicit per-turn profile home dir.
+    #    Only the LOOKUP is best-effort here — off the gateway there is no
+    #    session module (or no session), which legitimately means "not a
+    #    profile turn" and falls through to step 2.
     try:
         from gateway.session_context import get_session_env
 
-        profile_dir = get_session_env("HERMES_SESSION_PROFILE_DIR", "")
-        if profile_dir:
-            import yaml
+        profile_dir = get_session_env("HERMES_SESSION_PROFILE_DIR", "") or ""
+    except Exception:
+        profile_dir = ""
 
-            cfg_path = Path(profile_dir) / "config.yaml"
-            if cfg_path.is_file():
-                data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-                return data if isinstance(data, dict) else {}
+    if profile_dir:
+        # From here on, failures are NOT best-effort: we are on a profile turn
+        # and the profile's own scope config is the trust boundary.
+        import yaml
+
+        cfg_path = Path(profile_dir) / "config.yaml"
+        try:
+            exists = cfg_path.is_file()
+        except OSError as e:  # unreadable/traversal-denied parent dir
+            raise ProfileScopeUnavailableError(
+                f"cannot stat profile scope config {cfg_path}: {e}"
+            ) from e
+        if not exists:
             # Profile dir set but no config.yaml ⇒ no scope (default-off).
             return {}
-    except Exception:
-        pass
-    # 2) CLI / cron / tests: HERMES_HOME-aware config.
+        try:
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        except Exception as e:
+            # Malformed YAML, permission denied, truncated/partial write, bad
+            # encoding — the curated scope is unknown. Fail closed upstream.
+            raise ProfileScopeUnavailableError(
+                f"cannot read profile scope config {cfg_path}: {e}"
+            ) from e
+        if not isinstance(data, dict):
+            # Parsed, but not a mapping (e.g. a bare list) ⇒ the absence of a
+            # `skills:` key cannot be trusted; same trust failure as a parse error.
+            raise ProfileScopeUnavailableError(
+                f"profile scope config {cfg_path} is not a mapping "
+                f"(got {type(data).__name__})"
+            )
+        return data
+    # 2) CLI / cron / tests: HERMES_HOME-aware config. Separate, lower-risk path
+    #    — it is not the per-turn gateway profile boundary, and load_config()
+    #    already reports/handles a corrupt config itself, so a failure here keeps
+    #    the historical "return None ⇒ default-off" behavior deliberately.
     try:
         from hermes_cli.config import load_config
 
@@ -465,9 +535,29 @@ def resolve_profile_skill_scope(
     ``skills.bundles`` (each bundle's ``categories`` and ``skills``), always
     unioned with ``_ALWAYS_IN_SCOPE`` so the universal composer is reachable in
     every scoped profile (present and future).
+
+    When the active profile's scope config exists but cannot be read or parsed,
+    returns the deny-all :data:`PROFILE_SCOPE_UNAVAILABLE` sentinel — NOT
+    ``None``. ``None`` means "this profile declares no scope", and returning it
+    for an unreadable config would silently surface every skill to a curated
+    profile. A sentinel scope rather than a raised exception because callers
+    split into two kinds and every one of them handles a scope value correctly:
+    enforcement paths (``skill_view``/``skill_run`` gates) deny, and display
+    paths (``_find_all_skills``, ``build_skills_system_prompt``) show nothing.
+    Several display callers — notably prompt construction at session start — do
+    NOT guard this call, so raising would abort a whole gateway turn instead of
+    denying one skill. Denying beats crashing; both beat failing open.
     """
     if config is None:
-        config = _active_profile_config()
+        try:
+            config = _active_profile_config()
+        except ProfileScopeUnavailableError:
+            logger.warning(
+                "profile skill scope unavailable; denying all skills for this "
+                "profile (fail closed)",
+                exc_info=True,
+            )
+            return PROFILE_SCOPE_UNAVAILABLE
     skills_cfg = (config or {}).get("skills")
     if not isinstance(skills_cfg, dict):
         return None

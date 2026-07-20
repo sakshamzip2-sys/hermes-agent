@@ -122,3 +122,24 @@ class TestContextReferenceGuidance:
             _context_reference_guidance=False,
         )
         assert "Referring to earlier content" not in _stable_prompt(agent)
+
+
+class TestSkillsGuidanceGating:
+    """The skills guidance block must appear whenever ANY skills tool is
+    callable — including a restricted config that keeps only skill_search
+    (ISS-A4). Otherwise a searchable surface ships with no usage guidance."""
+
+    def test_present_with_only_skill_search(self, monkeypatch, tmp_path):
+        # Empty home → default lazy discovery, deterministic across machines.
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("TERMINAL_CWD", raising=False)
+        agent = _make_agent(
+            valid_tool_names=["skill_search", "read_file"], platform="cli"
+        )
+        assert "<skill_discovery>" in _stable_prompt(agent)
+
+    def test_absent_without_any_skills_tool(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("TERMINAL_CWD", raising=False)
+        agent = _make_agent(valid_tool_names=["read_file"], platform="cli")
+        assert "<skill_discovery>" not in _stable_prompt(agent)

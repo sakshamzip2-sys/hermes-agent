@@ -1519,8 +1519,9 @@ def build_skills_system_prompt(
     """Build lazy skill guidance or the compatibility skill index.
 
     Lazy discovery is used when configured and ``skill_search`` is available.
-    Restricted toolsets without ``skill_search`` automatically retain the
-    legacy index so skill discovery never disappears.
+    Restricted toolsets without ``skill_search`` retain the legacy index so
+    skill discovery never disappears — but only when they can actually load a
+    skill: a known tool set lacking ``skill_view`` gets nothing at all.
 
     The legacy index uses a two-layer cache:
       1. In-process LRU dict keyed by (skills_dir, tools, toolsets, hidden)
@@ -1584,40 +1585,61 @@ def build_skills_system_prompt(
             if "skill_manage" in available_tools
             else ""
         )
-        # The three rules below are a precedence ladder, not a set of
-        # independent mandates. An earlier revision stated "for every
-        # actionable task you MUST call skill_search" AND "if the user names a
-        # skill, call skill_view directly without searching" as peers, which is
-        # a direct contradiction for the named-skill case. Rules are numbered,
-        # matched in order, and the search mandate is explicitly scoped to
-        # "any other actionable task" so it can never be read as universal.
+        skills_list_instruction = (
+            "Use skills_list only when the user explicitly asks for the "
+            "available skill inventory, categories, or count. "
+            if "skills_list" in available_tools
+            else ""
+        )
+        if "skill_view" in available_tools:
+            # These rules are a precedence ladder. In particular, the named
+            # skill rule must win over the general search mandate.
+            discovery_rules = (
+                "Apply these rules in precedence order and stop at the first "
+                "rule that matches the user's message.\n"
+                "1. Conversation: keep ordinary conversation direct. Greetings, "
+                "simple questions, and general discussion must not trigger skill "
+                "discovery; call neither skill_search nor skill_view.\n"
+                "2. Named skill: if the user names a specific skill, call "
+                "skill_view directly for that skill and do NOT call skill_search "
+                "first. This rule takes precedence over rule 3.\n"
+                "3. Any other actionable task: you MUST call skill_search once "
+                "with the task or topic before acting. If it returns a relevant "
+                "skill, you MUST load the best relevant match with skill_view and "
+                "follow it, even when general tools could complete the task. If no "
+                "search result is relevant, continue without loading one.\n"
+                "Independent of rules 1-3: for OpenComputer configuration, setup, "
+                "installation, modification, or troubleshooting, you MUST load the "
+                "`hermes-agent` skill first (it resolves to the bundled "
+                "`opencomputer-agent` skill). "
+            )
+        else:
+            discovery_rules = (
+                "Keep ordinary conversation direct: greetings, simple questions, "
+                "and general discussion must not trigger skill discovery. For any "
+                "other actionable task, call skill_search once with the task or "
+                "topic and use the best relevant result before acting. "
+            )
         return (
             "## Skills (on-demand)\n"
             "<skill_discovery>\n"
-            "Skills contain task-specific workflows and instructions. Apply "
-            "these rules in precedence order and stop at the first rule that "
-            "matches the user's message.\n"
-            "1. Conversation: keep ordinary conversation direct. Greetings, "
-            "simple questions, and general discussion must not trigger skill "
-            "discovery; call neither skill_search nor skill_view.\n"
-            "2. Named skill: if the user names a specific skill, call "
-            "skill_view directly for that skill and do NOT call skill_search "
-            "first. This rule takes precedence over rule 3.\n"
-            "3. Any other actionable task: you MUST call skill_search once "
-            "with the task or topic before acting. If it returns a relevant "
-            "skill, you MUST load the best relevant match with skill_view and "
-            "follow it, even when general tools could complete the task. If no "
-            "search result is relevant, continue without loading one.\n"
-            "Independent of rules 1-3: for OpenComputer configuration, setup, "
-            "installation, modification, or troubleshooting, you MUST load the "
-            "`hermes-agent` skill first (it resolves to the bundled "
-            "`opencomputer-agent` skill). Use skills_list only when the user "
-            "explicitly asks for the available skill inventory, categories, or "
-            "count. "
+            "Skills contain task-specific workflows and instructions. "
+            f"{discovery_rules}{skills_list_instruction}"
             f"{plugin_instruction}\n"
+            "Follow any loaded skill faithfully. If none of the search results "
+            "are relevant, continue without loading one."
             f"{mutation_instruction}"
             "</skill_discovery>"
         )
+
+    # The legacy index exists to say "here are the skills, load one with
+    # skill_view". A toolset without skill_view cannot act on it, so the index
+    # would be pure cost: tens of KB of prompt plus an inventory disclosure,
+    # ending in an instruction to call a tool the model does not have. Emit
+    # nothing instead. ``available_tools is None`` stays the compatibility case
+    # (direct callers that prove nothing about their tools keep the old index).
+    if available_tools is not None and "skill_view" not in available_tools:
+        return ""
 
     skills_dir = get_skills_dir()
     external_dirs = get_all_skills_dirs()[1:]  # skip local (index 0)
@@ -1838,6 +1860,18 @@ def build_skills_system_prompt(
             "normally and load with skill_view(name) as usual.)"
         )
 
+    # Only tell the model to repair a skill when it actually has skill_manage.
+    # The index is the fallback for restricted toolsets (those lacking
+    # skill_search), which are the MOST likely to have skill_manage stripped —
+    # same defect as the lazy block's gate above. ``available_tools is None`` is
+    # the compatibility case (caller proves nothing about its tools), so the
+    # legacy line is preserved there byte-for-byte.
+    skill_manage_fix_line = (
+        "If a skill has issues, fix it with skill_manage(action='patch').\n"
+        if available_tools is None or "skill_manage" in available_tools
+        else ""
+    )
+
     if not skills_by_category:
         result = ""
     else:
@@ -1880,7 +1914,7 @@ def build_skills_system_prompt(
             "skills, voice, gateway, plugins, or any feature — load the `hermes-agent` skill "
             "first. It has the actual commands (e.g. `oc config set …`, `oc tools`, "
             "`oc setup`) so you don't have to guess or invent workarounds.\n"
-            "If a skill has issues, fix it with skill_manage(action='patch').\n"
+            f"{skill_manage_fix_line}"
             "After difficult/iterative tasks, offer to save as a skill. "
             "If a skill you loaded was missing steps, had wrong commands, or needed "
             "pitfalls you discovered, update it before finishing.\n"

@@ -13,8 +13,13 @@
 # tools (compose-skills, memory, research, office/productivity, quality) so a
 # scoped profile loses only the OTHER verticals' noise, never its general reach.
 #
-# Each token below matches a skill's category directory, its directory name, or
-# its frontmatter `name` (see agent/skill_utils.resolve_profile_skill_scope).
+# Each token below matches a local/external skill's category directory, its
+# directory name, or its frontmatter `name`; a category token also grants its
+# nested sub-categories. Plugin-provided skills match ONLY on the plugin name
+# (`superpowers`) or the fully-qualified `plugin:skill` name — bare names and
+# the `plugin` category do NOT grant them, so a plugin cannot enter a curated
+# profile by naming a skill after an allow-listed one (see
+# agent/skill_utils.skill_in_profile_scope).
 # User overrides live at ~/.hermes/skill_bundles/core.yml.
 name: core
 description: Universal cross-cutting skills every specialized profile keeps (compose, memory, research, productivity, quality).
