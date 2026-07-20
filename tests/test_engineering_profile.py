@@ -2412,7 +2412,15 @@ def test_explicit_refresh_updates_both_profiles_and_preserves_operator_files(tmp
     trusted_tools.mkdir(mode=0o700)
     for name in ("git", "claude", "bwrap", "ssh", "scp"):
         executable = trusted_tools / name
-        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        executable.write_text(
+            (
+                "#!/bin/sh\n"
+                "printf '%040d\\n' 0\n"
+                if name == "git"
+                else "#!/bin/sh\nexit 0\n"
+            ),
+            encoding="utf-8",
+        )
         executable.chmod(0o755)
     env = {
         **os.environ,
@@ -2531,7 +2539,15 @@ def test_explicit_refresh_second_profile_io_failure_rolls_back_both(tmp_path):
     trusted_tools.mkdir(mode=0o700)
     for name in ("git", "claude", "bwrap", "ssh", "scp"):
         executable = trusted_tools / name
-        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        executable.write_text(
+            (
+                "#!/bin/sh\n"
+                "printf '%040d\\n' 0\n"
+                if name == "git"
+                else "#!/bin/sh\nexit 0\n"
+            ),
+            encoding="utf-8",
+        )
         executable.chmod(0o755)
     env = {
         **os.environ,
@@ -2608,7 +2624,15 @@ def _installed_refresh_target(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     trusted_tools.mkdir(mode=0o700)
     for name in ("git", "claude", "bwrap", "ssh", "scp"):
         executable = trusted_tools / name
-        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        executable.write_text(
+            (
+                "#!/bin/sh\n"
+                "printf '%040d\\n' 0\n"
+                if name == "git"
+                else "#!/bin/sh\nexit 0\n"
+            ),
+            encoding="utf-8",
+        )
         executable.chmod(0o755)
     env = {
         **os.environ,

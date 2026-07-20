@@ -931,7 +931,7 @@ def test_candidate_cannot_execute_its_own_review_control_plane(
     monkeypatch: pytest.MonkeyPatch,
 ):
     repo, _base, head = _repo(tmp_path)
-    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("SPEC.md",))
+    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("base.txt",))
     executable = Path(sys.executable).resolve()
     runtime = ReviewRuntime(
         profile_home=tmp_path,
@@ -959,7 +959,7 @@ def test_distinct_control_plane_commit_is_bound(
 ):
     repo, base, head = _repo(tmp_path)
     _git(repo, "checkout", "--quiet", "--detach", base)
-    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("SPEC.md",))
+    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("base.txt",))
     executable = Path(sys.executable).resolve()
     runtime = ReviewRuntime(
         profile_home=tmp_path,
@@ -985,7 +985,7 @@ def test_control_plane_rejects_unapproved_or_candidate_descendant_commit(
     monkeypatch: pytest.MonkeyPatch,
 ):
     repo, base, head = _repo(tmp_path)
-    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("SPEC.md",))
+    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("base.txt",))
     executable = Path(sys.executable).resolve()
 
     unapproved_runtime = ReviewRuntime(
@@ -1033,7 +1033,7 @@ def test_control_plane_rejects_dirty_or_non_blob_exact_bytes(
 ):
     repo, base, head = _repo(tmp_path)
     _git(repo, "checkout", "--quiet", "--detach", base)
-    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("SPEC.md",))
+    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("base.txt",))
     executable = Path(sys.executable).resolve()
     runtime = ReviewRuntime(
         profile_home=tmp_path,
@@ -1055,7 +1055,7 @@ def test_control_plane_rejects_dirty_or_non_blob_exact_bytes(
             candidate_head=head,
         )
     (repo / "untracked.txt").unlink()
-    (repo / "SPEC.md").write_text("tampered\n", encoding="utf-8")
+    (repo / "base.txt").write_text("tampered\n", encoding="utf-8")
     with pytest.raises(ValueError, match="worktree is not exact"):
         review_workflow_module._independent_control_plane_commit(
             runtime,

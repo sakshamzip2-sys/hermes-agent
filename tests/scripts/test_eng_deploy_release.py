@@ -510,6 +510,28 @@ def test_profile_payload_staging_is_hermetic_and_release_bound(tmp_path: Path) -
     release_root = tmp_path / "release"
     operator_root = release_root / "operator-source"
     operator_root.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(operator_root)], check=True)
+    subprocess.run(
+        ["git", "-C", str(operator_root), "config", "user.name", "Release Test"],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(operator_root),
+            "config",
+            "user.email",
+            "release@example.invalid",
+        ],
+        check=True,
+    )
+    (operator_root / "README").write_text("approved control\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(operator_root), "add", "README"], check=True)
+    subprocess.run(
+        ["git", "-C", str(operator_root), "commit", "-qm", "approved control"],
+        check=True,
+    )
     release_python = release_root / "bin" / "python"
     release_python.parent.mkdir()
     release_python.write_text("python\n", encoding="utf-8")
