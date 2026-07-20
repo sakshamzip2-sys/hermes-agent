@@ -94,7 +94,13 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
         "profile_templates/engineering/skills/eng-review/workflows/engineering-review.js": (
             WORKFLOW.read_text(encoding="utf-8")
         ),
-        "scripts/eng_review_workflow.py": "import sys\nprint(sys.argv[-1])\n",
+        "scripts/eng_review_workflow.py": (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "assert sys.pycache_prefix is not None\n"
+            "assert Path(sys.pycache_prefix).name == 'pycache-empty'\n"
+            "print(sys.argv[-1])\n"
+        ),
         "scripts/eng_eval.py": "import sys\nprint(sys.argv[-1])\n",
     }
     for relative, content in control_files.items():

@@ -312,13 +312,22 @@ try:
     environment[METADATA_ENV] = os.fspath(metadata_path)
     environment["PATH"] = ":".join(sorted(trusted_paths))
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
-    pycache = runtime_dir / "pycache"
+    pycache = runtime_dir / "pycache-empty"
     pycache.mkdir(mode=0o700, exist_ok=True)
     pycache.chmod(0o700)
-    environment["PYTHONPYCACHEPREFIX"] = os.fspath(pycache)
+    if not trusted_directory(pycache, owner_only=True) or any(pycache.iterdir()):
+        fail()
     os.execve(
         os.fspath(python),
-        (os.fspath(python), "-I", "-B", os.fspath(runner), *sys.argv[1:]),
+        (
+            os.fspath(python),
+            "-I",
+            "-B",
+            "-X",
+            f"pycache_prefix={pycache}",
+            os.fspath(runner),
+            *sys.argv[1:],
+        ),
         environment,
     )
 except (json.JSONDecodeError, OSError, ValueError):
