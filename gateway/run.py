@@ -1447,6 +1447,11 @@ _PROFILE_SESSION_BINDING: ContextVar[Optional[_ProfileSessionBinding]] = Context
 )
 
 
+def _multiplex_session_isolation_enabled(config: Any) -> bool:
+    """Require the validated config's literal boolean opt-in."""
+    return getattr(config, "multiplex_profiles", False) is True
+
+
 @_contextmanager
 def _profile_runtime_scope(profile_home: "Path"):
     """Scope config/skills/memory AND credentials to a profile for one turn.
@@ -2819,7 +2824,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # leaking a cross-profile value (Workstream A). Inert when off.
         try:
             from agent.secret_scope import set_multiplex_active
-            set_multiplex_active(bool(getattr(self.config, "multiplex_profiles", False)))
+            set_multiplex_active(_multiplex_session_isolation_enabled(self.config))
         except Exception:
             logger.debug("could not set multiplex-active flag", exc_info=True)
         self.adapters: Dict[Platform, BasePlatformAdapter] = {}
@@ -2865,7 +2870,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._profile_session_bundles: Dict[str, _ProfileSessionBundle] = {}
         self._multiplex_active_profile_name: Optional[str] = None
         self._closed_session_db_ids: set[int] = set()
-        if getattr(self.config, "multiplex_profiles", False):
+        if _multiplex_session_isolation_enabled(self.config):
             self._initialize_profile_session_bundles(_has_active_processes)
             active_bundle = self._profile_session_bundles[
                 self._multiplex_active_profile_name or "default"
@@ -3065,7 +3070,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # multiplexer already constructed one fail-closed database per served
         # profile above; the legacy path remains unchanged when multiplexing is
         # disabled.
-        if not getattr(self.config, "multiplex_profiles", False):
+        if not _multiplex_session_isolation_enabled(self.config):
             self._session_db = None
             try:
                 from hermes_state import AsyncSessionDB, SessionDB
@@ -3611,7 +3616,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         source: SessionSource,
     ):
         """Bind the source profile's bundle for this task and copied contexts."""
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+        if not _multiplex_session_isolation_enabled(
+            getattr(self, "config", None)
+        ):
             yield None
             return
 
@@ -3717,7 +3724,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # produces the same namespace as the primary path: None (legacy
         # agent:main) unless multiplexing is on, then the active profile.
         _profile = None
-        if getattr(config, "multiplex_profiles", False):
+        if _multiplex_session_isolation_enabled(config):
             if source.profile:
                 _profile = source.profile
             else:
@@ -5647,7 +5654,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         """Handle adapter fast-path input under the source profile's bundle."""
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+        if not _multiplex_session_isolation_enabled(
+            getattr(self, "config", None)
+        ):
             return await self._handle_active_session_busy_message_inner(
                 event, session_key
             )
@@ -8961,7 +8970,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         profiles polling the same bot token) are detected and refused here, the
         only point that sees every profile's resolved credentials together.
         """
-        if not getattr(self.config, "multiplex_profiles", False):
+        if not _multiplex_session_isolation_enabled(self.config):
             return 0
 
         try:
@@ -9334,7 +9343,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """Bind the inbound source's profile-local runtime and session state."""
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+        if not _multiplex_session_isolation_enabled(
+            getattr(self, "config", None)
+        ):
             return await self._handle_message_inner(event)
 
         source = getattr(event, "source", None)
@@ -13008,7 +13019,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     def _reset_notice_session_info(self, source: SessionSource) -> str:
         """Format reset notice model info using the serving profile's config."""
         cfg = getattr(self, "config", None)
-        if bool(getattr(cfg, "multiplex_profiles", False)):
+        if _multiplex_session_isolation_enabled(cfg):
             try:
                 profile_home = self._resolve_profile_home_for_source(source)
             except Exception:
@@ -13921,7 +13932,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         media_types: Optional[List[str]] = None,
     ) -> None:
         """Run a detached task against the source profile's concrete bundle."""
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+        if not _multiplex_session_isolation_enabled(
+            getattr(self, "config", None)
+        ):
             return await self._run_background_task_inner(
                 prompt,
                 source,
@@ -14355,7 +14368,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         title: str,
     ) -> None:
         """Rename a topic under the source profile's session DB context."""
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+        if not _multiplex_session_isolation_enabled(
+            getattr(self, "config", None)
+        ):
             return await self._rename_telegram_topic_for_session_title_inner(
                 source,
                 session_id,
@@ -17657,7 +17672,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         multiplexing is off this is a transparent pass-through — zero behavior
         change for single-profile gateways.
         """
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+        if not _multiplex_session_isolation_enabled(
+            getattr(self, "config", None)
+        ):
             return await self._run_agent_inner(
                 message, context_prompt, history, source, session_id,
                 session_key=session_key, run_generation=run_generation,
@@ -17687,7 +17704,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         by the /p/<profile>/ URL prefix or a per-credential adapter), falling
         back to the active profile (the multiplexer's own home).
         """
-        if getattr(getattr(self, "config", None), "multiplex_profiles", False):
+        if _multiplex_session_isolation_enabled(getattr(self, "config", None)):
             return self._profile_session_bundle_for_source(source).profile_home
 
         from hermes_cli.profiles import get_active_profile_name, get_profile_dir

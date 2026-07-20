@@ -4,6 +4,7 @@ import asyncio
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -338,6 +339,18 @@ async def test_non_multiplex_handler_and_properties_are_unchanged():
 
     assert await runner._handle_message(event) == "legacy-result"
     assert seen == [event]
+
+
+@pytest.mark.asyncio
+async def test_partial_mock_config_does_not_enable_multiplex_isolation():
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = MagicMock()
+    runner._handle_message_inner = MagicMock(
+        side_effect=lambda _event: asyncio.sleep(0, result="legacy-result")
+    )
+    event = SimpleNamespace(source=_source(""))
+
+    assert await runner._handle_message(event) == "legacy-result"
 
 
 def test_secondary_adapter_callback_binds_its_profile(mux_runner):
