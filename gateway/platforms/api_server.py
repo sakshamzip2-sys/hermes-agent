@@ -735,6 +735,9 @@ def _humanize_agent_error(raw: str) -> str:
                 "Check the provider login or API key.")
     if "rate limit" in low or "http 429" in low:
         return "The model provider is rate-limiting requests. Try again shortly."
+    if "http 524" in low or "origin timeout" in low:
+        return ("The model provider did not respond in time. Please retry shortly "
+                "or choose another model.")
     # Model not served by this provider/router (e.g. the OC router 404s a GPT id
     # or Fable 5 with {"message":"model: <id>","type":"server_error"}, or returns
     # "<model> is not available"). Map it to actionable guidance instead of
@@ -748,8 +751,9 @@ def _humanize_agent_error(raw: str) -> str:
     ):
         return ("That model isn't available on this provider right now. "
                 "Pick another model from the picker.")
-    msg = " ".join((raw or "The model request failed.").split())
-    return msg[:240] + ("…" if len(msg) > 240 else "")
+    # Unknown provider text can contain router internals, hostnames, or account
+    # context. It belongs in server logs, never in an API/SSE response.
+    return "The model request failed. Please retry shortly."
 
 
 def _is_openai_family_model(model: str) -> bool:

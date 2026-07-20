@@ -31,6 +31,7 @@ from gateway.platforms.api_server import (
     _IdempotencyCache,
     _derive_chat_session_id,
     _redact_api_error_text,
+    _humanize_agent_error,
     check_api_server_requirements,
     cors_middleware,
     security_headers_middleware,
@@ -77,6 +78,21 @@ class TestRedactApiErrorText:
 
     def test_clean_text_passes_through_unchanged(self):
         assert _redact_api_error_text("Job not found") == "Job not found"
+
+
+class TestHumanizeAgentError:
+    def test_524_is_actionable_without_router_detail(self):
+        raw = "HTTP 524 origin timeout from router.internal account=private"
+        rendered = _humanize_agent_error(raw)
+        assert "did not respond in time" in rendered
+        assert "router.internal" not in rendered
+        assert "account=private" not in rendered
+
+    def test_unknown_provider_error_is_not_reflected_to_clients(self):
+        raw = "provider trace host=10.0.0.12 tenant=secret"
+        rendered = _humanize_agent_error(raw)
+        assert rendered == "The model request failed. Please retry shortly."
+        assert raw not in rendered
 
 
 # ---------------------------------------------------------------------------
