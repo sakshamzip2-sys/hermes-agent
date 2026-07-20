@@ -1735,7 +1735,7 @@ def _independent_control_plane_commit(
     if result.returncode != 0:
         raise ValueError("review control plane commit could not be verified")
     control_plane_commit = result.stdout.decode("ascii", errors="strict").strip()
-    if not _GIT_SHA_RE.fullmatch(control_plane_commit):
+    if not _SHA_RE.fullmatch(control_plane_commit):
         raise ValueError("review control plane commit is invalid")
     if control_plane_commit == candidate_head:
         raise ValueError("candidate cannot execute its own review control plane")
