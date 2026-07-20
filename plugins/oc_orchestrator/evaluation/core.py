@@ -29,7 +29,7 @@ _COOKIE_HEADER_RE = re.compile(
     r"(?im)^(?P<label>(?:set-)?cookie\s*:\s*)(?P<value>[^\r\n]*)$"
 )
 _KEY_VALUE_RE = re.compile(
-    r"(?P<label>[\"']?[A-Za-z][A-Za-z0-9_-]*[\"']?)"
+    r"(?i)(?P<label>[\"']?[A-Za-z][A-Za-z0-9_-]*[\"']?)"
     r"(?P<sep>\s*[:=]\s*|\s+bearer\s+)"
     r"(?P<value>(?:(?:bearer|basic|token)\s+)?(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*'))"
 )
