@@ -376,6 +376,20 @@ class TestPromptBuilderImports:
                 raise ModuleNotFoundError("simulated optional tool import failure")
             return original_import(name, globals, locals, fromlist, level)
 
+        # Re-importing the module below rebinds BOTH sys.modules["agent.prompt_builder"]
+        # and the `prompt_builder` attribute on the parent `agent` package to a new module
+        # object. monkeypatch.delitem restores sys.modules on teardown, but nothing restores
+        # the package attribute -- leaving `import agent.prompt_builder as pb` bound to the
+        # new object while sys.modules still holds the original, which makes a later test
+        # file's importlib.reload(pb) fail with "module agent.prompt_builder not in
+        # sys.modules". Register the attribute too so pytest restores the original object.
+        agent_pkg = importlib.import_module("agent")
+        monkeypatch.setattr(
+            agent_pkg,
+            "prompt_builder",
+            getattr(agent_pkg, "prompt_builder", None),
+            raising=False,
+        )
         monkeypatch.delitem(sys.modules, "agent.prompt_builder", raising=False)
         monkeypatch.setattr(builtins, "__import__", guarded_import)
 
