@@ -77,7 +77,7 @@ First record `CARD_T0=$(date +%s)`; every deadline is measured from it.
    manifests/lockfiles; P7 everything else. The P-classes ARE the ranking; no further scoring.
    Stay in the diff hunks; open a full file ONLY to confirm whether a sanitizer/check the hunk
    depends on actually exists.
-   - IF >96 files changed, THEN the wrapper will refuse the candidate (it enforces a 96-file
+   - IF >128 files changed, THEN the wrapper will refuse the candidate (it enforces a 128-file
      bound) and the card ends BLOCK regardless — your own pass still covers the top 10 by rank
      so the fix loop is seeded with findings, and the truncation goes in RESIDUAL RISK. Do not
      imply the card can pass.

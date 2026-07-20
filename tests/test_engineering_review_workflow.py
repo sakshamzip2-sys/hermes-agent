@@ -1143,6 +1143,26 @@ def test_inspection_audit_requires_every_batch_and_exact_result_binding(tmp_path
             records,
             [spec_record],
         )
+    for malformed in ([None], [{}]):
+        with pytest.raises(ValueError, match="not bound"):
+            _validate_inspection_evidence(
+                {
+                    "inspectionEvidence": malformed,
+                    "specEvidence": [spec_record],
+                },
+                records,
+                [spec_record],
+            )
+    for malformed in ([None], [{}]):
+        with pytest.raises(ValueError, match="not bound"):
+            _validate_inspection_evidence(
+                {
+                    "inspectionEvidence": records,
+                    "specEvidence": malformed,
+                },
+                records,
+                [spec_record],
+            )
     audit.write_text(
         json.dumps(records[0]) + "\n" + json.dumps(records[0]) + "\n",
         encoding="utf-8",
@@ -1339,6 +1359,43 @@ def test_claude_interruption_still_cleans_review_scope(
         )
 
     assert len(cleaned) == 1
+
+
+def test_claude_process_has_cgroup_limits_and_bounded_capture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    commands: list[list[str]] = []
+
+    class OversizedProcess:
+        pid = 12346
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return "x" * 17, ""
+
+        def poll(self):
+            return self.returncode
+
+    def start(command, *args, **kwargs):
+        commands.append(command)
+        return OversizedProcess()
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setattr(review_workflow_module, "_MAX_CLAUDE_STREAM_BYTES", 16)
+    monkeypatch.setattr(review_workflow_module, "_kill_review_scope", lambda _unit: None)
+
+    with pytest.raises(ValueError, match="bounded size"):
+        _run_claude_process(
+            [sys.executable, "-c", "pass"],
+            cwd=tmp_path,
+            env=os.environ.copy(),
+            timeout=10,
+        )
+
+    assert "--property=MemoryMax=1073741824" in commands[0]
+    assert "--property=TasksMax=64" in commands[0]
+    assert "--property=LimitFSIZE=17" in commands[0]
 
 
 def test_claude_control_failure_fails_closed_after_process_group_fallback(
@@ -1619,6 +1676,27 @@ def test_workflow_trace_preserves_legitimate_progress_events(tmp_path: Path):
 
     assert result == {"verdict": "PASS"}
     assert trace["event_count"] == 6
+
+
+def test_workflow_trace_rejects_oversized_output_artifact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    stream, rendered, rendered_workflow = _workflow_stream(tmp_path)
+    events = [json.loads(line) for line in stream.splitlines()]
+    output_path = Path(events[4]["output_file"])
+    output_path.write_bytes(b"x" * 17)
+    output_path.chmod(0o600)
+    monkeypatch.setattr(review_workflow_module, "_MAX_WORKFLOW_ARTIFACT_BYTES", 16)
+
+    with pytest.raises(ValueError, match="bounded size"):
+        parse_workflow_trace(
+            stream,
+            rendered_path=rendered,
+            rendered_workflow=rendered_workflow,
+            expected_cwd=tmp_path,
+            minimum_agents=2,
+        )
 
 
 def test_workflow_trace_rejects_a_symlink_alias_for_the_rendered_path(tmp_path: Path):

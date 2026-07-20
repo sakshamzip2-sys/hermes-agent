@@ -66,6 +66,11 @@ _MAX_SPEC_BYTES = 1048576
 _MAX_STATUS_BYTES = 1
 _MAX_CHANGED_PATH_BYTES = 2 * 1024 * 1024
 _MAX_DIFF_BYTES = 64 * 1024 * 1024
+_MAX_CLAUDE_STREAM_BYTES = 16 * 1024 * 1024
+_MAX_WORKFLOW_ARTIFACT_BYTES = 8 * 1024 * 1024
+_MAX_AUDIT_BYTES = 4 * 1024 * 1024
+_REVIEW_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
+_REVIEW_TASKS_MAX = 64
 _CONTROL_PLANE_PATHS = (
     "plugins/__init__.py",
     "plugins/oc_orchestrator/__init__.py",
@@ -1605,7 +1610,12 @@ def _load_inspection_audit(
         raise ValueError("review Git inspection audit ownership or mode is unsafe")
     records: list[dict[str, Any]] = []
     try:
-        for line in audit_log.read_text(encoding="utf-8").splitlines():
+        audit_text = _read_owner_file_bounded(
+            audit_log,
+            max_bytes=_MAX_AUDIT_BYTES,
+            label="review Git inspection audit",
+        ).decode("utf-8", errors="strict")
+        for line in audit_text.splitlines():
             record = json.loads(line)
             if not isinstance(record, dict):
                 raise ValueError
@@ -1652,11 +1662,16 @@ def _load_spec_audit(
     if metadata.st_uid != _current_euid() or metadata.st_mode & 0o077:
         raise ValueError("review Git specification audit ownership or mode is unsafe")
     try:
+        audit_text = _read_owner_file_bounded(
+            audit_log,
+            max_bytes=_MAX_AUDIT_BYTES,
+            label="review Git specification audit",
+        ).decode("utf-8", errors="strict")
         records = [
             json.loads(line)
-            for line in audit_log.read_text(encoding="utf-8").splitlines()
+            for line in audit_text.splitlines()
         ]
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("review Git specification audit is malformed") from exc
     expected: list[dict[str, Any]] = []
     seen_nonces: set[str] = set()
@@ -1687,6 +1702,13 @@ def _validate_inspection_evidence(
     supplied = result.get("inspectionEvidence")
     if (
         not isinstance(supplied, list)
+        or any(
+            not isinstance(record, dict)
+            or isinstance(record.get("batchIndex"), bool)
+            or not isinstance(record.get("batchIndex"), int)
+            or not isinstance(record.get("evidenceNonce"), str)
+            for record in supplied
+        )
         or sorted(
             supplied,
             key=lambda record: (record["batchIndex"], record["evidenceNonce"]),
@@ -1697,6 +1719,11 @@ def _validate_inspection_evidence(
     supplied_specs = result.get("specEvidence")
     if (
         not isinstance(supplied_specs, list)
+        or any(
+            not isinstance(record, dict)
+            or not isinstance(record.get("evidenceNonce"), str)
+            for record in supplied_specs
+        )
         or sorted(supplied_specs, key=lambda record: record["evidenceNonce"])
         != spec_records
     ):
@@ -1799,69 +1826,101 @@ def _run_claude_process(
         "--collect",
         f"--unit={unit_name}",
         "--property=KillMode=control-group",
+        f"--property=MemoryMax={_REVIEW_MEMORY_MAX_BYTES}",
+        f"--property=TasksMax={_REVIEW_TASKS_MAX}",
+        f"--property=LimitFSIZE={_MAX_CLAUDE_STREAM_BYTES + 1}",
         "--",
         *command,
     ]
-    process = subprocess.Popen(
-        supervised_command,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    process_error: BaseException | None = None
-    stdout = ""
-    stderr = ""
-    try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except BaseException as exc:
-        process_error = exc
-    cleanup_error: BaseException | None = None
-    try:
-        _kill_review_scope(unit_name)
-    except BaseException as exc:
-        cleanup_error = exc
+    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+        process = subprocess.Popen(
+            supervised_command,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_file,
+            stderr=stderr_file,
+            text=True,
+            start_new_session=True,
+        )
+        process_error: BaseException | None = None
+        captured_stdout: str | bytes | None = None
+        captured_stderr: str | bytes | None = None
         try:
-            _kill_review_cgroup_direct(unit_name)
-        except BaseException as direct_exc:
-            cleanup_error = direct_exc
-    if process.poll() is None:
+            captured_stdout, captured_stderr = process.communicate(timeout=timeout)
+        except BaseException as exc:
+            process_error = exc
+        cleanup_error: BaseException | None = None
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            _kill_review_scope(unit_name)
+        except BaseException as exc:
+            cleanup_error = exc
+            try:
+                _kill_review_cgroup_direct(unit_name)
+            except BaseException as direct_exc:
+                cleanup_error = direct_exc
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except BaseException as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+        try:
+            if process.poll() is None:
+                try:
+                    captured_stdout, captured_stderr = process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    captured_stdout, captured_stderr = process.communicate(timeout=10)
         except BaseException as exc:
             if cleanup_error is None:
                 cleanup_error = exc
-    try:
-        if process.poll() is None:
-            try:
-                stdout, stderr = process.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                stdout, stderr = process.communicate(timeout=10)
-    except BaseException as exc:
-        if cleanup_error is None:
-            cleanup_error = exc
-    if cleanup_error is not None and isinstance(process_error, _ReviewTermination):
-        raise process_error from cleanup_error
-    if cleanup_error is not None:
-        raise RuntimeError("failed to clean up the Claude review cgroup") from (
-            process_error or cleanup_error
-        )
-    if isinstance(process_error, subprocess.TimeoutExpired):
-        raise subprocess.TimeoutExpired(
-            command,
-            timeout,
-            output=stdout or process_error.output,
-            stderr=stderr or process_error.stderr,
-        ) from process_error
-    if process_error is not None:
-        raise process_error
-    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+        capture_error: BaseException | None = None
+        stdout = ""
+        stderr = ""
+        try:
+            captures: list[str] = []
+            for handle, captured, label in (
+                (stdout_file, captured_stdout, "Claude stdout"),
+                (stderr_file, captured_stderr, "Claude stderr"),
+            ):
+                if captured is None:
+                    handle.seek(0)
+                    data = handle.read(_MAX_CLAUDE_STREAM_BYTES + 1)
+                elif isinstance(captured, str):
+                    data = captured.encode("utf-8")
+                else:
+                    data = captured
+                if len(data) > _MAX_CLAUDE_STREAM_BYTES:
+                    raise ValueError(f"{label} exceeds the bounded size limit")
+                captures.append(data.decode("utf-8", errors="replace"))
+            stdout, stderr = captures
+        except BaseException as exc:
+            capture_error = exc
+
+        if cleanup_error is not None and isinstance(process_error, _ReviewTermination):
+            raise process_error from cleanup_error
+        if capture_error is not None and isinstance(process_error, _ReviewTermination):
+            raise process_error from capture_error
+        if cleanup_error is not None:
+            raise RuntimeError("failed to clean up the Claude review cgroup") from (
+                process_error or cleanup_error
+            )
+        if capture_error is not None:
+            raise capture_error
+        if isinstance(process_error, subprocess.TimeoutExpired):
+            raise subprocess.TimeoutExpired(
+                command,
+                timeout,
+                output=stdout or process_error.output,
+                stderr=stderr or process_error.stderr,
+            ) from process_error
+        if process_error is not None:
+            raise process_error
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def parse_workflow_result(stdout: str) -> dict[str, Any]:
@@ -1996,7 +2055,11 @@ def parse_workflow_trace(
     if output_stat.st_uid != _current_euid() or output_stat.st_mode & 0o022:
         raise ValueError("Workflow output artifact ownership or mode is unsafe")
     try:
-        output_bytes = output_path.read_bytes()
+        output_bytes = _read_owner_file_bounded(
+            output_path,
+            max_bytes=_MAX_WORKFLOW_ARTIFACT_BYTES,
+            label="Workflow output artifact",
+        )
         output = json.loads(output_bytes)
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError("Workflow output artifact was unreadable") from exc
@@ -2403,10 +2466,18 @@ def main() -> int:
                     spec_record,
                 )
                 workflow_trace["inspection_audit_sha256"] = hashlib.sha256(
-                    inspection_audit.read_bytes()
+                    _read_owner_file_bounded(
+                        inspection_audit,
+                        max_bytes=_MAX_AUDIT_BYTES,
+                        label="review Git inspection audit",
+                    )
                 ).hexdigest()
                 workflow_trace["spec_audit_sha256"] = hashlib.sha256(
-                    spec_audit.read_bytes()
+                    _read_owner_file_bounded(
+                        spec_audit,
+                        max_bytes=_MAX_AUDIT_BYTES,
+                        label="review Git specification audit",
+                    )
                 ).hexdigest()
             except BaseException as exc:
                 primary_error = exc
