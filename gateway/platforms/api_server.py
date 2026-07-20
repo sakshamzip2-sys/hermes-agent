@@ -3989,7 +3989,10 @@ class APIServerAdapter(BasePlatformAdapter):
                     "index": 0,
                     "message": {
                         "role": "assistant",
-                        "content": final_response,
+                        # A failed result may have put a provider diagnostic in
+                        # final_response. Valid partial output stays visible;
+                        # failed output is always replaced with the safe error.
+                        "content": public_error if is_failed else final_response,
                     },
                     "finish_reason": finish_reason,
                 }
