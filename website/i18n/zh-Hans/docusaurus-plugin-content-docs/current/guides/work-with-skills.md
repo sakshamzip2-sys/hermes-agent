@@ -76,9 +76,10 @@ excalidraw        Create hand-drawn style diagrams using Excalidraw...
 
 Skills 采用 token 高效的加载模式，agent 不会一次性加载所有内容：
 
-1. **`skills_list()`** — 所有 skills 的紧凑列表（约 3k tokens），在会话开始时加载。
-2. **`skill_view(name)`** — 单个 skill 的完整 SKILL.md 内容，在 agent 判断需要该 skill 时加载。
-3. **`skill_view(name, file_path)`** — skill 内的特定参考文件，仅在需要时加载。
+1. **`skill_search(query)`** — 紧凑的匹配元数据；仅当可执行任务可能受益于 skill 时搜索一次。
+2. **`skills_list()`** — 完整的筛选后清单；仅当你明确询问 skill 名称、类别或数量时使用。
+3. **`skill_view(name)`** — 单个 skill 的完整 SKILL.md 内容，在 agent 判断需要该 skill 时加载。
+4. **`skill_view(name, file_path)`** — skill 内的特定参考文件，仅在需要时加载。
 
 这意味着 skills 在真正被使用之前不消耗任何 tokens。
 
@@ -133,7 +134,9 @@ skill_view("superpowers:writing-plans")
 skill_view("writing-plans")
 ```
 
-插件 skills **不会**列在系统 prompt 中，也不出现在 `skills_list` 中。它们是按需加载的——当你知道某个插件提供了某个 skill 时，显式加载它。加载后，agent 会看到一个横幅，列出同一插件的其他 skills。
+插件 skills **不会**列在系统 prompt 中。它们会以限定名称出现在
+`skill_search` 结果和显式的 `skills_list` 清单中，并通过 `skill_view`
+按需加载。加载后，agent 会看到一个横幅，列出同一插件的其他 skills。
 
 关于如何在自己的插件中捆绑 skills，请参见 [构建 Hermes 插件 → 捆绑 skills](/developer-guide/plugins#bundle-skills)。
 
