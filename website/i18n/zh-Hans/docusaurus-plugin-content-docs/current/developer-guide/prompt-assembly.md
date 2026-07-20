@@ -34,7 +34,7 @@ OpenComputer 刻意将以下内容分离：
 4. 可选系统消息
 5. 冻结的 MEMORY 快照
 6. 冻结的 USER 配置文件快照
-7. skills 索引
+7. skill 发现
 8. 上下文文件（`AGENTS.md`、`.cursorrules`、`.cursor/rules/*.mdc`）— 若 SOUL.md 已在第 1 步作为身份加载，则此处**不**再包含它
 9. 时间戳 / 可选会话 ID
 10. 平台提示
