@@ -21,10 +21,12 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,79}$")
 _SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,79}$")
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SECRET_KEY_PATTERN = r"api[_-]?key|authorization|cookie|password|secret|token"
+_SECRET_KEY_RE = re.compile(rf"(?i)^(?:{_SECRET_KEY_PATTERN})$")
 _SECRET_RE = re.compile(
-    r"(?i)(?P<key>api[_-]?key|authorization|cookie|password|secret|token)"
+    rf"(?i)(?P<label>[\"']?(?:{_SECRET_KEY_PATTERN})[\"']?)"
     r"(?P<sep>\s*[:=]\s*|\s+bearer\s+)"
-    r"(?P<value>(?:bearer\s+)?(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*'))"
+    r"(?P<value>(?:(?:bearer|basic|token)\s+)?(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*'))"
 )
 
 
@@ -43,7 +45,7 @@ def _sha256(value: Any) -> str:
 
 def redact_evaluation_text(value: str) -> str:
     return _SECRET_RE.sub(
-        lambda match: f"{match.group('key')}{match.group('sep')}[REDACTED]",
+        lambda match: f"{match.group('label')}{match.group('sep')}[REDACTED]",
         value,
     )
 
@@ -56,7 +58,14 @@ def _redact_structure(value: Any) -> Any:
     if isinstance(value, tuple):
         return [_redact_structure(item) for item in value]
     if isinstance(value, dict):
-        return {str(key): _redact_structure(item) for key, item in value.items()}
+        return {
+            str(key): (
+                "[REDACTED]"
+                if _SECRET_KEY_RE.fullmatch(str(key))
+                else _redact_structure(item)
+            )
+            for key, item in value.items()
+        }
     return value
 
 
