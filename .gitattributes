@@ -8,3 +8,6 @@ web/package-lock.json linguist-generated=true
 Dockerfile  text eol=lf
 *.dockerfile text eol=lf
 docker/entrypoint.sh text eol=lf
+
+# Detached Ed25519 signatures are raw bytes, even when one happens to contain no NUL.
+lessons/.engineering-lessons-provenance/*.receipt.sig binary

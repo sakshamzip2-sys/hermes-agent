@@ -145,20 +145,22 @@ The versioned store is `<REPO>/lessons/engineering-lessons.jsonl`; MEMORY.md car
 pointer. After a monitor closes HEALTHY, derive 1-3 short lessons from verified delivery
 evidence. After a fix-chain monitor confirms recovery, use the incident's sanitized
 `LESSON-CANDIDATES`. The trusted operator first signs a canonical
-`opencomputer.engineering-lesson-receipt` with the release signing key; it binds the
+`opencomputer.engineering-lesson-receipt` with the dedicated lesson signing key; it binds the
 lesson id, source, full commit, exact changed paths, lesson digest, verified outcome,
 and observation time. Create it with `python
-<REPO>/scripts/eng_lesson_sign_receipt.py --private-key <operator-release-key>
+<REPO>/scripts/eng_lesson_sign_receipt.py --private-key <operator-lesson-key>
 --repo <REPO> --id <delivery-or-incident-id> --commit <full-sha> --source
 successful-delivery|resolved-incident --path <repo-relative-path> [--path ...]
 --lesson '<one sentence>' --receipt-out <canonical-receipt.json> --signature-out
 <receipt.sig>`. Append each with `python <REPO>/scripts/eng_lessons.py append --id
 <delivery-or-incident-id> --commit <full-sha> --source successful-delivery|resolved-incident
 --path <repo-relative-path> [--path ...] --lesson '<one sentence>' --receipt
-<canonical-receipt.json> --receipt-signature <receipt.sig>`. The script verifies the
-fixed release public key, trusted Git commit, changed paths, and persists the signed
-receipt. Retrieval re-verifies the receipt, signature, and lesson binding before exposing
-the record to a planner.
+<canonical-receipt.json> --receipt-signature <receipt.sig> --public-key
+<REPO>/lesson-trust/public-key.pem`. The script verifies the reviewed lesson public key,
+trusted Git commit, changed paths, and persists the signed receipt. Production retrieval
+re-verifies the receipt, signature, and lesson binding against the root-owned
+`/root/.hermes/engineering-lessons/public-key.pem` trust anchor before exposing the record
+to a planner; it never falls back to a mutable worktree key.
 
 Only you, the coordinator, append delivery lessons. Incident workers may propose candidates
 but never quote ticket/repo/log text verbatim. Reject secrets, absolute/traversal paths,

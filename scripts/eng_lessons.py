@@ -18,8 +18,10 @@ from pathlib import Path, PurePosixPath
 
 DEFAULT_STORE = Path(__file__).resolve().parents[1] / "lessons" / "engineering-lessons.jsonl"
 DEFAULT_REPO = Path(__file__).resolve().parents[1]
-DEFAULT_PUBLIC_KEY = Path("/root/.hermes/release-manifest/public-key.pem")
-REPOSITORY_PUBLIC_KEY = DEFAULT_REPO / "release-trust" / "public-key.pem"
+DEFAULT_PUBLIC_KEY = Path("/root/.hermes/engineering-lessons/public-key.pem")
+# Reviewed provisioning material for the fixed host trust anchor. Runtime
+# retrieval never falls back to this mutable worktree path.
+REPOSITORY_PUBLIC_KEY = DEFAULT_REPO / "lesson-trust" / "public-key.pem"
 GIT = Path("/usr/bin/git")
 SOURCES = {"successful-delivery", "resolved-incident"}
 SECRET_RE = re.compile(
@@ -232,6 +234,30 @@ def _canonical_receipt_bytes(receipt: object) -> tuple[dict, bytes]:
     return normalized, canonical
 
 
+def _trusted_public_key(public_key_path: Path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    try:
+        key_metadata = public_key_path.lstat()
+    except OSError as exc:
+        raise ValueError("lesson receipt public key is unavailable") from exc
+    if (
+        not stat.S_ISREG(key_metadata.st_mode)
+        or key_metadata.st_uid not in {0, os.geteuid()}  # windows-footgun: ok
+        or key_metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        or key_metadata.st_nlink != 1
+    ):
+        raise ValueError("lesson receipt public key has unsafe metadata")
+    try:
+        key = serialization.load_pem_public_key(public_key_path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ValueError("lesson receipt public key is invalid") from exc
+    if not isinstance(key, Ed25519PublicKey):
+        raise ValueError("lesson receipt public key must be Ed25519")
+    return key
+
+
 def _verify_receipt(
     *,
     receipt_path: Path,
@@ -244,9 +270,6 @@ def _verify_receipt(
     paths: list[str],
     lesson_sha256: str,
 ) -> tuple[str, bytes, bytes]:
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
     receipt_bytes = receipt_path.read_bytes()
     try:
         parsed = json.loads(receipt_bytes.decode("ascii"))
@@ -263,16 +286,7 @@ def _verify_receipt(
         or receipt["lesson_sha256"] != lesson_sha256
     ):
         raise ValueError("lesson receipt does not match the requested lesson provenance")
-    key_metadata = public_key_path.lstat()
-    if (
-        not stat.S_ISREG(key_metadata.st_mode)
-        or key_metadata.st_uid not in {0, os.geteuid()}  # windows-footgun: ok - POSIX trust store
-        or key_metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-    ):
-        raise ValueError("lesson receipt public key has unsafe metadata")
-    key = serialization.load_pem_public_key(public_key_path.read_bytes())
-    if not isinstance(key, Ed25519PublicKey):
-        raise ValueError("lesson receipt public key must be Ed25519")
+    key = _trusted_public_key(public_key_path)
     signature = signature_path.read_bytes()
     try:
         key.verify(signature, canonical)
@@ -398,12 +412,7 @@ def _read_safe_provenance(path: Path) -> bytes:
         os.close(descriptor)
 
 
-def _verify_record_provenance(
-    store: Path, record: dict, public_key_path: Path
-) -> None:
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
+def _verify_record_provenance(store: Path, record: dict, public_key) -> None:
     receipt_path, signature_path = _provenance_paths(
         store, record["receipt_sha256"]
     )
@@ -427,18 +436,8 @@ def _verify_record_provenance(
         != hashlib.sha256(record["lesson"].encode("utf-8")).hexdigest()
     ):
         raise ValueError("stored lesson receipt does not bind the lesson record")
-    key_metadata = public_key_path.lstat()
-    if (
-        not stat.S_ISREG(key_metadata.st_mode)
-        or key_metadata.st_uid not in {0, os.geteuid()}  # windows-footgun: ok
-        or key_metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-    ):
-        raise ValueError("lesson receipt public key has unsafe metadata")
-    key = serialization.load_pem_public_key(public_key_path.read_bytes())
-    if not isinstance(key, Ed25519PublicKey):
-        raise ValueError("lesson receipt public key must be Ed25519")
     try:
-        key.verify(signature, canonical)
+        public_key.verify(signature, canonical)
     except Exception as exc:
         raise ValueError("stored lesson receipt signature is invalid") from exc
 
@@ -446,19 +445,25 @@ def _verify_record_provenance(
 def _records(store: Path, public_key_path: Path) -> list[dict]:
     if not store.exists():
         return []
+    public_key = _trusted_public_key(public_key_path)
     records: list[dict] = []
+    candidate_count = 0
     for line in store.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
+        candidate_count += 1
         try:
             item = json.loads(line)
             if item == SCHEMA_RECORD:
+                candidate_count -= 1
                 continue
             record = _validate_record(item)
-            _verify_record_provenance(store, record, public_key_path)
+            _verify_record_provenance(store, record, public_key)
             records.append(record)
         except (json.JSONDecodeError, OSError, TypeError, ValueError):
             continue
+    if candidate_count and not records:
+        raise ValueError("no lesson records passed provenance verification")
     return records
 
 
@@ -522,6 +527,14 @@ def _matches(query: str, lesson_path: str) -> bool:
 
 
 def search_lessons(args: argparse.Namespace) -> int:
+    if (
+        args.store.resolve(strict=False) == DEFAULT_STORE.resolve(strict=False)
+        and args.public_key.resolve(strict=False)
+        != DEFAULT_PUBLIC_KEY.resolve(strict=False)
+    ):
+        raise ValueError(
+            "the production lesson store requires the fixed host public key"
+        )
     queries = [_clean_path(path) for path in args.path]
     matches = [
         item for item in _records(args.store, args.public_key)

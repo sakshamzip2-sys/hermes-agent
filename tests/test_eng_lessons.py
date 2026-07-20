@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
+import runpy
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -154,6 +156,152 @@ def test_postmortem_lesson_compounds_only_for_matching_path(tmp_path: Path):
         store, "search", "--path", "src/unrelated_renderer.py", "--format", "spec",
     )
     assert negative_spec.stdout == "PRIOR LESSONS: none\n"
+
+
+def test_default_search_uses_operator_controlled_lesson_key():
+    namespace = runpy.run_path(str(SCRIPT), run_name="eng_lessons_test")
+    assert namespace["DEFAULT_PUBLIC_KEY"] == Path(
+        "/root/.hermes/engineering-lessons/public-key.pem"
+    )
+    assert namespace["DEFAULT_PUBLIC_KEY"] != Path(
+        "/root/.hermes/release-manifest/public-key.pem"
+    )
+
+
+def test_every_repository_lesson_has_valid_durable_provenance():
+    store = REPO / "lessons" / "engineering-lessons.jsonl"
+    public_key = REPO / "lesson-trust" / "public-key.pem"
+    namespace = runpy.run_path(str(SCRIPT), run_name="eng_lessons_test")
+    records = [
+        json.loads(line)
+        for line in store.read_text(encoding="utf-8").splitlines()
+        if '"id"' in line
+    ]
+    assert records
+    assert namespace["_records"](store, public_key) == records
+
+
+@pytest.mark.parametrize(
+    "public_key",
+    [
+        Path("/root/.hermes/release-manifest/public-key.pem"),
+        REPO / "lesson-trust" / "public-key.pem",
+    ],
+)
+def test_production_search_rejects_non_host_trust_keys(public_key: Path):
+    namespace = runpy.run_path(str(SCRIPT), run_name="eng_lessons_test")
+    args = argparse.Namespace(
+        store=namespace["DEFAULT_STORE"],
+        public_key=public_key,
+        path=["tools/approval.py"],
+        limit=5,
+        format="jsonl",
+    )
+
+    with pytest.raises(ValueError, match="fixed host public key"):
+        namespace["search_lessons"](args)
+
+
+def test_search_fails_closed_when_trust_anchor_is_missing(tmp_path: Path):
+    store = tmp_path / "lessons.jsonl"
+    seeded = run(
+        store,
+        "append",
+        "--id",
+        "MISSING-KEY-1",
+        "--commit",
+        "a" * 40,
+        "--source",
+        "successful-delivery",
+        "--path",
+        "src/parser.py",
+        "--lesson",
+        "The parser regression test confirmed malformed input remained isolated.",
+    )
+    assert seeded.returncode == 0, seeded.stderr
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--store",
+            str(store),
+            "search",
+            "--path",
+            "src/parser.py",
+            "--public-key",
+            str(tmp_path / "missing-public-key.pem"),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "public key" in result.stderr
+
+
+def test_search_fails_closed_when_no_record_matches_trust_anchor(tmp_path: Path):
+    store = tmp_path / "lessons.jsonl"
+    seeded = run(
+        store,
+        "append",
+        "--id",
+        "WRONG-KEY-1",
+        "--commit",
+        "a" * 40,
+        "--source",
+        "successful-delivery",
+        "--path",
+        "src/parser.py",
+        "--lesson",
+        "The parser regression test confirmed malformed input remained isolated.",
+    )
+    assert seeded.returncode == 0, seeded.stderr
+    wrong_key = Ed25519PrivateKey.generate().public_key()
+    wrong_public_key = tmp_path / "wrong-public-key.pem"
+    wrong_public_key.write_bytes(
+        wrong_key.public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--store",
+            str(store),
+            "search",
+            "--path",
+            "src/parser.py",
+            "--public-key",
+            str(wrong_public_key),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "no lesson records passed provenance verification" in result.stderr
+
+
+def test_production_store_rejects_release_manifest_key():
+    namespace = runpy.run_path(str(SCRIPT), run_name="eng_lessons_test")
+    args = argparse.Namespace(
+        source="successful-delivery",
+        id="RELEASE-KEY-REJECTED",
+        commit="a" * 40,
+        path=["scripts/eng_lessons.py"],
+        lesson="The provenance regression test kept deployment trust separate.",
+        store=namespace["DEFAULT_STORE"],
+        public_key=Path("/root/.hermes/release-manifest/public-key.pem"),
+    )
+
+    with pytest.raises(ValueError, match="fixed trusted public key"):
+        namespace["append_lesson"](args)
 
 
 def test_operator_signer_proves_write_retrieve_and_forgery_rejection(
