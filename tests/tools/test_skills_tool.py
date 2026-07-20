@@ -323,9 +323,9 @@ class TestSkillSearch:
         _make_skill(tmp_path, "disabled-skill", category="allowed")
         _make_skill(
             tmp_path,
-            "macos-skill",
+            "incompatible-skill",
             category="allowed",
-            frontmatter_extra="platforms: [macos]\n",
+            frontmatter_extra="platforms: [unsupported-test-platform]\n",
         )
         _make_skill(tmp_path, "outside-skill", category="outside")
         for skill_md in tmp_path.rglob("SKILL.md"):
@@ -338,7 +338,7 @@ class TestSkillSearch:
 
         monkeypatch.setattr(
             "agent.skill_utils.resolve_profile_skill_scope",
-            lambda: frozenset({"allowed", "disabled-skill", "macos-skill"}),
+            lambda: frozenset({"allowed", "disabled-skill", "incompatible-skill"}),
         )
         monkeypatch.setattr(
             skills_tool_module,
@@ -354,6 +354,43 @@ class TestSkillSearch:
             result = json.loads(skill_search("filtering marker", limit=20))
 
         assert [skill["name"] for skill in result["skills"]] == ["allowed-skill"]
+
+    def test_explicit_inventory_includes_plugin_skills(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(skills_tool_module, "_skills_dir", lambda: tmp_path)
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [
+                {
+                    "name": "local-skill",
+                    "description": "Local workflow.",
+                    "category": "local",
+                }
+            ],
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_plugin_skills",
+            lambda: [
+                {
+                    "name": "superpowers:writing-plans",
+                    "description": "Plan implementation work.",
+                    "category": "plugin",
+                    "source": "plugin",
+                    "plugin": "superpowers",
+                }
+            ],
+        )
+
+        result = json.loads(skills_list())
+
+        assert result["count"] == 2
+        assert [skill["name"] for skill in result["skills"]] == [
+            "local-skill",
+            "superpowers:writing-plans",
+        ]
 
     def test_plugin_skill_is_searchable_with_qualified_name(
         self, tmp_path, monkeypatch
