@@ -128,6 +128,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -178,11 +179,30 @@ def trusted_python(raw: str) -> str:
 metadata_path = Path(sys.argv[1]).resolve()
 temporary = metadata_path.with_name(f".{metadata_path.name}.{os.getpid()}.tmp")
 try:
+    operator_root = Path(sys.argv[2]).resolve(strict=True)
+    git_executable = trusted_executable(sys.argv[3])
+    control_commit = subprocess.run(
+        (
+            git_executable,
+            "-C",
+            os.fspath(operator_root),
+            "rev-parse",
+            "--verify",
+            "HEAD^{commit}",
+        ),
+        check=True,
+        capture_output=True,
+        text=True,
+        env={"PATH": os.fspath(Path(git_executable).parent)},
+    ).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", control_commit):
+        raise ValueError
     payload = {
         "schema_version": 1,
-        "operator_root": os.fspath(Path(sys.argv[2]).resolve(strict=True)),
+        "operator_root": os.fspath(operator_root),
+        "approved_control_plane_commit": control_commit,
         "python_executable": trusted_python(sys.argv[8]),
-        "git_executable": trusted_executable(sys.argv[3]),
+        "git_executable": git_executable,
         "claude_executable": trusted_executable(sys.argv[4]),
         "bwrap_executable": trusted_executable(sys.argv[5]),
         "ssh_executable": trusted_executable(sys.argv[6]),
@@ -196,7 +216,7 @@ try:
         os.fsync(handle.fileno())
     os.replace(temporary, metadata_path)
     os.chmod(metadata_path, 0o600)
-except (OSError, ValueError):
+except (OSError, subprocess.SubprocessError, ValueError):
     temporary.unlink(missing_ok=True)
     print("error: unsafe engineering review runtime metadata", file=sys.stderr)
     raise SystemExit(1)
