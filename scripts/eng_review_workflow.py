@@ -60,6 +60,7 @@ _RUNTIME_METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
 _RUNTIME_PAYLOAD_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_PAYLOAD"
 _SYSTEMD_RUN = Path("/usr/bin/systemd-run")
 _SYSTEMCTL = Path("/usr/bin/systemctl")
+_PRLIMIT = Path("/usr/bin/prlimit")
 _CGROUP_SYSTEM_SLICE = Path("/sys/fs/cgroup/system.slice")
 _REVIEW_UNIT_RE = re.compile(r"^opencomputer-review-[0-9]+-[0-9a-f]{16}$")
 _MAX_SPEC_BYTES = 1048576
@@ -1818,6 +1819,7 @@ def _run_claude_process(
     """Run Claude in a transient cgroup and remove descendants on every exit."""
     _trusted_regular_file(_SYSTEMD_RUN, label="systemd-run", executable=True)
     _trusted_regular_file(_SYSTEMCTL, label="systemctl", executable=True)
+    _trusted_regular_file(_PRLIMIT, label="prlimit", executable=True)
     unit_name = f"opencomputer-review-{os.getpid()}-{secrets.token_hex(8)}"
     supervised_command = [
         os.fspath(_SYSTEMD_RUN),
@@ -1828,7 +1830,9 @@ def _run_claude_process(
         "--property=KillMode=control-group",
         f"--property=MemoryMax={_REVIEW_MEMORY_MAX_BYTES}",
         f"--property=TasksMax={_REVIEW_TASKS_MAX}",
-        f"--property=LimitFSIZE={_MAX_CLAUDE_STREAM_BYTES + 1}",
+        "--",
+        os.fspath(_PRLIMIT),
+        f"--fsize={_MAX_CLAUDE_STREAM_BYTES + 1}",
         "--",
         *command,
     ]
