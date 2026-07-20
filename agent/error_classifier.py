@@ -1043,6 +1043,21 @@ def _classify_by_status(
             )
         return result_fn(FailoverReason.overloaded, retryable=True)
 
+    # Cloudflare returns 524 only *after* its origin has failed to produce a
+    # response for the full proxy-read window (normally 120 seconds).  It is
+    # therefore qualitatively different from a brief 500/502: retrying the
+    # same origin two more times can leave an interactive chat apparently
+    # "Thinking" for six minutes.  Tell the conversation loop to try a
+    # distinct configured provider immediately; if none is usable, it will
+    # surface this terminal upstream failure instead of silently repeating the
+    # same expensive request.
+    if status_code == 524:
+        return result_fn(
+            FailoverReason.timeout,
+            retryable=True,
+            should_fallback=True,
+        )
+
     # 408 Request Timeout — a transient timing failure the server itself flags
     # as safe to retry (RFC 9110 §15.5.9), not a malformed request. Commonly
     # emitted by reverse proxies sitting in front of self-hosted backends

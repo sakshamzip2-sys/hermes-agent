@@ -3315,9 +3315,44 @@ class APIServerAdapter(BasePlatformAdapter):
                     gateway_session_key=gateway_session_key,
                     approval_notify_callback=_approval_notify,
                 )
+                failed = (
+                    isinstance(result, dict)
+                    and (
+                        result.get("failed") is True
+                        or result.get("completed") is False
+                    )
+                )
                 final_response = _resolve_media_to_data_urls(result.get("final_response", "") if isinstance(result, dict) else "")
                 effective_session_id = result.get("session_id", session_id) if isinstance(result, dict) else session_id
                 turn_messages = self._turn_transcript_messages(history, user_message, result) if isinstance(result, dict) else []
+                if failed:
+                    # ``_run_agent`` reports expected provider failures as a
+                    # result dict instead of raising.  Do not label that as a
+                    # successful assistant/run completion: callers otherwise
+                    # keep their chat UI in a misleading completed/thinking
+                    # state after an upstream timeout.  Keep the browser
+                    # payload deliberately generic; raw provider errors may
+                    # contain transport or account diagnostics.
+                    failure_reason = str(result.get("failure_reason") or "")
+                    if failure_reason == "timeout":
+                        public_message = (
+                            "The upstream model provider timed out before it returned a response. "
+                            "Please retry shortly."
+                        )
+                    else:
+                        public_message = (
+                            "The agent could not complete this response. Please retry shortly."
+                        )
+                    await queue.put(_event_payload("run.failed", {
+                        "session_id": effective_session_id,
+                        "message_id": message_id,
+                        "completed": False,
+                        "failure_reason": failure_reason or "unknown",
+                    }))
+                    await queue.put(_event_payload("error", {
+                        "message": public_message,
+                    }))
+                    return
                 await queue.put(_event_payload("assistant.completed", {
                     "session_id": effective_session_id,
                     "message_id": message_id,

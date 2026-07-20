@@ -376,6 +376,22 @@ class TestClassifyApiError:
         result = classify_api_error(e)
         assert result.reason == FailoverReason.overloaded
 
+    def test_524_cloudflare_origin_timeout_fails_over_immediately(self):
+        """A 524 arrives after Cloudflare's full origin-read window.
+
+        Marking it as a normal server error spends that same long timeout on
+        every retry and leaves an API chat visibly stuck.  It must be a
+        transport timeout with an explicit immediate-fallback signal.
+        """
+        e = MockAPIError(
+            "Error 524: A timeout occurred; origin response timeout",
+            status_code=524,
+        )
+        result = classify_api_error(e, provider="openai-api")
+        assert result.reason == FailoverReason.timeout
+        assert result.retryable is True
+        assert result.should_fallback is True
+
     def test_408_request_timeout_is_retryable_timeout(self):
         """HTTP 408 Request Timeout is a transient timing failure the server
         itself flags as safe to retry (RFC 9110 §15.5.9) — commonly emitted by

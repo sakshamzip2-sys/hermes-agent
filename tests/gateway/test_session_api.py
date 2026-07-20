@@ -357,6 +357,47 @@ async def test_session_chat_stream_emits_lifecycle_events_and_keepalive_safe_sha
 
 
 @pytest.mark.asyncio
+async def test_session_chat_stream_emits_terminal_error_for_failed_agent_result(adapter, session_db):
+    """Expected agent failures must not be reported as a successful run.
+
+    In particular, an upstream timeout returns a result dict from the agent
+    loop (rather than raising), so this protects the browser-facing SSE
+    contract against a false ``run.completed`` that leaves the UI misleadingly
+    active.
+    """
+    session_id = session_db.create_session("failed-stream-session", "api_server")
+
+    async def failed_run(**_kwargs):
+        return {
+            "final_response": "raw upstream diagnostic that must not leak",
+            "session_id": session_id,
+            "completed": False,
+            "failed": True,
+            "error": "HTTP 524 with internal router details",
+            "failure_reason": "timeout",
+        }, {"total_tokens": 0}
+
+    app = _create_session_app(adapter)
+    with patch.object(adapter, "_run_agent", side_effect=failed_run):
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/api/sessions/{session_id}/chat/stream",
+                json={"message": "hello"},
+            )
+            assert resp.status == 200
+            body = await resp.text()
+
+    assert "event: run.failed" in body
+    assert "event: error" in body
+    assert "event: assistant.completed" not in body
+    assert "event: run.completed" not in body
+    assert "upstream model provider timed out" in body
+    assert "raw upstream diagnostic" not in body
+    assert "internal router details" not in body
+    assert "event: done" in body
+
+
+@pytest.mark.asyncio
 async def test_session_chat_stream_run_completed_carries_turn_transcript(adapter, session_db):
     """run.completed must include the full interleaved turn transcript so a
     client that lost intermediate (pre-tool-call) assistant text from the live

@@ -3219,6 +3219,11 @@ def run_conversation(
                 # the primary provider won't recover within the retry window.
                 # Transport errors: allow 1 retry first (transient hiccups
                 # recover), then fall back if the provider is truly unreachable.
+                # A Cloudflare 524 is the exception: it arrives only after the
+                # origin has already consumed its complete proxy-read window,
+                # so retrying that origin twice more makes an interactive API
+                # stream look permanently stuck.  The classifier marks that
+                # exact case should_fallback=True.
                 is_rate_limited = classified.reason in {
                     FailoverReason.rate_limit,
                     FailoverReason.billing,
@@ -3240,8 +3245,13 @@ def run_conversation(
                 )
                 if _is_zai_coding_overload:
                     max_retries = max(max_retries, zai_coding_overload_retry_ceiling())
+                _immediate_upstream_timeout = (
+                    classified.reason == FailoverReason.timeout
+                    and classified.should_fallback
+                )
                 _should_fallback = (
                     is_rate_limited
+                    or _immediate_upstream_timeout
                     or (_is_transport_failure and retry_count >= 2)
                 )
                 if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
@@ -3273,6 +3283,10 @@ def run_conversation(
                             agent._buffer_status(
                                 "⚠️ Billing or credits exhausted — switching to fallback provider..."
                             )
+                        elif _immediate_upstream_timeout:
+                            agent._buffer_status(
+                                "⚠️ Upstream proxy timed out — switching to fallback provider..."
+                            )
                         elif _is_transport_failure:
                             agent._buffer_status(
                                 "⚠️ Provider unreachable — switching to fallback provider..."
@@ -3286,6 +3300,36 @@ def run_conversation(
                             compression_attempts = 0
                             _retry.primary_recovery_attempted = False
                             continue
+
+                # A 524 has already spent the full upstream proxy timeout.
+                # If the fallback chain is absent or cannot be activated,
+                # finish this turn now rather than repeating the same blocked
+                # origin until the generic retry budget is exhausted.  Return
+                # an ordinary failed result (rather than raising) so the API
+                # SSE wrapper emits assistant.completed/run.completed and the
+                # browser leaves its Thinking state.
+                if _immediate_upstream_timeout:
+                    agent._flush_status_buffer()
+                    _final_summary = agent._summarize_api_error(api_error)
+                    agent._emit_status(
+                        f"❌ Upstream proxy timed out; no usable fallback provider is available — "
+                        f"{_final_summary}"
+                    )
+                    agent._persist_session(messages, conversation_history)
+                    _final_response = (
+                        "The upstream model provider timed out before it returned a response. "
+                        "No usable fallback provider is currently available, so this turn was ended "
+                        "instead of remaining in progress. Please retry shortly."
+                    )
+                    return {
+                        "final_response": _final_response,
+                        "messages": messages,
+                        "api_calls": api_call_count,
+                        "completed": False,
+                        "failed": True,
+                        "error": _final_summary,
+                        "failure_reason": classified.reason.value,
+                    }
 
                 # ── Auth-failure provider failover ───────────────────────
                 # A 401/403 that survives the per-provider credential-refresh

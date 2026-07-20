@@ -3982,6 +3982,78 @@ class TestRunConversation:
         agent.compression_enabled = False
         agent.save_trajectories = False
 
+    def test_cloudflare_524_uses_fallback_without_repeating_primary(self, agent):
+        """A 524 has already consumed Cloudflare's full origin-read window.
+
+        A usable fallback must be attempted immediately; the retry loop must
+        not burn two more identical primary requests before switching.
+        """
+        self._setup_agent(agent)
+
+        class CloudflareOriginTimeout(Exception):
+            status_code = 524
+            body = {"error": {"message": "origin response timeout"}}
+
+        agent._fallback_chain = [
+            {"provider": "openai", "model": "gpt-5.2"},
+        ]
+        agent._fallback_index = 0
+        agent.client.chat.completions.create.side_effect = [
+            CloudflareOriginTimeout("Error 524: A timeout occurred"),
+            _mock_response(content="Fallback answer", finish_reason="stop"),
+        ]
+        fallback_reasons = []
+
+        def activate_fallback(reason=None):
+            fallback_reasons.append(reason)
+            agent._fallback_index = len(agent._fallback_chain)
+            agent._fallback_activated = True
+            return True
+
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch.object(agent, "_try_activate_fallback", side_effect=activate_fallback),
+        ):
+            result = agent.run_conversation("hello")
+
+        assert result["completed"] is True
+        assert result["final_response"] == "Fallback answer"
+        assert fallback_reasons == [FailoverReason.timeout]
+        assert agent.client.chat.completions.create.call_count == 2
+
+    def test_cloudflare_524_with_unusable_fallback_returns_terminal_result(self, agent):
+        """An unavailable configured fallback must not leave a stream Thinking."""
+        self._setup_agent(agent)
+
+        class CloudflareOriginTimeout(Exception):
+            status_code = 524
+            body = {"error": {"message": "origin response timeout"}}
+
+        agent._fallback_chain = [
+            {"provider": "openai", "model": "gpt-5.2"},
+        ]
+        agent._fallback_index = 0
+        agent.client.chat.completions.create.side_effect = [
+            CloudflareOriginTimeout("Error 524: A timeout occurred"),
+        ]
+
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch.object(agent, "_try_activate_fallback", return_value=False) as fallback,
+        ):
+            result = agent.run_conversation("hello")
+
+        assert result["completed"] is False
+        assert result["failed"] is True
+        assert result["failure_reason"] == FailoverReason.timeout.value
+        assert "instead of remaining in progress" in result["final_response"]
+        assert agent.client.chat.completions.create.call_count == 1
+        fallback.assert_called_once_with(reason=FailoverReason.timeout)
+
     def test_stop_finish_reason_returns_response(self, agent):
         self._setup_agent(agent)
         resp = _mock_response(content="Final answer", finish_reason="stop")
