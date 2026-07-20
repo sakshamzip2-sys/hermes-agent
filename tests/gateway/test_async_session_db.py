@@ -145,10 +145,10 @@ _OFFLOADED_SYNC_HELPERS = frozenset({
     "_telegram_topic_new_header",
     "_schedule_telegram_topic_title_rename",
     "_apply_topic_recovery",
-    # Secondary-profile recovery hooks are installed on BasePlatformAdapter,
+    # Secondary-profile recovery callbacks are installed on BasePlatformAdapter,
     # whose handle_message() invokes them through _apply_topic_recovery inside
     # asyncio.to_thread.
-    "_make_profile_topic_recovery_fn",
+    "_recover_profile_topic_thread_id",
 })
 
 

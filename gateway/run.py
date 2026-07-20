@@ -3561,9 +3561,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     async_session_store=AsyncSessionStore(session_store),
                 )
         except Exception as exc:
-            for session_db in opened_dbs:
+            for opened_db in opened_dbs:
                 try:
-                    session_db.close()
+                    opened_db.close()
                 except Exception:
                     logger.debug(
                         "Failed closing profile session DB after startup error",
@@ -9119,14 +9119,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     def _make_profile_topic_recovery_fn(self, profile_name: str):
         """Bind a secondary adapter's owner before its pre-dispatch DB reads."""
 
-        def _recover(source):
+        def _recover_profile_topic_thread_id(source):
             if not getattr(source, "profile", None):
                 source.profile = profile_name
             with self._profile_session_scope(source) as bundle:
                 with _profile_runtime_scope(bundle.profile_home):
                     return self._recover_telegram_topic_thread_id(source)
 
-        return _recover
+        return _recover_profile_topic_thread_id
 
     @staticmethod
     def _adapter_credential_fingerprint(adapter: Any) -> Optional[str]:
