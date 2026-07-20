@@ -85,18 +85,14 @@ would do or plan to do without actually doing it.
 - Name: Alice
 - GitHub: alice-dev
 
-# Layer 7: Skills index
-## Skills (mandatory)
-Before replying, scan the skills below. If one clearly matches
-your task, load it with skill_view(name) and follow its instructions.
-...
-<available_skills>
-  software-development:
-    - code-review: Structured code review workflow
-    - test-driven-development: TDD methodology
-  research:
-    - arxiv: Search and summarize arXiv papers
-</available_skills>
+# Layer 7: Lazy skill discovery
+## Skills (on-demand)
+<skill_discovery>
+Keep ordinary conversation direct. For an actionable task that may
+benefit from a skill, call skill_search once, then skill_view for the
+best relevant match. Use skills_list only for explicit inventory or
+count requests, and plugins_list for plugin inventory.
+</skill_discovery>
 
 # Layer 8: Context files (from project directory)
 # Project Context
@@ -226,9 +222,9 @@ def build_context_files_prompt(cwd=None, skip_soul=False):
 
 长文件在注入前会被截断。
 
-## Skills 索引
+## Skill 发现
 
-当 skills 工具可用时，skills 系统会向 prompt 贡献一个紧凑的 skills 索引。
+默认的 `skills.discovery: lazy` 模式会贡献一个有界的指令块，并通过 `skill_search` 按需搜索元数据；完整的 skill 内容仍然仅通过 `skill_view` 加载。设置 `skills.discovery: index` 可保留旧版的 `<available_skills>` 目录。如果受限的 toolset 省略了 `skill_search`，prompt 组装会自动回退到旧版索引，以免 agent 失去 skill 发现能力。
 
 ## 支持的 prompt 自定义入口
 
