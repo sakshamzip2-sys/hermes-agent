@@ -205,6 +205,10 @@ def test_trusted_python_allows_owner_trusted_venv_symlink(tmp_path: Path):
     assert review_workflow_module._trusted_python(str(python)) == python
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Symlinks require elevated privileges on Windows",
+)
 def test_trusted_python_allows_owner_trusted_venv_symlink_chain(tmp_path: Path):
     venv_bin = tmp_path / "venv" / "bin"
     venv_bin.mkdir(parents=True)
@@ -217,6 +221,28 @@ def test_trusted_python_allows_owner_trusted_venv_symlink_chain(tmp_path: Path):
     python.symlink_to("python3")
 
     assert review_workflow_module._trusted_python(str(python)) == python
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Symlinks require elevated privileges on Windows",
+)
+def test_trusted_python_rejects_group_writable_symlink_hop_parent(tmp_path: Path):
+    target = tmp_path / "python-real"
+    target.write_text("#!/bin/sh\n", encoding="ascii")
+    target.chmod(0o500)
+    writable_bin = tmp_path / "runtime" / "bin"
+    writable_bin.mkdir(parents=True)
+    python3 = writable_bin / "python3"
+    python3.symlink_to(target)
+    writable_bin.chmod(0o770)
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    python = venv_bin / "python"
+    python.symlink_to(python3)
+
+    with pytest.raises(ValueError, match="ancestor ownership or mode"):
+        review_workflow_module._trusted_python(str(python))
 
 
 def test_trusted_python_rejects_group_writable_ancestor(tmp_path: Path):
