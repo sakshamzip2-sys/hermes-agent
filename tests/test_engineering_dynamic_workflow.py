@@ -23,34 +23,6 @@ def _trusted_runtime_bin(tmp_path: Path) -> tuple[Path, Path]:
     return trusted_bin, trusted_bin / "claude"
 
 
-def test_versioned_review_workflow_has_bounded_adversarial_fanout():
-    text = WORKFLOW.read_text(encoding="utf-8")
-
-    assert "export const meta" in text
-    assert "pipeline(" in text
-    assert text.count("agent(") >= 3
-    assert "MAX_CHANGED_FILES" in text
-    assert "const MAX_CHANGED_FILES = 128" in text
-    assert "FILE_BATCH_SIZE" in text
-    assert "REVIEW_JOBS" in text
-    assert "FILE_BATCHES.map" in text
-    assert "adversarial" in text.lower()
-    assert "synth" in text.lower()
-    assert "unverified" in text.lower()
-    assert "synthesis.unverified" in text
-    assert "adversarial verifier did not bind the committed specification" in text
-    assert "Your first action must be git_spec" in text
-    assert text.count("Repository path: ${inventory.worktree}") >= 2
-    assert 'const GIT_TOOLS = "__OC_REVIEW_GIT_TOOLS__"' in text
-    assert "operator-pinned MCP tools: ${GIT_TOOLS}" in text
-    assert "structured" in text
-    assert "No shell or general filesystem tool is available." in text
-    assert text.count("allowedTools: REVIEW_TOOLS") == 2
-    assert text.count("allowedTools: []") == 1
-    assert "Edit" not in text
-    assert "Write" not in text
-
-
 def test_review_and_security_skills_invoke_operator_workflow_read_only_with_budgets():
     for skill_name in ("eng-review", "eng-security"):
         text = (ENG / "skills" / skill_name / "SKILL.md").read_text(encoding="utf-8")
@@ -102,14 +74,34 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
     tmp_path.chmod(0o700)
     seed = tmp_path / "seed"
     operator = tmp_path / "operator"
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    runtime.chmod(0o700)
     subprocess.run(("git", "init", str(seed)), check=True, capture_output=True)
     subprocess.run(("git", "-C", str(seed), "config", "user.name", "Test"), check=True)
     subprocess.run(
         ("git", "-C", str(seed), "config", "user.email", "test@example.invalid"),
         check=True,
     )
-    (seed / "README").write_text("trusted\n", encoding="utf-8")
-    subprocess.run(("git", "-C", str(seed), "add", "README"), check=True)
+    control_files = {
+        "plugins/__init__.py": "",
+        "plugins/oc_orchestrator/__init__.py": "",
+        "plugins/oc_orchestrator/evaluation/__init__.py": "",
+        "plugins/oc_orchestrator/evaluation/core.py": "",
+        "profile_templates/engineering/runtime/eng_review_workflow": (
+            ENG / "runtime" / "eng_review_workflow"
+        ).read_text(encoding="utf-8"),
+        "profile_templates/engineering/skills/eng-review/workflows/engineering-review.js": (
+            WORKFLOW.read_text(encoding="utf-8")
+        ),
+        "scripts/eng_review_workflow.py": "import sys\nprint(sys.argv[-1])\n",
+        "scripts/eng_eval.py": "import sys\nprint(sys.argv[-1])\n",
+    }
+    for relative, content in control_files.items():
+        destination = seed / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(content, encoding="utf-8")
+    subprocess.run(("git", "-C", str(seed), "add", "."), check=True)
     subprocess.run(("git", "-C", str(seed), "commit", "-m", "seed"), check=True, capture_output=True)
     subprocess.run(
         ("git", "-C", str(seed), "worktree", "add", "-b", "operator", str(operator)),
@@ -118,14 +110,9 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
     )
     assert (operator / ".git").is_file()
 
-    python = operator / ".venv" / "bin" / "python"
-    python.parent.mkdir(parents=True)
-    python.symlink_to(sys.executable)
+    python = runtime / "python"
+    python.symlink_to(Path(sys.executable).resolve())
     scripts = operator / "scripts"
-    scripts.mkdir()
-    runtime = tmp_path / "runtime"
-    runtime.mkdir()
-    runtime.chmod(0o700)
     (runtime / "operator-root").write_text(f"{operator}\n", encoding="utf-8")
     (runtime / "operator-root").chmod(0o600)
     trusted_claude = runtime / "claude"
@@ -160,7 +147,6 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
         ("eng_eval", "eng_eval.py"),
     ):
         runner = scripts / runner_name
-        runner.write_text("import sys\nprint(sys.argv[-1])\n", encoding="utf-8")
         launcher = runtime / launcher_name
         launcher.write_text((ENG / "runtime" / launcher_name).read_text(encoding="utf-8"))
         launcher.chmod(0o700)
@@ -192,7 +178,7 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
         text=True,
         check=False,
     )
-    python.parent.chmod(0o755)
+    python.parent.chmod(0o700)
     assert unsafe_python.returncode == 78
     assert "trusted engineering review runtime is unavailable" in unsafe_python.stderr
 

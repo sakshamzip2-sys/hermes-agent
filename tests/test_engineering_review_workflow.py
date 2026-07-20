@@ -18,6 +18,7 @@ from scripts.eng_review_workflow import (
     _CLAUDE_TOOLS,
     _claude_failure_detail,
     _load_inspection_audit,
+    _load_bound_spec,
     _load_spec_audit,
     _materialize_candidate,
     _REVIEW_GIT_MCP_TOOLS,
@@ -178,6 +179,7 @@ def test_manifest_deterministically_binds_repo_diff_spec_and_tree(tmp_path: Path
         b"# Acceptance\n\n- prove it\n"
     ).hexdigest()
     assert manifest["specBlobSha"] == _git(repo, "rev-parse", "HEAD:SPEC.md")
+    assert manifest["specOrigin"] == "head-blob"
     assert len(manifest["manifestSha256"]) == 64
     assert len(manifest["candidateCodeDigest"]) == 64
 
@@ -291,6 +293,36 @@ def test_manifest_binds_unchanged_spec_from_exact_head(tmp_path: Path):
     assert manifest["materialFiles"] == ["change.txt"]
     assert manifest["specSha256"] == hashlib.sha256(spec_bytes).hexdigest()
     assert manifest["specBlobSha"] == _git(repo, "rev-parse", "HEAD:SPEC.md")
+    assert manifest["specOrigin"] == "head-blob"
+
+
+def test_manifest_binds_only_untracked_operator_spec_and_reloads_exact_bytes(
+    tmp_path: Path,
+):
+    repo, base, head = _repo(tmp_path)
+    _git(repo, "rm", "SPEC.md")
+    _git(repo, "commit", "-qm", "remove committed spec")
+    head = _git(repo, "rev-parse", "HEAD")
+    spec_bytes = b"# Operator-bound acceptance\n\n- exact candidate only\n"
+    (repo / "SPEC.md").write_bytes(spec_bytes)
+
+    manifest = build_manifest(
+        repo=repo,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=head,
+        spec=Path("SPEC.md"),
+    )
+
+    assert manifest["materialFiles"] == ["change-0.txt"]
+    assert manifest["specBlobSha"] is None
+    assert manifest["specOrigin"] == "operator-bound"
+    assert manifest["specSha256"] == hashlib.sha256(spec_bytes).hexdigest()
+    assert _load_bound_spec(repo, manifest, git_executable="git") == spec_bytes
+
+    (repo / "SPEC.md").write_text("# changed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="changed after"):
+        _load_bound_spec(repo, manifest, git_executable="git")
 
 
 def test_manifest_ignores_replace_refs_and_inherited_git_environment(
@@ -506,7 +538,7 @@ def test_manifest_rejects_ignored_untracked_spec(tmp_path: Path):
         encoding="utf-8",
     )
 
-    with pytest.raises(ValueError, match="tracked file at the exact review head"):
+    with pytest.raises(ValueError, match="only the untracked operator-bound"):
         build_manifest(
             repo=repo,
             repository="Open-Computer-AI/OpenComputerV2",
@@ -699,8 +731,12 @@ def test_reviewer_child_has_isolated_home_and_only_structured_git_tools(
     assert not any("ANTHROPIC" in argument for argument in review_git["args"])
 
 
-def test_candidate_cannot_execute_its_own_review_control_plane(tmp_path: Path):
+def test_candidate_cannot_execute_its_own_review_control_plane(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
     repo, _base, head = _repo(tmp_path)
+    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("SPEC.md",))
     executable = Path(sys.executable).resolve()
     runtime = ReviewRuntime(
         profile_home=tmp_path,
@@ -721,8 +757,12 @@ def test_candidate_cannot_execute_its_own_review_control_plane(tmp_path: Path):
         )
 
 
-def test_distinct_control_plane_commit_is_bound(tmp_path: Path):
+def test_distinct_control_plane_commit_is_bound(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
     repo, base, _head = _repo(tmp_path)
+    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("SPEC.md",))
     executable = Path(sys.executable).resolve()
     runtime = ReviewRuntime(
         profile_home=tmp_path,
@@ -740,6 +780,40 @@ def test_distinct_control_plane_commit_is_bound(tmp_path: Path):
         runtime,
         candidate_head=base,
     ) == _git(repo, "rev-parse", "HEAD")
+
+
+def test_control_plane_rejects_dirty_or_non_blob_exact_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, base, _head = _repo(tmp_path)
+    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("SPEC.md",))
+    executable = Path(sys.executable).resolve()
+    runtime = ReviewRuntime(
+        profile_home=tmp_path,
+        operator_root=repo,
+        workflow=repo / "workflow.js",
+        python_executable=executable,
+        git_executable=Path("/usr/bin/git"),
+        claude_executable=executable,
+        bwrap_executable=executable,
+        ssh_executable=executable,
+        scp_executable=executable,
+    )
+
+    (repo / "untracked.txt").write_text("not exact\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="worktree is not exact"):
+        review_workflow_module._independent_control_plane_commit(
+            runtime,
+            candidate_head=base,
+        )
+    (repo / "untracked.txt").unlink()
+    (repo / "SPEC.md").write_text("tampered\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="worktree is not exact"):
+        review_workflow_module._independent_control_plane_commit(
+            runtime,
+            candidate_head=base,
+        )
 
 
 def test_materialized_candidate_ignores_operator_worktree_modifications(

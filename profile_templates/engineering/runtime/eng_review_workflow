@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -38,6 +39,15 @@ PRESERVED_ENV = {
     "TERM",
     "TZ",
 }
+CONTROL_PLANE_PATHS = (
+    "plugins/__init__.py",
+    "plugins/oc_orchestrator/__init__.py",
+    "plugins/oc_orchestrator/evaluation/__init__.py",
+    "plugins/oc_orchestrator/evaluation/core.py",
+    "profile_templates/engineering/runtime/eng_review_workflow",
+    "profile_templates/engineering/skills/eng-review/workflows/engineering-review.js",
+    "scripts/eng_review_workflow.py",
+)
 
 
 def fail() -> None:
@@ -122,6 +132,40 @@ def trusted_python(path: Path) -> bool:
     return trusted_executable(os.fspath(path.resolve(strict=True)))
 
 
+def git_output(git: Path, root: Path, *arguments: str) -> bytes:
+    completed = subprocess.run(
+        (
+            os.fspath(git),
+            "--no-replace-objects",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            os.fspath(root),
+            *arguments,
+        ),
+        env={
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "HOME": os.fspath(root),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PATH": os.fspath(git.parent),
+            "TZ": "UTC",
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    if completed.returncode != 0:
+        fail()
+    return completed.stdout
+
+
 try:
     if any(os.environ.get(key) for key in UNSAFE_PRELAUNCH_ENV):
         fail()
@@ -187,6 +231,7 @@ try:
         fail()
 
     runner = operator_root / "scripts" / "eng_review_workflow.py"
+    git = Path(payload["git_executable"])
     python_value = payload.get("python_executable")
     if not isinstance(python_value, str):
         fail()
@@ -197,6 +242,62 @@ try:
         or not trusted_directory(runner.parent)
         or not trusted_python(python)
     ):
+        fail()
+    control_commit = git_output(git, operator_root, "rev-parse", "--verify", "HEAD^{commit}")
+    if not re.fullmatch(rb"[0-9a-f]{40}\n", control_commit):
+        fail()
+    if git_output(
+        git,
+        operator_root,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+    ):
+        fail()
+    for relative in CONTROL_PLANE_PATHS:
+        tree_entry = git_output(
+            git,
+            operator_root,
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            control_commit.strip().decode("ascii"),
+            "--",
+            relative,
+        )
+        entries = [entry for entry in tree_entry.split(b"\0") if entry]
+        if len(entries) != 1 or b"\t" not in entries[0]:
+            fail()
+        metadata, raw_path = entries[0].split(b"\t", 1)
+        parts = metadata.split()
+        if (
+            len(parts) != 3
+            or parts[0] not in {b"100644", b"100755"}
+            or parts[1] != b"blob"
+            or not re.fullmatch(rb"[0-9a-f]{40}", parts[2])
+            or raw_path.decode("utf-8", errors="strict") != relative
+        ):
+            fail()
+        actual_blob = git_output(
+            git,
+            operator_root,
+            "hash-object",
+            "--no-filters",
+            "--",
+            relative,
+        ).strip()
+        if actual_blob != parts[2]:
+            fail()
+    versioned_launcher = (
+        operator_root
+        / "profile_templates"
+        / "engineering"
+        / "runtime"
+        / "eng_review_workflow"
+    )
+    if launcher.read_bytes() != versioned_launcher.read_bytes():
         fail()
 
     trusted_paths = {
@@ -210,9 +311,14 @@ try:
     environment["HERMES_HOME"] = os.fspath(profile_home)
     environment[METADATA_ENV] = os.fspath(metadata_path)
     environment["PATH"] = ":".join(sorted(trusted_paths))
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    pycache = runtime_dir / "pycache"
+    pycache.mkdir(mode=0o700, exist_ok=True)
+    pycache.chmod(0o700)
+    environment["PYTHONPYCACHEPREFIX"] = os.fspath(pycache)
     os.execve(
         os.fspath(python),
-        (os.fspath(python), "-I", os.fspath(runner), *sys.argv[1:]),
+        (os.fspath(python), "-I", "-B", os.fspath(runner), *sys.argv[1:]),
         environment,
     )
 except (json.JSONDecodeError, OSError, ValueError):

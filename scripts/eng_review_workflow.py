@@ -58,6 +58,16 @@ _SYSTEMD_RUN = Path("/usr/bin/systemd-run")
 _SYSTEMCTL = Path("/usr/bin/systemctl")
 _CGROUP_SYSTEM_SLICE = Path("/sys/fs/cgroup/system.slice")
 _REVIEW_UNIT_RE = re.compile(r"^opencomputer-review-[0-9]+-[0-9a-f]{16}$")
+_MAX_SPEC_BYTES = 1048576
+_CONTROL_PLANE_PATHS = (
+    "plugins/__init__.py",
+    "plugins/oc_orchestrator/__init__.py",
+    "plugins/oc_orchestrator/evaluation/__init__.py",
+    "plugins/oc_orchestrator/evaluation/core.py",
+    "profile_templates/engineering/runtime/eng_review_workflow",
+    "profile_templates/engineering/skills/eng-review/workflows/engineering-review.js",
+    "scripts/eng_review_workflow.py",
+)
 _RUNTIME_METADATA_KEYS = {
     "schema_version",
     "operator_root",
@@ -549,16 +559,6 @@ def build_manifest(
         != 0
     ):
         raise ValueError("review base is not an ancestor of head")
-    if _git(
-        repo,
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--ignore-submodules=none",
-        "--untracked-files=all",
-        executable=git_executable,
-    ).stdout:
-        raise ValueError("review worktree must be clean so the candidate is exact")
 
     spec_path = spec if spec.is_absolute() else repo / spec
     if spec_path.is_symlink():
@@ -568,6 +568,28 @@ def build_manifest(
         spec_relative = spec_path.relative_to(repo).as_posix()
     except ValueError as exc:
         raise ValueError("review spec must be inside the candidate repository") from exc
+    if any(character in spec_relative for character in "\x00\r\n"):
+        raise ValueError("review spec path contains unsafe characters")
+    try:
+        spec_metadata = spec_path.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError("review spec is unavailable") from exc
+    if (
+        not stat.S_ISREG(spec_metadata.st_mode)
+        or spec_metadata.st_uid != _current_euid()
+        or spec_metadata.st_mode & 0o022
+    ):
+        raise ValueError("review spec ownership or mode is unsafe")
+
+    status = _git(
+        repo,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--ignore-submodules=none",
+        "--untracked-files=all",
+        executable=git_executable,
+    ).stdout
     tree_entry = _git(
         repo,
         "--literal-pathspecs",
@@ -580,26 +602,39 @@ def build_manifest(
         executable=git_executable,
     ).stdout
     entries = [entry for entry in tree_entry.split(b"\0") if entry]
-    if len(entries) != 1 or b"\t" not in entries[0]:
-        raise ValueError("review spec must be a tracked file at the exact review head")
-    metadata, raw_path = entries[0].split(b"\t", 1)
-    metadata_parts = metadata.decode("ascii", errors="strict").split()
-    if (
-        len(metadata_parts) != 3
-        or metadata_parts[0] not in {"100644", "100755"}
-        or metadata_parts[1] != "blob"
-        or not _SHA_RE.fullmatch(metadata_parts[2])
-        or raw_path.decode("utf-8", errors="strict") != spec_relative
-    ):
-        raise ValueError("review spec must be a regular Git blob at the exact review head")
-    spec_blob_sha = metadata_parts[2]
-    spec_bytes = _git(
-        repo,
-        "cat-file",
-        "blob",
-        spec_blob_sha,
-        executable=git_executable,
-    ).stdout
+    if entries:
+        if len(entries) != 1 or b"\t" not in entries[0] or status:
+            raise ValueError("review worktree must be clean so the candidate is exact")
+        metadata, raw_path = entries[0].split(b"\t", 1)
+        metadata_parts = metadata.decode("ascii", errors="strict").split()
+        if (
+            len(metadata_parts) != 3
+            or metadata_parts[0] not in {"100644", "100755"}
+            or metadata_parts[1] != "blob"
+            or not _SHA_RE.fullmatch(metadata_parts[2])
+            or raw_path.decode("utf-8", errors="strict") != spec_relative
+        ):
+            raise ValueError("review spec must be a regular Git blob at the exact review head")
+        spec_blob_sha: str | None = metadata_parts[2]
+        spec_origin = "head-blob"
+        spec_bytes = _git(
+            repo,
+            "cat-file",
+            "blob",
+            spec_blob_sha,
+            executable=git_executable,
+        ).stdout
+    else:
+        expected_status = b"?? " + spec_relative.encode("utf-8") + b"\0"
+        if status != expected_status:
+            raise ValueError(
+                "review worktree may contain only the untracked operator-bound specification"
+            )
+        spec_blob_sha = None
+        spec_origin = "operator-bound"
+        spec_bytes = spec_path.read_bytes()
+    if len(spec_bytes) > _MAX_SPEC_BYTES:
+        raise ValueError("review spec exceeds the bounded size limit")
     try:
         spec_bytes.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
@@ -657,6 +692,7 @@ def build_manifest(
         ),
         "spec": spec_relative,
         "specBlobSha": spec_blob_sha,
+        "specOrigin": spec_origin,
         "specSha256": hashlib.sha256(spec_bytes).hexdigest(),
         "diffSha256": hashlib.sha256(diff).hexdigest(),
         "materialFiles": changed_files,
@@ -672,6 +708,42 @@ def build_manifest(
     # (but otherwise identical) worktree never perturbs the receipt context.
     manifest["worktree"] = str(repo)
     return manifest
+
+
+def _load_bound_spec(
+    repo: Path,
+    manifest: dict[str, Any],
+    *,
+    git_executable: str | Path,
+) -> bytes:
+    """Reload the exact spec bytes bound by the manifest."""
+    blob = manifest["specBlobSha"]
+    if blob is not None:
+        payload = _git(
+            repo,
+            "cat-file",
+            "blob",
+            blob,
+            executable=git_executable,
+        ).stdout
+    else:
+        spec_path = repo / manifest["spec"]
+        if spec_path.is_symlink():
+            raise ValueError("review spec must not be a symlink")
+        metadata = spec_path.lstat()
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != _current_euid()
+            or metadata.st_mode & 0o022
+        ):
+            raise ValueError("review spec ownership or mode is unsafe")
+        payload = spec_path.read_bytes()
+    if (
+        len(payload) > _MAX_SPEC_BYTES
+        or hashlib.sha256(payload).hexdigest() != manifest["specSha256"]
+    ):
+        raise ValueError("review spec changed after the candidate was bound")
+    return payload
 
 
 def _materialize_candidate(
@@ -775,14 +847,20 @@ def _write_reviewer_git_wrapper(
     head: str,
     material_files: list[str],
     spec_path: str,
+    spec_file: Path | None = None,
+    spec_sha256: str | None = None,
 ) -> None:
     """Create the only Git entry point exposed to the untrusted reviewer."""
     repo = repo.resolve(strict=True)
     git_executable = git_executable.resolve(strict=True)
+    spec_file = (spec_file or (repo / spec_path)).resolve(strict=True)
+    spec_sha256 = spec_sha256 or hashlib.sha256(spec_file.read_bytes()).hexdigest()
     wrapper = f"""#!{Path(sys.executable).resolve()}
 from __future__ import annotations
 
+import hashlib
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -792,6 +870,8 @@ BASE = {base!r}
 HEAD = {head!r}
 MATERIAL_FILES = {material_files!r}
 SPEC_PATH = {spec_path!r}
+SPEC_FILE = Path({os.fspath(spec_file)!r})
+SPEC_SHA256 = {spec_sha256!r}
 ALLOWED_COMMANDS = {{"diff", "show", "spec"}}
 COMMON_INSPECTION_OPTIONS = {{
     "--abbrev",
@@ -895,6 +975,35 @@ def reject() -> int:
     return 2
 
 
+def emit_spec() -> int:
+    if not SPEC_FILE.is_absolute() or SPEC_FILE.is_symlink():
+        return reject()
+    metadata = SPEC_FILE.lstat()
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != os.geteuid()
+        or metadata.st_mode & 0o077
+    ):
+        return reject()
+    descriptor = os.open(SPEC_FILE, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        payload = b""
+        while len(payload) <= {_MAX_SPEC_BYTES}:
+            chunk = os.read(descriptor, min(65536, {_MAX_SPEC_BYTES} + 1 - len(payload)))
+            if not chunk:
+                break
+            payload += chunk
+    finally:
+        os.close(descriptor)
+    if (
+        len(payload) > {_MAX_SPEC_BYTES}
+        or hashlib.sha256(payload).hexdigest() != SPEC_SHA256
+    ):
+        return reject()
+    os.write(sys.stdout.fileno(), payload)
+    return 0
+
+
 def main() -> int:
     args = sys.argv[1:]
     if len(args) < 3 or args[0] != "-C":
@@ -926,8 +1035,7 @@ def main() -> int:
     elif command == "spec":
         if command_args:
             return reject()
-        command = "show"
-        command_args = [f"{{HEAD}}:{{SPEC_PATH}}"]
+        return emit_spec()
     after_separator = False
     for argument in command_args:
         if not argument or any(character in argument for character in "\\x00\\r\\n"):
@@ -1448,14 +1556,21 @@ def _run_claude_process(
             _kill_review_cgroup_direct(unit_name)
         except BaseException as direct_exc:
             cleanup_error = direct_exc
-        if process.poll() is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except BaseException as exc:
+            if cleanup_error is None:
+                cleanup_error = exc
     try:
         if process.poll() is None:
-            stdout, stderr = process.communicate(timeout=10)
+            try:
+                stdout, stderr = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                stdout, stderr = process.communicate(timeout=10)
     except BaseException as exc:
         if cleanup_error is None:
             cleanup_error = exc
@@ -1739,6 +1854,57 @@ def _independent_control_plane_commit(
         raise ValueError("review control plane commit is invalid")
     if control_plane_commit == candidate_head:
         raise ValueError("candidate cannot execute its own review control plane")
+    status = _git(
+        runtime.operator_root,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        check=False,
+        executable=runtime.git_executable,
+    )
+    if status.returncode != 0 or status.stdout:
+        raise ValueError("review control plane worktree is not exact")
+    for relative in _CONTROL_PLANE_PATHS:
+        tree_entry = _git(
+            runtime.operator_root,
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            control_plane_commit,
+            "--",
+            relative,
+            check=False,
+            executable=runtime.git_executable,
+        )
+        entries = [entry for entry in tree_entry.stdout.split(b"\0") if entry]
+        if tree_entry.returncode != 0 or len(entries) != 1 or b"\t" not in entries[0]:
+            raise ValueError("review control plane path is not bound to its commit")
+        metadata, raw_path = entries[0].split(b"\t", 1)
+        parts = metadata.decode("ascii", errors="strict").split()
+        if (
+            len(parts) != 3
+            or parts[0] not in {"100644", "100755"}
+            or parts[1] != "blob"
+            or not _SHA_RE.fullmatch(parts[2])
+            or raw_path.decode("utf-8", errors="strict") != relative
+        ):
+            raise ValueError("review control plane path is not a regular committed blob")
+        worktree_path = runtime.operator_root / relative
+        if worktree_path.is_symlink() or not worktree_path.is_file():
+            raise ValueError("review control plane path is unsafe")
+        worktree_blob = _git(
+            runtime.operator_root,
+            "hash-object",
+            "--no-filters",
+            "--",
+            relative,
+            check=False,
+            executable=runtime.git_executable,
+        ).stdout.decode("ascii", errors="strict").strip()
+        if worktree_blob != parts[2]:
+            raise ValueError("review control plane bytes do not match the committed blob")
     return control_plane_commit
 
 
@@ -1766,6 +1932,11 @@ def main() -> int:
             spec=args.spec,
             git_executable=runtime.git_executable,
         )
+        spec_bytes = _load_bound_spec(
+            repo,
+            manifest,
+            git_executable=runtime.git_executable,
+        )
         control_plane_commit = _independent_control_plane_commit(
             runtime,
             candidate_head=manifest["head"],
@@ -1785,6 +1956,9 @@ def main() -> int:
             reviewer_mcp_server = review_directory / "review-git-mcp.py"
             inspection_audit = review_directory / "inspection-audit.jsonl"
             spec_audit = review_directory / "spec-audit.jsonl"
+            spec_file = review_directory / "bound-spec.md"
+            spec_file.write_bytes(spec_bytes)
+            spec_file.chmod(0o400)
             evidence_seed = secrets.token_hex(32)
             candidate_repo = review_directory / (
                 f"candidate-{os.path.basename(directory).rsplit('-', 1)[-1]}"
@@ -1814,6 +1988,8 @@ def main() -> int:
                     head=manifest["head"],
                     material_files=manifest["materialFiles"],
                     spec_path=manifest["spec"],
+                    spec_file=spec_file,
+                    spec_sha256=manifest["specSha256"],
                 )
                 _write_reviewer_mcp_server(
                     reviewer_mcp_server,
