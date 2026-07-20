@@ -229,18 +229,26 @@ def test_manifest_ignores_replace_refs_and_inherited_git_environment(
 def test_manifest_cannot_hide_submodule_changes_with_repository_config(
     tmp_path: Path,
 ):
-    repo, base, _ = _repo(tmp_path)
-    gitlink_target = _git(repo, "rev-parse", "HEAD")
+    repo, base, _ = _repo(tmp_path / "parent")
+    child = tmp_path / "child"
+    child.mkdir(parents=True)
+    _git(child, "init", "-q")
+    _git(child, "config", "user.name", "Review Test")
+    _git(child, "config", "user.email", "review@example.invalid")
+    (child / "tracked.txt").write_text("clean\n", encoding="utf-8")
+    _git(child, "add", "tracked.txt")
+    _git(child, "commit", "-qm", "child")
     _git(
         repo,
-        "update-index",
-        "--add",
-        "--cacheinfo",
-        "160000",
-        gitlink_target,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(child),
         "vendor/module",
     )
-    _git(repo, "commit", "-qm", "add gitlink")
+    _git(repo, "commit", "-qam", "add submodule")
     head = _git(repo, "rev-parse", "HEAD")
     _git(repo, "config", "diff.ignoreSubmodules", "all")
 
