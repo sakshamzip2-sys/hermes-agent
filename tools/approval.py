@@ -1978,10 +1978,16 @@ def _get_cron_approval_mode() -> str:
 
 
 def _get_permissions_ask_mode() -> str:
-    """Return whether ``permissions.ask`` prompts or acts as a hard deny."""
+    """Return whether ``permissions.ask`` prompts or acts as a hard deny.
+
+    The policy is most-restrictive across user/profile, managed, and merged
+    configuration: any applicable explicit ``deny`` remains a deny.
+    """
     try:
         from hermes_cli.config import fast_safe_load, get_config_path, load_config
+        from hermes_cli.managed_scope import get_managed_dir
 
+        source_modes: list[str] = []
         config_path = get_config_path()
         if config_path.exists():
             with config_path.open(encoding="utf-8") as handle:
@@ -1996,10 +2002,37 @@ def _get_permissions_ask_mode() -> str:
                     raw_mode = str(
                         raw_approvals["permissions_ask_mode"]
                     ).lower().strip()
-                    if raw_mode == "deny":
+                    if raw_mode not in {"approve", "deny"}:
                         return "deny"
-                    if raw_mode != "approve":
+                    source_modes.append(raw_mode)
+
+        # load_config() intentionally ignores a malformed managed file so an
+        # unrelated admin typo cannot brick startup. This security floor is
+        # different: if managed policy exists but cannot be validated, an
+        # unattended worker must not inherit a weaker user-level "approve".
+        managed_dir = get_managed_dir()
+        if managed_dir is not None:
+            managed_path = managed_dir / "config.yaml"
+            if managed_path.exists():
+                with managed_path.open(encoding="utf-8") as handle:
+                    managed_config = fast_safe_load(handle) or {}
+                if not isinstance(managed_config, dict):
+                    return "deny"
+                managed_approvals = managed_config.get("approvals")
+                if managed_approvals is not None:
+                    if not isinstance(managed_approvals, dict):
                         return "deny"
+                    if "permissions_ask_mode" in managed_approvals:
+                        managed_mode = str(
+                            managed_approvals["permissions_ask_mode"]
+                        ).lower().strip()
+                        if managed_mode not in {"approve", "deny"}:
+                            return "deny"
+                        source_modes.append(managed_mode)
+
+        if "deny" in source_modes:
+            return "deny"
+
         config = load_config()
         approvals = config.get("approvals", {})
         if not isinstance(approvals, dict):
@@ -2009,7 +2042,7 @@ def _get_permissions_ask_mode() -> str:
         # This setting is the floor beneath yolo/off for unattended profiles.
         # A broken or unreadable config must not silently remove that floor.
         return "deny"
-    return "deny" if mode == "deny" else "approve"
+    return "approve" if mode == "approve" else "deny"
 
 
 def _strip_shell_comments(command: str) -> str:
@@ -2561,7 +2594,8 @@ def _format_tirith_description(tirith_result: dict) -> str:
 
 
 def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
-                            *, surface: str = "gateway") -> dict:
+                            *, surface: str = "gateway",
+                            timeout_seconds: int | None = None) -> dict:
     """Enqueue *approval_data*, notify the user, and block the calling agent
     thread until the request is resolved or the gateway approval timeout
     elapses — firing pre/post approval hooks and cleaning up the queue entry.
@@ -2616,7 +2650,11 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
     # slices so we can fire activity heartbeats every ~10s to the agent's
     # inactivity tracker — otherwise the gateway watchdog kills the agent
     # while the user is still responding. Mirrors _wait_for_process() cadence.
-    timeout = _get_approval_config().get("gateway_timeout", 300)
+    timeout = (
+        _get_approval_config().get("gateway_timeout", 300)
+        if timeout_seconds is None
+        else timeout_seconds
+    )
     try:
         timeout = int(timeout)
     except (ValueError, TypeError):
@@ -2631,34 +2669,35 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
     _deadline = _now + max(timeout, 0)
     _activity_state = {"last_touch": _now, "start": _now}
     resolved = False
-    while True:
-        # Respect interrupt signals (e.g. /stop, /new, or an inactivity
-        # timeout from the gateway) so a pending approval doesn't keep the
-        # session wedged on threading.Event.wait() until the 5-minute approval
-        # timeout. The wait runs on the agent's execution thread, which is the
-        # exact thread AIAgent.interrupt() flags — so is_interrupted() here
-        # sees the signal. Resolve as "deny" so the agent loop receives a
-        # normal denial and unwinds cleanly (#8697).
-        if is_interrupted():
-            logger.info(
-                "Approval wait interrupted by user signal — "
-                "returning deny for session %s",
-                session_key,
-            )
-            entry.result = "deny"
-            entry.event.set()
-            resolved = True
-            break
-        _remaining = _deadline - time.monotonic()
-        if _remaining <= 0:
-            break
-        if entry.event.wait(timeout=min(1.0, _remaining)):
-            resolved = True
-            break
-        if touch_activity_if_due is not None:
-            touch_activity_if_due(_activity_state, "waiting for user approval")
-
-    _drop_entry()
+    try:
+        while True:
+            # Respect interrupt signals (e.g. /stop, /new, or an inactivity
+            # timeout from the gateway) so a pending approval doesn't keep the
+            # session wedged on threading.Event.wait() until the approval
+            # timeout. The wait runs on the agent's execution thread, which is the
+            # exact thread AIAgent.interrupt() flags — so is_interrupted() here
+            # sees the signal. Resolve as "deny" so the agent loop receives a
+            # normal denial and unwinds cleanly (#8697).
+            if is_interrupted():
+                logger.info(
+                    "Approval wait interrupted by user signal — "
+                    "returning deny for session %s",
+                    session_key,
+                )
+                entry.result = "deny"
+                entry.event.set()
+                resolved = True
+                break
+            _remaining = _deadline - time.monotonic()
+            if _remaining <= 0:
+                break
+            if entry.event.wait(timeout=min(1.0, _remaining)):
+                resolved = True
+                break
+            if touch_activity_if_due is not None:
+                touch_activity_if_due(_activity_state, "waiting for user approval")
+    finally:
+        _drop_entry()
 
     choice = entry.result
     # Normalize outcome for the post hook. Unresolved (timeout) and None both
@@ -3599,7 +3638,11 @@ def request_elicitation_consent(
         }
         try:
             decision = _await_gateway_decision(
-                session_key, notify_cb, approval_data, surface=surface,
+                session_key,
+                notify_cb,
+                approval_data,
+                surface=surface,
+                timeout_seconds=timeout_seconds,
             )
         except Exception as exc:
             logger.error(

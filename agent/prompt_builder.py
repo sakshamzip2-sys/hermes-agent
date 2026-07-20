@@ -1576,46 +1576,59 @@ def build_skills_system_prompt(
             if "plugins_list" in available_tools
             else "Do not infer installed plugins from skill names or skill counts."
         )
-        # Only mention skill_manage when it is actually available: read-only
-        # surfaces (e.g. hermes-slack-safe) deliberately exclude it, and
-        # guidance to call a missing tool is confusing and misleading.
-        skill_manage_instruction = (
-            " Use skill_manage only when the user asks to create or change a "
+        mutation_instruction = (
+            "Use skill_manage only when the user asks to create or change a "
             "skill, or when repairing a loaded skill is necessary to complete "
-            "the task."
+            "the task. After a difficult or iterative task, offer to save it "
+            "as a skill. If a loaded skill was missing steps, wrong, or "
+            "incomplete, ask the user before updating it.\n"
             if "skill_manage" in available_tools
             else ""
         )
-        # Same rule for the loading/inventory verbs: a toolset may carry
-        # skill_search without skill_view or skills_list, and telling the model
-        # to call either would name a tool it does not have.
-        search_instruction = (
-            "For an actionable task that may benefit from a skill, call "
-            "skill_search once with the task or topic, then call skill_view "
-            "only for the best relevant match before acting. If the user names "
-            "a skill, call skill_view directly without searching."
-            if "skill_view" in available_tools
-            else "For an actionable task that may benefit from a skill, call "
-            "skill_search once with the task or topic and use the best relevant "
-            "match before acting."
-        )
         skills_list_instruction = (
-            " Use skills_list only when the user explicitly asks for the "
-            "available skill inventory, categories, or count."
+            "Use skills_list only when the user explicitly asks for the "
+            "available skill inventory, categories, or count. "
             if "skills_list" in available_tools
             else ""
         )
+        if "skill_view" in available_tools:
+            # These rules are a precedence ladder. In particular, the named
+            # skill rule must win over the general search mandate.
+            discovery_rules = (
+                "Apply these rules in precedence order and stop at the first "
+                "rule that matches the user's message.\n"
+                "1. Conversation: keep ordinary conversation direct. Greetings, "
+                "simple questions, and general discussion must not trigger skill "
+                "discovery; call neither skill_search nor skill_view.\n"
+                "2. Named skill: if the user names a specific skill, call "
+                "skill_view directly for that skill and do NOT call skill_search "
+                "first. This rule takes precedence over rule 3.\n"
+                "3. Any other actionable task: you MUST call skill_search once "
+                "with the task or topic before acting. If it returns a relevant "
+                "skill, you MUST load the best relevant match with skill_view and "
+                "follow it, even when general tools could complete the task. If no "
+                "search result is relevant, continue without loading one.\n"
+                "Independent of rules 1-3: for OpenComputer configuration, setup, "
+                "installation, modification, or troubleshooting, you MUST load the "
+                "`hermes-agent` skill first (it resolves to the bundled "
+                "`opencomputer-agent` skill). "
+            )
+        else:
+            discovery_rules = (
+                "Keep ordinary conversation direct: greetings, simple questions, "
+                "and general discussion must not trigger skill discovery. For any "
+                "other actionable task, call skill_search once with the task or "
+                "topic and use the best relevant result before acting. "
+            )
         return (
             "## Skills (on-demand)\n"
             "<skill_discovery>\n"
-            "Skills contain task-specific workflows and instructions. Keep "
-            "ordinary conversation direct: greetings, simple questions, and "
-            "general discussion must not trigger skill discovery.\n"
-            f"{search_instruction}{skills_list_instruction} "
+            "Skills contain task-specific workflows and instructions. "
+            f"{discovery_rules}{skills_list_instruction}"
             f"{plugin_instruction}\n"
             "Follow any loaded skill faithfully. If none of the search results "
             "are relevant, continue without loading one."
-            f"{skill_manage_instruction}\n"
+            f"{mutation_instruction}"
             "</skill_discovery>"
         )
 

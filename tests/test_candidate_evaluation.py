@@ -22,6 +22,7 @@ from plugins.oc_orchestrator.evaluation import (
     ReviewReceipt,
     build_review_receipt,
     evaluate_candidate,
+    redact_evaluation_text,
 )
 
 
@@ -288,6 +289,21 @@ def test_execution_error_still_releases_and_returns_blocked(tmp_path: Path):
     assert report.reason_code == "execution_unavailable"
     assert host.events == ["acquire", "execute", "release"]
     assert "abc" not in Path(report.evidence.path).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    (
+        "Authorization: Bearer bearer-secret-value",
+        "authorization=bearer bearer-secret-value",
+        "token=bearer-secret-value",
+    ),
+)
+def test_evaluation_redaction_removes_complete_bearer_credentials(diagnostic: str):
+    redacted = redact_evaluation_text(diagnostic)
+
+    assert "bearer-secret-value" not in redacted
+    assert "[REDACTED]" in redacted
 
 
 def test_candidate_digest_mismatch_blocks_and_cleans_up(tmp_path: Path):

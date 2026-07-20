@@ -83,6 +83,17 @@ def test_resolve_allow_accepts_scalar():
     assert scope == frozenset({"github", "compose-skills"})
 
 
+def test_resolve_canonicalizes_legacy_skill_alias():
+    scope = resolve_profile_skill_scope(
+        {"skills": {"allow": ["hermes-agent"]}}
+    )
+    assert scope == frozenset({"opencomputer-agent", "compose-skills"})
+    assert skill_in_profile_scope(scope, "opencomputer-agent") is True
+    assert skill_in_profile_scope(
+        frozenset({"hermes-agent"}), "opencomputer-agent"
+    ) is True
+
+
 def test_resolve_always_includes_universal_composer():
     # Future-proofing invariant: any scoped profile inherits compose-skills even
     # when it never lists it, so the meta-skill stays present in every agent.

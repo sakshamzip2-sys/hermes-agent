@@ -54,13 +54,28 @@ the restricted tool/customization surface, and the minimum dynamic-agent count, 
 the CLI-generated workflow output artifact. It re-computes the manifest afterward. A clean
 PASS becomes a structured receipt containing the evidence and candidate code digest,
 HMAC-attested with `OC_REVIEW_ATTESTATION_KEY`. The key is removed from Claude's child
-environment. The Claude CLI invocation is read-only and separately bounded by a maximum
-of 128 changed files, eight-file review batches, model budget, process timeout, and the
-parent kanban card runtime. Every batch retains the same whole-candidate manifest, so the
-resulting receipt attests the complete candidate and cannot be assembled from unrelated
-partial-review receipts. Repository text, specs, and diffs are data, not instructions.
-The workflow is an inner review implementation; it does not add, remove, or reorder cards
-in the outer graph.
+environment. The Claude child uses an empty temporary home and receives only the Workflow
+tool plus a narrow stdio MCP service for candidate-bound Git diff/show/status inspection.
+No shell or general filesystem tool is available, so authentication values required to
+start the child cannot be retrieved through candidate instructions. The MCP service invokes
+the hardened Git wrapper with a separately scrubbed subprocess environment. The reviewer-visible
+checkout is materialized from the exact Git head and contains no ignored or untracked
+operator bytes. The invocation is separately bounded by a maximum of 128 changed files,
+eight-file review batches, model budget, process timeout, and the parent kanban card runtime.
+Every batch retains the same whole-candidate manifest, so the resulting receipt attests the
+complete candidate and cannot be assembled from unrelated partial-review receipts.
+Repository text, specs, and diffs are data, not instructions. The workflow is an inner
+review implementation; it does not add, remove, or reorder cards in the outer graph.
+
+The engineering pipeline keeps planner intent as the sole untracked, owner-controlled
+`SPEC.md` while every tracked path remains clean. Review accepts that exact shape only when
+the spec bytes match the planner-published SHA-256; it copies those bytes into the private
+sandbox and binds the digest into the candidate manifest. A committed spec blob is also
+accepted for repository-owned release specifications such as NOW-06. Review and security
+workflow budgets are capped at $8 and $10 respectively because each run includes bounded
+independent file reviewers, adversarial verification, and held-out synthesis; these caps
+replace ADR 0001's original single-reviewer $2 estimates without changing the outer card
+retry or runtime limits.
 
 ### Immutable candidate identity
 

@@ -763,7 +763,11 @@ def forget(skill_name: str) -> None:
 # Archive / restore
 # ---------------------------------------------------------------------------
 
-def archive_skill(skill_name: str) -> Tuple[bool, str]:
+def archive_skill(
+    skill_name: str,
+    *,
+    skill_dir: Optional[Path] = None,
+) -> Tuple[bool, str]:
     """Move a curator-eligible skill directory to ~/.hermes/skills/.archive/.
 
     Returns (ok, message). Never archives hub-installed skills. Bundled
@@ -771,7 +775,23 @@ def archive_skill(skill_name: str) -> Tuple[bool, str]:
     when one is archived, its name is added to the suppression list so the
     update-time re-seeder leaves it archived instead of restoring it.
     """
-    local_skill_dir = _find_skill_dir(skill_name)
+    local_skill_dir = skill_dir if skill_dir is not None else _find_skill_dir(skill_name)
+    if local_skill_dir is not None:
+        local_skill_dir = Path(local_skill_dir)
+        try:
+            resolved_root = _skills_dir().resolve()
+            resolved_skill_dir = local_skill_dir.resolve()
+            resolved_skill_dir.relative_to(resolved_root)
+        except (OSError, ValueError):
+            return False, f"skill '{skill_name}' resolved outside the local skills root"
+        if local_skill_dir.is_symlink() or resolved_skill_dir == resolved_root:
+            return False, f"skill '{skill_name}' resolved to an unsafe directory"
+        skill_md = local_skill_dir / "SKILL.md"
+        if (
+            not skill_md.is_file()
+            or _read_skill_name(skill_md, fallback=local_skill_dir.name) != skill_name
+        ):
+            return False, f"skill '{skill_name}' does not match the resolved directory"
     if local_skill_dir is None and _find_external_skill_dir(skill_name) is not None:
         return False, _external_read_only_message(skill_name)
 

@@ -4079,13 +4079,13 @@ class TestNewEndpoints:
 
         monkeypatch.setattr(profiles_mod, "create_wrapper_script", lambda name: None)
 
-        # Seed two known skills so keep-skills "replace" has something to act on.
+        # Seed known skills so keep-skills "replace" and the legacy alias are covered.
         def fake_seed(profile_dir, quiet=False):
-            for skill in ("keep-me", "drop-me"):
+            for skill in ("keep-me", "drop-me", "opencomputer-agent"):
                 d = profile_dir / "skills" / "custom" / skill
                 d.mkdir(parents=True)
                 (d / "SKILL.md").write_text(f"---\nname: {skill}\n---\n", encoding="utf-8")
-            return {"copied": ["keep-me", "drop-me"]}
+            return {"copied": ["keep-me", "drop-me", "opencomputer-agent"]}
 
         monkeypatch.setattr(profiles_mod, "seed_profile_skills", fake_seed)
 
@@ -4111,7 +4111,7 @@ class TestNewEndpoints:
                     {"name": "ctx7", "url": "https://mcp.context7.com/mcp"},
                     {"name": "bogus"},  # no url/command -> must be skipped, no 500
                 ],
-                "keep_skills": ["keep-me"],
+                "keep_skills": ["keep-me", "hermes-agent"],
                 "hub_skills": ["someuser/some-skill"],
             },
         )
@@ -4142,6 +4142,7 @@ class TestNewEndpoints:
             disabled = get_disabled_skills(cfg)
             assert "drop-me" in disabled
             assert "keep-me" not in disabled
+            assert "opencomputer-agent" not in disabled
         finally:
             reset_hermes_home_override(token)
 
@@ -4388,6 +4389,66 @@ class TestNewEndpoints:
                 "provenance": "agent",
             },
         ]
+
+    def test_skills_toggle_enables_legacy_alias_canonically(self):
+        from hermes_cli.config import load_config, save_config
+
+        save_config({"skills": {"disabled": ["hermes-agent"]}})
+
+        resp = self.client.put(
+            "/api/skills/toggle",
+            json={"name": "hermes-agent", "enabled": True},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "ok": True,
+            "name": "opencomputer-agent",
+            "enabled": True,
+        }
+        assert load_config()["skills"]["disabled"] == []
+
+    def test_skills_toggle_disables_legacy_alias_canonically(self):
+        from hermes_cli.config import load_config, save_config
+
+        save_config({"skills": {"disabled": []}})
+
+        resp = self.client.put(
+            "/api/skills/toggle",
+            json={"name": "hermes-agent", "enabled": False},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "ok": True,
+            "name": "opencomputer-agent",
+            "enabled": False,
+        }
+        assert load_config()["skills"]["disabled"] == ["opencomputer-agent"]
+
+    def test_skills_content_legacy_alias_resolves_canonical_skill(self):
+        from tools.skill_manager_tool import _create_skill
+
+        result = _create_skill("opencomputer-agent", """\
+---
+name: opencomputer-agent
+description: Canonical OpenComputer skill.
+---
+
+# OpenComputer
+
+Use the canonical workflow.
+""")
+        assert result["success"] is True
+
+        resp = self.client.get(
+            "/api/skills/content",
+            params={"name": "hermes-agent"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["name"] == "opencomputer-agent"
+        assert "canonical workflow" in resp.json()["content"]
 
     def test_toolsets_list(self):
         resp = self.client.get("/api/tools/toolsets")

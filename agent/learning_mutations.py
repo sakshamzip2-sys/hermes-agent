@@ -103,6 +103,8 @@ def _node_detail(node_id: str) -> dict[str, Any]:
     from tools.skill_manager_tool import _find_skill
 
     found = _find_skill(node_id)
+    if found is not None and found.get("error"):
+        return {"ok": False, "message": str(found["error"])}
     if not found:
         return {"ok": False, "message": f"skill '{node_id}' not found"}
     skill_md = Path(found["path"]) / "SKILL.md"

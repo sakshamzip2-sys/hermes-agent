@@ -42,7 +42,6 @@ HOME_DIR="${HERMES_HOME:-${HOME:+$HOME/.hermes}}"
 HOME_EXPLICIT=0
 REPO=""
 SANDBOX=0
-ACCEPT_SHARED_UID=0
 SLUG=""
 
 while [ $# -gt 0 ]; do
@@ -53,13 +52,6 @@ while [ $# -gt 0 ]; do
     --repo) REPO="${2:-}"; shift 2 ;;
     --slug) SLUG="${2:-}"; shift 2 ;;
     --sandbox) SANDBOX=1; shift ;;
-    # Explicit operator override for a SINGLE-UID host (like a personal root VM) where the
-    # OS-isolation preflight (distinct ops uid) can never be satisfied. It installs into the
-    # DEFAULT production home and waives ONLY the exit-79 isolation check — the human-approval
-    # gate (77), the content-hash binding (78), and the lint re-check are ALL still enforced.
-    # The operator is affirming that on this box every profile already shares one uid (the
-    # documented residual), so software isolation adds nothing here. NOT for a multi-tenant host.
-    --accept-shared-uid-risk) ACCEPT_SHARED_UID=1; shift ;;
     --update) ACTION="update"; shift ;;
     --revoke) ACTION="revoke"; shift ;;
     -h|--help) grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -396,52 +388,123 @@ else
   gw_uid="${HERMES_GATEWAY_UID:-}"
   me="$(id -u)"
   isolation_ok=1
+  if [ "$me" != 0 ]; then
+    echo "  isolation: production factory installation requires root for the gateway uid access probe" >&2
+    isolation_ok=0
+  fi
   if [ ! -f "$ops_sentinel" ]; then echo "  isolation: missing ops sentinel $ops_sentinel" >&2; isolation_ok=0; fi
-  if [ -f "$ops_env" ]; then
+  if [ ! -e "$ops_env" ] && [ ! -L "$ops_env" ]; then
+    echo "  isolation: missing ops .env $ops_env" >&2
+    isolation_ok=0
+  elif [ -L "$ops_env" ] || [ ! -f "$ops_env" ]; then
+    echo "  isolation: ops .env must be a regular non-symlink file" >&2
+    isolation_ok=0
+  else
     perm="$(stat -c '%a' "$ops_env" 2>/dev/null || stat -f '%Lp' "$ops_env" 2>/dev/null || echo '')"
     case "$perm" in 600|400) : ;; *) echo "  isolation: ops .env perms '$perm' not 600/400" >&2; isolation_ok=0 ;; esac
+    owner_uid="$(stat -c '%u' "$ops_env" 2>/dev/null || stat -f '%u' "$ops_env" 2>/dev/null || echo ERR)"
+    if [ "$owner_uid" != "$me" ]; then
+      echo "  isolation: ops .env uid '$owner_uid' does not match the operator uid '$me'" >&2
+      isolation_ok=0
+    fi
   fi
-  if [ -z "$gw_uid" ] || [ "$gw_uid" = "$me" ]; then
+  case "$gw_uid" in
+    ''|*[!0-9]*)
+    echo "  isolation: gateway uid must be a declared numeric uid" >&2
+    isolation_ok=0
+    ;;
+  esac
+  if [ -n "$gw_uid" ] && [ "$gw_uid" = "$me" ]; then
     echo "  isolation: gateway uid not declared distinct from ops uid (set HERMES_GATEWAY_UID to a different uid)" >&2
     isolation_ok=0
+  fi
+  if [ -n "$gw_uid" ]; then
+    gw_user="$(getent passwd "$gw_uid" 2>/dev/null | awk -F: 'NR == 1 { print $1 }')"
+    if [ -z "$gw_user" ] || [ ! -x /usr/sbin/runuser ]; then
+      echo "  isolation: cannot resolve or impersonate the declared gateway uid for an access check" >&2
+      isolation_ok=0
+    elif ! gateway_access="$(
+      /usr/sbin/runuser -u "$gw_user" -- /bin/sh -c \
+        'if [ -r "$1" ]; then printf READABLE; else printf UNREADABLE; fi' \
+        sh "$ops_env" 2>/dev/null
+    )"; then
+      echo "  isolation: could not execute the gateway uid access probe" >&2
+      isolation_ok=0
+    else
+      case "$gateway_access" in
+        UNREADABLE) : ;;
+        READABLE)
+        echo "  isolation: gateway uid can read the ops .env" >&2
+        isolation_ok=0
+        ;;
+        *)
+        echo "  isolation: gateway uid access probe returned an invalid result" >&2
+        isolation_ok=0
+        ;;
+      esac
+    fi
   fi
   # The mechanism must be REAL, not a bare HERMES_GATEWAY_UID assertion: the base config
   # must map the untrusted stage profile(s) to a low-priv uid via kanban.worker_uid_map,
   # and that uid must be the declared gateway-worker uid. Without this, workers still run
   # as root and the "isolation" is cosmetic (the recon finding this preflight now closes).
   base_cfg="$DEFAULT_HOME/config.yaml"
-  stage_profiles="${HERMES_ENGINEERING_STAGE_PROFILES:-engineering,swe-oc}"
-  mapped_user="$(awk -v profiles="$stage_profiles" '
-    BEGIN { split(profiles, wanted, ","); in_kanban=0; in_map=0 }
+  # An explicit list is authoritative and every entry must be isolated. Without
+  # one, support both the canonical and legacy profile names by validating every
+  # alias actually configured in worker_uid_map (and require at least one).
+  stage_profiles="${HERMES_ENGINEERING_STAGE_PROFILES:-}"
+  mapped_profiles="$(awk -v profiles="$stage_profiles" '
+    BEGIN {
+      explicit=(profiles != "")
+      if (explicit) {
+        count=split(profiles, wanted, ",")
+      } else {
+        count=2
+        wanted[1]="engineering"
+        wanted[2]="swe-oc"
+      }
+      for (i=1; i<=count; i++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", wanted[i])
+      in_kanban=0
+      in_map=0
+    }
     /^[^[:space:]]/ { in_kanban = ($0 ~ /^kanban:[[:space:]]*$/); in_map=0 }
     in_kanban && /^  worker_uid_map:[[:space:]]*$/ { in_map=1; next }
     in_map && /^  [^[:space:]]/ { in_map=0 }
     in_map && /^    [A-Za-z0-9_-]+:[[:space:]]*/ {
       line=$0; sub(/^    /, "", line); key=line; sub(/:.*/, "", key)
       value=line; sub(/^[^:]+:[[:space:]]*/, "", value); gsub(/^["'\'' ]+|["'\'' ]+$/, "", value)
-      for (i in wanted) if (key == wanted[i]) { print value; exit }
+      for (i=1; i<=count; i++) if (key == wanted[i]) found[key]=value
+    }
+    END {
+      emitted=0
+      for (i=1; i<=count; i++) {
+        if (wanted[i] != "" && (explicit || wanted[i] in found)) {
+          print wanted[i] ":" found[wanted[i]]
+          emitted=1
+        }
+      }
+      if (!explicit && !emitted) print "engineering:"
     }
   ' "$base_cfg" 2>/dev/null || true)"
-  mapped_uid="$(id -u "$mapped_user" 2>/dev/null || echo ERR)"
-  case "$mapped_uid" in
-    "$gw_uid") ;;
-    *)
-    echo "  isolation: base config kanban.worker_uid_map does not map any stage profile (${stage_profiles}) to the gateway-worker uid ($gw_uid); the drop is not active (got: ${mapped_uid})" >&2
+  if [ -z "$mapped_profiles" ]; then
+    echo "  isolation: no non-empty stage profile was declared for worker uid validation" >&2
     isolation_ok=0
-    ;;
-  esac
-  if [ "$isolation_ok" -ne 1 ]; then
-    if [ "$ACCEPT_SHARED_UID" -eq 1 ]; then
-      echo "agent_install.sh: WARNING — OS-isolation preflight NOT satisfied, but --accept-shared-uid-risk" >&2
-      echo "  was given. Installing into the production home on a SINGLE-UID host. The human-approval gate," >&2
-      echo "  hash binding, and lint are still enforced; the RESIDUAL is that a fully hostile process sharing" >&2
-      echo "  this uid could bypass software gates (true of every profile on this box). NOT for multi-tenant hosts." >&2
-    else
-      echo "agent_install.sh: REFUSE — OS-isolation preflight failed (Gate 1). A production install requires a" >&2
-      echo "  separate ops uid the gateway cannot read. Provision it, run --sandbox for testing, or (single-uid" >&2
-      echo "  host only) pass --accept-shared-uid-risk to install into the production home anyway." >&2
-      exit 79
+  fi
+  while IFS=: read -r stage_profile mapped_user; do
+    [ -n "$stage_profile" ] || continue
+    mapped_uid="$(id -u "$mapped_user" 2>/dev/null || echo ERR)"
+    if [ "$mapped_uid" != "$gw_uid" ]; then
+      echo "  isolation: base config kanban.worker_uid_map does not map stage profile '$stage_profile' to the gateway-worker uid ($gw_uid); the drop is not active (got: ${mapped_uid})" >&2
+      isolation_ok=0
     fi
+  done <<EOF
+$mapped_profiles
+EOF
+  if [ "$isolation_ok" -ne 1 ]; then
+    echo "agent_install.sh: REFUSE — OS-isolation preflight failed (Gate 1). A production install requires a" >&2
+    echo "  separate ops uid the gateway cannot read. Provision it or run --sandbox against a non-production" >&2
+    echo "  home for testing. This production isolation gate has no in-band bypass." >&2
+    exit 79
   else
     echo "agent_install.sh: OS-isolation preflight passed."
   fi

@@ -18,7 +18,8 @@ Scope (what we expose):
     _get_images / _console / _vision
   - vision_analyze                       — image inspection by vision model
   - image_generate                       — image generation
-  - skill_view, skills_list              — OpenComputer' skill library
+  - skill_search / skill_view /          — OpenComputer' skill library
+    skills_list / plugins_list
   - text_to_speech                       — TTS
   - kanban_* (complete/block/comment/    — kanban worker + orchestrator
     heartbeat/show/list/create/            handoff (stateless: read env var,
@@ -44,13 +45,22 @@ Spawned by: CodexAppServerSession.ensure_started() when the runtime is
 
 from __future__ import annotations
 
+import inspect
 import json
+import keyword
 import logging
 import os
 import sys
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+
+class _OmittedArgument(str):
+    """Marker for optional MCP arguments omitted by the caller."""
+
+
+_OMITTED_ARGUMENT = _OmittedArgument("__opencomputer_omitted_argument__")
 
 
 # Tools we expose. Each name MUST match a registered OpenComputer tool that
@@ -80,8 +90,10 @@ EXPOSED_TOOLS: tuple[str, ...] = (
     "browser_vision",
     "vision_analyze",
     "image_generate",
+    "skill_search",
     "skill_view",
     "skills_list",
+    "plugins_list",
     "text_to_speech",
     # Kanban worker handoff tools — gated on HERMES_KANBAN_TASK env var
     # (set by the kanban dispatcher when spawning a worker). Without these
@@ -104,6 +116,17 @@ EXPOSED_TOOLS: tuple[str, ...] = (
     "kanban_link",
 )
 
+REQUIRED_EXPOSED_TOOLS = frozenset(
+    {"skill_search", "skill_view", "skills_list", "plugins_list"}
+)
+
+SERVER_INSTRUCTIONS = (
+    "OpenComputer's tool surface, exposed for use inside a Codex session. "
+    "Use these for capabilities Codex's built-in toolset does not cover: "
+    "web search and extraction, browser automation, vision, image generation, "
+    "skills and plugin discovery, text-to-speech, and kanban handoffs."
+)
+
 
 def _build_server() -> Any:
     """Create the FastMCP server with OpenComputer tools attached. Lazy imports
@@ -124,13 +147,7 @@ def _build_server() -> Any:
 
     mcp = FastMCP(
         "hermes-tools",
-        instructions=(
-            "OpenComputer's tool surface, exposed for use inside a Codex "
-            "session. Use these for capabilities Codex's built-in toolset "
-            "doesn't cover: web search/extract, browser automation, "
-            "subagent delegation, vision, image generation, persistent "
-            "memory, skills, and cross-session search."
-        ),
+        instructions=SERVER_INSTRUCTIONS,
     )
 
     # Pull authoritative OpenComputer tool schemas for the ones we expose, so
@@ -146,6 +163,10 @@ def _build_server() -> Any:
     for name in EXPOSED_TOOLS:
         spec = all_defs.get(name)
         if spec is None:
+            if name in REQUIRED_EXPOSED_TOOLS:
+                raise RuntimeError(
+                    f"required OpenComputer MCP tool is not registered: {name}"
+                )
             logger.debug(
                 "skipping %s — not registered in this OpenComputer process", name
             )
@@ -159,20 +180,80 @@ def _build_server() -> Any:
         # the result string. We use add_tool() for full control over the
         # input schema (FastMCP's @tool() decorator inspects type hints,
         # which we can't get from a JSON schema at runtime).
-        def _make_handler(tool_name: str):
+        def _make_handler(
+            tool_name: str,
+            tool_description: str,
+            parameters_schema: dict[str, Any],
+        ):
+            from jsonschema.validators import validator_for
+
+            validator_class = validator_for(parameters_schema)
+            validator_class.check_schema(parameters_schema)
+            validator = validator_class(parameters_schema)
+            required_parameters = set(parameters_schema.get("required") or ())
+
             def _dispatch(**kwargs: Any) -> str:
+                # FastMCP 1.26 materializes omitted optional parameters as
+                # the signature default. Remove only that marker so an
+                # explicitly supplied JSON null still reaches validation.
+                normalized_kwargs = {
+                    key: value
+                    for key, value in (kwargs or {}).items()
+                    if not isinstance(value, _OmittedArgument)
+                }
+                validation_errors = list(
+                    validator.iter_errors(normalized_kwargs)
+                )
+                if validation_errors:
+                    return json.dumps(
+                        {
+                            "error": f"Invalid arguments for tool {tool_name}.",
+                            "tool": tool_name,
+                        }
+                    )
                 try:
-                    return handle_function_call(tool_name, kwargs or {})
+                    return handle_function_call(tool_name, normalized_kwargs)
                 except Exception as exc:
                     logger.exception("tool %s raised", tool_name)
                     return json.dumps({"error": str(exc), "tool": tool_name})
             _dispatch.__name__ = tool_name
-            _dispatch.__doc__ = description
+            _dispatch.__doc__ = tool_description
+            required = set(parameters_schema.get("required") or ())
+            parameters = []
+            for parameter_name, property_schema in (
+                parameters_schema.get("properties") or {}
+            ).items():
+                if (
+                    not isinstance(parameter_name, str)
+                    or not parameter_name.isidentifier()
+                    or keyword.iskeyword(parameter_name)
+                ):
+                    raise RuntimeError(
+                        f"MCP tool {tool_name} has unsupported parameter name"
+                    )
+                if parameter_name in required:
+                    default = inspect.Parameter.empty
+                elif "default" in property_schema:
+                    default = property_schema["default"]
+                else:
+                    default = _OMITTED_ARGUMENT
+                parameters.append(
+                    inspect.Parameter(
+                        parameter_name,
+                        inspect.Parameter.KEYWORD_ONLY,
+                        default=default,
+                        annotation=Any,
+                    )
+                )
+            _dispatch.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+                parameters=parameters,
+                return_annotation=str,
+            )
             return _dispatch
 
         try:
             mcp.add_tool(
-                _make_handler(name),
+                _make_handler(name, description, params_schema),
                 name=name,
                 description=description,
                 # FastMCP accepts JSON schema directly via the
@@ -181,9 +262,15 @@ def _build_server() -> Any:
             )
         except TypeError:
             # Older mcp SDK signature — fall back to decorator-style.
-            handler = _make_handler(name)
+            handler = _make_handler(name, description, params_schema)
             handler = mcp.tool(name=name, description=description)(handler)
 
+        registered = mcp._tool_manager.get_tool(name)
+        if registered is None:
+            raise RuntimeError(f"OpenComputer MCP tool registration failed: {name}")
+        # FastMCP 1.26 derives validation from the synthetic signature above,
+        # while MCP clients receive the authoritative OpenComputer JSON schema.
+        registered.parameters = params_schema
         exposed_count += 1
 
     logger.info(

@@ -195,6 +195,47 @@ class TestSkillViewQualifiedName:
         assert result["name"] == "superpowers:writing-plans"
         assert "writing-plans body." in result["content"]
 
+    def test_real_registration_flows_through_search_list_and_view(
+        self, tmp_path
+    ):
+        from hermes_cli.plugins import PluginContext, PluginManifest
+        from tools.skills_tool import skill_search, skill_view, skills_list
+
+        skill_dir = tmp_path / "plugins" / "quality" / "skills" / "security-review"
+        skill_dir.mkdir(parents=True)
+        skill_md = skill_dir / "SKILL.md"
+        skill_md.write_text(
+            "---\n"
+            "name: security-review\n"
+            "description: Review security-sensitive code changes.\n"
+            "---\n\n"
+            "# Security review\n",
+            encoding="utf-8",
+        )
+        context = PluginContext(
+            PluginManifest(name="quality", source="user"),
+            self.pm,
+        )
+        context.register_skill(
+            "security-review",
+            skill_md,
+            "Review security-sensitive code changes.",
+        )
+        self.pm._discovered = True
+
+        searched = json.loads(skill_search("review security-sensitive code"))
+        listed = json.loads(skills_list())
+        viewed = json.loads(skill_view("quality:security-review"))
+
+        assert [skill["name"] for skill in searched["skills"]] == [
+            "quality:security-review"
+        ]
+        assert [skill["name"] for skill in listed["skills"]] == [
+            "quality:security-review"
+        ]
+        assert viewed["success"] is True
+        assert "# Security review" in viewed["content"]
+
     def test_invalid_namespace_returns_error(self, tmp_path):
         from tools.skills_tool import skill_view
 

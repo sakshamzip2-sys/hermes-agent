@@ -180,7 +180,30 @@ def test_skill_view_tool_enforces_profile_scope(monkeypatch):
     import tools.skills_tool as st
 
     monkeypatch.setattr(su, "resolve_profile_skill_scope", lambda *_a, **_k: frozenset({"compose-skills", "dcf-model"}))
-    monkeypatch.setattr(st, "_find_all_skills", lambda *_a, **_k: [{"name": "compose-skills"}, {"name": "dcf-model"}])
+    monkeypatch.setattr(
+        st,
+        "_find_all_skills",
+        lambda *_a, **_k: [{"name": "compose-skills"}, {"name": "dcf-model"}],
+    )
+    monkeypatch.setattr(
+        st,
+        "_find_plugin_skills",
+        lambda *_a, **_k: [{"name": "someplugin:thing"}],
+    )
+    monkeypatch.setattr(
+        st,
+        "_registered_plugin_skill_path",
+        lambda name: Path("/plugin/thing/SKILL.md")
+        if name == "someplugin:thing"
+        else None,
+    )
+    monkeypatch.setattr(
+        st,
+        "_serve_plugin_skill",
+        lambda *_a, **_k: json.dumps(
+            {"success": True, "name": "someplugin:thing", "content": "body"}
+        ),
+    )
 
     # Out-of-scope skill → the tool handler refuses before loading anything.
     blocked = json.loads(st._skill_view_with_bump({"name": "ai-governance-legal-ai-inventory"}))
@@ -208,6 +231,14 @@ def test_skill_view_tool_enforces_profile_scope(monkeypatch):
     )
     plugin_allowed = json.loads(st._skill_view_with_bump({"name": "someplugin:thing"}))
     assert "curated skill set" not in (plugin_allowed.get("error") or "")
+
+    # A qualified name is not itself authorization. Unknown plugin skills fail
+    # closed unless plugin discovery places the exact name in the visible catalog.
+    unknown_plugin = json.loads(
+        st._skill_view_with_bump({"name": "unknown-plugin:thing"})
+    )
+    assert unknown_plugin.get("success") is False
+    assert "curated skill set" in (unknown_plugin.get("error") or "")
 
 
 def test_skills_guidance_auto_invokes_compose_skills():

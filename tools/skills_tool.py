@@ -83,6 +83,7 @@ from hermes_cli.config import cfg_get
 from utils import env_var_enabled
 from agent.skill_utils import (
     EXCLUDED_SKILL_DIRS as _EXCLUDED_SKILL_DIRS,
+    canonical_skill_name as _canonical_skill_name,
     is_skill_support_path as _is_skill_support_path,
 )
 
@@ -110,7 +111,6 @@ _SKILLS_CACHE: dict = {}          # {cache_key: (signature, timestamp, skills_li
 _SKILLS_CACHE_TTL_SECONDS = 30.0
 _SKILLS_CACHE_KEY_DISABLED = "with_disabled"
 _SKILLS_CACHE_KEY_FILTERED = "filtered"
-
 
 def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
     """Cheap change-signature for the skill scan inputs.
@@ -142,7 +142,11 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
         except OSError:
             pass
         sig.append((str(d), m))
-    return (tuple(sig), frozenset(disabled), platform)
+    return (
+        tuple(sig),
+        frozenset(disabled),
+        platform,
+    )
 
 
 # All skills live in ~/.hermes/skills/ (seeded from bundled skills/ on install).
@@ -698,17 +702,55 @@ def _is_skill_disabled(name: str, platform: str = None) -> bool:
         config = load_config()
         skills_cfg = config.get("skills", {})
         resolved_platform = platform or os.getenv("HERMES_PLATFORM") or _get_session_platform()
-        global_disabled = skills_cfg.get("disabled", [])
+        def canonical_disabled(values) -> set[str]:
+            if values is None:
+                return set()
+            if isinstance(values, str):
+                values = [values]
+            return {
+                _canonical_skill_name(str(value).strip())
+                for value in values
+                if str(value).strip()
+            }
+
+        canonical_name = _canonical_skill_name(name)
+        global_disabled = canonical_disabled(skills_cfg.get("disabled"))
         if resolved_platform:
             platform_disabled = cfg_get(skills_cfg, "platform_disabled", resolved_platform)
             if platform_disabled is not None:
                 # A globally-disabled skill stays disabled on every platform;
                 # the platform list adds to it rather than replacing it. Keep
                 # in sync with agent.skill_utils.get_disabled_skill_names.
-                return name in platform_disabled or name in global_disabled
-        return name in global_disabled
+                return canonical_name in (
+                    global_disabled | canonical_disabled(platform_disabled)
+                )
+        return canonical_name in global_disabled
     except Exception:
         return False
+
+
+def _resolved_local_skill_name(
+    frontmatter: Dict[str, Any],
+    skill_dir: Path,
+) -> str:
+    """Resolve local identity while protecting reserved canonical directories."""
+    directory_name = _canonical_skill_name(skill_dir.name)
+    reserved_name = _canonical_skill_name("hermes-agent")
+    if directory_name == reserved_name:
+        return reserved_name
+    declared = frontmatter.get("name", skill_dir.name)
+    declared_name = _canonical_skill_name(str(declared))
+    if declared_name == reserved_name:
+        return directory_name[:MAX_NAME_LENGTH]
+    return declared_name[:MAX_NAME_LENGTH]
+
+
+def _canonical_local_skill_lookup(name: str) -> str:
+    """Canonicalize a reserved alias in the final component of a local path."""
+    prefix, separator, leaf = name.rpartition("/")
+    if not separator:
+        return _canonical_skill_name(name)
+    return f"{prefix}/{_canonical_skill_name(leaf)}"
 
 
 def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
@@ -796,7 +838,7 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
                 if not skill_matches_environment(frontmatter):
                     continue
 
-                name = frontmatter.get("name", skill_dir.name)[:MAX_NAME_LENGTH]
+                name = _resolved_local_skill_name(frontmatter, skill_dir)
                 if name in seen_names:
                     continue
                 if name in disabled:
@@ -876,9 +918,9 @@ def _find_plugin_skills(
 
         disabled_skills = _get_disabled_skill_names()
         profile_scope = resolve_profile_skill_scope()
-    except Exception:
-        logger.debug("Could not discover plugin skills", exc_info=True)
-        return []
+    except Exception as exc:
+        logger.warning("Could not discover plugin skills", exc_info=True)
+        raise RuntimeError("plugin skill discovery failed") from exc
 
     skills: List[Dict[str, Any]] = []
     for entry in entries:
@@ -920,6 +962,26 @@ def _find_plugin_skills(
             }
         )
     return [skill for skill in skills if skill["name"]]
+
+
+def _registered_plugin_skill_path(name: str) -> Path | None:
+    """Resolve the exact plugin source that dispatch would otherwise claim."""
+    try:
+        from hermes_cli.plugins import discover_plugins, get_plugin_manager
+
+        discover_plugins()
+        manager = get_plugin_manager()
+        path = manager.find_plugin_skill(name)
+        if path is None:
+            return None
+        resolved = Path(path)
+        if not resolved.is_file():
+            manager.remove_plugin_skill(name)
+            return None
+        return resolved
+    except Exception as exc:
+        logger.warning("Could not inspect plugin skill registry", exc_info=True)
+        raise RuntimeError("plugin skill registry inspection failed") from exc
 
 
 def skill_search(
@@ -1049,10 +1111,6 @@ def skills_list(category: str = None, task_id: str = None) -> str:
         JSON string with minimal skill info: name, description, category
     """
     try:
-        active_skills_dir = _skills_dir()
-        if not active_skills_dir.exists():
-            active_skills_dir.mkdir(parents=True, exist_ok=True)
-
         # Explicit inventory includes every model-visible skill source. Plugin
         # skills retain their qualified names so they remain unambiguous and
         # directly loadable with skill_view.
@@ -1064,7 +1122,8 @@ def skills_list(category: str = None, task_id: str = None) -> str:
                     "success": True,
                     "skills": [],
                     "categories": [],
-                    "message": "No skills found in skills/ directory.",
+                    "count": 0,
+                    "message": "No skills found in skills/ directory or enabled plugins.",
                 },
                 ensure_ascii=False,
             )
@@ -1092,8 +1151,9 @@ def skills_list(category: str = None, task_id: str = None) -> str:
             ensure_ascii=False,
         )
 
-    except Exception as e:
-        return tool_error(str(e), success=False)
+    except Exception:
+        logger.warning("skills_list failed", exc_info=True)
+        return tool_error("Unable to list available skills.", success=False)
 
 
 # ── Plugin skill serving ──────────────────────────────────────────────────
@@ -1225,6 +1285,7 @@ def skill_view(
         JSON string with skill content or error message
     """
     try:
+        name = _canonical_local_skill_lookup(name)
         # Validate before the ':' qualified-name dispatch so a Windows drive
         # path (e.g. C:\skills\foo) can't be reinterpreted as a plugin
         # namespace, and so a traversal/absolute name never reaches the
@@ -1306,7 +1367,9 @@ def skill_view(
             # gateway prompts, so preserve that form and translate it to the
             # on-disk `category/skill` path during the local scan below.
             if bare:
-                local_category_name = f"{namespace}/{bare}"
+                local_category_name = (
+                    f"{namespace}/{_canonical_skill_name(bare)}"
+                )
 
         from agent.skill_utils import get_external_skills_dirs
 
@@ -1403,7 +1466,17 @@ def skill_view(
             # frontmatter name, so `skill_view(name)` must accept it too even
             # when the on-disk directory is a shorter category/alias.
             for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
-                if found_skill_md.parent.name == name:
+                candidate_directory_name = _canonical_skill_name(
+                    found_skill_md.parent.name
+                )
+                candidate_relative_name = _canonical_local_skill_lookup(
+                    found_skill_md.parent.relative_to(search_dir).as_posix()
+                )
+                requested_local_name = local_category_name or name
+                if (
+                    candidate_directory_name == requested_local_name
+                    or candidate_relative_name == requested_local_name
+                ):
                     _record(found_skill_md.parent, found_skill_md)
                     continue
                 try:
@@ -1411,7 +1484,10 @@ def skill_view(
                     fm, _ = _parse_frontmatter(fm_content)
                 except Exception:
                     fm = {}
-                if fm.get("name") == name:
+                if not local_category_name and (
+                    _resolved_local_skill_name(fm, found_skill_md.parent)
+                    == name
+                ):
                     _record(found_skill_md.parent, found_skill_md)
 
             # Strategy 3: legacy flat <name>.md files anywhere under the dir.
@@ -1521,7 +1597,10 @@ def skill_view(
             )
 
         # Check if the skill is disabled by the user
-        resolved_name = parsed_frontmatter.get("name", skill_md.parent.name)
+        resolved_name = _resolved_local_skill_name(
+            parsed_frontmatter,
+            skill_md.parent,
+        )
         if _is_skill_disabled(resolved_name):
             return json.dumps(
                 {
@@ -1722,8 +1801,12 @@ def skill_view(
         except ValueError:
             # External skill — use path relative to the skill's own parent dir
             rel_path = str(skill_md.relative_to(skill_md.parent.parent)) if skill_md.parent.parent else skill_md.name
-        skill_name = frontmatter.get(
-            "name", skill_md.stem if not skill_dir else skill_dir.name
+        skill_name = (
+            _resolved_local_skill_name(frontmatter, skill_dir)
+            if skill_dir
+            else _canonical_skill_name(
+                str(frontmatter.get("name", skill_md.stem))
+            )
         )
         legacy_env_vars, _ = _collect_prerequisite_values(frontmatter)
         required_env_vars = _get_required_environment_variables(
@@ -2024,7 +2107,18 @@ registry.register(
 def _skill_view_with_bump(args, **kw):
     """Invoke skill_view, then bump view_count on success. Best-effort: a
     telemetry failure never breaks the tool call."""
-    name = args.get("name", "")
+    name = _canonical_local_skill_lookup(args.get("name", ""))
+
+    def _local_visible(local_name: str) -> bool:
+        category, separator, leaf = local_name.rpartition("/")
+        canonical_leaf = _canonical_skill_name(leaf if separator else local_name)
+        for skill in _find_all_skills():
+            if _canonical_skill_name(str(skill.get("name") or "")) != canonical_leaf:
+                continue
+            if not separator or str(skill.get("category") or "") == category:
+                return True
+        return False
+
     # Enforce the active profile's skill scope on the MODEL tool path, mirroring
     # skill_run. A scoped profile must not load a skill outside its curated set
     # even by name — otherwise the per-profile "unique set" is only a discovery
@@ -2033,16 +2127,41 @@ def _skill_view_with_bump(args, **kw):
     # Qualified plugin skills use the same disabled/profile-scope gates through
     # the filtered plugin catalog. The check reuses canonical offer catalogs so
     # model-facing direct loads cannot bypass a curated profile.
+    plugin_source: tuple[Path, str, str] | None = None
+    dispatch_name = name
     if name:
         try:
             from agent.skill_utils import resolve_profile_skill_scope
 
             if ":" in name:
-                visible = {
+                plugin_visible = {
                     s["name"]
                     for s in _find_plugin_skills(filter_compatibility=False)
                 }
-                if name not in visible:
+                plugin_path = _registered_plugin_skill_path(name)
+                namespace, bare = name.split(":", 1)
+                local_name = (
+                    f"{namespace}/{_canonical_skill_name(bare)}"
+                    if namespace and bare
+                    else ""
+                )
+                local_visible = bool(local_name and _local_visible(local_name))
+                if plugin_path is not None and name not in plugin_visible:
+                    return json.dumps(
+                        {
+                            "success": False,
+                            "error": (
+                                f"skill {name!r} is unavailable or is not in this "
+                                "profile's curated skill set."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+                if plugin_path is not None:
+                    plugin_source = (plugin_path, namespace, bare)
+                elif local_visible:
+                    dispatch_name = local_name
+                else:
                     return json.dumps(
                         {
                             "success": False,
@@ -2054,9 +2173,7 @@ def _skill_view_with_bump(args, **kw):
                         ensure_ascii=False,
                     )
             elif resolve_profile_skill_scope() is not None:
-                visible = {s["name"] for s in _find_all_skills()}
-                base = str(name).split("/")[-1]
-                if base not in visible and name not in visible:
+                if not _local_visible(str(name)):
                     return json.dumps(
                         {
                             "success": False,
@@ -2082,9 +2199,20 @@ def _skill_view_with_bump(args, **kw):
                 },
                 ensure_ascii=False,
             )
-    result = skill_view(
-        name, file_path=args.get("file_path"), task_id=kw.get("task_id")
-    )
+    if plugin_source is not None:
+        plugin_path, namespace, bare = plugin_source
+        result = _serve_plugin_skill(
+            plugin_path,
+            namespace,
+            bare,
+            session_id=kw.get("task_id"),
+        )
+    else:
+        result = skill_view(
+            dispatch_name,
+            file_path=args.get("file_path"),
+            task_id=kw.get("task_id"),
+        )
     try:
         parsed = json.loads(result)
         if isinstance(parsed, dict) and parsed.get("success"):

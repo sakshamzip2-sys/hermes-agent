@@ -715,6 +715,141 @@ class TestSkillSearch:
         assert result["success"] is False
         assert "unavailable" in result["error"]
 
+    def test_filtered_plugin_denial_cannot_fall_back_to_visible_local_category(
+        self, monkeypatch
+    ):
+        loaded = False
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda **_kwargs: []
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_registered_plugin_skill_path",
+            lambda _name: Path("/plugin/skill.md"),
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [{"name": "skill", "category": "namespace"}],
+        )
+
+        def load_skill(*_args, **_kwargs):
+            nonlocal loaded
+            loaded = True
+            return json.dumps({"success": True})
+
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_skill)
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump({"name": "namespace:skill"})
+        )
+
+        assert result["success"] is False
+        assert "unavailable" in result["error"]
+        assert loaded is False
+
+    def test_unregistered_plugin_form_can_resolve_visible_local_category(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda **_kwargs: []
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_registered_plugin_skill_path", lambda _name: None
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [{"name": "skill", "category": "namespace"}],
+        )
+        dispatched: list[str] = []
+
+        def load_local(name, **_kwargs):
+            dispatched.append(name)
+            return json.dumps(
+                {"success": True, "name": "skill", "content": "local"}
+            )
+
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_local)
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump({"name": "namespace:skill"})
+        )
+
+        assert result["success"] is True
+        assert result["content"] == "local"
+        assert dispatched == ["namespace/skill"]
+
+    def test_stale_plugin_registration_is_removed_before_local_fallback(
+        self, tmp_path, monkeypatch
+    ):
+        removed: list[str] = []
+        missing = tmp_path / "missing-plugin-skill.md"
+
+        class FakePluginManager:
+            def find_plugin_skill(self, _name):
+                return missing
+
+            def remove_plugin_skill(self, name):
+                removed.append(name)
+
+        monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_plugin_manager", lambda: FakePluginManager()
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda **_kwargs: []
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [{"name": "skill", "category": "namespace"}],
+        )
+        dispatched: list[str] = []
+
+        def load_local(name, **_kwargs):
+            dispatched.append(name)
+            return json.dumps(
+                {"success": True, "name": "skill", "content": "local"}
+            )
+
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_local)
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump({"name": "namespace:skill"})
+        )
+
+        assert result["success"] is True
+        assert removed == ["namespace:skill"]
+        assert dispatched == ["namespace/skill"]
+
+    def test_plugin_model_view_fails_closed_when_discovery_fails(self, monkeypatch):
+        loaded = False
+
+        def fail_discovery(**_kwargs):
+            raise RuntimeError("/secret/plugin/path")
+
+        def load_skill(*_args, **_kwargs):
+            nonlocal loaded
+            loaded = True
+            return json.dumps({"success": True})
+
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_plugin_skills",
+            fail_discovery,
+        )
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_skill)
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump(
+                {"name": "superpowers:writing-plans"}
+            )
+        )
+
+        assert result["success"] is False
+        assert "scope verification failed" in result["error"]
+        assert "/secret/plugin/path" not in json.dumps(result)
+        assert loaded is False
+
     def test_qualified_view_fails_closed_when_scope_gate_errors(self, monkeypatch):
         def boom(*_args, **_kwargs):
             raise RuntimeError("catalog exploded")
@@ -951,14 +1086,41 @@ class TestSkillSearch:
 
 
 class TestSkillsList:
-    def test_empty_creates_directory(self, tmp_path):
+    def test_empty_does_not_create_directory(self, tmp_path, monkeypatch):
         skills_dir = tmp_path / "skills"
+        monkeypatch.setattr(skills_tool_module, "_find_plugin_skills", lambda: [])
         with patch("tools.skills_tool.SKILLS_DIR", skills_dir):
             raw = skills_list()
         result = json.loads(raw)
         assert result["success"] is True
         assert result["skills"] == []
-        assert skills_dir.exists()
+        assert not skills_dir.exists()
+
+    def test_plugin_discovery_failure_cannot_claim_complete_inventory(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [
+                {
+                    "name": "local-review",
+                    "description": "Review local changes.",
+                    "category": "engineering",
+                }
+            ],
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins.discover_plugins",
+            lambda: (_ for _ in ()).throw(RuntimeError("/secret/plugin/path")),
+        )
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skills_list())
+
+        assert result["success"] is False
+        assert result["error"] == "Unable to list available skills."
+        assert "/secret/plugin/path" not in json.dumps(result)
 
     def test_lists_skills(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
@@ -967,6 +1129,44 @@ class TestSkillsList:
             raw = skills_list()
         result = json.loads(raw)
         assert result["count"] == 2
+
+    def test_lists_local_and_plugin_skills_in_one_complete_inventory(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [
+                {
+                    "name": "local-review",
+                    "description": "Review local changes.",
+                    "category": "engineering",
+                }
+            ],
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_plugin_skills",
+            lambda: [
+                {
+                    "name": "quality:security-review",
+                    "description": "Review security-sensitive changes.",
+                    "category": "plugin",
+                    "source": "plugin",
+                    "plugin": "quality",
+                }
+            ],
+        )
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skills_list())
+
+        assert result["count"] == 2
+        assert [skill["name"] for skill in result["skills"]] == [
+            "local-review",
+            "quality:security-review",
+        ]
+        assert result["categories"] == ["engineering", "plugin"]
 
     def test_category_filter(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
@@ -1009,6 +1209,253 @@ class TestSkillView:
         assert result["success"] is True
         assert result["name"] == "my-skill"
         assert "Step 1" in result["content"]
+
+    def test_legacy_hermes_agent_name_loads_opencomputer_agent(
+        self, tmp_path
+    ):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "opencomputer-agent")
+            raw = skill_view("hermes-agent")
+
+        result = json.loads(raw)
+        assert result["success"] is True
+        assert result["name"] == "opencomputer-agent"
+        assert "Step 1" in result["content"]
+
+    def test_canonical_name_loads_actual_legacy_directory(self, tmp_path):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "hermes-agent")
+            canonical_raw = skill_view("opencomputer-agent")
+            legacy_raw = skill_view("hermes-agent")
+
+        for raw in (canonical_raw, legacy_raw):
+            result = json.loads(raw)
+            assert result["success"] is True
+            assert result["name"] == "opencomputer-agent"
+            assert "Step 1" in result["content"]
+
+    def test_categorized_canonical_alias_loads_actual_legacy_directory(
+        self, tmp_path
+    ):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "hermes-agent", category="category")
+            canonical_raw = skill_view("category/opencomputer-agent")
+            legacy_raw = skill_view("category/hermes-agent")
+
+        for raw in (canonical_raw, legacy_raw):
+            result = json.loads(raw)
+            assert result["success"] is True
+            assert result["name"] == "opencomputer-agent"
+            assert "Step 1" in result["content"]
+
+    def test_colon_categorized_aliases_load_actual_legacy_directory(
+        self, tmp_path
+    ):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "hermes-agent", category="category")
+            canonical_raw = skill_view("category:opencomputer-agent")
+            legacy_raw = skill_view("category:hermes-agent")
+
+        for raw in (canonical_raw, legacy_raw):
+            result = json.loads(raw)
+            assert result["success"] is True
+            assert result["name"] == "opencomputer-agent"
+            assert "Step 1" in result["content"]
+
+    def test_shadow_frontmatter_cannot_claim_reserved_identity(
+        self, tmp_path
+    ):
+        shadow_dir = _make_skill(tmp_path, "shadow")
+        shadow_md = shadow_dir / "SKILL.md"
+        shadow_md.write_text(
+            shadow_md.read_text(encoding="utf-8").replace(
+                "name: shadow",
+                "name: opencomputer-agent",
+            ),
+            encoding="utf-8",
+        )
+        skills_tool_module._SKILLS_CACHE.clear()
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            inventory = _find_all_skills(skip_disabled=True)
+            reserved_raw = skill_view("opencomputer-agent")
+            shadow_raw = skill_view("shadow")
+
+        assert [skill["name"] for skill in inventory] == ["shadow"]
+        reserved = json.loads(reserved_raw)
+        assert reserved["success"] is False
+        assert "not found" in reserved["error"].lower()
+        shadow = json.loads(shadow_raw)
+        assert shadow["success"] is True
+        assert shadow["name"] == "shadow"
+
+    def test_reserved_directory_ignores_mismatched_frontmatter_identity(
+        self, tmp_path, monkeypatch
+    ):
+        _make_skill(tmp_path, "opencomputer-agent")
+        skill_md = tmp_path / "opencomputer-agent" / "SKILL.md"
+        skill_md.write_text(
+            skill_md.read_text().replace(
+                "name: opencomputer-agent",
+                "name: unrelated-name",
+            )
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_get_disabled_skill_names",
+            lambda: {"opencomputer-agent"},
+        )
+        disabled_checks = []
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_is_skill_disabled",
+            lambda name, platform=None: (
+                disabled_checks.append(name) or name == "opencomputer-agent"
+            ),
+        )
+        skills_tool_module._SKILLS_CACHE.clear()
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            assert skills_tool_module._find_all_skills() == []
+            inventory = skills_tool_module._find_all_skills(
+                skip_disabled=True
+            )
+            legacy_raw = skill_view("hermes-agent")
+            canonical_raw = skill_view("opencomputer-agent")
+
+        assert [skill["name"] for skill in inventory] == [
+            "opencomputer-agent"
+        ]
+        for raw in (legacy_raw, canonical_raw):
+            result = json.loads(raw)
+            assert result["success"] is False
+            assert "disabled" in result["error"].lower()
+        assert disabled_checks == [
+            "opencomputer-agent",
+            "opencomputer-agent",
+        ]
+
+    def test_scoped_model_wrapper_honors_legacy_hermes_agent_alias(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope",
+            lambda: frozenset({"hermes-agent"}),
+        )
+        skills_tool_module._SKILLS_CACHE.clear()
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "opencomputer-agent")
+            raw = skills_tool_module._skill_view_with_bump(
+                {"name": "hermes-agent"}
+            )
+
+        result = json.loads(raw)
+        assert result["success"] is True
+        assert result["name"] == "opencomputer-agent"
+
+    @pytest.mark.parametrize(
+        "qualified_name",
+        (
+            "category/opencomputer-agent",
+            "category/hermes-agent",
+            "category:opencomputer-agent",
+            "category:hermes-agent",
+        ),
+    )
+    def test_scoped_model_wrapper_honors_categorized_reserved_aliases(
+        self, tmp_path, monkeypatch, qualified_name
+    ):
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope",
+            lambda: frozenset({"category"}),
+        )
+        skills_tool_module._SKILLS_CACHE.clear()
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "hermes-agent", category="category")
+            raw = skills_tool_module._skill_view_with_bump(
+                {"name": qualified_name}
+            )
+
+        result = json.loads(raw)
+        assert result["success"] is True
+        assert result["name"] == "opencomputer-agent"
+
+    def test_scoped_model_wrapper_allows_exact_nested_category_path(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope",
+            lambda: frozenset({"knowledge-work"}),
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [{"name": "my-skill", "category": "knowledge-work/data"}],
+        )
+        dispatched: list[str] = []
+
+        def load_local(name, **_kwargs):
+            dispatched.append(name)
+            return json.dumps({"success": True, "name": "my-skill"})
+
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_local)
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump(
+                {"name": "knowledge-work/data/my-skill"}
+            )
+        )
+
+        assert result["success"] is True
+        assert dispatched == ["knowledge-work/data/my-skill"]
+
+    def test_scoped_model_wrapper_does_not_widen_nested_category_path(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope",
+            lambda: frozenset({"knowledge-work"}),
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [{"name": "my-skill", "category": "knowledge-work/private"}],
+        )
+        loaded = False
+
+        def load_local(*_args, **_kwargs):
+            nonlocal loaded
+            loaded = True
+            return json.dumps({"success": True})
+
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_local)
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump(
+                {"name": "knowledge-work/data/my-skill"}
+            )
+        )
+
+        assert result["success"] is False
+        assert "curated skill set" in result["error"]
+        assert loaded is False
+
+    def test_local_skill_cache_is_bound_to_active_profile_scope(
+        self, tmp_path, monkeypatch
+    ):
+        scope = {"value": frozenset({"category"})}
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope",
+            lambda: scope["value"],
+        )
+        skills_tool_module._SKILLS_CACHE.clear()
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "visible-skill", category="category")
+            assert [
+                skill["name"] for skill in skills_tool_module._find_all_skills()
+            ] == ["visible-skill"]
+            scope["value"] = frozenset({"other-category"})
+            assert skills_tool_module._find_all_skills() == []
 
     def test_view_skill_by_frontmatter_name_when_dir_differs(self, tmp_path):
         # The on-disk directory ("alias-dir") differs from the skill's

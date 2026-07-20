@@ -12721,10 +12721,15 @@ def _disable_unselected_skills(profile_dir: Path, keep: List[str]) -> int:
     install.) Scoped to the profile via the HERMES_HOME override. Returns the
     number of skills newly disabled.
     """
+    from agent.skill_utils import canonical_skill_name
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from hermes_cli.skills_config import get_disabled_skills, save_disabled_skills
 
-    keep_set = {s.strip() for s in keep if s and s.strip()}
+    keep_set = {
+        canonical_skill_name(s.strip())
+        for s in keep
+        if s and s.strip()
+    }
     disabled_count = 0
     token = set_hermes_home_override(str(profile_dir))
     try:
@@ -13246,16 +13251,18 @@ async def get_skills(profile: Optional[str] = None):
 
 @app.put("/api/skills/toggle")
 async def toggle_skill(body: SkillToggle, profile: Optional[str] = None):
+    from agent.skill_utils import canonical_skill_name
     from hermes_cli.skills_config import get_disabled_skills, save_disabled_skills
+    skill_name = canonical_skill_name(body.name)
     with _profile_scope(body.profile or profile):
         config = load_config()
         disabled = get_disabled_skills(config)
         if body.enabled:
-            disabled.discard(body.name)
+            disabled.discard(skill_name)
         else:
-            disabled.add(body.name)
+            disabled.add(skill_name)
         save_disabled_skills(config, disabled)
-    return {"ok": True, "name": body.name, "enabled": body.enabled}
+    return {"ok": True, "name": skill_name, "enabled": body.enabled}
 
 
 class SkillCreate(BaseModel):
@@ -13291,6 +13298,8 @@ async def get_skill_content(name: str, profile: Optional[str] = None):
 
     with _profile_scope(profile):
         found = _find_skill(name)
+        if found is not None and found.get("error"):
+            raise HTTPException(status_code=409, detail=str(found["error"]))
         if not found:
             raise HTTPException(status_code=404, detail=f"Skill '{name}' not found.")
         skill_md = found["path"] / "SKILL.md"
@@ -13300,7 +13309,11 @@ async def get_skill_content(name: str, profile: Optional[str] = None):
             content = skill_md.read_text(encoding="utf-8")
         except OSError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-        return {"name": name, "content": content, "path": str(skill_md)}
+        return {
+            "name": found.get("name", name),
+            "content": content,
+            "path": str(skill_md),
+        }
 
 
 @app.post("/api/skills")

@@ -452,6 +452,8 @@ def skill_pending_diff(record: Dict[str, Any]) -> str:
     target_label = "SKILL.md"
     if _find_skill is not None:
         found = _find_skill(name)
+        if found is not None and found.get("error"):
+            return ""
         if found:
             base = found["path"]
             if action == "edit":

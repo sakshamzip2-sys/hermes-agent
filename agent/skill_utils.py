@@ -514,6 +514,15 @@ def _active_profile_config() -> "Dict[str, Any] | None":
 # — only genuinely universal capabilities belong here, never a vertical skill.
 _ALWAYS_IN_SCOPE: "frozenset[str]" = frozenset({"compose-skills"})
 
+_SKILL_NAME_ALIASES = {
+    "hermes-agent": "opencomputer-agent",
+}
+
+
+def canonical_skill_name(name: str) -> str:
+    """Resolve stable public compatibility names to the catalog name."""
+    return _SKILL_NAME_ALIASES.get(name, name)
+
 
 def resolve_profile_skill_scope(
     config: "Dict[str, Any] | None" = None,
@@ -564,7 +573,7 @@ def resolve_profile_skill_scope(
     for a in allow:
         t = str(a).strip()
         if t:
-            tokens.add(t)
+            tokens.add(canonical_skill_name(t))
     for bname in bundles:
         bundle = load_skill_bundle(bname)
         for c in bundle.get("categories") or []:
@@ -598,13 +607,15 @@ def skill_in_profile_scope(
     keeps it precise (``legal`` never matches ``legaltech``)."""
     if not scope:
         return True
+    canonical_scope = frozenset(canonical_skill_name(token) for token in scope)
     for n in names:
         if not n:
             continue
-        if n in scope:
+        canonical_name = canonical_skill_name(n)
+        if canonical_name in canonical_scope:
             return True
-        for token in scope:
-            if n.startswith(token + "/"):
+        for token in canonical_scope:
+            if canonical_name.startswith(token + "/"):
                 return True
     return False
 
@@ -685,13 +696,19 @@ def get_disabled_skill_names(platform: str | None = None) -> Set[str]:
         or os.getenv("HERMES_PLATFORM")
         or get_session_env("HERMES_SESSION_PLATFORM")
     )
-    global_disabled = _normalize_string_set(skills_cfg.get("disabled"))
+    global_disabled = {
+        canonical_skill_name(name)
+        for name in _normalize_string_set(skills_cfg.get("disabled"))
+    }
     if resolved_platform:
         platform_disabled = (skills_cfg.get("platform_disabled") or {}).get(
             resolved_platform
         )
         if platform_disabled is not None:
-            return global_disabled | _normalize_string_set(platform_disabled)
+            return global_disabled | {
+                canonical_skill_name(name)
+                for name in _normalize_string_set(platform_disabled)
+            }
     return global_disabled
 
 

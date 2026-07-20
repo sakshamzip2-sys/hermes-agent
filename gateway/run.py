@@ -43,7 +43,7 @@ import threading
 import time
 import sqlite3
 from collections import OrderedDict
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from pathlib import Path
 from datetime import datetime
 from typing import Callable, Dict, Optional, Any, List, Union
@@ -1421,6 +1421,37 @@ class MultiplexConfigError(RuntimeError):
     """
 
 
+@dataclasses.dataclass(frozen=True)
+class _ProfileSessionBundle:
+    """All session persistence handles owned by one served profile."""
+
+    profile_name: str
+    profile_home: Path
+    session_db: Any
+    async_session_db: Any
+    session_store: "SessionStore"
+    async_session_store: "AsyncSessionStore"
+
+
+@dataclasses.dataclass(frozen=True)
+class _ProfileSessionBinding:
+    """Task-local bundle selection tied to the runner that installed it."""
+
+    owner: Any
+    bundle: _ProfileSessionBundle
+
+
+_PROFILE_SESSION_BINDING: ContextVar[Optional[_ProfileSessionBinding]] = ContextVar(
+    "gateway_profile_session_binding",
+    default=None,
+)
+
+
+def _multiplex_session_isolation_enabled(config: Any) -> bool:
+    """Require the validated config's literal boolean opt-in."""
+    return getattr(config, "multiplex_profiles", False) is True
+
+
 @_contextmanager
 def _profile_runtime_scope(profile_home: "Path"):
     """Scope config/skills/memory AND credentials to a profile for one turn.
@@ -2793,7 +2824,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # leaking a cross-profile value (Workstream A). Inert when off.
         try:
             from agent.secret_scope import set_multiplex_active
-            set_multiplex_active(bool(getattr(self.config, "multiplex_profiles", False)))
+            set_multiplex_active(_multiplex_session_isolation_enabled(self.config))
         except Exception:
             logger.debug("could not set multiplex-active flag", exc_info=True)
         self.adapters: Dict[Platform, BasePlatformAdapter] = {}
@@ -2832,16 +2863,31 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         _bg_max_age_seconds = (
             _bg_max_age_hours * 3600 if _bg_max_age_hours and _bg_max_age_hours > 0 else None
         )
-        self.session_store = SessionStore(
-            self.config.sessions_dir, self.config,
-            has_active_processes_fn=lambda key: process_registry.has_active_for_session(
+        def _has_active_processes(key):
+            return process_registry.has_active_for_session(
                 key, max_active_age=_bg_max_age_seconds,
-            ),
-        )
-        # One enforced loop-side boundary for the synchronous SessionStore.
-        # Sync helpers keep using ``session_store`` directly; async gateway
-        # handlers call this facade and await every operation.
-        self._async_session_store = AsyncSessionStore(self.session_store)
+            )
+        self._profile_session_bundles: Dict[str, _ProfileSessionBundle] = {}
+        self._multiplex_active_profile_name: Optional[str] = None
+        self._closed_session_db_ids: set[int] = set()
+        if _multiplex_session_isolation_enabled(self.config):
+            self._initialize_profile_session_bundles(_has_active_processes)
+            active_bundle = self._profile_session_bundles[
+                self._multiplex_active_profile_name or "default"
+            ]
+            self.session_store = active_bundle.session_store
+            self._async_session_store = active_bundle.async_session_store
+            self._session_db = active_bundle.async_session_db
+        else:
+            self.session_store = SessionStore(
+                self.config.sessions_dir,
+                self.config,
+                has_active_processes_fn=_has_active_processes,
+            )
+            # One enforced loop-side boundary for the synchronous SessionStore.
+            # Sync helpers keep using ``session_store`` directly; async gateway
+            # handlers call this facade and await every operation.
+            self._async_session_store = AsyncSessionStore(self.session_store)
         self.delivery_router = DeliveryRouter(self.config)
         self._running = False
         self._gateway_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -3020,19 +3066,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             logger.debug("approvals.mode startup check skipped", exc_info=True)
 
-        # Initialize session database for session_search tool support
-        self._session_db = None
-        try:
-            from hermes_state import AsyncSessionDB, SessionDB
-            self._session_db = AsyncSessionDB(SessionDB())
-        except Exception as e:
-            # WARNING (not DEBUG) so the failure appears in errors.log — matches
-            # cli.py's handling of the same init path.  Users hitting NFS-mounted
-            # HERMES_HOME silently lost /resume, /title, /history, /branch, and
-            # session search without this.  The underlying cause (usually
-            # "locking protocol" from NFS) is now also captured by
-            # hermes_state.get_last_init_error() for slash-command error strings.
-            logger.warning("SQLite session store not available: %s", e)
+        # Initialize session database for session_search tool support. A
+        # multiplexer already constructed one fail-closed database per served
+        # profile above; the legacy path remains unchanged when multiplexing is
+        # disabled.
+        if not _multiplex_session_isolation_enabled(self.config):
+            self._session_db = None
+            try:
+                from hermes_state import AsyncSessionDB, SessionDB
+                self._session_db = AsyncSessionDB(SessionDB())
+            except Exception as e:
+                # WARNING (not DEBUG) so the failure appears in errors.log — matches
+                # cli.py's handling of the same init path.  Users hitting NFS-mounted
+                # HERMES_HOME silently lost /resume, /title, /history, /branch, and
+                # session search without this.  The underlying cause (usually
+                # "locking protocol" from NFS) is now also captured by
+                # hermes_state.get_last_init_error() for slash-command error strings.
+                logger.warning("SQLite session store not available: %s", e)
 
         # Per-chat specialized-agent (persona) support: a chat bound via /agent
         # runs as a gallery agent with its own isolated agent-profiles/<slug>/state.db.
@@ -3204,7 +3254,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         """Check if the hermes-agent-setup skill is installed."""
         try:
             from tools.skill_manager_tool import _find_skill
-            return _find_skill("hermes-agent-setup") is not None
+            found = _find_skill("hermes-agent-setup")
+            return found is not None and not found.get("error")
         except Exception:
             return False
 
@@ -3464,6 +3515,185 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 f"{platform.value} connect timed out after {timeout:g}s"
             ) from exc
 
+    def _initialize_profile_session_bundles(self, has_active_processes_fn) -> None:
+        """Construct every served profile's session persistence bundle.
+
+        Multiplexing is an isolation boundary, so construction is all-or-nothing:
+        if any profile database or store cannot be created, already-opened
+        databases are closed and gateway startup fails.
+        """
+        from gateway.config import load_gateway_config
+        from hermes_cli.profiles import get_active_profile_name, profiles_to_serve
+        from hermes_state import AsyncSessionDB, SessionDB
+
+        active = get_active_profile_name() or "default"
+        served = profiles_to_serve(multiplex=True)
+        served_names = {name for name, _home in served}
+        if active not in served_names:
+            raise MultiplexConfigError(
+                f"Active profile {active!r} is not available to the multiplexed gateway"
+            )
+
+        created: Dict[str, _ProfileSessionBundle] = {}
+        opened_dbs: List[Any] = []
+        try:
+            for profile_name, raw_profile_home in served:
+                profile_home = Path(raw_profile_home)
+                with _profile_runtime_scope(profile_home):
+                    profile_config = load_gateway_config()
+                # Session-key namespacing is process-wide multiplex behavior,
+                # even when a secondary profile's own config omits the flag.
+                profile_config.multiplex_profiles = True
+                session_db = SessionDB(db_path=profile_home / "state.db")
+                opened_dbs.append(session_db)
+                session_store = SessionStore(
+                    profile_home / "sessions",
+                    profile_config,
+                    has_active_processes_fn=has_active_processes_fn,
+                    session_db=session_db,
+                )
+                created[profile_name] = _ProfileSessionBundle(
+                    profile_name=profile_name,
+                    profile_home=profile_home,
+                    session_db=session_db,
+                    async_session_db=AsyncSessionDB(session_db),
+                    session_store=session_store,
+                    async_session_store=AsyncSessionStore(session_store),
+                )
+        except Exception as exc:
+            for opened_db in opened_dbs:
+                try:
+                    opened_db.close()
+                except Exception:
+                    logger.debug(
+                        "Failed closing profile session DB after startup error",
+                        exc_info=True,
+                    )
+            raise MultiplexConfigError(
+                "Could not construct isolated session storage for all multiplexed "
+                f"profiles: {exc}"
+            ) from exc
+
+        self._profile_session_bundles = created
+        self._multiplex_active_profile_name = active
+
+    def _selected_profile_session_bundle(self) -> Optional[_ProfileSessionBundle]:
+        binding = _PROFILE_SESSION_BINDING.get()
+        if binding is None:
+            return None
+        if binding.owner is not self:
+            raise MultiplexConfigError(
+                "Profile session context belongs to a different GatewayRunner"
+            )
+        return binding.bundle
+
+    def _profile_session_bundle_for_name(self, profile_name: str) -> _ProfileSessionBundle:
+        name = str(profile_name or "").strip()
+        bundle = getattr(self, "_profile_session_bundles", {}).get(name)
+        if bundle is None:
+            raise MultiplexConfigError(
+                f"Profile {name or '<empty>'!r} is not served by this gateway"
+            )
+        return bundle
+
+    def _profile_session_bundle_for_source(
+        self,
+        source: SessionSource,
+    ) -> _ProfileSessionBundle:
+        requested = str(getattr(source, "profile", "") or "").strip()
+        profile_name = requested or getattr(
+            self, "_multiplex_active_profile_name", None
+        )
+        if not profile_name:
+            raise MultiplexConfigError(
+                "Cannot resolve an owning profile for this inbound message"
+            )
+        return self._profile_session_bundle_for_name(profile_name)
+
+    @_contextmanager
+    def _profile_session_scope(
+        self,
+        source: SessionSource,
+    ):
+        """Bind the source profile's bundle for this task and copied contexts."""
+        if not _multiplex_session_isolation_enabled(
+            getattr(self, "config", None)
+        ):
+            yield None
+            return
+
+        bundle = self._profile_session_bundle_for_source(source)
+        token = _PROFILE_SESSION_BINDING.set(
+            _ProfileSessionBinding(owner=self, bundle=bundle)
+        )
+        try:
+            yield bundle
+        finally:
+            _PROFILE_SESSION_BINDING.reset(token)
+
+    @property
+    def session_store(self) -> Optional[SessionStore]:
+        bundle = self._selected_profile_session_bundle()
+        if bundle is not None:
+            return bundle.session_store
+        return self.__dict__.get("_default_session_store")
+
+    @session_store.setter
+    def session_store(self, store: Optional[SessionStore]) -> None:
+        self.__dict__["_default_session_store"] = store
+
+    @property
+    def _session_db(self):
+        bundle = self._selected_profile_session_bundle()
+        if bundle is not None:
+            return bundle.async_session_db
+        return self.__dict__.get("_default_async_session_db")
+
+    @_session_db.setter
+    def _session_db(self, session_db) -> None:
+        self.__dict__["_default_async_session_db"] = session_db
+
+    def _session_db_for_turn(self, persona_db=None):
+        """Return the persona DB when bound, otherwise the selected profile DB."""
+        return persona_db if persona_db is not None else self._session_db
+
+    def _close_session_databases(self) -> None:
+        """Close every cached session database at most once per runner."""
+        candidates: List[Any] = []
+        default_async_db = self.__dict__.get("_default_async_session_db")
+        default_store = self.__dict__.get("_default_session_store")
+        candidates.extend(
+            (
+                default_async_db,
+                getattr(default_store, "_db", None),
+            )
+        )
+        for bundle in getattr(self, "_profile_session_bundles", {}).values():
+            candidates.extend(
+                (
+                    bundle.session_db,
+                    bundle.async_session_db,
+                    getattr(bundle.session_store, "_db", None),
+                )
+            )
+        candidates.extend(
+            getattr(self, "_persona_profile_dbs", {}).values()
+        )
+
+        closed_ids = getattr(self, "_closed_session_db_ids", None)
+        if closed_ids is None:
+            closed_ids = set()
+            self._closed_session_db_ids = closed_ids
+        for candidate in candidates:
+            db = getattr(candidate, "_db", candidate)
+            if db is None or id(db) in closed_ids:
+                continue
+            closed_ids.add(id(db))
+            try:
+                db.close()
+            except Exception:
+                logger.debug("Error closing session database", exc_info=True)
+
     @property
     def should_exit_cleanly(self) -> bool:
         return self._exit_cleanly
@@ -3494,7 +3724,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # produces the same namespace as the primary path: None (legacy
         # agent:main) unless multiplexing is on, then the active profile.
         _profile = None
-        if getattr(config, "multiplex_profiles", False):
+        if _multiplex_session_isolation_enabled(config):
             if source.profile:
                 _profile = source.profile
             else:
@@ -5423,6 +5653,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._enqueue_fifo(session_key, event, adapter)
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
+        """Handle adapter fast-path input under the source profile's bundle."""
+        if not _multiplex_session_isolation_enabled(
+            getattr(self, "config", None)
+        ):
+            return await self._handle_active_session_busy_message_inner(
+                event, session_key
+            )
+
+        with self._profile_session_scope(event.source) as bundle:
+            with _profile_runtime_scope(bundle.profile_home):
+                return await self._handle_active_session_busy_message_inner(
+                    event, session_key
+                )
+
+    async def _handle_active_session_busy_message_inner(
+        self,
+        event: MessageEvent,
+        session_key: str,
+    ) -> bool:
         # --- Authorization gate (#17775) ---
         # The cold path (_handle_message) checks _is_user_authorized before
         # creating a session.  The busy path must enforce the same check;
@@ -8590,17 +8839,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # old gateway's connection holding the WAL lock until Python
             # actually exits — causing 'database is locked' errors when
             # the new gateway tries to open the same file.
-            # ``self`` holds the DB at ``_session_db`` (an AsyncSessionDB facade);
-            # unwrap to the sync handle. ``session_store`` holds it at ``_db``.
-            _self_db = getattr(self, "_session_db", None)
-            _self_db = getattr(_self_db, "_db", _self_db)
-            for _db in (_self_db, getattr(getattr(self, "session_store", None), "_db", None)):
-                if _db is None or not hasattr(_db, "close"):
-                    continue
-                try:
-                    _db.close()
-                except Exception as _e:
-                    logger.debug("SessionDB close error: %s", _e)
+            GatewayRunner._close_session_databases(self)
             GatewayRunner._shutdown_executor(self)
             logger.info(
                 "Shutdown phase: SessionDB close done at +%.2fs",
@@ -8731,7 +8970,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         profiles polling the same bot token) are detected and refused here, the
         only point that sees every profile's resolved credentials together.
         """
-        if not getattr(self.config, "multiplex_profiles", False):
+        if not _multiplex_session_isolation_enabled(self.config):
             return 0
 
         try:
@@ -8842,9 +9081,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 self._make_profile_message_handler(profile_name)
             )
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
-            adapter.set_session_store(self.session_store)
+            profile_bundle = self._profile_session_bundle_for_name(profile_name)
+            adapter.set_session_store(profile_bundle.session_store)
             adapter.set_busy_session_handler(self._handle_active_session_busy_message)
-            adapter.set_topic_recovery_fn(self._recover_telegram_topic_thread_id)
+            adapter.set_topic_recovery_fn(
+                self._make_profile_topic_recovery_fn(profile_name)
+            )
             adapter.set_authorization_check(self._make_adapter_auth_check(adapter.platform))
             adapter._busy_text_mode = self._busy_text_mode
 
@@ -8873,6 +9115,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 pass
             return await self._handle_message(event)
         return _handler
+
+    def _make_profile_topic_recovery_fn(self, profile_name: str):
+        """Bind a secondary adapter's owner before its pre-dispatch DB reads."""
+
+        def _recover_profile_topic_thread_id(source):
+            if not getattr(source, "profile", None):
+                source.profile = profile_name
+            with self._profile_session_scope(source) as bundle:
+                with _profile_runtime_scope(bundle.profile_home):
+                    return self._recover_telegram_topic_thread_id(source)
+
+        return _recover_profile_topic_thread_id
 
     @staticmethod
     def _adapter_credential_fingerprint(adapter: Any) -> Optional[str]:
@@ -9100,6 +9354,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         6. Run agent conversation
         7. Return response
         """
+        if (
+            _multiplex_session_isolation_enabled(getattr(self, "config", None))
+            and self._selected_profile_session_bundle() is None
+        ):
+            source = getattr(event, "source", None)
+            if source is None:
+                raise MultiplexConfigError(
+                    "Multiplexed inbound messages require an owning SessionSource"
+                )
+            with self._profile_session_scope(source) as bundle:
+                with _profile_runtime_scope(bundle.profile_home):
+                    return await self._handle_message(event)
+
         source = event.source
 
         # 🔴 Cross-session leak guard. This handler runs inside a per-message
@@ -10932,7 +11199,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
     @property
     def async_session_store(self) -> AsyncSessionStore:
-        """Return the single async facade for this runner's SessionStore."""
+        """Return the task-selected profile's async SessionStore facade."""
+        bundle = self._selected_profile_session_bundle()
+        if bundle is not None:
+            return bundle.async_session_store
         facade = getattr(self, "_async_session_store", None)
         if facade is None or facade._store is not self.session_store:
             facade = AsyncSessionStore(self.session_store)
@@ -12746,7 +13016,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     def _reset_notice_session_info(self, source: SessionSource) -> str:
         """Format reset notice model info using the serving profile's config."""
         cfg = getattr(self, "config", None)
-        if bool(getattr(cfg, "multiplex_profiles", False)):
+        if _multiplex_session_isolation_enabled(cfg):
             try:
                 profile_home = self._resolve_profile_home_for_source(source)
             except Exception:
@@ -13658,6 +13928,39 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         media_urls: Optional[List[str]] = None,
         media_types: Optional[List[str]] = None,
     ) -> None:
+        """Run a detached task against the source profile's concrete bundle."""
+        if not _multiplex_session_isolation_enabled(
+            getattr(self, "config", None)
+        ):
+            return await self._run_background_task_inner(
+                prompt,
+                source,
+                task_id,
+                event_message_id=event_message_id,
+                media_urls=media_urls,
+                media_types=media_types,
+            )
+
+        with self._profile_session_scope(source) as bundle:
+            with _profile_runtime_scope(bundle.profile_home):
+                return await self._run_background_task_inner(
+                    prompt,
+                    source,
+                    task_id,
+                    event_message_id=event_message_id,
+                    media_urls=media_urls,
+                    media_types=media_types,
+                )
+
+    async def _run_background_task_inner(
+        self,
+        prompt: str,
+        source: "SessionSource",
+        task_id: str,
+        event_message_id: Optional[str] = None,
+        media_urls: Optional[List[str]] = None,
+        media_types: Optional[List[str]] = None,
+    ) -> None:
         """Execute a background agent task and deliver the result to the chat."""
         from run_agent import AIAgent
 
@@ -14056,6 +14359,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         future.add_done_callback(_log_rename_failure)
 
     async def _rename_telegram_topic_for_session_title(
+        self,
+        source: SessionSource,
+        session_id: str,
+        title: str,
+    ) -> None:
+        """Rename a topic under the source profile's session DB context."""
+        if not _multiplex_session_isolation_enabled(
+            getattr(self, "config", None)
+        ):
+            return await self._rename_telegram_topic_for_session_title_inner(
+                source,
+                session_id,
+                title,
+            )
+
+        with self._profile_session_scope(source) as bundle:
+            with _profile_runtime_scope(bundle.profile_home):
+                return await self._rename_telegram_topic_for_session_title_inner(
+                    source,
+                    session_id,
+                    title,
+                )
+
+    async def _rename_telegram_topic_for_session_title_inner(
         self,
         source: SessionSource,
         session_id: str,
@@ -17342,7 +17669,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         multiplexing is off this is a transparent pass-through — zero behavior
         change for single-profile gateways.
         """
-        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+        if not _multiplex_session_isolation_enabled(
+            getattr(self, "config", None)
+        ):
             return await self._run_agent_inner(
                 message, context_prompt, history, source, session_id,
                 session_key=session_key, run_generation=run_generation,
@@ -17372,6 +17701,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         by the /p/<profile>/ URL prefix or a per-credential adapter), falling
         back to the active profile (the multiplexer's own home).
         """
+        if _multiplex_session_isolation_enabled(getattr(self, "config", None)):
+            return self._profile_session_bundle_for_source(source).profile_home
+
         from hermes_cli.profiles import get_active_profile_name, get_profile_dir
         try:
             name = (source.profile or "").strip() or get_active_profile_name() or "default"
@@ -18567,7 +18899,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # and apply the agent manifest's model (only when the user/session
             # didn't already pin one — turn_route["model"] flows to both the
             # cache signature below and the AIAgent build).
-            _turn_db = persona_db if persona_db is not None else self._session_db
+            _turn_db = self._session_db_for_turn(persona_db)
             if persona_slug and _persona_model_override:
                 turn_route["model"] = _persona_model_override
 
@@ -19537,7 +19869,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     final_response = final_response + "\n" + "\n".join(unique_tags)
             
             # Auto-generate session title after first exchange (non-blocking)
-            if final_response and self._session_db:
+            if final_response and _turn_db:
                 try:
                     from agent.title_generator import maybe_auto_title
                     all_msgs = result_holder[0].get("messages", []) if result_holder[0] else []
@@ -19574,7 +19906,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             title,
                         )
                     maybe_auto_title(
-                        getattr(self._session_db, "_db", self._session_db),
+                        getattr(_turn_db, "_db", _turn_db),
                         effective_session_id,
                         message,
                         final_response,
