@@ -461,6 +461,26 @@ class WebhookAdapter(BasePlatformAdapter):
             return _PROFILE_REJECTED
         return profile
 
+    @staticmethod
+    def _route_allows_profile(route_config: dict, profile: str) -> bool:
+        """True when ``route_config`` explicitly claims ``profile``.
+
+        Accepts a single ``profile`` string or a ``profiles`` list. A route that
+        declares neither is usable only without a ``/p/<profile>/`` prefix, so
+        existing single-profile deployments keep working unchanged while a
+        stolen route secret can no longer reach a profile that route was never
+        granted. Any unexpected type fails closed.
+        """
+        declared = route_config.get("profiles", route_config.get("profile"))
+        if isinstance(declared, str):
+            return declared.strip() == profile
+        if isinstance(declared, (list, tuple, set)):
+            return any(
+                isinstance(entry, str) and entry.strip() == profile
+                for entry in declared
+            )
+        return False
+
     async def _handle_webhook(self, request: "web.Request") -> "web.Response":
         """POST /webhooks/{route_name} — receive and process a webhook event."""
         # Hot-reload dynamic subscriptions on each request (mtime-gated, cheap)
@@ -488,6 +508,24 @@ class WebhookAdapter(BasePlatformAdapter):
         if route_config.get("enabled", True) is False:
             return web.json_response(
                 {"error": f"Route disabled: {route_name}"}, status=403
+            )
+
+        # A route's HMAC secret authenticates the ROUTE, not the profile: the
+        # /p/<profile>/ prefix is caller-supplied and the route table is global
+        # (loaded once from the default profile's home). Without this check any
+        # caller holding one route's secret could steer its event into any other
+        # served profile's isolated DB, credentials and config. Routes must opt
+        # in to a profile explicitly; unprefixed traffic is unaffected.
+        if profile is not None and not self._route_allows_profile(
+            route_config, profile
+        ):
+            logger.warning(
+                "[webhook] Route %s is not entitled to profile %s",
+                route_name,
+                profile,
+            )
+            return web.json_response(
+                {"error": "Route is not entitled to this profile"}, status=403
             )
 
         # ── Auth-before-body ─────────────────────────────────────
