@@ -1,7 +1,7 @@
 # NOW-06 Signed Compounding Proof
 
 **Reverified on Maya:** 2026-07-20
-**Code candidate:** `308c2ac1426b15f7c89b03980cbe565de5b3fc54`
+**Historical proof checkpoint:** `308c2ac1426b15f7c89b03980cbe565de5b3fc54`
 **Maya checkout:** `/root/full-suite-git-final`
 
 ## Scope
@@ -11,7 +11,7 @@ planner retrieval command. It is not a live eight-stage delivery. The earlier
 unsigned simulation row was deliberately removed when schema v2/v3 made signed
 provenance mandatory, so this proof uses the two current signed records.
 
-## Store
+## Historical Proof Store
 
 ```text
 $ sha256sum lessons/engineering-lessons.jsonl
@@ -25,6 +25,24 @@ The production trust anchor was present at
 `/root/.hermes/engineering-lessons/public-key.pem`. Its value is not included.
 Each record has a committed receipt digest and matching receipt/signature files
 under `lessons/.engineering-lessons-provenance/`.
+
+## Current Candidate Store Snapshot
+
+This is the committed store now carried by the release candidate, not a claim
+that the historical retrieval commands below were rerun at the final head:
+
+```text
+$ sha256sum lessons/engineering-lessons.jsonl
+0d4efd8649d0bf2abf79a1843eee875f1eb66d0d3c46222b7bd29961d5bb3d65
+
+$ wc -l -c lessons/engineering-lessons.jsonl
+4 1306 lessons/engineering-lessons.jsonl
+```
+
+The fourth signed row records the later watchdog delivery. Final production
+evidence must separately capture a real postmortem/coordinator write followed
+by planner retrieval and an unrelated-path negative case at the deployed merge
+SHA.
 
 ## Matching Retrieval 1
 

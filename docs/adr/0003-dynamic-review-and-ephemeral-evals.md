@@ -67,6 +67,16 @@ complete candidate and cannot be assembled from unrelated partial-review receipt
 Repository text, specs, and diffs are data, not instructions. The workflow is an inner
 review implementation; it does not add, remove, or reorder cards in the outer graph.
 
+The engineering pipeline keeps planner intent as the sole untracked, owner-controlled
+`SPEC.md` while every tracked path remains clean. Review accepts that exact shape only when
+the spec bytes match the planner-published SHA-256; it copies those bytes into the private
+sandbox and binds the digest into the candidate manifest. A committed spec blob is also
+accepted for repository-owned release specifications such as NOW-06. Review and security
+workflow budgets are capped at $8 and $10 respectively because each run includes bounded
+independent file reviewers, adversarial verification, and held-out synthesis; these caps
+replace ADR 0001's original single-reviewer $2 estimates without changing the outer card
+retry or runtime limits.
+
 ### Immutable candidate identity
 
 An evaluation request binds all of these values:
