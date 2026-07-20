@@ -2256,6 +2256,57 @@ def test_permissions_ask_mode_honors_managed_deny_over_raw_approve(
     assert approval_module._get_permissions_ask_mode() == "deny"
 
 
+def test_permissions_ask_mode_fails_closed_on_invalid_merged_managed_value(
+    tmp_path, monkeypatch
+):
+    from hermes_cli import config as config_module
+    from tools import approval as approval_module
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "approvals:\n"
+        "  permissions_ask_mode: approve\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config_module, "get_config_path", lambda: config_path)
+    monkeypatch.setattr(
+        config_module,
+        "load_config",
+        lambda: {"approvals": {"permissions_ask_mode": "approev"}},
+    )
+
+    assert approval_module._get_permissions_ask_mode() == "deny"
+
+
+def test_permissions_ask_mode_fails_closed_on_malformed_managed_policy(
+    tmp_path, monkeypatch
+):
+    from hermes_cli import config as config_module
+    from hermes_cli import managed_scope
+    from tools import approval as approval_module
+
+    user_path = tmp_path / "user-config.yaml"
+    user_path.write_text(
+        "approvals:\n"
+        "  permissions_ask_mode: approve\n",
+        encoding="utf-8",
+    )
+    managed_dir = tmp_path / "managed"
+    managed_dir.mkdir()
+    (managed_dir / "config.yaml").write_text("approvals: [\n", encoding="utf-8")
+
+    monkeypatch.setattr(config_module, "get_config_path", lambda: user_path)
+    monkeypatch.setattr(
+        config_module,
+        "load_config",
+        lambda: {"approvals": {"permissions_ask_mode": "approve"}},
+    )
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed_dir))
+    managed_scope.invalidate_managed_cache()
+
+    assert approval_module._get_permissions_ask_mode() == "deny"
+
+
 class TestTirithImportErrorFailOpenPolicy:
     """Regression guard for #20733.
 

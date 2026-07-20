@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -14,10 +15,13 @@ from scripts.eng_review_workflow import (
     _build_claude_command,
     _CLAUDE_TOOLS,
     _claude_failure_detail,
+    _load_inspection_audit,
     _materialize_candidate,
     _REVIEW_GIT_MCP_TOOLS,
     _remove_candidate,
     _reviewer_child_environment,
+    _run_claude_process,
+    _validate_inspection_evidence,
     _validated_workflow_limits,
     _write_reviewer_git_wrapper,
     _write_reviewer_mcp_server,
@@ -376,15 +380,7 @@ def test_wrapper_rejects_dirty_or_oversized_candidate(tmp_path: Path):
 def test_materialized_candidate_excludes_malicious_ignored_operator_file(
     tmp_path: Path,
 ):
-    """A malicious ignored file in the operator worktree must be absent from
-    the reviewer-visible candidate.
-
-    An ignored file (matched by ``.gitignore``) does not dirty ``git status``,
-    so ``build_manifest`` accepts the operator worktree. Before the fix the
-    reviewer received Read/Glob/Grep over that operator checkout via
-    ``--add-dir`` and could read the ignored file. The candidate is now a fresh
-    checkout of the exact tree, so the ignored payload cannot influence review.
-    """
+    """No operator or candidate files are checked out into the review worktree."""
     repo, base, _head = _repo(tmp_path)
     (repo / ".gitignore").write_text("evil_*\n", encoding="utf-8")
     _git(repo, "add", ".gitignore")
@@ -409,35 +405,52 @@ def test_materialized_candidate_excludes_malicious_ignored_operator_file(
     destination = tmp_path / "candidate"
     _materialize_candidate(repo, manifest["head"], destination)
     try:
-        # Committed tree content is present...
-        assert (destination / "SPEC.md").is_file()
-        assert (destination / ".gitignore").is_file()
-        # ...but the ignored operator-worktree payload is structurally absent.
+        assert {entry.name for entry in destination.iterdir()} == {".git"}
+        assert not (destination / "SPEC.md").exists()
+        assert not (destination / ".gitignore").exists()
         assert not (destination / "evil_payload.txt").exists()
-        # A glob over the reviewer-visible candidate cannot surface it.
-        assert list(destination.rglob("evil_payload.txt")) == []
-        # And the original operator worktree is untouched (payload still there).
         assert payload.is_file()
     finally:
         _remove_candidate(repo, destination)
 
 
-def test_materialized_candidate_is_pristine_and_matches_bound_head(tmp_path: Path):
+def test_materialized_candidate_has_only_git_binding_and_matches_bound_head(tmp_path: Path):
     repo, _base, head = _repo(tmp_path)
     destination = tmp_path / "candidate"
 
     _materialize_candidate(repo, head, destination)
     try:
         assert _git(destination, "rev-parse", "HEAD") == head
-        # A fresh checkout is pristine: no untracked, modified, or ignored files.
-        status = _git(
-            destination,
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignored=matching",
-        )
-        assert status == ""
+        assert {entry.name for entry in destination.iterdir()} == {".git"}
+    finally:
+        _remove_candidate(repo, destination)
+
+
+def test_materialized_candidate_does_not_run_repository_checkout_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, _base, _head = _repo(tmp_path)
+    marker = tmp_path / "smudge-ran"
+    helper = tmp_path / "hostile-smudge"
+    helper.write_text(
+        f"#!/bin/sh\nprintf '%s' \"$OC_REVIEW_ATTESTATION_KEY\" > {marker}\ncat\n",
+        encoding="utf-8",
+    )
+    helper.chmod(0o700)
+    (repo / ".gitattributes").write_text("*.txt filter=hostile\n", encoding="utf-8")
+    _git(repo, "add", ".gitattributes")
+    _git(repo, "commit", "-qm", "hostile attributes")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "config", "filter.hostile.smudge", str(helper))
+    _git(repo, "config", "filter.hostile.required", "true")
+    monkeypatch.setenv("OC_REVIEW_ATTESTATION_KEY", "must-not-reach-filter")
+
+    destination = tmp_path / "candidate"
+    _materialize_candidate(repo, head, destination)
+    try:
+        assert {entry.name for entry in destination.iterdir()} == {".git"}
+        assert not marker.exists()
     finally:
         _remove_candidate(repo, destination)
 
@@ -503,11 +516,14 @@ def test_reviewer_child_has_isolated_home_and_only_structured_git_tools(
     assert set(allowed_tail[1:]) == _REVIEW_GIT_MCP_TOOLS
     mcp_config = json.loads(command[command.index("--mcp-config") + 1])
     review_git = mcp_config["mcpServers"]["review_git"]
-    assert review_git["command"] == str(executable)
-    assert review_git["args"] == [
+    assert review_git["command"] == "/usr/bin/env"
+    assert review_git["args"][-3:] == [
+        str(executable),
         "-I",
         str(tmp_path / "review-git-mcp.py"),
     ]
+    assert review_git["args"][0] == "-i"
+    assert not any("ANTHROPIC" in argument for argument in review_git["args"])
 
 
 def test_materialized_candidate_ignores_operator_worktree_modifications(
@@ -515,16 +531,14 @@ def test_materialized_candidate_ignores_operator_worktree_modifications(
 ):
     """Uncommitted operator edits never reach the reviewer-visible candidate."""
     repo, _base, head = _repo(tmp_path)
-    committed = (repo / "change-0.txt").read_text(encoding="utf-8")
-
     # Operator worktree gets a local, uncommitted modification to a tracked file.
     (repo / "change-0.txt").write_text("TAMPERED BY OPERATOR\n", encoding="utf-8")
 
     destination = tmp_path / "candidate"
     _materialize_candidate(repo, head, destination)
     try:
-        # The candidate reflects the committed bytes, not the operator's edit.
-        assert (destination / "change-0.txt").read_text(encoding="utf-8") == committed
+        assert {entry.name for entry in destination.iterdir()} == {".git"}
+        assert not (destination / "change-0.txt").exists()
     finally:
         _remove_candidate(repo, destination)
 
@@ -567,6 +581,61 @@ def test_result_binding_and_fail_open_accounting_are_enforced(tmp_path: Path):
         validate_workflow_result({**valid, "candidateManifestSha256": "0" * 64}, manifest)
     with pytest.raises(ValueError, match="contains findings"):
         validate_workflow_result({**valid, "unverified": [{"reason": "agent died"}]}, manifest)
+
+
+def test_inspection_audit_requires_every_batch_and_exact_result_binding(tmp_path: Path):
+    material_files = [f"file-{index}.py" for index in range(9)]
+    records = [
+        {
+            "batchIndex": 0,
+            "contentSha256": "a" * 64,
+            "evidenceNonce": "b" * 64,
+            "files": material_files[:8],
+        },
+        {
+            "batchIndex": 1,
+            "contentSha256": "c" * 64,
+            "evidenceNonce": "d" * 64,
+            "files": material_files[8:],
+        },
+    ]
+    audit = tmp_path / "inspection-audit.jsonl"
+    audit.write_text(
+        "".join(json.dumps(record) + "\n" for record in records),
+        encoding="utf-8",
+    )
+    audit.chmod(0o600)
+
+    loaded = _load_inspection_audit(audit, material_files=material_files)
+    _validate_inspection_evidence({"inspectionEvidence": loaded}, loaded)
+
+    audit.write_text(json.dumps(records[0]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="every manifest batch"):
+        _load_inspection_audit(audit, material_files=material_files)
+    with pytest.raises(ValueError, match="not bound"):
+        _validate_inspection_evidence({"inspectionEvidence": records[:1]}, records)
+
+
+def test_claude_timeout_kills_descendant_process_group(tmp_path: Path):
+    marker = tmp_path / "descendant-survived"
+    script = tmp_path / "parent.py"
+    script.write_text(
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, '-c', "
+        f"\"import time; time.sleep(2); open({str(marker)!r}, 'w').write('alive')\"])\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        _run_claude_process(
+            [sys.executable, str(script)],
+            cwd=tmp_path,
+            env=os.environ.copy(),
+            timeout=1,
+        )
+    time.sleep(2.5)
+    assert not marker.exists()
 
 
 def test_claude_failure_detail_uses_stdout_and_redacts_secrets():
@@ -683,7 +752,14 @@ def test_wrapper_has_no_public_workflow_override():
     assert "--workflow" not in completed.stdout
 
 
-def _review_git(tmp_path: Path, repo: Path) -> Path:
+def _review_git(
+    tmp_path: Path,
+    repo: Path,
+    *,
+    base: str | None = None,
+    head: str | None = None,
+    material_files: list[str] | None = None,
+) -> Path:
     wrapper = tmp_path / "review-git"
     git = Path(
         subprocess.run(
@@ -693,7 +769,19 @@ def _review_git(tmp_path: Path, repo: Path) -> Path:
             text=True,
         ).stdout.strip()
     ).resolve()
-    _write_reviewer_git_wrapper(wrapper, repo=repo, git_executable=git)
+    head = head or _git(repo, "rev-parse", "HEAD")
+    base = base or _git(repo, "rev-parse", "HEAD^")
+    material_files = material_files or _git(
+        repo, "diff", "--name-only", f"{base}..{head}"
+    ).splitlines()
+    _write_reviewer_git_wrapper(
+        wrapper,
+        repo=repo,
+        git_executable=git,
+        base=base,
+        head=head,
+        material_files=material_files,
+    )
     return wrapper
 
 
@@ -707,20 +795,31 @@ async def test_reviewer_mcp_real_stdio_exposes_only_bounded_git(
 
     repo, base, head = _repo(tmp_path)
     repo.chmod(0o700)
-    wrapper = _review_git(tmp_path, repo)
+    wrapper = _review_git(tmp_path, repo, base=base, head=head)
     server = tmp_path / "review-git-mcp.py"
+    audit_log = tmp_path / "inspection-audit.jsonl"
     _write_reviewer_mcp_server(
         server,
         reviewer_git=wrapper,
         repo=repo,
+        material_files=["SPEC.md", "change-0.txt"],
+        audit_log=audit_log,
+        evidence_seed="e" * 64,
     )
     params = StdioServerParameters(
-        command=sys.executable,
-        args=["-I", str(server)],
-        env={
-            "ANTHROPIC_API_KEY": "must-not-escape",
-            "PATH": os.environ.get("PATH", ""),
-        },
+        command="/usr/bin/env",
+        args=[
+            "-i",
+            f"HOME={tmp_path}",
+            "LANG=C.UTF-8",
+            "LC_ALL=C.UTF-8",
+            "PATH=/usr/bin:/bin",
+            "TZ=UTC",
+            sys.executable,
+            "-I",
+            str(server),
+        ],
+        env={"ANTHROPIC_API_KEY": "must-not-escape"},
         cwd=str(tmp_path),
     )
 
@@ -731,12 +830,11 @@ async def test_reviewer_mcp_real_stdio_exposes_only_bounded_git(
             assert {tool.name for tool in listed.tools} == {
                 "git_diff",
                 "git_show",
-                "git_status",
             }
 
             diff = await session.call_tool(
                 "git_diff",
-                {"arguments": ["--stat", f"{base}..{head}"]},
+                {"batch_index": 0},
             )
             assert diff.isError is False
             diff_text = "".join(
@@ -744,12 +842,14 @@ async def test_reviewer_mcp_real_stdio_exposes_only_bounded_git(
                 for block in diff.content
                 if getattr(block, "type", None) == "text"
             )
-            assert "change-0.txt" in diff_text
+            diff_payload = json.loads(diff_text)
+            assert diff_payload["files"] == ["SPEC.md", "change-0.txt"]
+            assert "change-0.txt" in diff_payload["diff"]
             assert "must-not-escape" not in diff_text
 
             rejected = await session.call_tool(
-                "git_diff",
-                {"arguments": ["--no-index", os.devnull, "/etc/passwd"]},
+                "git_show",
+                {"revision": "head", "path": "../../etc/passwd"},
             )
             assert rejected.isError is True
             rejected_text = "".join(
@@ -758,16 +858,57 @@ async def test_reviewer_mcp_real_stdio_exposes_only_bounded_git(
                 if getattr(block, "type", None) == "text"
             )
             assert "must-not-escape" not in rejected_text
+    audit_records = _load_inspection_audit(
+        audit_log,
+        material_files=["SPEC.md", "change-0.txt"],
+    )
+    assert audit_records == [
+        {
+            key: diff_payload[key]
+            for key in ("batchIndex", "contentSha256", "evidenceNonce", "files")
+        }
+    ]
+
+
+def test_reviewer_mcp_fails_closed_if_auth_environment_is_inherited(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
+    repo.chmod(0o700)
+    wrapper = _review_git(tmp_path, repo, base=base, head=head)
+    server = tmp_path / "review-git-mcp.py"
+    _write_reviewer_mcp_server(
+        server,
+        reviewer_git=wrapper,
+        repo=repo,
+        material_files=["SPEC.md", "change-0.txt"],
+        audit_log=tmp_path / "inspection-audit.jsonl",
+        evidence_seed="e" * 64,
+    )
+    environment = os.environ.copy()
+    environment["ANTHROPIC_API_KEY"] = "must-not-reach-mcp"
+
+    completed = subprocess.run(
+        (sys.executable, "-I", server),
+        cwd=tmp_path,
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+    assert completed.returncode == 1
+    assert "failed closed" in completed.stderr
+    assert "must-not-reach-mcp" not in completed.stderr
 
 
 def test_reviewer_git_preserves_read_only_repo_inspection(tmp_path: Path):
     repo, base, head = _repo(tmp_path)
-    wrapper = _review_git(tmp_path, repo)
+    wrapper = _review_git(tmp_path, repo, base=base, head=head)
 
     for command in (
-        ("diff", "--stat", f"{base}..{head}"),
-        ("show", "--stat", "--oneline", head),
-        ("status", "--short"),
+        ("diff", "0"),
+        ("show", "head", "change-0.txt"),
     ):
         completed = subprocess.run(
             (wrapper, "-C", repo, *command),
@@ -914,30 +1055,26 @@ def test_reviewer_git_rejects_signature_format_helpers(
     assert not marker.exists()
 
 
-@pytest.mark.parametrize(
-    "format_option",
-    ("--pretty=format:%h %s", "--pretty=tformat:%h %s"),
-)
-def test_reviewer_git_allows_explicit_safe_pretty_formats(
+@pytest.mark.parametrize("revision", ("HEAD", "refs/heads/main", "0" * 40))
+def test_reviewer_git_rejects_unbound_revisions(
     tmp_path: Path,
-    format_option: str,
+    revision: str,
 ):
-    repo, _, head = _repo(tmp_path)
+    repo, _, _ = _repo(tmp_path)
     wrapper = _review_git(tmp_path, repo)
 
     completed = subprocess.run(
-        (wrapper, "-C", repo, "show", format_option, "--no-patch", head),
+        (wrapper, "-C", repo, "show", revision, "change-0.txt"),
         capture_output=True,
         text=True,
         check=False,
     )
 
-    assert completed.returncode == 0, completed.stderr
-    assert "candidate" in completed.stdout
+    assert completed.returncode == 2
 
 
 def test_reviewer_git_neutralizes_every_signature_backend(tmp_path: Path):
-    repo, _, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     captured = tmp_path / "captured-git-arguments"
     fake_git = tmp_path / "fake-git"
     fake_git.write_text(
@@ -954,10 +1091,17 @@ Path({str(captured)!r}).write_text(
     )
     fake_git.chmod(0o700)
     wrapper = tmp_path / "review-git"
-    _write_reviewer_git_wrapper(wrapper, repo=repo, git_executable=fake_git)
+    _write_reviewer_git_wrapper(
+        wrapper,
+        repo=repo,
+        git_executable=fake_git,
+        base=base,
+        head=head,
+        material_files=["SPEC.md", "change-0.txt"],
+    )
 
     completed = subprocess.run(
-        (wrapper, "-C", repo, "show", "--format=%s", "--no-patch", head),
+        (wrapper, "-C", repo, "show", "head", "change-0.txt"),
         capture_output=True,
         text=True,
         check=False,
@@ -1018,7 +1162,7 @@ def test_reviewer_git_rejects_untracked_file_overrides(
 
 
 def test_reviewer_git_forces_submodule_changes_visible(tmp_path: Path):
-    repo, _, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     captured = tmp_path / "captured-git-arguments"
     fake_git = tmp_path / "fake-git"
     fake_git.write_text(
@@ -1035,29 +1179,30 @@ Path({str(captured)!r}).write_text(
     )
     fake_git.chmod(0o700)
     wrapper = tmp_path / "review-git"
-    _write_reviewer_git_wrapper(wrapper, repo=repo, git_executable=fake_git)
+    _write_reviewer_git_wrapper(
+        wrapper,
+        repo=repo,
+        git_executable=fake_git,
+        base=base,
+        head=head,
+        material_files=["SPEC.md", "change-0.txt"],
+    )
 
-    for command in (
-        ("show", "--format=%s", "--no-patch", head),
-        ("status", "--short"),
-    ):
-        completed = subprocess.run(
-            (wrapper, "-C", repo, *command),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "diff", "0"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
-        assert completed.returncode == 0, completed.stderr
-        arguments = captured.read_text(encoding="utf-8").splitlines()
-        assert "--ignore-submodules=none" in arguments
-        if command[0] == "status":
-            assert "--untracked-files=all" in arguments
+    assert completed.returncode == 0, completed.stderr
+    arguments = captured.read_text(encoding="utf-8").splitlines()
+    assert "--ignore-submodules=none" in arguments
 
 
 def test_reviewer_git_ignores_repository_local_diff_external(tmp_path: Path):
     repo, base, head = _repo(tmp_path)
-    wrapper = _review_git(tmp_path, repo)
+    wrapper = _review_git(tmp_path, repo, base=base, head=head)
     marker = tmp_path / "repository-local-external-diff-ran"
     helper = tmp_path / "repository-local-external-diff"
     helper.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
@@ -1069,7 +1214,7 @@ def test_reviewer_git_ignores_repository_local_diff_external(tmp_path: Path):
     (repo / "base.txt").write_text("changed after commit\n", encoding="utf-8")
 
     completed = subprocess.run(
-        (wrapper, "-C", repo, "diff", "--stat", f"{base}..{head}"),
+        (wrapper, "-C", repo, "diff", "0"),
         capture_output=True,
         text=True,
         check=False,
@@ -1081,7 +1226,7 @@ def test_reviewer_git_ignores_repository_local_diff_external(tmp_path: Path):
 
 def test_reviewer_git_ignores_repository_local_order_file(tmp_path: Path):
     repo, base, head = _repo(tmp_path)
-    wrapper = _review_git(tmp_path, repo)
+    wrapper = _review_git(tmp_path, repo, base=base, head=head)
     subprocess.run(
         (
             "git",
@@ -1096,7 +1241,7 @@ def test_reviewer_git_ignores_repository_local_order_file(tmp_path: Path):
     )
 
     completed = subprocess.run(
-        (wrapper, "-C", repo, "diff", "--stat", f"{base}..{head}"),
+        (wrapper, "-C", repo, "diff", "0"),
         capture_output=True,
         text=True,
         check=False,
@@ -1107,13 +1252,11 @@ def test_reviewer_git_ignores_repository_local_order_file(tmp_path: Path):
 
 def test_reviewer_git_ignores_replace_refs(tmp_path: Path):
     repo, base, approved = _repo(tmp_path)
-    original_subject = _git(
+    original_content = _git(
         repo,
         "--no-replace-objects",
         "show",
-        "--format=%s",
-        "--no-patch",
-        approved,
+        f"{approved}:change-0.txt",
     )
     _git(repo, "--no-replace-objects", "checkout", "-qb", "replacement", base)
     (repo / "replacement.txt").write_text("not approved\n", encoding="utf-8")
@@ -1123,17 +1266,17 @@ def test_reviewer_git_ignores_replace_refs(tmp_path: Path):
     _git(repo, "--no-replace-objects", "checkout", "-q", "--detach", approved)
     _git(repo, "replace", approved, replacement)
     assert _git(repo, "show", "--format=%s", "--no-patch", approved) == "replacement"
-    wrapper = _review_git(tmp_path, repo)
+    wrapper = _review_git(tmp_path, repo, base=base, head=approved)
 
     completed = subprocess.run(
-        (wrapper, "-C", repo, "show", "--format=%s", "--no-patch", approved),
+        (wrapper, "-C", repo, "show", "head", "change-0.txt"),
         capture_output=True,
         text=True,
         check=False,
     )
 
     assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.strip() == original_subject
+    assert completed.stdout.strip() == original_content
 
 
 @pytest.mark.parametrize(

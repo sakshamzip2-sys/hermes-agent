@@ -727,7 +727,10 @@ def _resolved_local_skill_name(
     if directory_name == reserved_name:
         return reserved_name
     declared = frontmatter.get("name", skill_dir.name)
-    return _canonical_skill_name(str(declared))[:MAX_NAME_LENGTH]
+    declared_name = _canonical_skill_name(str(declared))
+    if declared_name == reserved_name:
+        return directory_name[:MAX_NAME_LENGTH]
+    return declared_name[:MAX_NAME_LENGTH]
 
 
 def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
@@ -1419,7 +1422,10 @@ def skill_view(
             # frontmatter name, so `skill_view(name)` must accept it too even
             # when the on-disk directory is a shorter category/alias.
             for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
-                if found_skill_md.parent.name == name:
+                candidate_directory_name = _canonical_skill_name(
+                    found_skill_md.parent.name
+                )
+                if candidate_directory_name == name:
                     _record(found_skill_md.parent, found_skill_md)
                     continue
                 try:
@@ -1427,7 +1433,10 @@ def skill_view(
                     fm, _ = _parse_frontmatter(fm_content)
                 except Exception:
                     fm = {}
-                if fm.get("name") == name:
+                if (
+                    _resolved_local_skill_name(fm, found_skill_md.parent)
+                    == name
+                ):
                     _record(found_skill_md.parent, found_skill_md)
 
             # Strategy 3: legacy flat <name>.md files anywhere under the dir.

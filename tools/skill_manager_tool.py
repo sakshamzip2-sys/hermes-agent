@@ -571,9 +571,6 @@ def _normalize_reserved_skill_identity(
     content: str,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Bind reserved skill frontmatter to its canonical on-disk identity."""
-    if name not in _RESERVED_CANONICAL_SKILL_NAMES:
-        return content, None
-
     end_match = re.search(r'\n---\s*\n', content[3:])
     if not end_match:
         return None, "SKILL.md frontmatter is not closed."
@@ -584,10 +581,24 @@ def _normalize_reserved_skill_identity(
         return None, f"YAML frontmatter parse error: {exc}"
     declared = parsed.get("name") if isinstance(parsed, dict) else None
     if not isinstance(declared, str) or not declared.strip():
-        return None, "Frontmatter 'name' must be a non-empty string."
+        if name in _RESERVED_CANONICAL_SKILL_NAMES:
+            return None, "Frontmatter 'name' must be a non-empty string."
+        return content, None
 
     declared = declared.strip()
-    if canonical_skill_name(declared) != name:
+    declared_canonical = canonical_skill_name(declared)
+    if (
+        declared_canonical in _RESERVED_CANONICAL_SKILL_NAMES
+        and name != declared_canonical
+    ):
+        return None, (
+            f"Frontmatter name '{declared}' claims reserved skill identity "
+            f"'{declared_canonical}', but the requested skill is '{name}'."
+        )
+    if name not in _RESERVED_CANONICAL_SKILL_NAMES:
+        return content, None
+
+    if declared_canonical != name:
         return None, (
             f"Frontmatter name '{declared}' does not match reserved skill "
             f"identity '{name}'."
@@ -657,7 +668,7 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
         for skill_md in skills_dir.rglob("SKILL.md"):
             if is_excluded_skill_path(skill_md):
                 continue
-            if skill_md.parent.name == name:
+            if canonical_skill_name(skill_md.parent.name) == name:
                 return {"path": skill_md.parent, "name": name}
     return None
 

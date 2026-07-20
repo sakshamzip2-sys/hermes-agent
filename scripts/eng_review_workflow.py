@@ -9,6 +9,8 @@ import json
 import math
 import os
 import re
+import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -44,7 +46,6 @@ _REVIEW_GIT_MCP_SERVER = "review_git"
 _REVIEW_GIT_MCP_TOOLS = {
     "mcp__review_git__git_diff",
     "mcp__review_git__git_show",
-    "mcp__review_git__git_status",
 }
 _CLAUDE_TOOLS = {"Workflow", *_REVIEW_GIT_MCP_TOOLS}
 _MANIFEST_JSON_TOKEN = "__OC_REVIEW_MANIFEST_JSON__"
@@ -369,13 +370,30 @@ def _build_claude_command(
     budget: float,
 ) -> list[str]:
     """Build the reviewer command with no shell or host-filesystem tools."""
+    env_executable = Path("/usr/bin/env")
+    _trusted_regular_file(
+        env_executable,
+        label="environment scrubber",
+        executable=True,
+    )
+    isolated_mcp_home = reviewer_mcp_server.parent / "mcp-home"
     mcp_config = json.dumps(
         {
             "mcpServers": {
                 _REVIEW_GIT_MCP_SERVER: {
                     "type": "stdio",
-                    "command": os.fspath(runtime.python_executable),
-                    "args": ["-I", os.fspath(reviewer_mcp_server)],
+                    "command": os.fspath(env_executable),
+                    "args": [
+                        "-i",
+                        f"HOME={isolated_mcp_home}",
+                        "LANG=C.UTF-8",
+                        "LC_ALL=C.UTF-8",
+                        "PATH=/usr/bin:/bin",
+                        "TZ=UTC",
+                        os.fspath(runtime.python_executable),
+                        "-I",
+                        os.fspath(reviewer_mcp_server),
+                    ],
                 }
             }
         },
@@ -572,27 +590,19 @@ def _materialize_candidate(
     *,
     git_executable: str | Path = "git",
 ) -> Path:
-    """Check out the exact candidate tree into an isolated, owner-only worktree.
+    """Bind an owner-only worktree to the exact head without checking out files.
 
-    The reviewer's filesystem view (``--add-dir`` Read/Glob/Grep) and its Git
-    inspection must be derived only from trusted Git objects, never from the
-    mutable operator checkout. ``build_manifest`` rejects a *dirty* operator
-    worktree, but it deliberately does not pass ``--ignored``: an ignored file
-    (matched by ``.gitignore``) can sit in the operator checkout, pass the
-    cleanliness gate, and still be readable by the reviewer through
-    ``--add-dir``. A fresh ``git worktree`` checkout of ``head_sha`` contains
-    only the committed tree, so ignored, untracked, and modified
-    operator-worktree files are structurally absent from what the reviewer
-    sees. Object reads go through the hardened ``_git`` wrapper
-    (``--no-replace-objects``, hooks/fsmonitor disabled, scrubbed ``GIT_*``
-    env), so replacement refs and host git config cannot influence the
-    checkout either.
+    A real checkout can execute repository-local clean/smudge/process filters.
+    The reviewer has no filesystem tools, so only the worktree's Git object
+    binding is needed. ``--no-checkout`` leaves every candidate-controlled byte
+    out of the filesystem while the narrow Git facade reads fixed objects.
     """
     _git(
         operator_repo,
         "worktree",
         "add",
         "--detach",
+        "--no-checkout",
         os.fspath(destination),
         head_sha,
         executable=git_executable,
@@ -601,24 +611,8 @@ def _materialize_candidate(
     checked_out = _resolve_commit(destination, "HEAD", git_executable=git_executable)
     if checked_out != head_sha:
         raise ValueError("candidate checkout HEAD does not match the bound head")
-    # Defense in depth: a fresh checkout is pristine by construction; assert it
-    # so any future regression (e.g. materializing by copy) fails closed instead
-    # of silently leaking untracked/ignored operator files into the review.
-    residue = _git(
-        destination,
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--ignore-submodules=none",
-        "--untracked-files=all",
-        "--ignored=matching",
-        executable=git_executable,
-    ).stdout
-    if residue:
-        raise ValueError(
-            "candidate checkout is not pristine; refusing to expose a worktree "
-            "that carries untracked or ignored files to the reviewer"
-        )
+    if {entry.name for entry in destination.iterdir()} != {".git"}:
+        raise ValueError("candidate object worktree unexpectedly contains checked-out files")
     return destination
 
 
@@ -673,6 +667,9 @@ def _write_reviewer_git_wrapper(
     *,
     repo: Path,
     git_executable: Path,
+    base: str,
+    head: str,
+    material_files: list[str],
 ) -> None:
     """Create the only Git entry point exposed to the untrusted reviewer."""
     repo = repo.resolve(strict=True)
@@ -686,7 +683,10 @@ from pathlib import Path
 
 REPO = Path({str(repo)!r})
 GIT = {os.fspath(git_executable)!r}
-ALLOWED_COMMANDS = {{"diff", "show", "status"}}
+BASE = {base!r}
+HEAD = {head!r}
+MATERIAL_FILES = {material_files!r}
+ALLOWED_COMMANDS = {{"diff", "show"}}
 COMMON_INSPECTION_OPTIONS = {{
     "--abbrev",
     "--binary",
@@ -743,24 +743,6 @@ ALLOWED_EXACT_OPTIONS = {{
         "--parents",
         "--show-notes",
     }},
-    "status": {{
-        "--ahead-behind",
-        "--branch",
-        "--ignored",
-        "--long",
-        "--no-ahead-behind",
-        "--no-column",
-        "--no-renames",
-        "--porcelain",
-        "--renames",
-        "--short",
-        "--show-stash",
-        "--verbose",
-        "-b",
-        "-s",
-        "-v",
-        "-z",
-    }},
 }}
 COMMON_INSPECTION_PREFIXES = (
     "--abbrev=",
@@ -799,12 +781,6 @@ ALLOWED_OPTION_PREFIXES = {{
         "--notes=",
         "--pretty=",
     ),
-    "status": (
-        "--column=",
-        "--ignored=",
-        "--porcelain=",
-        "--renames=",
-    ),
 }}
 
 
@@ -824,6 +800,23 @@ def main() -> int:
     command_args = args[3:]
     if command not in ALLOWED_COMMANDS:
         return reject()
+    if command == "diff":
+        if len(command_args) != 1 or not command_args[0].isdigit():
+            return reject()
+        batch_index = int(command_args[0])
+        start = batch_index * {_FILE_BATCH_SIZE}
+        files = MATERIAL_FILES[start:start + {_FILE_BATCH_SIZE}]
+        if not files or batch_index < 0:
+            return reject()
+        command_args = ["--binary", f"{{BASE}}..{{HEAD}}", "--", *files]
+    elif command == "show":
+        if len(command_args) != 2 or command_args[0] not in {{"base", "head"}}:
+            return reject()
+        revision, path = command_args
+        if path not in MATERIAL_FILES:
+            return reject()
+        bound_sha = BASE if revision == "base" else HEAD
+        command_args = [f"{{bound_sha}}:{{path}}"]
     after_separator = False
     for argument in command_args:
         if not argument or any(character in argument for character in "\\x00\\r\\n"):
@@ -855,12 +848,6 @@ def main() -> int:
             "--no-textconv",
             "--ignore-submodules=none",
         )
-    elif command == "status":
-        safe_command_options = (
-            "--ignore-submodules=none",
-            "--untracked-files=all",
-        )
-
     environment = {{
         "GIT_ATTR_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -924,6 +911,9 @@ def _write_reviewer_mcp_server(
     *,
     reviewer_git: Path,
     repo: Path,
+    material_files: list[str],
+    audit_log: Path,
+    evidence_seed: str,
 ) -> None:
     """Create a narrow stdio MCP facade over the hardened Git wrapper.
 
@@ -931,13 +921,16 @@ def _write_reviewer_mcp_server(
     even in ``dontAsk`` mode. Exposing Bash would therefore let candidate
     instructions read the reviewer's authentication environment. This server
     keeps Bash out of the model tool surface and accepts only structured
-    argument arrays for three read-only Git operations.
+    manifest-bound parameters for two read-only Git operations.
     """
     reviewer_git = reviewer_git.resolve(strict=True)
     repo = repo.resolve(strict=True)
+    audit_log = audit_log.resolve()
     server = f"""#!{Path(sys.executable).resolve()}
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import stat
@@ -948,9 +941,17 @@ from typing import Any
 
 WRAPPER = Path({os.fspath(reviewer_git)!r})
 REPO = Path({os.fspath(repo)!r})
-MAX_ARGUMENTS = 128
-MAX_ARGUMENT_BYTES = 65536
+AUDIT_LOG = Path({os.fspath(audit_log)!r})
+EVIDENCE_SEED = {evidence_seed!r}
+MATERIAL_FILES = {material_files!r}
+BATCH_SIZE = {_FILE_BATCH_SIZE}
 MAX_OUTPUT_BYTES = 4194304
+FORBIDDEN_ENV = {{
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "OC_REVIEW_ATTESTATION_KEY",
+}}
 
 
 def fail(message: str) -> RuntimeError:
@@ -977,27 +978,14 @@ def validate_startup() -> None:
     metadata = REPO.stat()
     if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
         raise fail("review MCP candidate is unsafe")
+    if FORBIDDEN_ENV.intersection(os.environ):
+        raise fail("review MCP inherited a forbidden authentication environment")
+    AUDIT_LOG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if AUDIT_LOG.exists():
+        trusted_file(AUDIT_LOG)
 
 
-def normalize_arguments(arguments: Any) -> list[str]:
-    if arguments is None:
-        return []
-    if not isinstance(arguments, list) or len(arguments) > MAX_ARGUMENTS:
-        raise fail("Git arguments must be a bounded string array")
-    normalized: list[str] = []
-    total = 0
-    for value in arguments:
-        if not isinstance(value, str) or not value:
-            raise fail("Git arguments must be non-empty strings")
-        total += len(value.encode("utf-8"))
-        if total > MAX_ARGUMENT_BYTES or any(char in value for char in "\\x00\\r\\n"):
-            raise fail("Git arguments exceed the review policy")
-        normalized.append(value)
-    return normalized
-
-
-def run_git(command: str, arguments: Any = None) -> str:
-    args = normalize_arguments(arguments)
+def run_git(command: str, *arguments: str) -> bytes:
     environment = {{
         "HOME": os.fspath(REPO),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
@@ -1006,7 +994,7 @@ def run_git(command: str, arguments: Any = None) -> str:
         "TZ": os.environ.get("TZ", "UTC"),
     }}
     completed = subprocess.run(
-        (os.fspath(WRAPPER), "-C", os.fspath(REPO), command, *args),
+        (os.fspath(WRAPPER), "-C", os.fspath(REPO), command, *arguments),
         cwd=REPO,
         env=environment,
         stdin=subprocess.DEVNULL,
@@ -1018,7 +1006,21 @@ def run_git(command: str, arguments: Any = None) -> str:
         raise fail("review Git command was rejected or failed")
     if len(completed.stdout) > MAX_OUTPUT_BYTES:
         raise fail("review Git output is too large; narrow the requested paths")
-    return completed.stdout.decode("utf-8", errors="replace")
+    return completed.stdout
+
+
+def append_audit(record: dict[str, Any]) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    descriptor = os.open(AUDIT_LOG, flags, 0o600)
+    try:
+        metadata = os.fstat(descriptor)
+        if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+            raise fail("review MCP audit log is unsafe")
+        payload = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\\n"
+        os.write(descriptor, payload.encode("utf-8"))
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def build_server():
@@ -1033,19 +1035,34 @@ def build_server():
     )
 
     @mcp.tool()
-    def git_diff(arguments: list[str] | None = None) -> str:
-        \"\"\"Inspect candidate diffs using Git diff arguments and relative paths.\"\"\"
-        return run_git("diff", arguments)
+    def git_diff(batch_index: int) -> str:
+        \"\"\"Inspect one manifest-bound candidate diff batch by zero-based index.\"\"\"
+        if isinstance(batch_index, bool) or not isinstance(batch_index, int):
+            raise fail("batch_index must be an integer")
+        start = batch_index * BATCH_SIZE
+        files = MATERIAL_FILES[start:start + BATCH_SIZE]
+        if batch_index < 0 or not files:
+            raise fail("batch_index is outside the manifest")
+        content = run_git("diff", str(batch_index))
+        digest = hashlib.sha256(content).hexdigest()
+        nonce = hashlib.sha256(
+            f"{{EVIDENCE_SEED}}:{{batch_index}}:{{digest}}".encode()
+        ).hexdigest()
+        record = {{
+            "batchIndex": batch_index,
+            "contentSha256": digest,
+            "evidenceNonce": nonce,
+            "files": files,
+        }}
+        append_audit(record)
+        return json.dumps({{**record, "diff": content.decode("utf-8", errors="replace")}})
 
     @mcp.tool()
-    def git_show(arguments: list[str] | None = None) -> str:
-        \"\"\"Inspect committed candidate objects and files with Git show.\"\"\"
-        return run_git("show", arguments)
-
-    @mcp.tool()
-    def git_status(arguments: list[str] | None = None) -> str:
-        \"\"\"Inspect the pristine candidate worktree status.\"\"\"
-        return run_git("status", arguments)
+    def git_show(revision: str, path: str) -> str:
+        \"\"\"Read one manifest file from the bound base or head revision.\"\"\"
+        if revision not in {{"base", "head"}} or path not in MATERIAL_FILES:
+            raise fail("revision or path is outside the manifest")
+        return run_git("show", revision, path).decode("utf-8", errors="replace")
 
     return mcp
 
@@ -1068,6 +1085,96 @@ if __name__ == "__main__":
 """
     destination.write_text(server, encoding="utf-8")
     destination.chmod(0o500)
+
+
+def _load_inspection_audit(
+    audit_log: Path,
+    *,
+    material_files: list[str],
+) -> list[dict[str, Any]]:
+    """Load one trustworthy evidence record for every manifest diff batch."""
+    if audit_log.is_symlink() or not audit_log.is_file():
+        raise ValueError("review workflow omitted its Git inspection audit")
+    metadata = audit_log.stat()
+    if metadata.st_uid != _current_euid() or metadata.st_mode & 0o077:
+        raise ValueError("review Git inspection audit ownership or mode is unsafe")
+    records: list[dict[str, Any]] = []
+    try:
+        for line in audit_log.read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                raise ValueError
+            records.append(record)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError("review Git inspection audit is malformed") from exc
+
+    expected_batches = math.ceil(len(material_files) / _FILE_BATCH_SIZE)
+    by_index: dict[int, dict[str, Any]] = {}
+    for record in records:
+        index = record.get("batchIndex")
+        expected_files = material_files[index * _FILE_BATCH_SIZE:(index + 1) * _FILE_BATCH_SIZE] if isinstance(index, int) else []
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or index < 0
+            or index >= expected_batches
+            or record.get("files") != expected_files
+            or not _SHA_RE.fullmatch(str(record.get("contentSha256", "")))
+            or not _SHA_RE.fullmatch(str(record.get("evidenceNonce", "")))
+        ):
+            raise ValueError("review Git inspection audit contains an invalid record")
+        prior = by_index.get(index)
+        if prior is not None and prior != record:
+            raise ValueError("review Git inspection audit contains conflicting evidence")
+        by_index[index] = record
+    if set(by_index) != set(range(expected_batches)):
+        raise ValueError("review workflow did not inspect every manifest batch")
+    return [by_index[index] for index in range(expected_batches)]
+
+
+def _validate_inspection_evidence(
+    result: dict[str, Any],
+    audit_records: list[dict[str, Any]],
+) -> None:
+    supplied = result.get("inspectionEvidence")
+    if not isinstance(supplied, list) or supplied != audit_records:
+        raise ValueError("workflow result is not bound to the Git inspection audit")
+
+
+def _run_claude_process(
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    """Run Claude in its own session and reap the entire process group on timeout."""
+    process = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            stdout, stderr = process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            stdout, stderr = process.communicate()
+        raise subprocess.TimeoutExpired(
+            command,
+            timeout,
+            output=stdout or exc.output,
+            stderr=stderr or exc.stderr,
+        ) from exc
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def parse_workflow_result(stdout: str) -> dict[str, Any]:
@@ -1341,6 +1448,8 @@ def main() -> int:
             review_directory = Path(directory)
             reviewer_git = review_directory / "review-git"
             reviewer_mcp_server = review_directory / "review-git-mcp.py"
+            inspection_audit = review_directory / "inspection-audit.jsonl"
+            evidence_seed = secrets.token_hex(32)
             candidate_repo = review_directory / (
                 f"candidate-{os.path.basename(directory).rsplit('-', 1)[-1]}"
             )
@@ -1365,11 +1474,17 @@ def main() -> int:
                     reviewer_git,
                     repo=candidate_repo,
                     git_executable=runtime.git_executable,
+                    base=manifest["base"],
+                    head=manifest["head"],
+                    material_files=manifest["materialFiles"],
                 )
                 _write_reviewer_mcp_server(
                     reviewer_mcp_server,
                     reviewer_git=reviewer_git,
                     repo=candidate_repo,
+                    material_files=manifest["materialFiles"],
+                    audit_log=inspection_audit,
+                    evidence_seed=evidence_seed,
                 )
                 # ``worktree`` is a post-digest field, so repointing it to the
                 # isolated checkout binds the reviewer to Git-derived bytes
@@ -1397,19 +1512,16 @@ def main() -> int:
                     reviewer_mcp_server=reviewer_mcp_server,
                     budget=budget,
                 )
+                (review_directory / "mcp-home").mkdir(mode=0o700)
                 child_env = _reviewer_child_environment(
                     runtime,
                     review_directory / "home",
                 )
-                completed = subprocess.run(
+                completed = _run_claude_process(
                     command,
                     cwd=rendered_path.parent,
                     env=child_env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
                     timeout=workflow_timeout,
-                    check=False,
                 )
                 if completed.returncode != 0:
                     raise ValueError(
@@ -1424,6 +1536,14 @@ def main() -> int:
                     minimum_agents=math.ceil(manifest["totalChangedFiles"] / _FILE_BATCH_SIZE) + 1,
                     expected_model=args.model,
                 )
+                inspection_records = _load_inspection_audit(
+                    inspection_audit,
+                    material_files=manifest["materialFiles"],
+                )
+                _validate_inspection_evidence(result, inspection_records)
+                workflow_trace["inspection_audit_sha256"] = hashlib.sha256(
+                    inspection_audit.read_bytes()
+                ).hexdigest()
             finally:
                 _remove_candidate(
                     repo,

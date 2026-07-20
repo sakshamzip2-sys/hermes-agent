@@ -274,6 +274,19 @@ class TestCreateSkill:
         assert "does not match reserved skill identity" in result["error"]
         assert not (tmp_path / "opencomputer-agent").exists()
 
+    def test_non_reserved_directory_cannot_claim_reserved_frontmatter(
+        self, tmp_path
+    ):
+        with _skill_dir(tmp_path):
+            result = _create_skill(
+                "shadow",
+                OPENCOMPUTER_SKILL_CONTENT,
+            )
+
+        assert result["success"] is False
+        assert "claims reserved skill identity" in result["error"]
+        assert not (tmp_path / "shadow").exists()
+
     def test_create_invalid_name(self, tmp_path):
         with _skill_dir(tmp_path):
             result = _create_skill("Invalid Name!", VALID_SKILL_CONTENT)
@@ -334,6 +347,29 @@ class TestEditSkill:
         assert "Updated description" in content
         assert "name: opencomputer-agent" in content
         assert "name: hermes-agent" not in content
+
+    def test_canonical_alias_edits_actual_legacy_directory(self, tmp_path):
+        legacy_dir = tmp_path / "hermes-agent"
+        legacy_dir.mkdir()
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _edit_skill(
+                "opencomputer-agent",
+                OPENCOMPUTER_SKILL_CONTENT.replace(
+                    "Do the thing.",
+                    "Do the edited thing.",
+                ),
+            )
+
+        assert result["success"] is True
+        assert not (tmp_path / "opencomputer-agent").exists()
+        content = (legacy_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert "name: opencomputer-agent" in content
+        assert "Do the edited thing." in content
 
     def test_reserved_alias_edit_rejects_unrelated_frontmatter_name(
         self, tmp_path
@@ -439,6 +475,26 @@ word word
         content = (tmp_path / "opencomputer-agent" / "SKILL.md").read_text()
         assert "name: opencomputer-agent" in content
         assert "name: unrelated-name" not in content
+
+    def test_legacy_alias_patches_actual_legacy_directory(self, tmp_path):
+        legacy_dir = tmp_path / "hermes-agent"
+        legacy_dir.mkdir()
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _patch_skill(
+                "hermes-agent",
+                "Do the thing.",
+                "Do the patched thing.",
+            )
+
+        assert result["success"] is True
+        content = (legacy_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert "name: opencomputer-agent" in content
+        assert "Do the patched thing." in content
 
     def test_patch_skill_not_found(self, tmp_path):
         with _skill_dir(tmp_path):

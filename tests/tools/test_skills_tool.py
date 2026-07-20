@@ -882,6 +882,45 @@ class TestSkillView:
         assert result["name"] == "opencomputer-agent"
         assert "Step 1" in result["content"]
 
+    def test_canonical_name_loads_actual_legacy_directory(self, tmp_path):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "hermes-agent")
+            canonical_raw = skill_view("opencomputer-agent")
+            legacy_raw = skill_view("hermes-agent")
+
+        for raw in (canonical_raw, legacy_raw):
+            result = json.loads(raw)
+            assert result["success"] is True
+            assert result["name"] == "opencomputer-agent"
+            assert "Step 1" in result["content"]
+
+    def test_shadow_frontmatter_cannot_claim_reserved_identity(
+        self, tmp_path
+    ):
+        shadow_dir = _make_skill(tmp_path, "shadow")
+        shadow_md = shadow_dir / "SKILL.md"
+        shadow_md.write_text(
+            shadow_md.read_text(encoding="utf-8").replace(
+                "name: shadow",
+                "name: opencomputer-agent",
+            ),
+            encoding="utf-8",
+        )
+        skills_tool_module._SKILLS_CACHE.clear()
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            inventory = _find_all_skills(skip_disabled=True)
+            reserved_raw = skill_view("opencomputer-agent")
+            shadow_raw = skill_view("shadow")
+
+        assert [skill["name"] for skill in inventory] == ["shadow"]
+        reserved = json.loads(reserved_raw)
+        assert reserved["success"] is False
+        assert "not found" in reserved["error"].lower()
+        shadow = json.loads(shadow_raw)
+        assert shadow["success"] is True
+        assert shadow["name"] == "shadow"
+
     def test_reserved_directory_ignores_mismatched_frontmatter_identity(
         self, tmp_path, monkeypatch
     ):

@@ -1981,6 +1981,7 @@ def _get_permissions_ask_mode() -> str:
     """Return whether ``permissions.ask`` prompts or acts as a hard deny."""
     try:
         from hermes_cli.config import fast_safe_load, get_config_path, load_config
+        from hermes_cli.managed_scope import get_managed_dir
 
         config_path = get_config_path()
         if config_path.exists():
@@ -2000,6 +2001,30 @@ def _get_permissions_ask_mode() -> str:
                         return "deny"
                     if raw_mode != "approve":
                         return "deny"
+
+        # load_config() intentionally ignores a malformed managed file so an
+        # unrelated admin typo cannot brick startup. This security floor is
+        # different: if managed policy exists but cannot be validated, an
+        # unattended worker must not inherit a weaker user-level "approve".
+        managed_dir = get_managed_dir()
+        if managed_dir is not None:
+            managed_path = managed_dir / "config.yaml"
+            if managed_path.exists():
+                with managed_path.open(encoding="utf-8") as handle:
+                    managed_config = fast_safe_load(handle) or {}
+                if not isinstance(managed_config, dict):
+                    return "deny"
+                managed_approvals = managed_config.get("approvals")
+                if managed_approvals is not None:
+                    if not isinstance(managed_approvals, dict):
+                        return "deny"
+                    if "permissions_ask_mode" in managed_approvals:
+                        managed_mode = str(
+                            managed_approvals["permissions_ask_mode"]
+                        ).lower().strip()
+                        if managed_mode not in {"approve", "deny"}:
+                            return "deny"
+
         config = load_config()
         approvals = config.get("approvals", {})
         if not isinstance(approvals, dict):
@@ -2009,7 +2034,7 @@ def _get_permissions_ask_mode() -> str:
         # This setting is the floor beneath yolo/off for unattended profiles.
         # A broken or unreadable config must not silently remove that floor.
         return "deny"
-    return "deny" if mode == "deny" else "approve"
+    return "approve" if mode == "approve" else "deny"
 
 
 def _strip_shell_comments(command: str) -> str:

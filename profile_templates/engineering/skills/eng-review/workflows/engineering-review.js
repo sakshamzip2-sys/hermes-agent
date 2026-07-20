@@ -19,10 +19,20 @@ const GIT_TOOLS = "__OC_REVIEW_GIT_TOOLS__"
 
 const FINDING_SCHEMA = {
   type: 'object',
-  required: ['lens', 'findings', 'overflow'],
+  required: ['lens', 'findings', 'overflow', 'inspectionEvidence'],
   properties: {
     lens: { type: 'string' },
     overflow: { type: 'boolean' },
+    inspectionEvidence: {
+      type: 'object',
+      required: ['batchIndex', 'contentSha256', 'evidenceNonce', 'files'],
+      properties: {
+        batchIndex: { type: 'integer' },
+        contentSha256: { type: 'string' },
+        evidenceNonce: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } },
+      },
+    },
     findings: {
       type: 'array',
       items: {
@@ -69,8 +79,9 @@ the downstream bubblewrap evaluator. Tests are immutable: weakening,
 deleting, skipping, or narrowing one is an automatic blocking finding. Every
 finding needs a concrete file:line and real output or exact source evidence.
 Inspect the candidate only through these operator-pinned MCP tools: ${GIT_TOOLS}.
-Pass Git options, revisions, and relative paths as the tool's structured
-arguments array. No shell or general filesystem tool is available.`
+git_diff accepts only a zero-based manifest batch_index. git_show accepts only
+revision="base" or revision="head" plus a manifest path. No shell or general
+filesystem tool is available.`
 
 phase('Inventory')
 let inventory
@@ -135,6 +146,9 @@ Exact candidate: ${inventory.base}..${inventory.head}
 Spec: ${inventory.spec}
 This is file batch ${job.batchIndex + 1} of ${FILE_BATCHES.length}.
 Material files in this batch: ${JSON.stringify(job.files)}
+Your first action must be git_diff with batch_index=${job.batchIndex}. Inspect
+the returned diff, then copy its batchIndex, contentSha256, evidenceNonce, and
+files fields exactly into inspectionEvidence.
 Apply every review lens independently within this batch:
 ${LENSES.map((lens) => `- ${lens.key}: ${lens.prompt}`).join('\n')}
 Set lens=batch-${job.batchIndex + 1}. Return at most ${MAX_FINDINGS_PER_LENS} highest-severity
@@ -146,12 +160,12 @@ gap and blocks PASS. Empty findings is valid only after inspection.`, {
   }),
   (result, job) => {
     const lane = `batch-${job.batchIndex + 1}`
-    if (!result) return { lens: lane, verified: [], unverified: [{ reason: 'review agent returned no result' }] }
+    if (!result) return { lens: lane, inspectionEvidence: null, verified: [], unverified: [{ reason: 'review agent returned no result' }] }
     const findings = result.findings || []
     if (result.overflow || findings.length > MAX_FINDINGS_PER_LENS) {
-      return { lens: lane, verified: [], unverified: [{ reason: 'finding bound overflowed; split the review scope' }] }
+      return { lens: lane, inspectionEvidence: result.inspectionEvidence, verified: [], unverified: [{ reason: 'finding bound overflowed; split the review scope' }] }
     }
-    if (findings.length === 0) return { lens: lane, verified: [], unverified: [] }
+    if (findings.length === 0) return { lens: lane, inspectionEvidence: result.inspectionEvidence, verified: [], unverified: [] }
     return parallel(findings.map((finding) => () =>
       agent(`${COMMON}
 You are the adversarial verifier and did not perform the first review. Try to
@@ -166,6 +180,7 @@ Proposed finding: ${JSON.stringify(finding)}`, {
       }).then((verdict) => ({ finding, verdict }))
     )).then((items) => ({
       lens: lane,
+      inspectionEvidence: result.inspectionEvidence,
       verified: items.filter((item) => item && item.verdict && item.verdict.is_real),
       unverified: items.filter((item) => !item || !item.verdict),
     }))
@@ -188,6 +203,7 @@ Panel: ${JSON.stringify(reviewed)}`, {
 
 const verified = reviewed.filter(Boolean).flatMap((item) => item.verified || [])
 const unverified = reviewed.filter(Boolean).flatMap((item) => item.unverified || [])
+const inspectionEvidence = reviewed.filter(Boolean).map((item) => item.inspectionEvidence)
 if (reviewed.filter(Boolean).length !== REVIEW_JOBS.length) {
   unverified.push({ reason: 'one or more review lanes returned no result' })
 }
@@ -200,6 +216,7 @@ if (!synthesis || unverified.length > 0) {
     reason: 'one or more review claims lack independent verification',
     verifiedFindings: verified,
     unverified,
+    inspectionEvidence,
     candidateManifestSha256: EXPECTED_MANIFEST_SHA256,
   }
 }
@@ -209,6 +226,7 @@ if (severe.length > 0 && synthesis.verdict !== 'REJECT') {
     reason: 'critical or high findings are programmatically blocking',
     verifiedFindings: verified,
     unverified: [],
+    inspectionEvidence,
     candidateManifestSha256: EXPECTED_MANIFEST_SHA256,
   }
 }
@@ -218,6 +236,7 @@ if (medium.length > 0 && synthesis.verdict === 'PASS') {
     reason: 'verified medium findings require revision',
     verifiedFindings: verified,
     unverified: [],
+    inspectionEvidence,
     candidateManifestSha256: EXPECTED_MANIFEST_SHA256,
   }
 }
@@ -227,5 +246,6 @@ return {
   reason: synthesis.reason,
   verifiedFindings: verified,
   unverified: [],
+  inspectionEvidence,
   candidateManifestSha256: EXPECTED_MANIFEST_SHA256,
 }
