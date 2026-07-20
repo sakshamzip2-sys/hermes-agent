@@ -42,6 +42,7 @@ import contextvars as _ctxvars
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.skill_utils import canonical_skill_name
 from hermes_constants import get_hermes_home, display_hermes_home
 from utils import atomic_replace, is_truthy_value
 from hermes_cli.config import cfg_get
@@ -577,6 +578,7 @@ def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[st
 
 def _resolve_skill_dir(name: str, category: str = None) -> Path:
     """Build the directory path for a new skill, optionally under a category."""
+    name = canonical_skill_name(name)
     if category:
         return _skills_dir() / category / name
     return _skills_dir() / name
@@ -591,6 +593,7 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
     {"path": Path} or None.
     """
     from agent.skill_utils import get_all_skills_dirs, is_excluded_skill_path
+    name = canonical_skill_name(name)
     for skills_dir in get_all_skills_dirs():
         if not skills_dir.exists():
             continue
@@ -598,7 +601,7 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
             if is_excluded_skill_path(skill_md):
                 continue
             if skill_md.parent.name == name:
-                return {"path": skill_md.parent}
+                return {"path": skill_md.parent, "name": name}
     return None
 
 
@@ -611,6 +614,7 @@ def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
     when profile discovery fails — fail-quiet, the caller falls back to
     the plain "not found" error).
     """
+    name = canonical_skill_name(name)
     matches: List[Tuple[str, Path]] = []
     try:
         from hermes_constants import get_default_hermes_root
@@ -677,6 +681,7 @@ def _skill_not_found_error(name: str, suffix: str = "") -> str:
     (e.g. ``" Create it first with action='create'."``).
     """
     from agent.file_safety import _resolve_active_profile_name
+    name = canonical_skill_name(name)
     active = _resolve_active_profile_name()
     base = f"Skill '{name}' not found in active profile '{active}'."
 
@@ -792,6 +797,7 @@ def _atomic_write_text(file_path: Path, content: str, encoding: str = "utf-8") -
 
 def _create_skill(name: str, content: str, category: str = None) -> Dict[str, Any]:
     """Create a new user skill with SKILL.md content."""
+    name = canonical_skill_name(name)
     # Validate name
     err = _validate_name(name)
     if err:
@@ -860,6 +866,7 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
 
 def _edit_skill(name: str, content: str) -> Dict[str, Any]:
     """Replace the SKILL.md of any existing skill (full rewrite)."""
+    name = canonical_skill_name(name)
     err = _validate_frontmatter(content)
     if err:
         return {"success": False, "error": err}
@@ -1334,6 +1341,9 @@ def skill_manage(
 
     Returns JSON string with results.
     """
+    name = canonical_skill_name(name)
+    if absorbed_into:
+        absorbed_into = canonical_skill_name(absorbed_into)
     preflight = _background_review_preflight(action, name)
     if preflight is not None:
         return json.dumps(preflight, ensure_ascii=False)

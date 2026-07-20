@@ -13307,7 +13307,11 @@ async def get_skill_content(name: str, profile: Optional[str] = None):
             content = skill_md.read_text(encoding="utf-8")
         except OSError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-        return {"name": name, "content": content, "path": str(skill_md)}
+        return {
+            "name": found.get("name", name),
+            "content": content,
+            "path": str(skill_md),
+        }
 
 
 @app.post("/api/skills")

@@ -4426,6 +4426,30 @@ class TestNewEndpoints:
         }
         assert load_config()["skills"]["disabled"] == ["opencomputer-agent"]
 
+    def test_skills_content_legacy_alias_resolves_canonical_skill(self):
+        from tools.skill_manager_tool import _create_skill
+
+        result = _create_skill("opencomputer-agent", """\
+---
+name: opencomputer-agent
+description: Canonical OpenComputer skill.
+---
+
+# OpenComputer
+
+Use the canonical workflow.
+""")
+        assert result["success"] is True
+
+        resp = self.client.get(
+            "/api/skills/content",
+            params={"name": "hermes-agent"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["name"] == "opencomputer-agent"
+        assert "canonical workflow" in resp.json()["content"]
+
     def test_toolsets_list(self):
         resp = self.client.get("/api/tools/toolsets")
         assert resp.status_code == 200

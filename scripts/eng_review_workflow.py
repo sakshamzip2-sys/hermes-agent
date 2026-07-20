@@ -374,6 +374,7 @@ def build_manifest(
         "status",
         "--porcelain=v1",
         "-z",
+        "--ignore-submodules=none",
         executable=git_executable,
     ).stdout:
         raise ValueError("review worktree must be clean so the candidate is exact")
@@ -669,6 +670,8 @@ def main() -> int:
             "--no-textconv",
             "--ignore-submodules=none",
         )
+    elif command == "status":
+        safe_command_options = ("--ignore-submodules=none",)
 
     environment = {{
         "GIT_ATTR_NOSYSTEM": "1",

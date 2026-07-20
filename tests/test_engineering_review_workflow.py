@@ -255,6 +255,46 @@ def test_manifest_cannot_hide_submodule_changes_with_repository_config(
     assert "vendor/module" in manifest["materialFiles"]
 
 
+def test_manifest_rejects_dirty_submodule_even_when_repository_hides_it(
+    tmp_path: Path,
+):
+    repo, base, _ = _repo(tmp_path / "parent")
+    child = tmp_path / "child"
+    child.mkdir(parents=True)
+    _git(child, "init", "-q")
+    _git(child, "config", "user.name", "Review Test")
+    _git(child, "config", "user.email", "review@example.invalid")
+    (child / "tracked.txt").write_text("clean\n", encoding="utf-8")
+    _git(child, "add", "tracked.txt")
+    _git(child, "commit", "-qm", "child")
+    _git(
+        repo,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(child),
+        "vendor/module",
+    )
+    _git(repo, "commit", "-qam", "add submodule")
+    head = _git(repo, "rev-parse", "HEAD")
+    (repo / "vendor" / "module" / "tracked.txt").write_text(
+        "dirty\n",
+        encoding="utf-8",
+    )
+    _git(repo, "config", "diff.ignoreSubmodules", "all")
+
+    with pytest.raises(ValueError, match="worktree must be clean"):
+        build_manifest(
+            repo=repo,
+            repository="Open-Computer-AI/OpenComputerV2",
+            base=base,
+            head=head,
+            spec=Path("SPEC.md"),
+        )
+
+
 def test_rendered_workflow_contains_exact_manifest_and_no_placeholder(tmp_path: Path):
     repo, base, head = _repo(tmp_path)
     manifest = build_manifest(
@@ -722,16 +762,20 @@ Path({str(captured)!r}).write_text(
     wrapper = tmp_path / "review-git"
     _write_reviewer_git_wrapper(wrapper, repo=repo, git_executable=fake_git)
 
-    completed = subprocess.run(
-        (wrapper, "-C", repo, "show", "--format=%s", "--no-patch", head),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    for command in (
+        ("show", "--format=%s", "--no-patch", head),
+        ("status", "--short"),
+    ):
+        completed = subprocess.run(
+            (wrapper, "-C", repo, *command),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
-    assert completed.returncode == 0, completed.stderr
-    arguments = captured.read_text(encoding="utf-8").splitlines()
-    assert "--ignore-submodules=none" in arguments
+        assert completed.returncode == 0, completed.stderr
+        arguments = captured.read_text(encoding="utf-8").splitlines()
+        assert "--ignore-submodules=none" in arguments
 
 
 def test_reviewer_git_ignores_repository_local_diff_external(tmp_path: Path):

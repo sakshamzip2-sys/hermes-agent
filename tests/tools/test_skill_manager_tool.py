@@ -224,6 +224,24 @@ class TestCreateSkill:
         assert result["success"] is False
         assert "already exists" in result["error"]
 
+    def test_legacy_alias_cannot_shadow_canonical_skill(self, tmp_path):
+        with _skill_dir(tmp_path):
+            _create_skill("opencomputer-agent", VALID_SKILL_CONTENT)
+            result = _create_skill("hermes-agent", VALID_SKILL_CONTENT)
+
+        assert result["success"] is False
+        assert "already exists" in result["error"]
+        assert not (tmp_path / "hermes-agent").exists()
+
+    def test_legacy_alias_creates_only_canonical_directory(self, tmp_path):
+        with _skill_dir(tmp_path):
+            result = _create_skill("hermes-agent", VALID_SKILL_CONTENT)
+
+        assert result["success"] is True
+        assert result["path"] == "opencomputer-agent"
+        assert (tmp_path / "opencomputer-agent" / "SKILL.md").exists()
+        assert not (tmp_path / "hermes-agent").exists()
+
     def test_create_invalid_name(self, tmp_path):
         with _skill_dir(tmp_path):
             result = _create_skill("Invalid Name!", VALID_SKILL_CONTENT)
@@ -267,6 +285,17 @@ class TestEditSkill:
             result = _edit_skill("my-skill", VALID_SKILL_CONTENT_2)
         assert result["success"] is True
         content = (tmp_path / "my-skill" / "SKILL.md").read_text()
+        assert "Updated description" in content
+
+    def test_legacy_alias_edits_canonical_skill(self, tmp_path):
+        with _skill_dir(tmp_path):
+            _create_skill("opencomputer-agent", VALID_SKILL_CONTENT)
+            result = _edit_skill("hermes-agent", VALID_SKILL_CONTENT_2)
+
+        assert result["success"] is True
+        content = (
+            tmp_path / "opencomputer-agent" / "SKILL.md"
+        ).read_text()
         assert "Updated description" in content
 
     def test_edit_nonexistent_skill(self, tmp_path):
