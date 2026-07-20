@@ -56,11 +56,13 @@ _MANIFEST_JSON_TOKEN = "__OC_REVIEW_MANIFEST_JSON__"
 _MANIFEST_SHA_TOKEN = "__OC_REVIEW_MANIFEST_SHA256__"
 _GIT_TOOLS_TOKEN = "__OC_REVIEW_GIT_TOOLS__"
 _RUNTIME_METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
+_RUNTIME_PAYLOAD_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_PAYLOAD"
 _SYSTEMD_RUN = Path("/usr/bin/systemd-run")
 _SYSTEMCTL = Path("/usr/bin/systemctl")
 _CGROUP_SYSTEM_SLICE = Path("/sys/fs/cgroup/system.slice")
 _REVIEW_UNIT_RE = re.compile(r"^opencomputer-review-[0-9]+-[0-9a-f]{16}$")
 _MAX_SPEC_BYTES = 1048576
+_MAX_CHANGED_PATH_BYTES = 2 * 1024 * 1024
 _MAX_DIFF_BYTES = 64 * 1024 * 1024
 _CONTROL_PLANE_PATHS = (
     "plugins/__init__.py",
@@ -207,8 +209,9 @@ def _trusted_python(value: Any) -> Path:
 
 def _load_operator_runtime() -> ReviewRuntime:
     raw_metadata_path = os.environ.pop(_RUNTIME_METADATA_ENV, "")
+    raw_payload = os.environ.pop(_RUNTIME_PAYLOAD_ENV, "")
     metadata_path = Path(raw_metadata_path)
-    if not raw_metadata_path or not metadata_path.is_absolute():
+    if not raw_metadata_path or not metadata_path.is_absolute() or not raw_payload:
         raise ValueError("review wrapper must be invoked through the installed launcher")
     _trusted_regular_file(
         metadata_path,
@@ -227,9 +230,9 @@ def _load_operator_runtime() -> ReviewRuntime:
     ):
         raise ValueError("review runtime directory ownership or mode is unsafe")
     try:
-        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError("review runtime metadata is unreadable") from exc
+        payload = json.loads(raw_payload)
+    except json.JSONDecodeError as exc:
+        raise ValueError("review runtime metadata payload is unreadable") from exc
     if (
         not isinstance(payload, dict)
         or set(payload) != _RUNTIME_METADATA_KEYS
@@ -580,6 +583,9 @@ def _git_stdout_bounded(
                 digest.update(chunk)
                 if retain:
                     payload.extend(chunk)
+        except BaseException:
+            _kill_and_reap(process)
+            raise
         finally:
             selector.close()
             process.stdout.close()
@@ -753,7 +759,7 @@ def build_manifest(
     if b"\0" in spec_bytes:
         raise ValueError("review spec must not contain NUL bytes")
 
-    changed_raw = _git(
+    changed_raw, _ = _git_stdout_bounded(
         repo,
         "diff",
         "--name-only",
@@ -761,7 +767,10 @@ def build_manifest(
         "--ignore-submodules=none",
         f"{base_sha}...{head_sha}",
         executable=git_executable,
-    ).stdout
+        max_bytes=_MAX_CHANGED_PATH_BYTES,
+        retain=True,
+        limit_label="candidate changed-file list",
+    )
     changed_files = [item.decode("utf-8") for item in changed_raw.split(b"\0") if item]
     if not changed_files:
         raise ValueError("candidate has no changed files to review")
@@ -1410,6 +1419,11 @@ def run_git(command: str, *arguments: str) -> bytes:
                 process.kill()
                 process.wait()
                 raise fail("review Git output is too large; narrow the requested paths")
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        raise
     finally:
         selector.close()
         process.stdout.close()

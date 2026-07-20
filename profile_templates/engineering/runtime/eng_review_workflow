@@ -15,6 +15,7 @@ from pathlib import Path
 
 METADATA_NAME = "review-runtime.json"
 METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
+METADATA_PAYLOAD_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_PAYLOAD"
 METADATA_KEYS = {
     "schema_version",
     "operator_root",
@@ -319,13 +320,14 @@ try:
     environment["HOME"] = os.fspath(profile_home)
     environment["HERMES_HOME"] = os.fspath(profile_home)
     environment[METADATA_ENV] = os.fspath(metadata_path)
+    environment[METADATA_PAYLOAD_ENV] = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
     environment["PATH"] = ":".join(sorted(trusted_paths))
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
-    pycache = runtime_dir / "pycache-empty"
-    pycache.mkdir(mode=0o700, exist_ok=True)
-    pycache.chmod(0o700)
-    if not trusted_directory(pycache, owner_only=True) or any(pycache.iterdir()):
-        fail()
     if not all(
         hasattr(os, name) for name in ("memfd_create", "MFD_ALLOW_SEALING")
     ) or not all(
@@ -379,22 +381,24 @@ try:
             os.fspath(python),
             "-I",
             "-B",
-            "-X",
-            f"pycache_prefix={pycache}",
             f"/proc/self/fd/{archive_fd}",
             *sys.argv[1:],
         )
-        completed = subprocess.run(
-            command,
-            env=environment,
-            stdin=None,
-            stdout=None,
-            stderr=None,
-            pass_fds=(archive_fd,),
-            check=False,
+        python_fd = os.open(
+            python.resolve(strict=True),
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
         )
+        os.set_inheritable(archive_fd, True)
+        os.set_inheritable(python_fd, True)
+        try:
+            os.execve(
+                f"/proc/self/fd/{python_fd}",
+                command,
+                environment,
+            )
+        finally:
+            os.close(python_fd)
     finally:
         os.close(archive_fd)
-    raise SystemExit(completed.returncode)
 except (json.JSONDecodeError, OSError, ValueError):
     fail()
