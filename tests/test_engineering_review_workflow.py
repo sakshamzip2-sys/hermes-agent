@@ -196,20 +196,71 @@ def test_trusted_python_allows_owner_trusted_venv_symlink(tmp_path: Path):
     assert review_workflow_module._trusted_python(str(python)) == python
 
 
-def test_trusted_python_rejects_group_writable_parent(tmp_path: Path):
+def test_trusted_python_rejects_group_writable_ancestor(tmp_path: Path):
     target_dir = tmp_path / "runtime"
     target_dir.mkdir()
     target = target_dir / "python-real"
     target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     target.chmod(0o700)
-    venv_dir = tmp_path / "venv" / "bin"
+    venv_root = tmp_path / "venv"
+    venv_dir = venv_root / "bin"
     venv_dir.mkdir(parents=True)
     python = venv_dir / "python"
     python.symlink_to(target)
-    venv_dir.chmod(0o770)
+    venv_root.chmod(0o770)
 
-    with pytest.raises(ValueError, match="parent ownership or mode"):
+    with pytest.raises(ValueError, match="ancestor ownership or mode"):
         review_workflow_module._trusted_python(str(python))
+
+
+def test_trusted_python_rejects_symlinked_target_ancestor(tmp_path: Path):
+    canonical_dir = tmp_path / "runtime-versioned"
+    canonical_dir.mkdir()
+    target = canonical_dir / "python-real"
+    target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target.chmod(0o700)
+    alias = tmp_path / "runtime-current"
+    alias.symlink_to(canonical_dir, target_is_directory=True)
+    venv_dir = tmp_path / "venv" / "bin"
+    venv_dir.mkdir(parents=True)
+    python = venv_dir / "python"
+    python.symlink_to(alias / "python-real")
+
+    with pytest.raises(ValueError, match="directly to its canonical target"):
+        review_workflow_module._trusted_python(str(python))
+
+
+def test_build_command_revalidates_python_symlink(tmp_path: Path):
+    target = tmp_path / "python-real"
+    target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target.chmod(0o700)
+    python = tmp_path / "python"
+    python.symlink_to(target)
+    runtime = ReviewRuntime(
+        profile_home=tmp_path,
+        operator_root=tmp_path,
+        workflow=tmp_path / "workflow.js",
+        python_executable=python,
+        git_executable=Path(sys.executable).resolve(),
+        claude_executable=Path(sys.executable).resolve(),
+        bwrap_executable=Path(sys.executable).resolve(),
+        ssh_executable=Path(sys.executable).resolve(),
+        scp_executable=Path(sys.executable).resolve(),
+    )
+    replacement = tmp_path / "replacement"
+    replacement.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    replacement.chmod(0o700)
+    python.unlink()
+    python.symlink_to(replacement.parent / "alias" / "python")
+
+    with pytest.raises((FileNotFoundError, ValueError)):
+        _build_claude_command(
+            runtime,
+            prompt="review",
+            model="claude-opus-4-8",
+            reviewer_mcp_server=tmp_path / "review-git-mcp.py",
+            budget=1.0,
+        )
 
 
 def test_manifest_binds_unchanged_spec_from_exact_head(tmp_path: Path):
@@ -633,11 +684,8 @@ def test_reviewer_child_has_isolated_home_and_only_structured_git_tools(
     assert "Grep" not in command
     assert "--add-dir" not in command
     allowed_index = command.index("--allowedTools")
-    allowed_tail = command[
-        allowed_index + 1:command.index("--permission-mode")
-    ]
-    assert allowed_tail[0] == "Workflow"
-    assert set(allowed_tail[1:]) == _REVIEW_GIT_MCP_TOOLS
+    assert set(command[allowed_index + 1].split(",")) == _CLAUDE_TOOLS
+    assert command[allowed_index + 2] == "--permission-mode"
     mcp_config = json.loads(command[command.index("--mcp-config") + 1])
     review_git = mcp_config["mcpServers"]["review_git"]
     assert review_git["alwaysLoad"] is True
@@ -649,6 +697,49 @@ def test_reviewer_child_has_isolated_home_and_only_structured_git_tools(
     ]
     assert review_git["args"][0] == "-i"
     assert not any("ANTHROPIC" in argument for argument in review_git["args"])
+
+
+def test_candidate_cannot_execute_its_own_review_control_plane(tmp_path: Path):
+    repo, _base, head = _repo(tmp_path)
+    executable = Path(sys.executable).resolve()
+    runtime = ReviewRuntime(
+        profile_home=tmp_path,
+        operator_root=repo,
+        workflow=repo / "workflow.js",
+        python_executable=executable,
+        git_executable=Path("/usr/bin/git"),
+        claude_executable=executable,
+        bwrap_executable=executable,
+        ssh_executable=executable,
+        scp_executable=executable,
+    )
+
+    with pytest.raises(ValueError, match="cannot execute its own"):
+        review_workflow_module._independent_control_plane_commit(
+            runtime,
+            candidate_head=head,
+        )
+
+
+def test_distinct_control_plane_commit_is_bound(tmp_path: Path):
+    repo, base, _head = _repo(tmp_path)
+    executable = Path(sys.executable).resolve()
+    runtime = ReviewRuntime(
+        profile_home=tmp_path,
+        operator_root=repo,
+        workflow=repo / "workflow.js",
+        python_executable=executable,
+        git_executable=Path("/usr/bin/git"),
+        claude_executable=executable,
+        bwrap_executable=executable,
+        ssh_executable=executable,
+        scp_executable=executable,
+    )
+
+    assert review_workflow_module._independent_control_plane_commit(
+        runtime,
+        candidate_head=base,
+    ) == _git(repo, "rev-parse", "HEAD")
 
 
 def test_materialized_candidate_ignores_operator_worktree_modifications(

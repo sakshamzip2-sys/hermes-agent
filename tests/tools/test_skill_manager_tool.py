@@ -1316,7 +1316,7 @@ class TestExternalSkillMutations:
         assert result["success"] is True
         forget.assert_called_once_with("my-skill")
 
-    def test_category_qualified_background_archive_targets_resolved_sibling(
+    def test_category_qualified_background_archive_rejects_duplicate_identity(
         self, tmp_path
     ):
         for category in ("category-a", "category-b"):
@@ -1346,10 +1346,38 @@ class TestExternalSkillMutations:
                 absorbed_into="umbrella",
             )
 
+        assert result["success"] is False
+        assert "multiple categorized skills" in result["error"]
+        assert (tmp_path / "category-a" / "duplicate" / "SKILL.md").is_file()
+        assert (tmp_path / "category-b" / "duplicate" / "SKILL.md").is_file()
+        assert not (tmp_path / ".archive").exists()
+
+    def test_duplicate_identity_foreground_delete_preserves_shared_telemetry(
+        self, tmp_path
+    ):
+        for category in ("category-a", "category-b"):
+            skill_dir = tmp_path / category / "duplicate"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                VALID_SKILL_CONTENT.replace(
+                    "name: test-skill",
+                    "name: duplicate",
+                ),
+                encoding="utf-8",
+            )
+
+        with (
+            _skill_dir(tmp_path),
+            patch("tools.skill_usage.forget") as forget,
+        ):
+            result = json.loads(
+                skill_manage(action="delete", name="category-a/duplicate")
+            )
+
         assert result["success"] is True
         assert not (tmp_path / "category-a" / "duplicate").exists()
         assert (tmp_path / "category-b" / "duplicate" / "SKILL.md").is_file()
-        assert (tmp_path / ".archive" / "duplicate" / "SKILL.md").is_file()
+        forget.assert_not_called()
 
     def test_background_review_unpinned_skill_not_blocked_by_pin_guard(self, tmp_path):
         """The pin guard must not over-block: an unpinned agent-owned skill is

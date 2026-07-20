@@ -156,15 +156,35 @@ def _trusted_python(value: Any) -> Path:
     if stat.S_ISLNK(metadata.st_mode):
         if metadata.st_uid not in {0, current_euid}:
             raise ValueError("Python executable symlink ownership is unsafe")
+        raw_target = Path(os.readlink(path))
+        direct_target = (
+            raw_target
+            if raw_target.is_absolute()
+            else path.parent / raw_target
+        )
+        if (
+            direct_target.is_symlink()
+            or direct_target.absolute() != direct_target.resolve(strict=True)
+        ):
+            raise ValueError(
+                "Python executable symlink must point directly to its canonical target"
+            )
     elif not stat.S_ISREG(metadata.st_mode):
         raise ValueError("Python executable is not a regular file")
-    parent_metadata = path.parent.stat()
-    if (
-        not stat.S_ISDIR(parent_metadata.st_mode)
-        or parent_metadata.st_uid not in {0, current_euid}
-        or parent_metadata.st_mode & 0o022
-    ):
-        raise ValueError("Python executable parent ownership or mode is unsafe")
+    for ancestor in (path.parent, *path.parent.parents):
+        ancestor_metadata = ancestor.lstat()
+        sticky_root = bool(
+            ancestor_metadata.st_uid == 0
+            and ancestor_metadata.st_mode & stat.S_ISVTX
+        )
+        if (
+            ancestor.is_symlink()
+            or not stat.S_ISDIR(ancestor_metadata.st_mode)
+            or ancestor_metadata.st_uid not in {0, current_euid}
+            or ancestor_metadata.st_mode & 0o022
+            and not sticky_root
+        ):
+            raise ValueError("Python executable ancestor ownership or mode is unsafe")
     _trusted_executable(
         os.fspath(path.resolve(strict=True)),
         label="Python executable target",
@@ -409,6 +429,7 @@ def _build_claude_command(
         label="environment scrubber",
         executable=True,
     )
+    python_executable = _trusted_python(os.fspath(runtime.python_executable))
     isolated_mcp_home = reviewer_mcp_server.parent / "mcp-home"
     mcp_config = json.dumps(
         {
@@ -424,7 +445,7 @@ def _build_claude_command(
                         "LC_ALL=C.UTF-8",
                         "PATH=/usr/bin:/bin",
                         "TZ=UTC",
-                        os.fspath(runtime.python_executable),
+                        os.fspath(python_executable),
                         "-I",
                         os.fspath(reviewer_mcp_server),
                     ],
@@ -445,8 +466,7 @@ def _build_claude_command(
         "--tools",
         ",".join(sorted(_CLAUDE_TOOLS)),
         "--allowedTools",
-        "Workflow",
-        *sorted(_REVIEW_GIT_MCP_TOOLS),
+        ",".join(sorted(_CLAUDE_TOOLS)),
         "--permission-mode",
         "dontAsk",
         "--setting-sources",
@@ -1699,6 +1719,29 @@ def _validated_workflow_limits(
     return budget, requested_timeout
 
 
+def _independent_control_plane_commit(
+    runtime: ReviewRuntime,
+    *,
+    candidate_head: str,
+) -> str:
+    """Bind receipts to a trusted Git commit distinct from the candidate."""
+    result = _git(
+        runtime.operator_root,
+        "rev-parse",
+        "HEAD",
+        check=False,
+        executable=runtime.git_executable,
+    )
+    if result.returncode != 0:
+        raise ValueError("review control plane commit could not be verified")
+    control_plane_commit = result.stdout.decode("ascii", errors="strict").strip()
+    if not _GIT_SHA_RE.fullmatch(control_plane_commit):
+        raise ValueError("review control plane commit is invalid")
+    if control_plane_commit == candidate_head:
+        raise ValueError("candidate cannot execute its own review control plane")
+    return control_plane_commit
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True)
@@ -1722,6 +1765,10 @@ def main() -> int:
             head=args.head,
             spec=args.spec,
             git_executable=runtime.git_executable,
+        )
+        control_plane_commit = _independent_control_plane_commit(
+            runtime,
+            candidate_head=manifest["head"],
         )
         budget, workflow_timeout = _validated_workflow_limits(
             args.kind, args.max_budget_usd, args.timeout
@@ -1893,12 +1940,18 @@ def main() -> int:
                     "evidence": workflow_trace["workflow_output_sha256"],
                 },
                 {
+                    "name": "independent-control-plane",
+                    "passed": True,
+                    "evidence": control_plane_commit,
+                },
+                {
                     "name": "claude-initialization-model",
                     "passed": True,
                     "evidence": workflow_trace.get("observed_model") or args.model,
                 },
             ],
             details={
+                "control_plane_commit": control_plane_commit,
                 "manifest": manifest,
                 "workflow_result": result,
                 "workflow_trace": workflow_trace,
@@ -1916,6 +1969,7 @@ def main() -> int:
                 {
                     "verdict": "PASS",
                     "candidate_manifest_sha256": manifest["manifestSha256"],
+                    "control_plane_commit": control_plane_commit,
                     "evaluation_suite": _EVALUATION_SUITE,
                     "model": args.model,
                     "receipt_path": str(receipt_path),

@@ -45,6 +45,8 @@ def test_versioned_review_workflow_has_bounded_adversarial_fanout():
     assert "operator-pinned MCP tools: ${GIT_TOOLS}" in text
     assert "structured" in text
     assert "No shell or general filesystem tool is available." in text
+    assert text.count("allowedTools: REVIEW_TOOLS") == 2
+    assert text.count("allowedTools: []") == 1
     assert "Edit" not in text
     assert "Write" not in text
 

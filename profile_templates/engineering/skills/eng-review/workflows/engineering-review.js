@@ -102,6 +102,7 @@ git_spec accepts no parameters and returns the committed specification plus
 its audit evidence. git_diff accepts only a zero-based manifest batch_index. git_show accepts only
 revision="base" or revision="head" plus a manifest path.
 No shell or general filesystem tool is available.`
+const REVIEW_TOOLS = GIT_TOOLS.split(',').map((tool) => tool.trim()).filter(Boolean)
 
 phase('Inventory')
 let inventory
@@ -178,6 +179,7 @@ findings. Set overflow=true if additional findings exist; overflow is an evidenc
 gap and blocks PASS. Empty findings is valid only after inspection.`, {
     label: `review:batch-${job.batchIndex + 1}`,
     phase: 'Review',
+    allowedTools: REVIEW_TOOLS,
     schema: FINDING_SCHEMA,
   }),
   (result, job) => {
@@ -201,6 +203,7 @@ committed specification when evaluating this finding.
 Proposed finding: ${JSON.stringify(finding)}`, {
         label: `adversarial:${lane}`,
         phase: 'Verify',
+        allowedTools: REVIEW_TOOLS,
         schema: VERIFICATION_SCHEMA,
       }).then((verdict) => ({ finding, verdict }))
     )).then((items) => {
@@ -233,6 +236,7 @@ Inventory: ${JSON.stringify(inventory)}
 Panel: ${JSON.stringify(reviewed)}`, {
   label: 'synthesize:verdict',
   phase: 'Synthesize',
+  allowedTools: [],
   schema: SYNTHESIS_SCHEMA,
 })
 

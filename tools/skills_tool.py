@@ -955,13 +955,21 @@ def _find_plugin_skills(
     return [skill for skill in skills if skill["name"]]
 
 
-def _registered_plugin_skill_exists(name: str) -> bool:
-    """Return whether plugin dispatch would claim this qualified skill name."""
+def _registered_plugin_skill_path(name: str) -> Path | None:
+    """Resolve the exact plugin source that dispatch would otherwise claim."""
     try:
         from hermes_cli.plugins import discover_plugins, get_plugin_manager
 
         discover_plugins()
-        return get_plugin_manager().find_plugin_skill(name) is not None
+        manager = get_plugin_manager()
+        path = manager.find_plugin_skill(name)
+        if path is None:
+            return None
+        resolved = Path(path)
+        if not resolved.is_file():
+            manager.remove_plugin_skill(name)
+            return None
+        return resolved
     except Exception as exc:
         logger.warning("Could not inspect plugin skill registry", exc_info=True)
         raise RuntimeError("plugin skill registry inspection failed") from exc
@@ -2110,6 +2118,8 @@ def _skill_view_with_bump(args, **kw):
     # Qualified plugin skills use the same disabled/profile-scope gates through
     # the filtered plugin catalog. The check reuses canonical offer catalogs so
     # model-facing direct loads cannot bypass a curated profile.
+    plugin_source: tuple[Path, str, str] | None = None
+    dispatch_name = name
     if name:
         try:
             from agent.skill_utils import resolve_profile_skill_scope
@@ -2119,7 +2129,7 @@ def _skill_view_with_bump(args, **kw):
                     s["name"]
                     for s in _find_plugin_skills(filter_compatibility=False)
                 }
-                plugin_registered = _registered_plugin_skill_exists(name)
+                plugin_path = _registered_plugin_skill_path(name)
                 namespace, bare = name.split(":", 1)
                 local_name = (
                     f"{namespace}/{_canonical_skill_name(bare)}"
@@ -2127,12 +2137,22 @@ def _skill_view_with_bump(args, **kw):
                     else ""
                 )
                 local_visible = bool(local_name and _local_visible(local_name))
-                if (
-                    plugin_registered
-                    and name not in plugin_visible
-                    or not plugin_registered
-                    and not local_visible
-                ):
+                if plugin_path is not None and name not in plugin_visible:
+                    return json.dumps(
+                        {
+                            "success": False,
+                            "error": (
+                                f"skill {name!r} is unavailable or is not in this "
+                                "profile's curated skill set."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+                if plugin_path is not None:
+                    plugin_source = (plugin_path, namespace, bare)
+                elif local_visible:
+                    dispatch_name = local_name
+                else:
                     return json.dumps(
                         {
                             "success": False,
@@ -2165,9 +2185,20 @@ def _skill_view_with_bump(args, **kw):
                 },
                 ensure_ascii=False,
             )
-    result = skill_view(
-        name, file_path=args.get("file_path"), task_id=kw.get("task_id")
-    )
+    if plugin_source is not None:
+        plugin_path, namespace, bare = plugin_source
+        result = _serve_plugin_skill(
+            plugin_path,
+            namespace,
+            bare,
+            session_id=kw.get("task_id"),
+        )
+    else:
+        result = skill_view(
+            dispatch_name,
+            file_path=args.get("file_path"),
+            task_id=kw.get("task_id"),
+        )
     try:
         parsed = json.loads(result)
         if isinstance(parsed, dict) and parsed.get("success"):

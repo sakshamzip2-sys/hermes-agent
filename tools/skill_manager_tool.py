@@ -314,6 +314,17 @@ def _background_review_write_guard(
     except Exception:
         return None
 
+    duplicate = _find_skill(name)
+    if duplicate and duplicate.get("error"):
+        return {
+            "success": False,
+            "error": (
+                f"Refusing background curator {action} for skill '{name}': "
+                "multiple categorized skills share this telemetry identity. "
+                "Rename the duplicates before autonomous maintenance."
+            ),
+        }
+
     # Pin must be respected by autonomous maintenance. The curator already
     # skips pinned skills from every auto-transition; the background review
     # fork is the same kind of autonomous, no-user-present actor, so it must
@@ -1540,11 +1551,14 @@ def skill_manage(
     if gate_result is not None:
         return gate_result
 
-    telemetry_identity = name
+    telemetry_identity: Optional[str] = name
     if action != "create":
         telemetry_target = _find_skill(name)
         if telemetry_target and not telemetry_target.get("error"):
             telemetry_identity = _existing_skill_identity(telemetry_target)
+            duplicate = _find_skill(telemetry_identity)
+            if duplicate and duplicate.get("error"):
+                telemetry_identity = None
 
     if action == "create":
         if not content:
@@ -1600,12 +1614,13 @@ def skill_manage(
                 if is_background_review():
                     mark_agent_created(name)
             elif action in {"patch", "edit", "write_file", "remove_file"}:
-                bump_patch(telemetry_identity)
+                if telemetry_identity:
+                    bump_patch(telemetry_identity)
             elif action == "delete":
                 # A recoverable curator archive (routed through archive_skill)
                 # keeps its usage record as STATE_ARCHIVED so `hermes curator
                 # status`/`restore` still see it. Only a hard delete forgets.
-                if not result.get("_archived"):
+                if not result.get("_archived") and telemetry_identity:
                     forget(telemetry_identity)
         except Exception:
             pass

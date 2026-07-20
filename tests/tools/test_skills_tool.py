@@ -560,7 +560,9 @@ class TestSkillSearch:
             skills_tool_module, "_find_plugin_skills", lambda **_kwargs: []
         )
         monkeypatch.setattr(
-            skills_tool_module, "_registered_plugin_skill_exists", lambda _name: True
+            skills_tool_module,
+            "_registered_plugin_skill_path",
+            lambda _name: Path("/plugin/skill.md"),
         )
         monkeypatch.setattr(
             skills_tool_module,
@@ -589,20 +591,22 @@ class TestSkillSearch:
             skills_tool_module, "_find_plugin_skills", lambda **_kwargs: []
         )
         monkeypatch.setattr(
-            skills_tool_module, "_registered_plugin_skill_exists", lambda _name: False
+            skills_tool_module, "_registered_plugin_skill_path", lambda _name: None
         )
         monkeypatch.setattr(
             skills_tool_module,
             "_find_all_skills",
             lambda: [{"name": "skill", "category": "namespace"}],
         )
-        monkeypatch.setattr(
-            skills_tool_module,
-            "skill_view",
-            lambda *_args, **_kwargs: json.dumps(
+        dispatched: list[str] = []
+
+        def load_local(name, **_kwargs):
+            dispatched.append(name)
+            return json.dumps(
                 {"success": True, "name": "skill", "content": "local"}
-            ),
-        )
+            )
+
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_local)
 
         result = json.loads(
             skills_tool_module._skill_view_with_bump({"name": "namespace:skill"})
@@ -610,6 +614,49 @@ class TestSkillSearch:
 
         assert result["success"] is True
         assert result["content"] == "local"
+        assert dispatched == ["namespace/skill"]
+
+    def test_stale_plugin_registration_is_removed_before_local_fallback(
+        self, tmp_path, monkeypatch
+    ):
+        removed: list[str] = []
+        missing = tmp_path / "missing-plugin-skill.md"
+
+        class FakePluginManager:
+            def find_plugin_skill(self, _name):
+                return missing
+
+            def remove_plugin_skill(self, name):
+                removed.append(name)
+
+        monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_plugin_manager", lambda: FakePluginManager()
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda **_kwargs: []
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [{"name": "skill", "category": "namespace"}],
+        )
+        dispatched: list[str] = []
+
+        def load_local(name, **_kwargs):
+            dispatched.append(name)
+            return json.dumps(
+                {"success": True, "name": "skill", "content": "local"}
+            )
+
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_local)
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump({"name": "namespace:skill"})
+        )
+
+        assert result["success"] is True
+        assert removed == ["namespace:skill"]
+        assert dispatched == ["namespace/skill"]
 
     def test_plugin_model_view_fails_closed_when_discovery_fails(self, monkeypatch):
         loaded = False
