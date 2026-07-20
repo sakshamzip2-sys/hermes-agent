@@ -2070,8 +2070,15 @@ def _skill_view_with_bump(args, **kw):
                         },
                         ensure_ascii=False,
                     )
-        except Exception:  # noqa: BLE001 — scope check must never break a view
-            pass
+        except Exception:  # noqa: BLE001 — authorization failures deny the view
+            logger.warning("Could not verify model skill access", exc_info=True)
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": "Unable to verify skill access.",
+                },
+                ensure_ascii=False,
+            )
     result = skill_view(
         name, file_path=args.get("file_path"), task_id=kw.get("task_id")
     )

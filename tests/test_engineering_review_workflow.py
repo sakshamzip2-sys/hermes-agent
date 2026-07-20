@@ -226,6 +226,35 @@ def test_manifest_ignores_replace_refs_and_inherited_git_environment(
     assert not external_marker.exists()
 
 
+def test_manifest_cannot_hide_submodule_changes_with_repository_config(
+    tmp_path: Path,
+):
+    repo, base, _ = _repo(tmp_path)
+    gitlink_target = _git(repo, "rev-parse", "HEAD")
+    _git(
+        repo,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000",
+        gitlink_target,
+        "vendor/module",
+    )
+    _git(repo, "commit", "-qm", "add gitlink")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "config", "diff.ignoreSubmodules", "all")
+
+    manifest = build_manifest(
+        repo=repo,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=head,
+        spec=Path("SPEC.md"),
+    )
+
+    assert "vendor/module" in manifest["materialFiles"]
+
+
 def test_rendered_workflow_contains_exact_manifest_and_no_placeholder(tmp_path: Path):
     repo, base, head = _repo(tmp_path)
     manifest = build_manifest(
@@ -649,7 +678,12 @@ Path({str(captured)!r}).write_text(
 
 @pytest.mark.parametrize(
     "file_option",
-    ("-O/etc/hosts", "--output=/tmp/reviewer-output", "--pathspec-from-file=/etc/hosts"),
+    (
+        "-O/etc/hosts",
+        "--ignore-submodules=all",
+        "--output=/tmp/reviewer-output",
+        "--pathspec-from-file=/etc/hosts",
+    ),
 )
 def test_reviewer_git_rejects_file_taking_options(
     tmp_path: Path,
@@ -666,6 +700,38 @@ def test_reviewer_git_rejects_file_taking_options(
     )
 
     assert completed.returncode == 2
+
+
+def test_reviewer_git_forces_submodule_changes_visible(tmp_path: Path):
+    repo, _, head = _repo(tmp_path)
+    captured = tmp_path / "captured-git-arguments"
+    fake_git = tmp_path / "fake-git"
+    fake_git.write_text(
+        f"""#!{os.sys.executable}
+import sys
+from pathlib import Path
+
+Path({str(captured)!r}).write_text(
+    "\\n".join(sys.argv[1:]) + "\\n",
+    encoding="utf-8",
+)
+""",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o700)
+    wrapper = tmp_path / "review-git"
+    _write_reviewer_git_wrapper(wrapper, repo=repo, git_executable=fake_git)
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "show", "--format=%s", "--no-patch", head),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    arguments = captured.read_text(encoding="utf-8").splitlines()
+    assert "--ignore-submodules=none" in arguments
 
 
 def test_reviewer_git_ignores_repository_local_diff_external(tmp_path: Path):

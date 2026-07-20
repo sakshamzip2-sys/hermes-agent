@@ -515,6 +515,37 @@ class TestSkillSearch:
         assert result["success"] is False
         assert "unavailable" in result["error"]
 
+    def test_plugin_model_view_fails_closed_when_discovery_fails(self, monkeypatch):
+        loaded = False
+
+        def fail_discovery(**_kwargs):
+            raise RuntimeError("/secret/plugin/path")
+
+        def load_skill(*_args, **_kwargs):
+            nonlocal loaded
+            loaded = True
+            return json.dumps({"success": True})
+
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_plugin_skills",
+            fail_discovery,
+        )
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_skill)
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump(
+                {"name": "superpowers:writing-plans"}
+            )
+        )
+
+        assert result == {
+            "success": False,
+            "error": "Unable to verify skill access.",
+        }
+        assert "/secret/plugin/path" not in json.dumps(result)
+        assert loaded is False
+
     def test_named_plugin_view_bypasses_offer_time_environment_filter(
         self, tmp_path, monkeypatch
     ):

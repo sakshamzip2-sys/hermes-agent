@@ -394,6 +394,7 @@ def build_manifest(
         "diff",
         "--name-only",
         "-z",
+        "--ignore-submodules=none",
         f"{base_sha}...{head_sha}",
         executable=git_executable,
     ).stdout
@@ -411,6 +412,7 @@ def build_manifest(
         "--binary",
         "--no-ext-diff",
         "--no-textconv",
+        "--ignore-submodules=none",
         f"{base_sha}...{head_sha}",
         executable=git_executable,
     ).stdout
@@ -585,7 +587,6 @@ COMMON_INSPECTION_PREFIXES = (
     "--dst-prefix=",
     "--find-copies=",
     "--find-renames=",
-    "--ignore-submodules=",
     "--inter-hunk-context=",
     "--line-prefix=",
     "--relative=",
@@ -663,7 +664,11 @@ def main() -> int:
 
     safe_command_options = ()
     if command in {{"diff", "show"}}:
-        safe_command_options = ("--no-ext-diff", "--no-textconv")
+        safe_command_options = (
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+        )
 
     environment = {{
         "GIT_ATTR_NOSYSTEM": "1",
