@@ -4046,6 +4046,7 @@ class TestRunConversation:
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
             patch.object(agent, "_try_activate_fallback", return_value=False) as fallback,
+            patch.object(agent, "_emit_status") as emit_status,
         ):
             result = agent.run_conversation("hello")
 
@@ -4053,6 +4054,11 @@ class TestRunConversation:
         assert result["failed"] is True
         assert result["failure_reason"] == FailoverReason.timeout.value
         assert "instead of remaining in progress" in result["final_response"]
+        assert result["error"] == "The upstream model provider timed out. Please retry shortly."
+        assert all(
+            "origin response timeout" not in str(call)
+            for call in emit_status.call_args_list
+        )
         assert agent.client.chat.completions.create.call_count == 1
         fallback.assert_called_once_with(reason=FailoverReason.timeout)
 

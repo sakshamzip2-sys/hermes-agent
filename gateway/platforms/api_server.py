@@ -4250,16 +4250,20 @@ class APIServerAdapter(BasePlatformAdapter):
             }
             if finish_reason != "stop":
                 finish_chunk["choices"][0]["delta"] = {}
+                # Every client-visible terminal error field must use the same
+                # safe summary as the visible delta. Raw provider text can
+                # contain router hosts, account metadata, or secret material.
+                public_error = _humanize_agent_error(err_msg or "")
                 if err_msg:
                     finish_chunk["error"] = {
-                        "message": err_msg,
-                        "type": type(agent_error).__name__ if agent_error else "agent_error",
+                        "message": public_error,
+                        "type": "agent_error",
                     }
                 finish_chunk["hermes"] = {
                     "completed": completed,
                     "partial": is_partial,
                     "failed": is_failed,
-                    "error": err_msg,
+                    "error": public_error,
                     "error_code": "output_truncated" if finish_reason == "length" else "agent_error",
                 }
             await response.write(f"data: {json.dumps(finish_chunk)}\n\n".encode())

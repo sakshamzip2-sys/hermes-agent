@@ -3313,10 +3313,8 @@ def run_conversation(
                 # browser leaves its Thinking state.
                 if _immediate_upstream_timeout:
                     agent._flush_status_buffer()
-                    _final_summary = agent._summarize_api_error(api_error)
                     agent._emit_status(
-                        f"❌ Upstream proxy timed out; no usable fallback provider is available — "
-                        f"{_final_summary}"
+                        "❌ Upstream proxy timed out; no usable fallback provider is available."
                     )
                     agent._persist_session(messages, conversation_history)
                     _final_response = (
@@ -3330,7 +3328,7 @@ def run_conversation(
                         "api_calls": api_call_count,
                         "completed": False,
                         "failed": True,
-                        "error": _final_summary,
+                        "error": "The upstream model provider timed out. Please retry shortly.",
                         "failure_reason": classified.reason.value,
                     }
 
