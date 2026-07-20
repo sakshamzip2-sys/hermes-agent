@@ -331,6 +331,7 @@ def test_rendered_workflow_contains_exact_manifest_and_no_placeholder(tmp_path: 
 def test_wrapper_rejects_dirty_or_oversized_candidate(tmp_path: Path):
     repo, base, head = _repo(tmp_path / "dirty")
     (repo / "dirty.txt").write_text("not committed\n", encoding="utf-8")
+    _git(repo, "config", "status.showUntrackedFiles", "no")
     with pytest.raises(ValueError, match="must be clean"):
         build_manifest(
             repo=repo,
@@ -750,6 +751,27 @@ def test_reviewer_git_rejects_file_taking_options(
     assert completed.returncode == 2
 
 
+@pytest.mark.parametrize(
+    "untracked_option",
+    ("-uno", "--untracked-files=no"),
+)
+def test_reviewer_git_rejects_untracked_file_overrides(
+    tmp_path: Path,
+    untracked_option: str,
+):
+    repo, _, _ = _repo(tmp_path)
+    wrapper = _review_git(tmp_path, repo)
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "status", untracked_option),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 2
+
+
 def test_reviewer_git_forces_submodule_changes_visible(tmp_path: Path):
     repo, _, head = _repo(tmp_path)
     captured = tmp_path / "captured-git-arguments"
@@ -784,6 +806,8 @@ Path({str(captured)!r}).write_text(
         assert completed.returncode == 0, completed.stderr
         arguments = captured.read_text(encoding="utf-8").splitlines()
         assert "--ignore-submodules=none" in arguments
+        if command[0] == "status":
+            assert "--untracked-files=all" in arguments
 
 
 def test_reviewer_git_ignores_repository_local_diff_external(tmp_path: Path):

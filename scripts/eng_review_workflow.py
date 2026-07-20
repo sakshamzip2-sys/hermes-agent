@@ -375,6 +375,7 @@ def build_manifest(
         "--porcelain=v1",
         "-z",
         "--ignore-submodules=none",
+        "--untracked-files=all",
         executable=git_executable,
     ).stdout:
         raise ValueError("review worktree must be clean so the candidate is exact")
@@ -565,13 +566,9 @@ ALLOWED_EXACT_OPTIONS = {{
         "--renames",
         "--short",
         "--show-stash",
-        "--untracked-files",
         "--verbose",
         "-b",
         "-s",
-        "-uall",
-        "-uno",
-        "-unormal",
         "-v",
         "-z",
     }},
@@ -618,7 +615,6 @@ ALLOWED_OPTION_PREFIXES = {{
         "--ignored=",
         "--porcelain=",
         "--renames=",
-        "--untracked-files=",
     ),
 }}
 
@@ -671,7 +667,10 @@ def main() -> int:
             "--ignore-submodules=none",
         )
     elif command == "status":
-        safe_command_options = ("--ignore-submodules=none",)
+        safe_command_options = (
+            "--ignore-submodules=none",
+            "--untracked-files=all",
+        )
 
     environment = {{
         "GIT_ATTR_NOSYSTEM": "1",
