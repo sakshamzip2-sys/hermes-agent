@@ -3262,10 +3262,13 @@ def run_conversation(
                     # Exception: an upstream-aggregator 429 — the credential
                     # pool can't help when the *upstream* model (DeepSeek,
                     # etc.) is throttling OpenRouter, so always fall back to a
-                    # different model regardless of pool state.
+                    # different model regardless of pool state.  The same is
+                    # true for Cloudflare 524: a credential pool cannot repair
+                    # an origin response timeout that already consumed the
+                    # proxy-read window.
                     _is_upstream = classified.reason == FailoverReason.upstream_rate_limit
                     pool_may_recover = (
-                        False if _is_upstream
+                        False if (_is_upstream or _immediate_upstream_timeout)
                         else _ra()._pool_may_recover_from_rate_limit(
                             agent._credential_pool,
                         )

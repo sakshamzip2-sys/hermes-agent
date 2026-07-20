@@ -3315,13 +3315,8 @@ class APIServerAdapter(BasePlatformAdapter):
                     gateway_session_key=gateway_session_key,
                     approval_notify_callback=_approval_notify,
                 )
-                failed = (
-                    isinstance(result, dict)
-                    and (
-                        result.get("failed") is True
-                        or result.get("completed") is False
-                    )
-                )
+                failed = isinstance(result, dict) and result.get("failed") is True
+                partial = isinstance(result, dict) and result.get("partial") is True
                 final_response = _resolve_media_to_data_urls(result.get("final_response", "") if isinstance(result, dict) else "")
                 effective_session_id = result.get("session_id", session_id) if isinstance(result, dict) else session_id
                 turn_messages = self._turn_transcript_messages(history, user_message, result) if isinstance(result, dict) else []
@@ -3357,14 +3352,14 @@ class APIServerAdapter(BasePlatformAdapter):
                     "session_id": effective_session_id,
                     "message_id": message_id,
                     "content": final_response,
-                    "completed": True,
-                    "partial": False,
-                    "interrupted": False,
+                    "completed": not partial,
+                    "partial": partial,
+                    "interrupted": bool(result.get("interrupted")) if isinstance(result, dict) else False,
                 }))
                 await queue.put(_event_payload("run.completed", {
                     "session_id": effective_session_id,
                     "message_id": message_id,
-                    "completed": True,
+                    "completed": not partial,
                     "messages": turn_messages,
                     "usage": usage,
                 }))

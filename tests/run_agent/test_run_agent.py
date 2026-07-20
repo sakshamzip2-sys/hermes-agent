@@ -4015,6 +4015,7 @@ class TestRunConversation:
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
             patch.object(agent, "_try_activate_fallback", side_effect=activate_fallback),
+            patch("run_agent._pool_may_recover_from_rate_limit", return_value=True) as pool_guard,
         ):
             result = agent.run_conversation("hello")
 
@@ -4022,6 +4023,7 @@ class TestRunConversation:
         assert result["final_response"] == "Fallback answer"
         assert fallback_reasons == [FailoverReason.timeout]
         assert agent.client.chat.completions.create.call_count == 2
+        pool_guard.assert_not_called()
 
     def test_cloudflare_524_with_unusable_fallback_returns_terminal_result(self, agent):
         """An unavailable configured fallback must not leave a stream Thinking."""

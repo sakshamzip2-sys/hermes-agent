@@ -398,6 +398,48 @@ async def test_session_chat_stream_emits_terminal_error_for_failed_agent_result(
 
 
 @pytest.mark.asyncio
+async def test_session_chat_stream_preserves_partial_agent_result(adapter, session_db):
+    """A valid partial reply is not a failed run and must remain visible."""
+    import json as _json
+
+    session_id = session_db.create_session("partial-stream-session", "api_server")
+
+    async def partial_run(**kwargs):
+        kwargs["stream_delta_callback"]("Partial answer")
+        return {
+            "final_response": "Partial answer",
+            "session_id": session_id,
+            "completed": False,
+            "partial": True,
+            "failed": False,
+        }, {"total_tokens": 1}
+
+    app = _create_session_app(adapter)
+    with patch.object(adapter, "_run_agent", side_effect=partial_run):
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/api/sessions/{session_id}/chat/stream",
+                json={"message": "hello"},
+            )
+            assert resp.status == 200
+            body = await resp.text()
+
+    assert "event: error" not in body
+    assert "event: assistant.completed" in body
+    assert "event: run.completed" in body
+    assistant_payload = next(
+        _json.loads(line[len("data: "):])
+        for block in body.split("\n\n")
+        if "event: assistant.completed" in block
+        for line in block.splitlines()
+        if line.startswith("data: ")
+    )
+    assert assistant_payload["content"] == "Partial answer"
+    assert assistant_payload["partial"] is True
+    assert assistant_payload["completed"] is False
+
+
+@pytest.mark.asyncio
 async def test_session_chat_stream_run_completed_carries_turn_transcript(adapter, session_db):
     """run.completed must include the full interleaved turn transcript so a
     client that lost intermediate (pre-tool-call) assistant text from the live
