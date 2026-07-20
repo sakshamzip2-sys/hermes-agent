@@ -49,7 +49,7 @@ agent-browser/
 # Private keys
 *.ppk
 *.pem
-!release-trust/public-key.pem
+!lesson-trust/public-key.pem
 privvy*
 images/
 __pycache__/
