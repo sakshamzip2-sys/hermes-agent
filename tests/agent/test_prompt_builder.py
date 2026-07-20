@@ -466,6 +466,78 @@ class TestBuildSkillsSystemPrompt:
         assert "skill_manage" in result
         assert len(result.encode("utf-8")) < 2048
 
+    # ── Tool-mention gating on BOTH discovery branches (ISS-SEC4) ────────
+    # A prompt must never instruct the model to call a tool its toolset does
+    # not expose. The lazy block was gated for skill_manage in 7bed90eee; the
+    # INDEX branch (the fallback for exactly the restricted toolsets that lack
+    # skill_search) still advertised it unconditionally, and the lazy block
+    # still named skill_view / skills_list unconditionally.
+    _SKILL_TOOL_NAMES = frozenset(
+        {"skill_search", "skill_view", "skills_list", "skill_manage", "plugins_list"}
+    )
+
+    @staticmethod
+    def _write_skill(tmp_path):
+        skills_dir = tmp_path / "skills" / "coding" / "python-debug"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
+        )
+
+    def test_index_omits_skill_manage_when_unavailable(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        self._write_skill(tmp_path)
+
+        # No skill_search ⇒ this restricted toolset falls back to the index.
+        result = build_skills_system_prompt(
+            available_tools={"skill_view", "skills_list"},
+            discovery_mode="lazy",
+        )
+
+        assert "<available_skills>" in result, "expected the index fallback branch"
+        assert "skill_manage" not in result
+
+    def test_index_mentions_skill_manage_when_available(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        self._write_skill(tmp_path)
+
+        result = build_skills_system_prompt(
+            available_tools={"skill_view", "skills_list", "skill_manage"},
+            discovery_mode="lazy",
+        )
+
+        assert "<available_skills>" in result, "expected the index fallback branch"
+        assert "skill_manage" in result
+
+    def test_lazy_block_references_no_unavailable_tool(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        available = {"skill_search"}
+        result = build_skills_system_prompt(
+            available_tools=available,
+            discovery_mode="lazy",
+        )
+
+        assert "<skill_discovery>" in result
+        mentioned = {name for name in self._SKILL_TOOL_NAMES if name in result}
+        assert mentioned - available == set(), (
+            f"lazy block names tools this toolset lacks: {sorted(mentioned - available)}"
+        )
+        assert "skill_search" in result, "the one available tool must still be named"
+
+    def test_lazy_block_mentions_every_available_tool(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        available = set(self._SKILL_TOOL_NAMES)
+        result = build_skills_system_prompt(
+            available_tools=available,
+            discovery_mode="lazy",
+        )
+
+        assert "<skill_discovery>" in result
+        missing = {name for name in available if name not in result}
+        assert missing == set(), f"lazy block dropped available tools: {sorted(missing)}"
+
     def test_index_mode_remains_legacy_compatible(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         skills_dir = tmp_path / "skills" / "coding" / "python-debug"
@@ -474,8 +546,13 @@ class TestBuildSkillsSystemPrompt:
             "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
         )
 
+        # The legacy fallback (available_tools=None) proves nothing about its
+        # tools, so it renders every mention — including the skill_manage repair
+        # line. Byte-identity therefore holds against an explicit tool set that
+        # actually HAS skill_manage; a set without it legitimately differs (see
+        # test_index_omits_skill_manage_when_unavailable).
         explicit_index = build_skills_system_prompt(
-            available_tools={"skill_search", "skill_view"},
+            available_tools={"skill_search", "skill_view", "skill_manage"},
             discovery_mode="index",
         )
         legacy_fallback = build_skills_system_prompt()
