@@ -32,6 +32,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -770,59 +771,61 @@ def test_install_refuses_prod_without_os_isolation(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="requires root to drop to an ops uid")
-def test_prod_install_requires_root_for_gateway_access_probe(tmp_path):
+def test_prod_install_requires_root_for_gateway_access_probe():
     daemon = pwd.getpwnam("daemon")
     nobody = pwd.getpwnam("nobody")
-    d = _emit(tmp_path, slug="nonroot-ops")
-    d.parent.chmod(0o700)
-    fake_home = tmp_path / "fakehome"
-    home = fake_home / ".hermes"
-    ops = home / "profiles" / "engineering-ops"
-    ops.mkdir(parents=True)
-    (ops / ".ops-sentinel").write_text("isolated\n", encoding="utf-8")
-    ops_env = ops / ".env"
-    ops_env.write_text("FACTORY_TOKEN=placeholder\n", encoding="utf-8")
-    ops_env.chmod(0o600)
-    (home / "config.yaml").write_text(
-        "kanban:\n  worker_uid_map:\n    engineering: nobody\n",
-        encoding="utf-8",
-    )
-    approved_hash = _hash(d)
-    approval = _mk_approval_board(home, "nonroot-ops", approved_hash)
-    installer = _factory_control(home / ".test-factory-control")
-    subprocess.run(
-        ["/bin/chown", "-R", f"{daemon.pw_uid}:{daemon.pw_gid}", str(tmp_path)],
-        check=True,
-    )
+    with tempfile.TemporaryDirectory(prefix="oc-agent-factory-") as temp_dir:
+        test_root = Path(temp_dir)
+        d = _emit(test_root, slug="nonroot-ops")
+        d.parent.chmod(0o700)
+        fake_home = test_root / "fakehome"
+        home = fake_home / ".hermes"
+        ops = home / "profiles" / "engineering-ops"
+        ops.mkdir(parents=True)
+        (ops / ".ops-sentinel").write_text("isolated\n", encoding="utf-8")
+        ops_env = ops / ".env"
+        ops_env.write_text("FACTORY_TOKEN=placeholder\n", encoding="utf-8")
+        ops_env.chmod(0o600)
+        (home / "config.yaml").write_text(
+            "kanban:\n  worker_uid_map:\n    engineering: nobody\n",
+            encoding="utf-8",
+        )
+        approved_hash = _hash(d)
+        approval = _mk_approval_board(home, "nonroot-ops", approved_hash)
+        installer = _factory_control(home / ".test-factory-control")
+        subprocess.run(
+            ["/bin/chown", "-R", f"{daemon.pw_uid}:{daemon.pw_gid}", str(test_root)],
+            check=True,
+        )
 
-    result = subprocess.run(
-        [
-            "/usr/sbin/runuser",
-            "-u",
-            daemon.pw_name,
-            "--",
-            "/usr/bin/env",
-            f"HOME={fake_home}",
-            f"HERMES_HOME={home}",
-            f"HERMES_GATEWAY_UID={nobody.pw_uid}",
-            "/bin/bash",
-            str(installer),
-            "--profile-dir",
-            str(d),
-            "--approval-task",
-            approval,
-            "--home",
-            str(home),
-            "--repo",
-            str(REPO),
-        ],
-        capture_output=True,
-        text=True,
-    )
+        result = subprocess.run(
+            [
+                "/usr/sbin/runuser",
+                "-u",
+                daemon.pw_name,
+                "--",
+                "/usr/bin/env",
+                f"HOME={fake_home}",
+                f"HERMES_HOME={home}",
+                f"HERMES_GATEWAY_UID={nobody.pw_uid}",
+                "/bin/bash",
+                str(installer),
+                "--profile-dir",
+                str(d),
+                "--approval-task",
+                approval,
+                "--home",
+                str(home),
+                "--repo",
+                str(REPO),
+            ],
+            capture_output=True,
+            text=True,
+        )
 
-    assert result.returncode == 79
-    assert "production factory installation requires root" in result.stderr
-    assert not (home / "profiles" / "nonroot-ops").exists()
+        assert result.returncode == 79
+        assert "production factory installation requires root" in result.stderr
+        assert not (home / "profiles" / "nonroot-ops").exists()
 
 
 @pytest.mark.parametrize(
