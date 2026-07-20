@@ -389,13 +389,40 @@ else
   me="$(id -u)"
   isolation_ok=1
   if [ ! -f "$ops_sentinel" ]; then echo "  isolation: missing ops sentinel $ops_sentinel" >&2; isolation_ok=0; fi
-  if [ -f "$ops_env" ]; then
+  if [ ! -e "$ops_env" ] && [ ! -L "$ops_env" ]; then
+    echo "  isolation: missing ops .env $ops_env" >&2
+    isolation_ok=0
+  elif [ -L "$ops_env" ] || [ ! -f "$ops_env" ]; then
+    echo "  isolation: ops .env must be a regular non-symlink file" >&2
+    isolation_ok=0
+  else
     perm="$(stat -c '%a' "$ops_env" 2>/dev/null || stat -f '%Lp' "$ops_env" 2>/dev/null || echo '')"
     case "$perm" in 600|400) : ;; *) echo "  isolation: ops .env perms '$perm' not 600/400" >&2; isolation_ok=0 ;; esac
+    owner_uid="$(stat -c '%u' "$ops_env" 2>/dev/null || stat -f '%u' "$ops_env" 2>/dev/null || echo ERR)"
+    if [ "$owner_uid" != "$me" ]; then
+      echo "  isolation: ops .env uid '$owner_uid' does not match the operator uid '$me'" >&2
+      isolation_ok=0
+    fi
   fi
-  if [ -z "$gw_uid" ] || [ "$gw_uid" = "$me" ]; then
+  case "$gw_uid" in
+    ''|*[!0-9]*)
+    echo "  isolation: gateway uid must be a declared numeric uid" >&2
+    isolation_ok=0
+    ;;
+  esac
+  if [ -n "$gw_uid" ] && [ "$gw_uid" = "$me" ]; then
     echo "  isolation: gateway uid not declared distinct from ops uid (set HERMES_GATEWAY_UID to a different uid)" >&2
     isolation_ok=0
+  fi
+  if [ -n "$gw_uid" ]; then
+    gw_user="$(getent passwd "$gw_uid" 2>/dev/null | awk -F: 'NR == 1 { print $1 }')"
+    if [ -z "$gw_user" ] || [ ! -x /usr/sbin/runuser ]; then
+      echo "  isolation: cannot resolve or impersonate the declared gateway uid for an access check" >&2
+      isolation_ok=0
+    elif /usr/sbin/runuser -u "$gw_user" -- /usr/bin/test -r "$ops_env"; then
+      echo "  isolation: gateway uid can read the ops .env" >&2
+      isolation_ok=0
+    fi
   fi
   # The mechanism must be REAL, not a bare HERMES_GATEWAY_UID assertion: the base config
   # must map the untrusted stage profile(s) to a low-priv uid via kanban.worker_uid_map,

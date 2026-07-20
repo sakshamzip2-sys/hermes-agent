@@ -769,6 +769,76 @@ def test_install_refuses_prod_without_os_isolation(tmp_path, monkeypatch):
     assert r.returncode == 79, f"prod install w/o isolation must exit 79: rc={r.returncode} {r.stdout} {r.stderr}"
 
 
+@pytest.mark.parametrize(
+    ("defect", "expected"),
+    (
+        ("missing", "missing ops .env"),
+        ("symlink", "regular non-symlink"),
+        ("gateway-owned", "does not match the operator uid"),
+    ),
+)
+def test_prod_install_validates_ops_env_ownership_and_access(
+    tmp_path, monkeypatch, defect, expected
+):
+    if defect == "gateway-owned" and os.geteuid() != 0:
+        pytest.skip("requires root to model a gateway-owned credential file")
+
+    d = _emit(tmp_path, slug=f"opsenv-{defect}")
+    fake_home = tmp_path / "fakehome"
+    home = fake_home / ".hermes"
+    ops = home / "profiles" / "engineering-ops"
+    ops.mkdir(parents=True)
+    (ops / ".ops-sentinel").write_text("isolated\n", encoding="utf-8")
+    ops_env = ops / ".env"
+    if defect == "symlink":
+        target = ops / ".env-target"
+        target.write_text("FACTORY_TOKEN=placeholder\n", encoding="utf-8")
+        target.chmod(0o600)
+        ops_env.symlink_to(target)
+    elif defect == "gateway-owned":
+        ops_env.write_text("FACTORY_TOKEN=placeholder\n", encoding="utf-8")
+        ops_env.chmod(0o600)
+        daemon = pwd.getpwnam("daemon")
+        os.chown(ops_env, daemon.pw_uid, daemon.pw_gid)
+
+    (home / "config.yaml").write_text(
+        "kanban:\n  worker_uid_map:\n    engineering: daemon\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(fake_home))
+    approved_hash = _hash(d)
+    approval = _mk_approval_board(home, f"opsenv-{defect}", approved_hash)
+    env = {
+        **os.environ,
+        "HOME": str(fake_home),
+        "HERMES_HOME": str(home),
+        "HERMES_GATEWAY_UID": str(pwd.getpwnam("daemon").pw_uid),
+    }
+    installer = _factory_control(home / ".test-factory-control")
+
+    result = subprocess.run(
+        [
+            "bash",
+            str(installer),
+            "--profile-dir",
+            str(d),
+            "--approval-task",
+            approval,
+            "--home",
+            str(home),
+            "--repo",
+            str(REPO),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 79
+    assert expected in result.stderr
+    assert not (home / "profiles" / f"opsenv-{defect}").exists()
+
+
 def test_zero_argument_worker_install_from_profile_local_home_succeeds(tmp_path):
     source_profile = _emit(tmp_path / "source")
     approved_worktree = tmp_path / "approved-worktree"

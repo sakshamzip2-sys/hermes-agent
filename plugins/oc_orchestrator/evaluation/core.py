@@ -24,7 +24,7 @@ _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SECRET_RE = re.compile(
     r"(?i)(?P<key>api[_-]?key|authorization|cookie|password|secret|token)"
     r"(?P<sep>\s*[:=]\s*|\s+bearer\s+)"
-    r"(?P<value>[^\s,;\"']+|\"[^\"]*\"|'[^']*')"
+    r"(?P<value>(?:bearer\s+)?(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*'))"
 )
 
 
