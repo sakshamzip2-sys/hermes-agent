@@ -25,6 +25,7 @@ from scripts.eng_review_workflow import (
     _remove_candidate,
     _reviewer_child_environment,
     _run_claude_process,
+    _validate_expected_spec_digest,
     _validate_inspection_evidence,
     _validated_workflow_limits,
     _write_reviewer_git_wrapper,
@@ -182,6 +183,9 @@ def test_manifest_deterministically_binds_repo_diff_spec_and_tree(tmp_path: Path
     assert manifest["specOrigin"] == "head-blob"
     assert len(manifest["manifestSha256"]) == 64
     assert len(manifest["candidateCodeDigest"]) == 64
+    _validate_expected_spec_digest(manifest, manifest["specSha256"])
+    with pytest.raises(ValueError, match="planner handoff"):
+        _validate_expected_spec_digest(manifest, "0" * 64)
 
 
 def test_trusted_python_allows_owner_trusted_venv_symlink(tmp_path: Path):
@@ -931,10 +935,10 @@ def test_inspection_audit_requires_every_batch_and_exact_result_binding(tmp_path
     _validate_inspection_evidence(
         {
             "inspectionEvidence": loaded,
-            "specEvidence": spec_record,
+            "specEvidence": [spec_record],
         },
         loaded,
-        spec_record,
+        [spec_record],
     )
 
     audit.write_text(json.dumps(records[0]) + "\n", encoding="utf-8")
@@ -944,11 +948,17 @@ def test_inspection_audit_requires_every_batch_and_exact_result_binding(tmp_path
         _validate_inspection_evidence(
             {
                 "inspectionEvidence": records[:1],
-                "specEvidence": spec_record,
+                "specEvidence": [spec_record],
             },
             records,
-            spec_record,
+            [spec_record],
         )
+    audit.write_text(
+        json.dumps(records[0]) + "\n" + json.dumps(records[0]) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="replayed evidence"):
+        _load_inspection_audit(audit, material_files=material_files[:8])
 
 
 def test_spec_audit_requires_exact_committed_spec_evidence(tmp_path: Path):
@@ -958,24 +968,18 @@ def test_spec_audit_requires_exact_committed_spec_evidence(tmp_path: Path):
         "evidenceNonce": "b" * 64,
     }
     audit = tmp_path / "spec-audit.jsonl"
-    audit.write_text(
-        json.dumps(record) + "\n" + json.dumps(record) + "\n",
-        encoding="utf-8",
-    )
+    second = {**record, "evidenceNonce": "c" * 64}
+    audit.write_text(json.dumps(record) + "\n" + json.dumps(second) + "\n", encoding="utf-8")
     audit.chmod(0o600)
 
     assert _load_spec_audit(
         audit,
         spec_path="SPEC.md",
         spec_sha256="a" * 64,
-    ) == record
+    ) == [record, second]
 
-    conflicting = {**record, "evidenceNonce": "c" * 64}
-    audit.write_text(
-        json.dumps(record) + "\n" + json.dumps(conflicting) + "\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="conflicting evidence"):
+    audit.write_text(json.dumps(record) + "\n" + json.dumps(record) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="replayed evidence"):
         _load_spec_audit(
             audit,
             spec_path="SPEC.md",
@@ -1481,10 +1485,12 @@ async def test_reviewer_mcp_real_stdio_exposes_only_bounded_git(
         spec_audit_log,
         spec_path="SPEC.md",
         spec_sha256=spec_sha256,
-    ) == {
-        key: spec_payload[key]
-        for key in ("specPath", "specSha256", "evidenceNonce")
-    }
+    ) == [
+        {
+            key: spec_payload[key]
+            for key in ("specPath", "specSha256", "evidenceNonce")
+        }
+    ]
 
 
 def test_reviewer_mcp_fails_closed_if_auth_environment_is_inherited(tmp_path: Path):
