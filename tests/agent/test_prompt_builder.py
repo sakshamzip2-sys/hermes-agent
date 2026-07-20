@@ -376,6 +376,20 @@ class TestPromptBuilderImports:
                 raise ModuleNotFoundError("simulated optional tool import failure")
             return original_import(name, globals, locals, fromlist, level)
 
+        # Re-importing the module below rebinds BOTH sys.modules["agent.prompt_builder"]
+        # and the `prompt_builder` attribute on the parent `agent` package to a new module
+        # object. monkeypatch.delitem restores sys.modules on teardown, but nothing restores
+        # the package attribute -- leaving `import agent.prompt_builder as pb` bound to the
+        # new object while sys.modules still holds the original, which makes a later test
+        # file's importlib.reload(pb) fail with "module agent.prompt_builder not in
+        # sys.modules". Register the attribute too so pytest restores the original object.
+        agent_pkg = importlib.import_module("agent")
+        monkeypatch.setattr(
+            agent_pkg,
+            "prompt_builder",
+            getattr(agent_pkg, "prompt_builder", None),
+            raising=False,
+        )
         monkeypatch.delitem(sys.modules, "agent.prompt_builder", raising=False)
         monkeypatch.setattr(builtins, "__import__", guarded_import)
 
@@ -438,6 +452,106 @@ class TestBuildSkillsSystemPrompt:
         assert "ordinary conversation" in result
         assert "plugins_list" in result
 
+    def test_lazy_discovery_omits_skill_manage_when_unavailable(
+        self, monkeypatch, tmp_path
+    ):
+        # Read-only surfaces (e.g. hermes-slack-safe) deliberately exclude
+        # skill_manage; the lazy block must not tell the agent to call a tool
+        # it does not have (ISS-A2).
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        result = build_skills_system_prompt(
+            available_tools={"skill_search", "skill_view", "skills_list"},
+        )
+        assert "<skill_discovery>" in result
+        assert "skill_manage" not in result
+
+    def test_lazy_discovery_mentions_skill_manage_when_available(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        result = build_skills_system_prompt(
+            available_tools={
+                "skill_search",
+                "skill_view",
+                "skills_list",
+                "skill_manage",
+            },
+        )
+        assert "skill_manage" in result
+        assert len(result.encode("utf-8")) < 2048
+
+    # ── Tool-mention gating on BOTH discovery branches (ISS-SEC4) ────────
+    # A prompt must never instruct the model to call a tool its toolset does
+    # not expose. The lazy block was gated for skill_manage in 7bed90eee; the
+    # INDEX branch (the fallback for exactly the restricted toolsets that lack
+    # skill_search) still advertised it unconditionally, and the lazy block
+    # still named skill_view / skills_list unconditionally.
+    _SKILL_TOOL_NAMES = frozenset(
+        {"skill_search", "skill_view", "skills_list", "skill_manage", "plugins_list"}
+    )
+
+    @staticmethod
+    def _write_skill(tmp_path):
+        skills_dir = tmp_path / "skills" / "coding" / "python-debug"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
+        )
+
+    def test_index_omits_skill_manage_when_unavailable(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        self._write_skill(tmp_path)
+
+        # No skill_search ⇒ this restricted toolset falls back to the index.
+        result = build_skills_system_prompt(
+            available_tools={"skill_view", "skills_list"},
+            discovery_mode="lazy",
+        )
+
+        assert "<available_skills>" in result, "expected the index fallback branch"
+        assert "skill_manage" not in result
+
+    def test_index_mentions_skill_manage_when_available(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        self._write_skill(tmp_path)
+
+        result = build_skills_system_prompt(
+            available_tools={"skill_view", "skills_list", "skill_manage"},
+            discovery_mode="lazy",
+        )
+
+        assert "<available_skills>" in result, "expected the index fallback branch"
+        assert "skill_manage" in result
+
+    def test_lazy_block_references_no_unavailable_tool(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        available = {"skill_search"}
+        result = build_skills_system_prompt(
+            available_tools=available,
+            discovery_mode="lazy",
+        )
+
+        assert "<skill_discovery>" in result
+        mentioned = {name for name in self._SKILL_TOOL_NAMES if name in result}
+        assert mentioned - available == set(), (
+            f"lazy block names tools this toolset lacks: {sorted(mentioned - available)}"
+        )
+        assert "skill_search" in result, "the one available tool must still be named"
+
+    def test_lazy_block_mentions_every_available_tool(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        available = set(self._SKILL_TOOL_NAMES)
+        result = build_skills_system_prompt(
+            available_tools=available,
+            discovery_mode="lazy",
+        )
+
+        assert "<skill_discovery>" in result
+        missing = {name for name in available if name not in result}
+        assert missing == set(), f"lazy block dropped available tools: {sorted(missing)}"
+
     def test_index_mode_remains_legacy_compatible(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         skills_dir = tmp_path / "skills" / "coding" / "python-debug"
@@ -446,14 +560,65 @@ class TestBuildSkillsSystemPrompt:
             "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
         )
 
+        # The legacy fallback (available_tools=None) proves nothing about its
+        # tools, so it renders every mention — including the skill_manage repair
+        # line. Byte-identity therefore holds against an explicit tool set that
+        # actually HAS skill_manage; a set without it legitimately differs (see
+        # test_index_omits_skill_manage_when_unavailable).
         explicit_index = build_skills_system_prompt(
-            available_tools={"skill_search", "skill_view"},
+            available_tools={"skill_search", "skill_view", "skill_manage"},
             discovery_mode="index",
         )
         legacy_fallback = build_skills_system_prompt()
 
         assert explicit_index == legacy_fallback
         assert "<available_skills>" in explicit_index
+
+    def test_index_omitted_when_toolset_cannot_view_skills(
+        self, monkeypatch, tmp_path
+    ):
+        # The index says "here are the skills, load one with skill_view". A
+        # toolset that has skill_search but no skill_view cannot act on it, so
+        # emitting tens of KB of skill inventory is pure token cost plus an
+        # inventory disclosure (ISS-SEC2).
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skills_dir = tmp_path / "skills" / "coding" / "python-debug"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
+        )
+
+        result = build_skills_system_prompt(
+            available_tools={"skill_search"},
+            discovery_mode="index",
+        )
+
+        assert result == ""
+        assert "<available_skills>" not in result
+        assert "skill_view" not in result
+
+    def test_index_still_emitted_when_skill_view_available(
+        self, monkeypatch, tmp_path
+    ):
+        # Counterpart to the guard above: the legacy index must survive for a
+        # toolset that CAN load a skill, including tool sets that never pass
+        # available_tools at all.
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skills_dir = tmp_path / "skills" / "coding" / "python-debug"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
+        )
+
+        with_view = build_skills_system_prompt(
+            available_tools={"skill_search", "skill_view"},
+            discovery_mode="index",
+        )
+        unknown_tools = build_skills_system_prompt(discovery_mode="index")
+
+        assert "<available_skills>" in with_view
+        assert "python-debug" in with_view
+        assert "<available_skills>" in unknown_tools
 
     def test_restricted_toolset_falls_back_to_index(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -1470,6 +1635,13 @@ class TestSkillShouldShow:
 
 
 class TestBuildSkillsSystemPromptConditional:
+    """Toolset-conditional skill visibility in the legacy index.
+
+    Every case here passes skill_view in available_tools: the index is only
+    emitted to a tool set that can actually load a skill (ISS-SEC2), and the
+    subject under test is the *toolset* condition, not that gate.
+    """
+
     @pytest.fixture(autouse=True)
     def _clear_skills_cache(self):
         from agent.prompt_builder import clear_skills_system_prompt_cache
@@ -1485,7 +1657,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: duckduckgo\ndescription: Free web search\nmetadata:\n  hermes:\n    fallback_for_toolsets: [web]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets={"web"},
         )
         assert "duckduckgo" not in result
@@ -1498,7 +1670,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: duckduckgo\ndescription: Free web search\nmetadata:\n  hermes:\n    fallback_for_toolsets: [web]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "duckduckgo" in result
@@ -1511,7 +1683,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: openhue\ndescription: Hue lights\nmetadata:\n  hermes:\n    requires_toolsets: [terminal]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "openhue" not in result
@@ -1524,7 +1696,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: openhue\ndescription: Hue lights\nmetadata:\n  hermes:\n    requires_toolsets: [terminal]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets={"terminal"},
         )
         assert "openhue" in result
@@ -1537,7 +1709,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: notes\ndescription: Take notes\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "notes" in result
@@ -1563,7 +1735,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: safe-skill\ndescription: Survives null metadata\nmetadata:\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "safe-skill" in result
@@ -1577,7 +1749,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: nested-null\ndescription: Null hermes key\nmetadata:\n  hermes:\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "nested-null" in result

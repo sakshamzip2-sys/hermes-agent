@@ -94,10 +94,18 @@ logger = logging.getLogger(__name__)
 #   - signature = per-dir max mtime of the dir AND its immediate children
 #     (one scandir per dir; catches skill add/remove inside categories,
 #     which does NOT bump the root dir's mtime), plus the disabled-set
-#     (config-driven — changes with no filesystem mtime bump at all)
+#     AND the active profile's skill scope (both config-driven — they change
+#     with no filesystem mtime bump at all). Scope belongs in the signature
+#     because the filtered result is scope-dependent: a long-lived gateway
+#     serves many agent-profile turns whose scans share dirs+disabled but
+#     differ in scope, and a scope can flip to the deny-all sentinel for a
+#     corrupt profile config. A scope-blind key would hand profile B a list
+#     filtered for profile A (or ignore the fail-closed sentinel) within the
+#     TTL — a cross-profile skill-visibility leak.
 #   - a short TTL bounds staleness from in-place SKILL.md edits, which
 #     bump only the file's mtime, invisible to any directory signature.
-# skip_disabled True/False are cached separately.
+# skip_disabled True/False are cached separately; the skip_disabled=True
+# offer/management surface always has scope None (one stable bucket).
 _SKILLS_CACHE: dict = {}          # {cache_key: (signature, timestamp, skills_list)}
 _SKILLS_CACHE_TTL_SECONDS = 30.0
 _SKILLS_CACHE_KEY_DISABLED = "with_disabled"
@@ -733,6 +741,10 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     # Per-profile skill scope. Offer surface only: the config/management UI calls
     # with skip_disabled=True and must see EVERY skill, so it gets no scope.
     # None ⇒ no restriction (default-off), identical to prior behavior.
+    # Folded into the cache signature below: the filtered result is
+    # scope-dependent, and scope changes (including to/from the deny-all
+    # sentinel) leave no filesystem mtime bump, so a scope-blind cache would
+    # serve one profile's filtered list to another within the TTL.
     profile_scope = None if skip_disabled else resolve_profile_skill_scope()
 
     # Collect directories to scan — same resolution as the scan loop below
@@ -744,7 +756,11 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
         dirs_to_scan.append(active_skills_dir)
     dirs_to_scan.extend(get_external_skills_dirs())
 
-    signature = _skills_scan_signature(dirs_to_scan, disabled)
+    # profile_scope (a frozenset[str] | None, hashable) is part of the
+    # signature, not the cache_key: a scope change invalidates and REPLACES the
+    # single per-key entry rather than adding a bucket, so the cache stays
+    # bounded to the two cache_key entries regardless of how many profiles run.
+    signature = (_skills_scan_signature(dirs_to_scan, disabled), profile_scope)
     now = time.monotonic()
 
     cached = _SKILLS_CACHE.get(cache_key)
@@ -873,13 +889,7 @@ def _find_plugin_skills(
         bare_name = qualified_name.split(":", 1)[-1]
         if qualified_name in disabled_skills or bare_name in disabled_skills:
             continue
-        if not skill_in_profile_scope(
-            profile_scope,
-            "plugin",
-            plugin,
-            qualified_name,
-            bare_name,
-        ):
+        if not skill_in_profile_scope(profile_scope, plugin, qualified_name):
             continue
         path = entry.get("path")
         frontmatter: Dict[str, Any] = {}
@@ -2058,8 +2068,20 @@ def _skill_view_with_bump(args, **kw):
                         },
                         ensure_ascii=False,
                     )
-        except Exception:  # noqa: BLE001 — scope check must never break a view
-            pass
+        except Exception:
+            # The scope gate is a trust boundary: an unexpected internal error
+            # must fail CLOSED (deny the load), never fail open and serve a skill
+            # that may lie outside the curated profile.
+            logger.warning(
+                "skill scope verification failed for %r", name, exc_info=True
+            )
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": "skill scope verification failed; try again",
+                },
+                ensure_ascii=False,
+            )
     result = skill_view(
         name, file_path=args.get("file_path"), task_id=kw.get("task_id")
     )

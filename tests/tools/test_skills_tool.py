@@ -218,6 +218,113 @@ class TestFindAllSkills:
         assert "skill-b" in names
 
 
+class TestFindAllSkillsScopeCache:
+    """The 30s per-process scan cache must be scope-aware (ISS-SEC5).
+
+    ``_find_all_skills`` filters by ``resolve_profile_skill_scope()`` but the
+    cache is keyed/validated on dirs+disabled+platform ONLY. A scope change
+    leaves no filesystem mtime bump, so a scope-blind cache would serve a stale
+    cross-scope list within the TTL: profile B gets profile A's filtered list,
+    and a fail-closed deny-all sentinel is ignored while a broad-scope scan is
+    still warm. These pin scope into the cache identity.
+    """
+
+    def _isolate(self, monkeypatch, tmp_path):
+        """Point the scan at ``tmp_path`` with no disabled set, no external dirs."""
+        monkeypatch.setattr(skills_tool_module, "_skills_dir", lambda: tmp_path)
+        monkeypatch.setattr(
+            skills_tool_module, "_get_disabled_skill_names", lambda: set()
+        )
+        monkeypatch.setattr(
+            "agent.skill_utils.get_external_skills_dirs", lambda: []
+        )
+        skills_tool_module._SKILLS_CACHE.clear()
+
+    def _set_scope(self, monkeypatch, scope):
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope", lambda: scope
+        )
+
+    def test_scope_change_within_ttl_is_not_served_stale(self, tmp_path, monkeypatch):
+        """Warm under scope A (includes X), then query scope B (excludes X)
+        within the TTL — X must be absent. This is the core ISS-SEC5 leak."""
+        _make_skill(tmp_path, "secret-x", category="finance")
+        _make_skill(tmp_path, "always-y", category="core")
+        self._isolate(monkeypatch, tmp_path)
+
+        self._set_scope(monkeypatch, frozenset({"finance", "core"}))
+        warm = {s["name"] for s in _find_all_skills()}
+        assert "secret-x" in warm  # broad scope sees it
+
+        self._set_scope(monkeypatch, frozenset({"core"}))
+        narrow = {s["name"] for s in _find_all_skills()}
+
+        assert "secret-x" not in narrow, "scope-blind cache leaked X across scopes"
+        assert "always-y" in narrow
+
+    def test_deny_all_sentinel_is_not_bypassed_by_warm_cache(
+        self, tmp_path, monkeypatch
+    ):
+        """Warm under a broad scope, then switch to the fail-closed deny-all
+        sentinel within the TTL — no skill may surface (ties to ISS-SEC1)."""
+        from agent.skill_utils import PROFILE_SCOPE_UNAVAILABLE
+
+        _make_skill(tmp_path, "secret-x", category="finance")
+        _make_skill(tmp_path, "always-y", category="core")
+        self._isolate(monkeypatch, tmp_path)
+
+        self._set_scope(monkeypatch, frozenset({"finance", "core"}))
+        warm = {s["name"] for s in _find_all_skills()}
+        assert {"secret-x", "always-y"} <= warm
+
+        self._set_scope(monkeypatch, PROFILE_SCOPE_UNAVAILABLE)
+        denied = {s["name"] for s in _find_all_skills()}
+
+        assert denied == set(), "deny-all sentinel ignored while broad scan warm"
+
+    def test_unchanged_scope_is_served_from_cache(self, tmp_path, monkeypatch):
+        """Guard against the fix disabling caching entirely: two calls under the
+        SAME scope with no filesystem change must reuse the cache (no rescan)."""
+        import agent.skill_utils as su
+
+        _make_skill(tmp_path, "secret-x", category="finance")
+        _make_skill(tmp_path, "always-y", category="core")
+        self._isolate(monkeypatch, tmp_path)
+        self._set_scope(monkeypatch, frozenset({"finance", "core"}))
+
+        real_iter = su.iter_skill_index_files
+        scans = {"n": 0}
+
+        def counting_iter(scan_dir, filename):
+            scans["n"] += 1
+            return real_iter(scan_dir, filename)
+
+        monkeypatch.setattr(su, "iter_skill_index_files", counting_iter)
+
+        _find_all_skills()  # cold: scans the dir
+        after_warm = scans["n"]
+        assert after_warm > 0
+        _find_all_skills()  # same scope, no fs change: must hit the cache
+        assert scans["n"] == after_warm, "unchanged scope should not rescan"
+
+    def test_skip_disabled_offer_surface_ignores_scope(self, tmp_path, monkeypatch):
+        """The management/offer surface (skip_disabled=True) has profile_scope
+        None: it must see EVERY skill regardless of the filtered scope, and its
+        separate cache bucket must not be poisoned by a narrow filtered warm."""
+        _make_skill(tmp_path, "secret-x", category="finance")
+        _make_skill(tmp_path, "always-y", category="core")
+        self._isolate(monkeypatch, tmp_path)
+
+        # Warm the FILTERED bucket under a narrow scope that hides X.
+        self._set_scope(monkeypatch, frozenset({"core"}))
+        filtered = {s["name"] for s in _find_all_skills()}
+        assert "secret-x" not in filtered
+
+        # The management surface still sees everything (own bucket, no scope).
+        every = {s["name"] for s in _find_all_skills(skip_disabled=True)}
+        assert {"secret-x", "always-y"} <= every
+
+
 class TestSkillSearch:
     def test_relevant_skill_ranks_first(self, monkeypatch):
         monkeypatch.setattr(
@@ -538,6 +645,62 @@ class TestSkillSearch:
 
         assert skills_tool_module._find_plugin_skills() == []
 
+    @pytest.mark.parametrize(
+        ("scope", "exposed"),
+        [
+            (frozenset({"writing-plans"}), False),
+            (frozenset({"plugin"}), False),
+            (frozenset({"superpowers"}), True),
+            (frozenset({"superpowers:writing-plans"}), True),
+        ],
+    )
+    def test_plugin_scope_matches_by_plugin_or_qualified_name_only(
+        self, tmp_path, monkeypatch, scope, exposed
+    ):
+        skill_md = tmp_path / "SKILL.md"
+        skill_md.write_text(
+            "---\n"
+            "name: writing-plans\n"
+            "description: Plan implementation work.\n"
+            "---\n",
+            encoding="utf-8",
+        )
+
+        class FakePluginManager:
+            def list_plugin_skill_metadata(self):
+                return [
+                    {
+                        "name": "superpowers:writing-plans",
+                        "description": "Plan implementation work.",
+                        "plugin": "superpowers",
+                        "path": skill_md,
+                    }
+                ]
+
+        monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_plugin_manager",
+            lambda: FakePluginManager(),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins._get_disabled_plugins", lambda: set()
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_get_disabled_skill_names", lambda: set()
+        )
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope", lambda: scope
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "skill_matches_platform", lambda _fm: True
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "skill_matches_environment", lambda _fm: True
+        )
+
+        names = [s["name"] for s in skills_tool_module._find_plugin_skills()]
+        assert names == (["superpowers:writing-plans"] if exposed else [])
+
     def test_plugin_model_view_cannot_bypass_filtered_catalog(self, monkeypatch):
         monkeypatch.setattr(
             skills_tool_module, "_find_plugin_skills", lambda **_kwargs: []
@@ -551,6 +714,79 @@ class TestSkillSearch:
 
         assert result["success"] is False
         assert "unavailable" in result["error"]
+
+    def test_qualified_view_fails_closed_when_scope_gate_errors(self, monkeypatch):
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("catalog exploded")
+
+        monkeypatch.setattr(skills_tool_module, "_find_plugin_skills", boom)
+        # If the gate failed open, skill_view would serve this content.
+        monkeypatch.setattr(
+            skills_tool_module,
+            "skill_view",
+            lambda *a, **k: json.dumps(
+                {
+                    "success": True,
+                    "content": "SECRET",
+                    "name": "superpowers:writing-plans",
+                }
+            ),
+        )
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump(
+                {"name": "superpowers:writing-plans"}
+            )
+        )
+
+        assert result["success"] is False
+        assert "scope verification failed" in result["error"]
+        assert "content" not in result
+
+    def test_unqualified_view_fails_closed_when_scope_gate_errors(
+        self, monkeypatch
+    ):
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("scope exploded")
+
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope", boom
+        )
+        # If the gate failed open, skill_view would serve this content.
+        monkeypatch.setattr(
+            skills_tool_module,
+            "skill_view",
+            lambda *a, **k: json.dumps(
+                {"success": True, "content": "SECRET", "name": "writing-plans"}
+            ),
+        )
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump({"name": "writing-plans"})
+        )
+
+        assert result["success"] is False
+        assert "scope verification failed" in result["error"]
+        assert "content" not in result
+
+    def test_view_scope_gate_normal_path_serves_content(self, monkeypatch):
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope", lambda: None
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "skill_view",
+            lambda *a, **k: json.dumps(
+                {"success": True, "content": "BODY", "name": "writing-plans"}
+            ),
+        )
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump({"name": "writing-plans"})
+        )
+
+        assert result["success"] is True
+        assert result["content"] == "BODY"
 
     def test_named_plugin_view_bypasses_offer_time_environment_filter(
         self, tmp_path, monkeypatch

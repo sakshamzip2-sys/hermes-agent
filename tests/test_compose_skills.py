@@ -169,6 +169,12 @@ def test_skill_view_tool_enforces_profile_scope(monkeypatch):
     scope on the model tool path just like skill_run — a scoped agent cannot load
     an out-of-scope skill's body by name. Internal callers (which call skill_view
     directly, not the tool handler) are unaffected.
+
+    Qualified plugin skills ("plugin:skill") go through the SAME gate by a
+    different route: they resolve against the filtered plugin catalog
+    (`_find_plugin_skills`), so a qualified name that is not in the visible
+    catalog is denied, while one that IS visible passes the gate. This mirrors
+    tests/tools/test_skills_tool.py::test_plugin_model_view_cannot_bypass_filtered_catalog.
     """
     import agent.skill_utils as su
     import tools.skills_tool as st
@@ -186,9 +192,22 @@ def test_skill_view_tool_enforces_profile_scope(monkeypatch):
     in_scope = json.loads(st._skill_view_with_bump({"name": "dcf-model"}))
     assert "curated skill set" not in (in_scope.get("error") or "")
 
-    # Qualified plugin skills are exempt from the bare-name scope gate.
-    plugin = json.loads(st._skill_view_with_bump({"name": "someplugin:thing"}))
-    assert "curated skill set" not in (plugin.get("error") or "")
+    # Qualified plugin skills are gated through the FILTERED plugin catalog:
+    # a qualified name that is not in the visible catalog is denied.
+    monkeypatch.setattr(st, "_find_plugin_skills", lambda *_a, **_k: [])
+    plugin_blocked = json.loads(st._skill_view_with_bump({"name": "someplugin:thing"}))
+    assert plugin_blocked.get("success") is False
+    assert "curated skill set" in (plugin_blocked.get("error") or "")
+
+    # ...and one that IS in the visible catalog is NOT denied by the scope gate
+    # (it may still fail to resolve under the empty test HERMES_HOME, but never
+    # with the scope error). Without this case the test would also pass if the
+    # gate denied everything unconditionally.
+    monkeypatch.setattr(
+        st, "_find_plugin_skills", lambda *_a, **_k: [{"name": "someplugin:thing"}]
+    )
+    plugin_allowed = json.loads(st._skill_view_with_bump({"name": "someplugin:thing"}))
+    assert "curated skill set" not in (plugin_allowed.get("error") or "")
 
 
 def test_skills_guidance_auto_invokes_compose_skills():

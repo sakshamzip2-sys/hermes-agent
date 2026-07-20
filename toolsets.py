@@ -535,8 +535,15 @@ TOOLSETS = {
             "web_search", "web_extract",
             # Vision + image generation
             "vision_analyze", "image_generate",
-            # Read-only skill browsing (NOT skill_run / skill_manage)
-            "skill_search", "skills_list", "skill_view", "plugins_list",
+            # Read-only skill browsing (NOT skill_run / skill_manage).
+            # NOT plugins_list: an arbitrary workspace member must not get the
+            # host's plugin versions, descriptions, capability counts, or the
+            # disabled ones — that is fingerprinting data. This does NOT hide
+            # plugins outright: skill_search/skills_list still report a
+            # "plugin" source per skill, so the names of enabled plugins that
+            # ship skills remain inferable. Keep that gap in mind before
+            # treating this toolset as plugin-opaque.
+            "skill_search", "skills_list", "skill_view",
             # Voice out
             "text_to_speech",
             # Per-session planning + the bot's own memory + history search
