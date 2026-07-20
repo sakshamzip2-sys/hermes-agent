@@ -583,7 +583,10 @@ def test_install_filters_creds_by_risk_class_not_union(tmp_path, monkeypatch):
     (ops / ".env").chmod(0o600)
     home = fake_home / ".hermes"
     (home / "config.yaml").write_text(
-        "kanban:\n  worker_uid_map:\n    engineering: daemon\n",
+        "kanban:\n"
+        "  worker_uid_map:\n"
+        "    engineering: daemon\n"
+        "    swe-oc: daemon\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("HOME", str(fake_home))
@@ -781,7 +784,10 @@ def test_zero_argument_worker_install_from_profile_local_home_succeeds(tmp_path)
     (ops_profile / ".env").write_text("FACTORY_TOKEN=placeholder\n", encoding="utf-8")
     (ops_profile / ".env").chmod(0o600)
     (home / "config.yaml").write_text(
-        "kanban:\n  worker_uid_map:\n    engineering: daemon\n",
+        "kanban:\n"
+        "  worker_uid_map:\n"
+        "    engineering: daemon\n"
+        "    swe-oc: daemon\n",
         encoding="utf-8",
     )
     approved_hash = _hash(source_profile)
