@@ -3297,6 +3297,34 @@ class TestChatCompletionsAgentIncomplete:
             assert data["error"]["hermes"]["failed"] is True
 
     @pytest.mark.asyncio
+    async def test_failed_nonstream_reply_never_uses_raw_final_response(self, adapter):
+        raw = "HTTP 524 router.internal account=private"
+        mock_result = {
+            "final_response": raw,
+            "completed": False,
+            "partial": False,
+            "failed": True,
+            "error": raw,
+            "messages": [],
+            "api_calls": 1,
+        }
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
+                mock_run.return_value = (mock_result, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+                resp = await cli.post(
+                    "/v1/chat/completions",
+                    json={"model": "hermes-agent", "messages": [{"role": "user", "content": "hello"}]},
+                )
+                data = await resp.json()
+
+        body = json.dumps(data)
+        assert raw not in body
+        assert data["choices"][0]["message"]["content"] == (
+            "The model provider did not respond in time. Please retry shortly or choose another model."
+        )
+
+    @pytest.mark.asyncio
     async def test_failure_with_no_text_returns_502_error_envelope(self, adapter):
         """No usable assistant text + failure → 502 with OpenAI error envelope.
 
