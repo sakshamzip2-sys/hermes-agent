@@ -96,6 +96,17 @@ _CLAUDE_PROFILE_ENV_KEYS = {
 }
 
 
+class _ReviewTermination(BaseException):
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _raise_review_termination(signum: int, _frame: Any) -> None:
+    signal.signal(signum, signal.SIG_IGN)
+    raise _ReviewTermination(signum)
+
+
 def _current_euid() -> int:
     getter = getattr(os, "geteuid", None)
     if getter is None:
@@ -2444,5 +2455,18 @@ def main() -> int:
         return 2
 
 
+def _run_main_with_signal_cleanup() -> int:
+    previous = signal.signal(signal.SIGTERM, _raise_review_termination)
+    try:
+        return main()
+    except _ReviewTermination as exc:
+        signal.signal(exc.signum, signal.SIG_DFL)
+        os.kill(os.getpid(), exc.signum)
+        return 128 + exc.signum
+    finally:
+        if signal.getsignal(signal.SIGTERM) is _raise_review_termination:
+            signal.signal(signal.SIGTERM, previous)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_run_main_with_signal_cleanup())
