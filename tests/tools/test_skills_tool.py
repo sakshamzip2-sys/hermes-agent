@@ -409,6 +409,122 @@ class TestSkillSearch:
             }
         ]
 
+    def test_qualified_plugin_skill_is_loadable(self, tmp_path, monkeypatch):
+        skill_md = tmp_path / "SKILL.md"
+        skill_md.write_text(
+            "---\n"
+            "name: writing-plans\n"
+            "description: Plan implementation work.\n"
+            "---\n"
+            "# Writing plans\n",
+            encoding="utf-8",
+        )
+
+        class FakePluginManager:
+            def find_plugin_skill(self, name):
+                return skill_md if name == "superpowers:writing-plans" else None
+
+            def list_plugin_skills(self, _namespace):
+                return ["writing-plans"]
+
+        monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_plugin_manager",
+            lambda: FakePluginManager(),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins._get_disabled_plugins", lambda: set()
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "skill_matches_platform", lambda _fm: True
+        )
+
+        result = json.loads(
+            skill_view("superpowers:writing-plans", preprocess=False)
+        )
+
+        assert result["success"] is True
+        assert result["name"] == "superpowers:writing-plans"
+        assert "# Writing plans" in result["content"]
+
+    @pytest.mark.parametrize(
+        ("disabled", "scope"),
+        [
+            ({"superpowers:writing-plans"}, None),
+            ({"writing-plans"}, None),
+            (set(), frozenset({"allowed-only"})),
+        ],
+    )
+    def test_plugin_search_applies_disabled_and_profile_scope_filters(
+        self, tmp_path, monkeypatch, disabled, scope
+    ):
+        skill_md = tmp_path / "SKILL.md"
+        skill_md.write_text(
+            "---\n"
+            "name: writing-plans\n"
+            "description: Plan implementation work.\n"
+            "---\n",
+            encoding="utf-8",
+        )
+
+        class FakePluginManager:
+            def list_plugin_skill_metadata(self):
+                return [
+                    {
+                        "name": "superpowers:writing-plans",
+                        "description": "Plan implementation work.",
+                        "plugin": "superpowers",
+                        "path": skill_md,
+                    }
+                ]
+
+        monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_plugin_manager",
+            lambda: FakePluginManager(),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins._get_disabled_plugins", lambda: set()
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_get_disabled_skill_names", lambda: disabled
+        )
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope", lambda: scope
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "skill_matches_platform", lambda _fm: True
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "skill_matches_environment", lambda _fm: True
+        )
+
+        assert skills_tool_module._find_plugin_skills() == []
+
+    def test_plugin_model_view_cannot_bypass_filtered_catalog(self, monkeypatch):
+        monkeypatch.setattr(skills_tool_module, "_find_plugin_skills", lambda: [])
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump(
+                {"name": "superpowers:writing-plans"}
+            )
+        )
+
+        assert result["success"] is False
+        assert "unavailable" in result["error"]
+
+    def test_search_failure_does_not_expose_internal_error_details(self, monkeypatch):
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: (_ for _ in ()).throw(RuntimeError("/secret/skills/path")),
+        )
+
+        result = json.loads(skill_search("debug"))
+
+        assert result["success"] is False
+        assert "/secret/skills/path" not in json.dumps(result)
+
     def test_empty_directory(self, tmp_path):
         with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
             skills = _find_all_skills()

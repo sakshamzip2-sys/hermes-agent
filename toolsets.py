@@ -388,6 +388,7 @@ TOOLSETS = {
             "read_file", "write_file", "patch", "search_files",
             "vision_analyze",
             "skill_search", "skills_list", "skill_view", "skill_run", "skill_manage",
+            "plugins_list",
             "browser_navigate", "browser_snapshot", "browser_click",
             "browser_type", "browser_scroll", "browser_back",
             "browser_press", "browser_get_images",
@@ -420,6 +421,7 @@ TOOLSETS = {
             "read_file", "write_file", "patch", "search_files",
             "vision_analyze",
             "skill_search", "skills_list", "skill_view", "skill_run", "skill_manage",
+            "plugins_list",
             "browser_navigate", "browser_snapshot", "browser_click",
             "browser_type", "browser_scroll", "browser_back",
             "browser_press", "browser_get_images",
@@ -446,6 +448,7 @@ TOOLSETS = {
             "vision_analyze", "image_generate",
             # Skills
             "skill_search", "skills_list", "skill_view", "skill_run", "skill_manage",
+            "plugins_list",
             # Browser automation
             "browser_navigate", "browser_snapshot", "browser_click",
             "browser_type", "browser_scroll", "browser_back",
@@ -533,7 +536,7 @@ TOOLSETS = {
             # Vision + image generation
             "vision_analyze", "image_generate",
             # Read-only skill browsing (NOT skill_run / skill_manage)
-            "skill_search", "skills_list", "skill_view",
+            "skill_search", "skills_list", "skill_view", "plugins_list",
             # Voice out
             "text_to_speech",
             # Per-session planning + the bot's own memory + history search

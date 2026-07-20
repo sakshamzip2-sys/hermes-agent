@@ -51,6 +51,16 @@ class TestHermesApiServerToolset:
         for tool in expected:
             assert tool in tools, f"Missing expected tool: {tool}"
 
+    def test_toolset_includes_lazy_skill_and_plugin_inventory_tools(self):
+        tools = resolve_toolset("hermes-api-server")
+        for tool in [
+            "skill_search",
+            "skills_list",
+            "skill_view",
+            "plugins_list",
+        ]:
+            assert tool in tools, f"Missing discovery tool: {tool}"
+
     def test_toolset_includes_browser_tools(self):
         tools = resolve_toolset("hermes-api-server")
         for tool in ["browser_navigate", "browser_snapshot", "browser_click",

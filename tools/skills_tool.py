@@ -850,6 +850,13 @@ def _find_plugin_skills() -> List[Dict[str, Any]]:
         discover_plugins()
         disabled_plugins = set(_get_disabled_plugins())
         entries = get_plugin_manager().list_plugin_skill_metadata()
+        from agent.skill_utils import (
+            resolve_profile_skill_scope,
+            skill_in_profile_scope,
+        )
+
+        disabled_skills = _get_disabled_skill_names()
+        profile_scope = resolve_profile_skill_scope()
     except Exception:
         logger.debug("Could not discover plugin skills", exc_info=True)
         return []
@@ -858,6 +865,18 @@ def _find_plugin_skills() -> List[Dict[str, Any]]:
     for entry in entries:
         plugin = str(entry.get("plugin") or "")
         if not plugin or plugin in disabled_plugins:
+            continue
+        qualified_name = str(entry.get("name") or "")
+        bare_name = qualified_name.split(":", 1)[-1]
+        if qualified_name in disabled_skills or bare_name in disabled_skills:
+            continue
+        if not skill_in_profile_scope(
+            profile_scope,
+            "plugin",
+            plugin,
+            qualified_name,
+            bare_name,
+        ):
             continue
         path = entry.get("path")
         frontmatter: Dict[str, Any] = {}
@@ -879,7 +898,7 @@ def _find_plugin_skills() -> List[Dict[str, Any]]:
             description = description[: MAX_DESCRIPTION_LENGTH - 3] + "..."
         skills.append(
             {
-                "name": str(entry.get("name") or ""),
+                "name": qualified_name,
                 "description": description,
                 "category": "plugin",
                 "source": "plugin",
@@ -998,7 +1017,7 @@ def skill_search(
         )
     except Exception as exc:
         logger.warning("skill_search failed: %s", exc, exc_info=True)
-        return tool_error(str(exc), success=False)
+        return tool_error("Unable to search available skills.", success=False)
 
 
 def skills_list(category: str = None, task_id: str = None) -> str:
@@ -2004,14 +2023,27 @@ def _skill_view_with_bump(args, **kw):
     # even by name — otherwise the per-profile "unique set" is only a discovery
     # filter on the verb (skill_view) the composer uses first. Internal callers
     # (slash commands, preload) invoke skill_view() directly and are unaffected.
-    # Qualified plugin skills (``ns:skill``) are resolved by the plugin path and
-    # exempted here. The check reuses the canonical scoped catalog so it matches
-    # exactly what skills_list shows.
-    if name and ":" not in name:
+    # Qualified plugin skills use the same disabled/profile-scope gates through
+    # the filtered plugin catalog. The check reuses canonical offer catalogs so
+    # model-facing direct loads cannot bypass a curated profile.
+    if name:
         try:
             from agent.skill_utils import resolve_profile_skill_scope
 
-            if resolve_profile_skill_scope() is not None:
+            if ":" in name:
+                visible = {s["name"] for s in _find_plugin_skills()}
+                if name not in visible:
+                    return json.dumps(
+                        {
+                            "success": False,
+                            "error": (
+                                f"skill {name!r} is unavailable or is not in this "
+                                "profile's curated skill set."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+            elif resolve_profile_skill_scope() is not None:
                 visible = {s["name"] for s in _find_all_skills()}
                 base = str(name).split("/")[-1]
                 if base not in visible and name not in visible:

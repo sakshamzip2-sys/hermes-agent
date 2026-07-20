@@ -144,6 +144,14 @@ def test_lazy_discovery_is_reported_separately(isolated_home):
     assert 0 < data["skill_discovery"]["bytes"] < 2048
 
 
+def test_api_server_lazy_system_prompt_stays_below_thirty_kb(isolated_home):
+    data = compute_prompt_breakdown("api_server")
+
+    assert data["skills_index"]["bytes"] == 0
+    assert 0 < data["skill_discovery"]["bytes"] < 2048
+    assert data["system_prompt"]["bytes"] <= 30_000
+
+
 def test_index_mode_is_reported_as_legacy_index(isolated_home):
     from hermes_cli.config import save_config
 
