@@ -61,11 +61,21 @@ const FINDING_SCHEMA = {
 
 const VERIFICATION_SCHEMA = {
   type: 'object',
-  required: ['is_real', 'reason', 'evidence', 'specEvidence'],
+  required: ['is_real', 'reason', 'evidence', 'inspectionEvidence', 'specEvidence'],
   properties: {
     is_real: { type: 'boolean' },
     reason: { type: 'string' },
     evidence: { type: 'string' },
+    inspectionEvidence: {
+      type: 'object',
+      required: ['batchIndex', 'contentSha256', 'evidenceNonce', 'files'],
+      properties: {
+        batchIndex: { type: 'integer' },
+        contentSha256: { type: 'string' },
+        evidenceNonce: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } },
+      },
+    },
     specEvidence: {
       type: 'object',
       required: ['specPath', 'specSha256', 'evidenceNonce'],
@@ -198,8 +208,10 @@ until a reproduction or exact source trace proves it. Candidate:
 ${inventory.base}..${inventory.head}
 Repository path: ${inventory.worktree}
 Your first action must be git_spec with no parameters. Copy its specPath,
-specSha256, and evidenceNonce fields exactly into specEvidence, then use the
-committed specification when evaluating this finding.
+specSha256, and evidenceNonce fields exactly into specEvidence. Your second
+action must be git_diff with batch_index=${job.batchIndex}. Copy its batchIndex,
+contentSha256, evidenceNonce, and files fields exactly into inspectionEvidence.
+Use both the bound specification and exact candidate diff when evaluating this finding.
 Proposed finding: ${JSON.stringify(finding)}`, {
         label: `adversarial:${lane}`,
         phase: 'Verify',
@@ -209,7 +221,8 @@ Proposed finding: ${JSON.stringify(finding)}`, {
     )).then((items) => {
       const verifierEvidenceGap = items.some(
         (item) => !item || !item.verdict ||
-          JSON.stringify(item.verdict.specEvidence) !== JSON.stringify(result.specEvidence),
+          JSON.stringify(item.verdict.specEvidence) !== JSON.stringify(result.specEvidence) ||
+          JSON.stringify(item.verdict.inspectionEvidence) !== JSON.stringify(result.inspectionEvidence),
       )
       return {
         lens: lane,
@@ -218,7 +231,7 @@ Proposed finding: ${JSON.stringify(finding)}`, {
         verified: items.filter((item) => item && item.verdict && item.verdict.is_real),
         unverified: [
           ...items.filter((item) => !item || !item.verdict),
-          ...(verifierEvidenceGap ? [{ reason: 'adversarial verifier did not bind the committed specification' }] : []),
+          ...(verifierEvidenceGap ? [{ reason: 'adversarial verifier did not bind the exact specification and candidate diff' }] : []),
         ],
       }
     })
