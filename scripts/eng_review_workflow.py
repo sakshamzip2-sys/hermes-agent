@@ -1020,7 +1020,12 @@ def emit_spec() -> int:
         or hashlib.sha256(payload).hexdigest() != SPEC_SHA256
     ):
         return reject()
-    os.write(sys.stdout.fileno(), payload)
+    remaining = memoryview(payload)
+    while remaining:
+        written = os.write(sys.stdout.fileno(), remaining)
+        if written <= 0:
+            return reject()
+        remaining = remaining[written:]
     return 0
 
 
