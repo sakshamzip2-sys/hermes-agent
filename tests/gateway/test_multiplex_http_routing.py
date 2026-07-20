@@ -71,3 +71,42 @@ class TestWebhookProfileResolution:
             lambda multiplex: [(n, None) for n in served],
         )
         assert adapter._resolve_request_profile(Req("ghost")) is REJ
+
+
+class TestWebhookRouteProfileEntitlement:
+    """A route secret must not grant access to an arbitrary served profile.
+
+    ``_resolve_request_profile`` only answers "does this gateway serve that
+    profile"; the route table is global (loaded from the default profile's
+    home). Without a route->profile entitlement check, any caller holding one
+    route's HMAC secret could steer its event into any other served profile's
+    isolated DB, credentials and config.
+    """
+
+    @staticmethod
+    def _allows(route_config, profile):
+        from gateway.platforms.webhook import WebhookAdapter
+
+        return WebhookAdapter._route_allows_profile(route_config, profile)
+
+    def test_undeclared_route_cannot_reach_a_prefixed_profile(self):
+        # The cross-tenant vector: a plain route + /p/<other>/ prefix.
+        assert self._allows({"secret": "s"}, "coder") is False
+
+    def test_route_reaches_only_its_declared_profile(self):
+        route = {"secret": "s", "profile": "coder"}
+        assert self._allows(route, "coder") is True
+        assert self._allows(route, "default") is False
+
+    def test_route_may_declare_several_profiles(self):
+        route = {"secret": "s", "profiles": ["coder", "research"]}
+        assert self._allows(route, "coder") is True
+        assert self._allows(route, "research") is True
+        assert self._allows(route, "finance") is False
+
+    def test_surrounding_whitespace_is_tolerated(self):
+        assert self._allows({"profile": " coder "}, "coder") is True
+
+    def test_unexpected_declaration_types_fail_closed(self):
+        for declared in (7, {"coder": True}, None, [7], [None]):
+            assert self._allows({"profiles": declared}, "coder") is False
