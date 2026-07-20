@@ -1225,6 +1225,52 @@ class TestExternalSkillMutations:
         assert result["success"] is False
         assert "pinned" in result["error"].lower()
 
+    def test_category_qualified_background_patch_uses_bare_ownership_key(
+        self, tmp_path
+    ):
+        from tools.skill_provenance import (
+            BACKGROUND_REVIEW,
+            reset_current_write_origin,
+            set_current_write_origin,
+        )
+        from tools.skill_manager_tool import mark_background_review_skill_read
+
+        skill_dir = tmp_path / "category" / "bundled"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            VALID_SKILL_CONTENT.replace("name: test-skill", "name: bundled"),
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            mark_background_review_skill_read(skill_dir / "SKILL.md")
+            token = set_current_write_origin(BACKGROUND_REVIEW)
+            try:
+                with (
+                    patch("tools.skill_usage.get_record", return_value={"pinned": False}),
+                    patch("tools.skill_usage.is_protected_builtin", return_value=False),
+                    patch("tools.skill_usage.is_hub_installed", return_value=False),
+                    patch(
+                        "tools.skill_usage.is_bundled",
+                        side_effect=lambda name: name == "bundled",
+                    ),
+                ):
+                    raw = skill_manage(
+                        action="patch",
+                        name="category:bundled",
+                        old_string="Do the thing.",
+                        new_string="Must not be written.",
+                    )
+            finally:
+                reset_current_write_origin(token)
+
+        result = json.loads(raw)
+        assert result["success"] is False
+        assert "bundled" in result["error"].lower()
+        assert "Must not be written." not in (
+            skill_dir / "SKILL.md"
+        ).read_text(encoding="utf-8")
+
     def test_background_review_unpinned_skill_not_blocked_by_pin_guard(self, tmp_path):
         """The pin guard must not over-block: an unpinned agent-owned skill is
         still writable by the review fork."""
@@ -1320,6 +1366,28 @@ class TestPinnedGuard:
         assert "oc curator unpin my-skill" in result["error"]
         # Skill still exists
         assert (tmp_path / "my-skill" / "SKILL.md").exists()
+
+    @pytest.mark.parametrize(
+        "qualified_name",
+        ("category/my-skill", "category:my-skill"),
+    )
+    def test_category_qualified_delete_refuses_bare_identity_pin(
+        self, tmp_path, qualified_name
+    ):
+        skill_dir = tmp_path / "category" / "my-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            VALID_SKILL_CONTENT.replace("name: test-skill", "name: my-skill"),
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            with self._pin("my-skill"):
+                result = _delete_skill(qualified_name)
+
+        assert result["success"] is False
+        assert "pinned" in result["error"].lower()
+        assert (skill_dir / "SKILL.md").exists()
 
     def test_write_file_allowed_when_pinned(self, tmp_path):
         with _skill_dir(tmp_path):

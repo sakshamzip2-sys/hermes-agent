@@ -61,11 +61,20 @@ const FINDING_SCHEMA = {
 
 const VERIFICATION_SCHEMA = {
   type: 'object',
-  required: ['is_real', 'reason', 'evidence'],
+  required: ['is_real', 'reason', 'evidence', 'specEvidence'],
   properties: {
     is_real: { type: 'boolean' },
     reason: { type: 'string' },
     evidence: { type: 'string' },
+    specEvidence: {
+      type: 'object',
+      required: ['specPath', 'specSha256', 'evidenceNonce'],
+      properties: {
+        specPath: { type: 'string' },
+        specSha256: { type: 'string' },
+        evidenceNonce: { type: 'string' },
+      },
+    },
   },
 }
 
@@ -186,18 +195,30 @@ refute this proposed finding against the exact candidate. Default is_real=false
 until a reproduction or exact source trace proves it. Candidate:
 ${inventory.base}..${inventory.head}
 Repository path: ${inventory.worktree}
+Your first action must be git_spec with no parameters. Copy its specPath,
+specSha256, and evidenceNonce fields exactly into specEvidence, then use the
+committed specification when evaluating this finding.
 Proposed finding: ${JSON.stringify(finding)}`, {
         label: `adversarial:${lane}`,
         phase: 'Verify',
         schema: VERIFICATION_SCHEMA,
       }).then((verdict) => ({ finding, verdict }))
-    )).then((items) => ({
-      lens: lane,
-      inspectionEvidence: result.inspectionEvidence,
-      specEvidence: result.specEvidence,
-      verified: items.filter((item) => item && item.verdict && item.verdict.is_real),
-      unverified: items.filter((item) => !item || !item.verdict),
-    }))
+    )).then((items) => {
+      const verifierEvidenceGap = items.some(
+        (item) => !item || !item.verdict ||
+          JSON.stringify(item.verdict.specEvidence) !== JSON.stringify(result.specEvidence),
+      )
+      return {
+        lens: lane,
+        inspectionEvidence: result.inspectionEvidence,
+        specEvidence: result.specEvidence,
+        verified: items.filter((item) => item && item.verdict && item.verdict.is_real),
+        unverified: [
+          ...items.filter((item) => !item || !item.verdict),
+          ...(verifierEvidenceGap ? [{ reason: 'adversarial verifier did not bind the committed specification' }] : []),
+        ],
+      }
+    })
   },
 )
 
@@ -217,6 +238,9 @@ Panel: ${JSON.stringify(reviewed)}`, {
 
 const verified = reviewed.filter(Boolean).flatMap((item) => item.verified || [])
 const unverified = reviewed.filter(Boolean).flatMap((item) => item.unverified || [])
+if (synthesis && Array.isArray(synthesis.unverified)) {
+  unverified.push(...synthesis.unverified)
+}
 const inspectionEvidence = reviewed.filter(Boolean).map((item) => item.inspectionEvidence)
 const specEvidenceItems = reviewed.filter(Boolean).map((item) => item.specEvidence)
 const specEvidence = specEvidenceItems[0] || null

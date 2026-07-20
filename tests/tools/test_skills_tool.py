@@ -1013,6 +1013,33 @@ class TestSkillView:
         assert result["success"] is True
         assert result["name"] == "opencomputer-agent"
 
+    @pytest.mark.parametrize(
+        "qualified_name",
+        (
+            "category/opencomputer-agent",
+            "category/hermes-agent",
+            "category:opencomputer-agent",
+            "category:hermes-agent",
+        ),
+    )
+    def test_scoped_model_wrapper_honors_categorized_reserved_aliases(
+        self, tmp_path, monkeypatch, qualified_name
+    ):
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope",
+            lambda: frozenset({"category"}),
+        )
+        skills_tool_module._SKILLS_CACHE.clear()
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "hermes-agent", category="category")
+            raw = skills_tool_module._skill_view_with_bump(
+                {"name": qualified_name}
+            )
+
+        result = json.loads(raw)
+        assert result["success"] is True
+        assert result["name"] == "opencomputer-agent"
+
     def test_view_skill_by_frontmatter_name_when_dir_differs(self, tmp_path):
         # The on-disk directory ("alias-dir") differs from the skill's
         # frontmatter name ("real-skill-name"). skills_list() exposes the

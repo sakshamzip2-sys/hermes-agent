@@ -418,7 +418,11 @@ def _background_review_preflight(action: str, name: str) -> Optional[Dict[str, A
         return None
     if existing.get("error"):
         return {"success": False, "error": existing["error"]}
-    return _background_review_write_guard(name, existing["path"], action)
+    return _background_review_write_guard(
+        existing["identity"],
+        existing["path"],
+        action,
+    )
 
 
 def _curator_consolidation_delete_guard(
@@ -709,7 +713,11 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
         }
     if not matches:
         return None
-    return {"path": matches[0], "name": name}
+    return {
+        "path": matches[0],
+        "name": name,
+        "identity": canonical_skill_name(matches[0].name),
+    }
 
 
 def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
@@ -998,13 +1006,14 @@ def _edit_skill(name: str, content: str) -> Dict[str, Any]:
         return {"success": False, "error": _skill_not_found_error(name)}
     if existing.get("error"):
         return {"success": False, "error": existing["error"]}
-    guard = _background_review_write_guard(name, existing["path"], "edit")
+    identity = existing["identity"]
+    guard = _background_review_write_guard(identity, existing["path"], "edit")
     if guard:
         return guard
 
     skill_md = existing["path"] / "SKILL.md"
     read_guard = _background_review_read_before_write_guard(
-        name, skill_md, "edit", "SKILL.md"
+        identity, skill_md, "edit", "SKILL.md"
     )
     if read_guard:
         return read_guard
@@ -1063,7 +1072,8 @@ def _patch_skill(
         return {"success": False, "error": existing["error"]}
 
     skill_dir = existing["path"]
-    guard = _background_review_write_guard(name, skill_dir, "patch")
+    identity = existing["identity"]
+    guard = _background_review_write_guard(identity, skill_dir, "patch")
     if guard:
         return guard
 
@@ -1084,7 +1094,7 @@ def _patch_skill(
         return {"success": False, "error": f"File not found: {target.relative_to(skill_dir)}"}
 
     read_guard = _background_review_read_before_write_guard(
-        name,
+        identity,
         target,
         "patch",
         "SKILL.md" if not file_path else file_path,
@@ -1181,18 +1191,19 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
         return {"success": False, "error": _skill_not_found_error(name)}
     if existing.get("error"):
         return {"success": False, "error": existing["error"]}
-    guard = _background_review_write_guard(name, existing["path"], "delete")
+    identity = existing["identity"]
+    guard = _background_review_write_guard(identity, existing["path"], "delete")
     if guard:
         return guard
 
     # Fail closed on unverified deletes during the curator consolidation pass.
     # A bare prune (no absorbed_into) from the LLM umbrella pass is the
     # fail-open behavior reported in #29912 — refuse it; keep the skill active.
-    fail_closed = _curator_consolidation_delete_guard(name, absorbed_into)
+    fail_closed = _curator_consolidation_delete_guard(identity, absorbed_into)
     if fail_closed:
         return fail_closed
 
-    pinned_err = _pinned_guard(name)
+    pinned_err = _pinned_guard(identity)
     if pinned_err:
         return {"success": False, "error": pinned_err}
 
@@ -1221,6 +1232,13 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
             }
         if target.get("error"):
             return {"success": False, "error": target["error"]}
+        if target["path"] == existing["path"]:
+            return {
+                "success": False,
+                "error": (
+                    f"absorbed_into='{target_name}' cannot equal the skill being deleted."
+                ),
+            }
 
     skill_dir = existing["path"]
     skills_root = _containing_skills_root(skill_dir)
@@ -1246,7 +1264,7 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
     if curator_pass:
         try:
             from tools.skill_usage import archive_skill
-            ok, archive_msg = archive_skill(name)
+            ok, archive_msg = archive_skill(identity)
         except Exception as e:
             return {"success": False, "error": f"failed to archive '{name}': {e}"}
         if not ok:
@@ -1302,7 +1320,12 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
         return {"success": False, "error": _skill_not_found_error(name, " Create it first with action='create'.")}
     if existing.get("error"):
         return {"success": False, "error": existing["error"]}
-    guard = _background_review_write_guard(name, existing["path"], "write_file")
+    identity = existing["identity"]
+    guard = _background_review_write_guard(
+        identity,
+        existing["path"],
+        "write_file",
+    )
     if guard:
         return guard
 
@@ -1312,7 +1335,7 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
     assert target is not None
     if target.exists():
         read_guard = _background_review_read_before_write_guard(
-            name, target, "write_file", file_path
+            identity, target, "write_file", file_path
         )
         if read_guard:
             return read_guard
@@ -1350,7 +1373,8 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
         return {"success": False, "error": existing["error"]}
 
     skill_dir = existing["path"]
-    guard = _background_review_write_guard(name, skill_dir, "remove_file")
+    identity = existing["identity"]
+    guard = _background_review_write_guard(identity, skill_dir, "remove_file")
     if guard:
         return guard
 
@@ -1374,7 +1398,7 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
         }
 
     read_guard = _background_review_read_before_write_guard(
-        name, target, "remove_file", file_path
+        identity, target, "remove_file", file_path
     )
     if read_guard:
         return read_guard

@@ -2073,7 +2073,7 @@ registry.register(
 def _skill_view_with_bump(args, **kw):
     """Invoke skill_view, then bump view_count on success. Best-effort: a
     telemetry failure never breaks the tool call."""
-    name = _canonical_skill_name(args.get("name", ""))
+    name = _canonical_local_skill_lookup(args.get("name", ""))
     # Enforce the active profile's skill scope on the MODEL tool path, mirroring
     # skill_run. A scoped profile must not load a skill outside its curated set
     # even by name — otherwise the per-profile "unique set" is only a discovery
@@ -2087,11 +2087,26 @@ def _skill_view_with_bump(args, **kw):
             from agent.skill_utils import resolve_profile_skill_scope
 
             if ":" in name:
-                visible = {
+                plugin_visible = {
                     s["name"]
                     for s in _find_plugin_skills(filter_compatibility=False)
                 }
-                if name not in visible:
+                namespace, bare = name.split(":", 1)
+                local_name = (
+                    f"{namespace}/{_canonical_skill_name(bare)}"
+                    if namespace and bare
+                    else ""
+                )
+                local_visible = False
+                if local_name and resolve_profile_skill_scope() is None:
+                    local_visible = True
+                elif local_name:
+                    visible_local = {s["name"] for s in _find_all_skills()}
+                    local_visible = (
+                        local_name in visible_local
+                        or local_name.rsplit("/", 1)[-1] in visible_local
+                    )
+                if name not in plugin_visible and not local_visible:
                     return json.dumps(
                         {
                             "success": False,
@@ -2104,7 +2119,7 @@ def _skill_view_with_bump(args, **kw):
                     )
             elif resolve_profile_skill_scope() is not None:
                 visible = {s["name"] for s in _find_all_skills()}
-                base = str(name).split("/")[-1]
+                base = _canonical_skill_name(str(name).split("/")[-1])
                 if base not in visible and name not in visible:
                     return json.dumps(
                         {

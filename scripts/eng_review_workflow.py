@@ -553,6 +553,12 @@ def build_manifest(
         spec_blob_sha,
         executable=git_executable,
     ).stdout
+    try:
+        spec_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError("review spec must be valid UTF-8 text") from exc
+    if b"\0" in spec_bytes:
+        raise ValueError("review spec must not contain NUL bytes")
 
     changed_raw = _git(
         repo,
@@ -660,14 +666,16 @@ def _remove_candidate(
     *,
     git_executable: str | Path = "git",
 ) -> None:
-    """Best-effort teardown of the ephemeral candidate worktree.
+    """Teardown the ephemeral candidate worktree or fail closed.
 
     Cleanup runs on both success and failure. The enclosing
     ``TemporaryDirectory`` deletes the files regardless; this additionally drops
-    the worktree administrative entry from the operator repository. ``check`` is
-    false so teardown never masks the original error on a failure path.
+    the worktree administrative entry from the operator repository. A failed
+    administrative removal must prevent receipt creation because stale
+    review worktrees accumulate trusted Git metadata outside the temporary
+    directory.
     """
-    _git(
+    result = _git(
         operator_repo,
         "worktree",
         "remove",
@@ -676,6 +684,17 @@ def _remove_candidate(
         check=False,
         executable=git_executable,
     )
+    if result.returncode == 0:
+        return
+    listed = _git(
+        operator_repo,
+        "worktree",
+        "list",
+        "--porcelain",
+        executable=git_executable,
+    ).stdout.decode("utf-8", errors="replace")
+    if f"worktree {destination}\n" in listed:
+        raise ValueError("failed to remove the ephemeral candidate worktree")
 
 
 def render_workflow(
@@ -1137,7 +1156,7 @@ def build_server():
         append_audit(SPEC_AUDIT_LOG, record)
         return json.dumps({{
             **record,
-            "spec": content.decode("utf-8", errors="replace"),
+            "spec": content.decode("utf-8", errors="strict"),
         }})
 
     return mcp
@@ -1344,31 +1363,42 @@ def _run_claude_process(
         text=True,
         start_new_session=True,
     )
-    timeout_error: subprocess.TimeoutExpired | None = None
+    process_error: BaseException | None = None
     stdout = ""
     stderr = ""
     try:
         stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        timeout_error = exc
+    except BaseException as exc:
+        process_error = exc
+    cleanup_error: BaseException | None = None
     try:
         _kill_review_scope(unit_name)
-    except RuntimeError:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.communicate()
-        raise
-    if process.poll() is None:
-        stdout, stderr = process.communicate(timeout=10)
-    if timeout_error is not None:
+    except BaseException as exc:
+        cleanup_error = exc
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    try:
+        if process.poll() is None:
+            stdout, stderr = process.communicate(timeout=10)
+    except BaseException as exc:
+        if cleanup_error is None:
+            cleanup_error = exc
+    if cleanup_error is not None:
+        raise RuntimeError("failed to clean up the Claude review cgroup") from (
+            process_error or cleanup_error
+        )
+    if isinstance(process_error, subprocess.TimeoutExpired):
         raise subprocess.TimeoutExpired(
             command,
             timeout,
-            output=stdout or timeout_error.output,
-            stderr=stderr or timeout_error.stderr,
-        ) from timeout_error
+            output=stdout or process_error.output,
+            stderr=stderr or process_error.stderr,
+        ) from process_error
+    if process_error is not None:
+        raise process_error
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 

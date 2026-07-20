@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -11,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import scripts.eng_review_workflow as review_workflow_module
 from scripts.eng_review_workflow import (
     _build_claude_command,
     _CLAUDE_TOOLS,
@@ -450,6 +452,23 @@ def test_manifest_rejects_committed_symlink_spec(tmp_path: Path):
         )
 
 
+def test_manifest_rejects_non_utf8_spec_blob(tmp_path: Path):
+    repo, base, _head = _repo(tmp_path)
+    (repo / "BINARY-SPEC.md").write_bytes(b"\xff\xfe")
+    _git(repo, "add", "BINARY-SPEC.md")
+    _git(repo, "commit", "-qm", "add binary spec")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    with pytest.raises(ValueError, match="valid UTF-8"):
+        build_manifest(
+            repo=repo,
+            repository="Open-Computer-AI/OpenComputerV2",
+            base=base,
+            head=head,
+            spec=Path("BINARY-SPEC.md"),
+        )
+
+
 def test_materialized_candidate_excludes_malicious_ignored_operator_file(
     tmp_path: Path,
 ):
@@ -636,6 +655,32 @@ def test_remove_candidate_drops_worktree_admin_and_is_idempotent(tmp_path: Path)
     _remove_candidate(repo, destination)
 
 
+def test_remove_candidate_fails_closed_when_git_keeps_admin_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, _base, head = _repo(tmp_path)
+    destination = tmp_path / "candidate"
+    _materialize_candidate(repo, head, destination)
+    real_git = review_workflow_module._git
+
+    def _failed_remove(repo_path, *args, **kwargs):
+        if args[:2] == ("worktree", "remove"):
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=1,
+                stdout=b"",
+                stderr=b"locked",
+            )
+        return real_git(repo_path, *args, **kwargs)
+
+    monkeypatch.setattr(review_workflow_module, "_git", _failed_remove)
+    with pytest.raises(ValueError, match="failed to remove"):
+        _remove_candidate(repo, destination)
+    monkeypatch.setattr(review_workflow_module, "_git", real_git)
+    _remove_candidate(repo, destination)
+
+
 def test_result_binding_and_fail_open_accounting_are_enforced(tmp_path: Path):
     repo, base, head = _repo(tmp_path)
     manifest = build_manifest(
@@ -803,6 +848,86 @@ def test_claude_success_kills_detached_descendant_cgroup(tmp_path: Path):
     time.sleep(2.5)
     assert not marker.exists()
 
+
+def test_claude_interruption_still_cleans_review_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cleaned: list[str] = []
+
+    class InterruptedProcess:
+        pid = 12345
+        returncode = None
+
+        def communicate(self, timeout=None):
+            if self.returncode is None:
+                raise KeyboardInterrupt
+            return "", ""
+
+        def poll(self):
+            return self.returncode
+
+    process = InterruptedProcess()
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: process)
+
+    def _clean(unit_name):
+        cleaned.append(unit_name)
+        process.returncode = -9
+
+    monkeypatch.setattr(review_workflow_module, "_kill_review_scope", _clean)
+
+    with pytest.raises(KeyboardInterrupt):
+        _run_claude_process(
+            [sys.executable, "-c", "pass"],
+            cwd=tmp_path,
+            env=os.environ.copy(),
+            timeout=10,
+        )
+
+    assert len(cleaned) == 1
+
+
+def test_claude_control_failure_fails_closed_after_process_group_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    killed: list[tuple[int, int]] = []
+
+    class CompletedProcess:
+        pid = 24680
+        returncode = None
+
+        def communicate(self, timeout=None):
+            raise OSError("parent wait failed")
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda *args, **kwargs: CompletedProcess(),
+    )
+    monkeypatch.setattr(
+        review_workflow_module,
+        "_kill_review_scope",
+        lambda _unit: (_ for _ in ()).throw(OSError("systemctl failed")),
+    )
+    monkeypatch.setattr(
+        os,
+        "killpg",
+        lambda pid, sig: killed.append((pid, sig)),
+    )
+
+    with pytest.raises(RuntimeError, match="failed to clean up"):
+        _run_claude_process(
+            [sys.executable, "-c", "pass"],
+            cwd=tmp_path,
+            env=os.environ.copy(),
+            timeout=10,
+        )
+
+    assert killed == [(24680, signal.SIGKILL)]
 
 def test_workflow_trace_rejects_pending_review_mcp_server(tmp_path: Path):
     stream, rendered, rendered_workflow = _workflow_stream(tmp_path)

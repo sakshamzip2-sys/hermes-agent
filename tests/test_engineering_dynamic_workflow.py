@@ -37,6 +37,9 @@ def test_versioned_review_workflow_has_bounded_adversarial_fanout():
     assert "adversarial" in text.lower()
     assert "synth" in text.lower()
     assert "unverified" in text.lower()
+    assert "synthesis.unverified" in text
+    assert "adversarial verifier did not bind the committed specification" in text
+    assert "Your first action must be git_spec" in text
     assert text.count("Repository path: ${inventory.worktree}") >= 2
     assert 'const GIT_TOOLS = "__OC_REVIEW_GIT_TOOLS__"' in text
     assert "operator-pinned MCP tools: ${GIT_TOOLS}" in text
