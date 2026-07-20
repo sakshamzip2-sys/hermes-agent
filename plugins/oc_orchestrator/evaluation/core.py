@@ -25,11 +25,21 @@ _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _SECRET_KEY_PARTS = frozenset(
     {"authorization", "cookie", "password", "secret", "token"}
 )
+_SECRET_KEY_PATTERN = (
+    r"(?:[a-z0-9]+[_-])*"
+    r"(?:api[_-]?key|authorization|cookie|password|secret|token)"
+    r"(?:[_-][a-z0-9]+)*"
+)
 _COOKIE_HEADER_RE = re.compile(
     r"(?im)^(?P<label>(?:set-)?cookie\s*:\s*)(?P<value>[^\r\n]*)$"
 )
-_KEY_VALUE_RE = re.compile(
-    r"(?i)(?P<label>[\"']?[A-Za-z][A-Za-z0-9_-]*[\"']?)"
+_SECRET_RE = re.compile(
+    rf"(?i)(?P<label>[\"']?(?:{_SECRET_KEY_PATTERN})[\"']?)"
+    r"(?P<sep>\s*[:=]\s*|\s+bearer\s+)"
+    r"(?P<value>(?:(?:bearer|basic|token)\s+)?(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*'))"
+)
+_CAMEL_SECRET_RE = re.compile(
+    r"(?P<label>[\"']?[A-Za-z0-9]*(?:Token|Secret|Password|Cookie|Authorization|ApiKey)[\"']?)"
     r"(?P<sep>\s*[:=]\s*|\s+bearer\s+)"
     r"(?P<value>(?:(?:bearer|basic|token)\s+)?(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*'))"
 )
@@ -63,13 +73,14 @@ def redact_evaluation_text(value: str) -> str:
         lambda match: f"{match.group('label')}[REDACTED]",
         value,
     )
-
-    def redact_match(match: re.Match[str]) -> str:
-        if not _is_secret_key(match.group("label")):
-            return match.group(0)
-        return f"{match.group('label')}{match.group('sep')}[REDACTED]"
-
-    return _KEY_VALUE_RE.sub(redact_match, value)
+    value = _SECRET_RE.sub(
+        lambda match: f"{match.group('label')}{match.group('sep')}[REDACTED]",
+        value,
+    )
+    return _CAMEL_SECRET_RE.sub(
+        lambda match: f"{match.group('label')}{match.group('sep')}[REDACTED]",
+        value,
+    )
 
 
 def _redact_structure(value: Any) -> Any:
