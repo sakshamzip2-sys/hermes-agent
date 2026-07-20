@@ -538,6 +538,62 @@ class TestSkillSearch:
 
         assert skills_tool_module._find_plugin_skills() == []
 
+    @pytest.mark.parametrize(
+        ("scope", "exposed"),
+        [
+            (frozenset({"writing-plans"}), False),
+            (frozenset({"plugin"}), False),
+            (frozenset({"superpowers"}), True),
+            (frozenset({"superpowers:writing-plans"}), True),
+        ],
+    )
+    def test_plugin_scope_matches_by_plugin_or_qualified_name_only(
+        self, tmp_path, monkeypatch, scope, exposed
+    ):
+        skill_md = tmp_path / "SKILL.md"
+        skill_md.write_text(
+            "---\n"
+            "name: writing-plans\n"
+            "description: Plan implementation work.\n"
+            "---\n",
+            encoding="utf-8",
+        )
+
+        class FakePluginManager:
+            def list_plugin_skill_metadata(self):
+                return [
+                    {
+                        "name": "superpowers:writing-plans",
+                        "description": "Plan implementation work.",
+                        "plugin": "superpowers",
+                        "path": skill_md,
+                    }
+                ]
+
+        monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_plugin_manager",
+            lambda: FakePluginManager(),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins._get_disabled_plugins", lambda: set()
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_get_disabled_skill_names", lambda: set()
+        )
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope", lambda: scope
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "skill_matches_platform", lambda _fm: True
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "skill_matches_environment", lambda _fm: True
+        )
+
+        names = [s["name"] for s in skills_tool_module._find_plugin_skills()]
+        assert names == (["superpowers:writing-plans"] if exposed else [])
+
     def test_plugin_model_view_cannot_bypass_filtered_catalog(self, monkeypatch):
         monkeypatch.setattr(
             skills_tool_module, "_find_plugin_skills", lambda **_kwargs: []

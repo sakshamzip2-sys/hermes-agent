@@ -873,13 +873,7 @@ def _find_plugin_skills(
         bare_name = qualified_name.split(":", 1)[-1]
         if qualified_name in disabled_skills or bare_name in disabled_skills:
             continue
-        if not skill_in_profile_scope(
-            profile_scope,
-            "plugin",
-            plugin,
-            qualified_name,
-            bare_name,
-        ):
+        if not skill_in_profile_scope(profile_scope, plugin, qualified_name):
             continue
         path = entry.get("path")
         frontmatter: Dict[str, Any] = {}
