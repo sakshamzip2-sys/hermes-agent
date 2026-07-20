@@ -63,6 +63,7 @@ _SYSTEMCTL = Path("/usr/bin/systemctl")
 _CGROUP_SYSTEM_SLICE = Path("/sys/fs/cgroup/system.slice")
 _REVIEW_UNIT_RE = re.compile(r"^opencomputer-review-[0-9]+-[0-9a-f]{16}$")
 _MAX_SPEC_BYTES = 1048576
+_MAX_STATUS_BYTES = 1
 _MAX_CHANGED_PATH_BYTES = 2 * 1024 * 1024
 _MAX_DIFF_BYTES = 64 * 1024 * 1024
 _CONTROL_PLANE_PATHS = (
@@ -709,7 +710,7 @@ def build_manifest(
     ):
         raise ValueError("review spec ownership or mode is unsafe")
 
-    status = _git(
+    status, _ = _git_stdout_bounded(
         repo,
         "status",
         "--porcelain=v1",
@@ -717,7 +718,10 @@ def build_manifest(
         "--ignore-submodules=none",
         "--untracked-files=all",
         executable=git_executable,
-    ).stdout
+        max_bytes=_MAX_STATUS_BYTES,
+        retain=True,
+        limit_label="review worktree status",
+    )
     tree_entry = _git(
         repo,
         "--literal-pathspecs",
@@ -965,6 +969,25 @@ def _remove_candidate(
     ).stdout.decode("utf-8", errors="replace")
     if f"worktree {destination}\n" in listed:
         raise ValueError("failed to remove the ephemeral candidate worktree")
+
+
+def _remove_candidate_preserving_termination(
+    operator_repo: Path,
+    destination: Path,
+    *,
+    primary_error: BaseException | None,
+    git_executable: str | Path = "git",
+) -> None:
+    try:
+        _remove_candidate(
+            operator_repo,
+            destination,
+            git_executable=git_executable,
+        )
+    except BaseException as cleanup_error:
+        if isinstance(primary_error, _ReviewTermination):
+            raise primary_error from cleanup_error
+        raise
 
 
 def render_workflow(
@@ -1812,6 +1835,8 @@ def _run_claude_process(
     except BaseException as exc:
         if cleanup_error is None:
             cleanup_error = exc
+    if cleanup_error is not None and isinstance(process_error, _ReviewTermination):
+        raise process_error from cleanup_error
     if cleanup_error is not None:
         raise RuntimeError("failed to clean up the Claude review cgroup") from (
             process_error or cleanup_error
@@ -2092,16 +2117,21 @@ def _independent_control_plane_commit(
         raise ValueError("review control plane commit is invalid")
     if control_plane_commit == candidate_head:
         raise ValueError("candidate cannot execute its own review control plane")
-    status = _git(
-        runtime.operator_root,
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        check=False,
-        executable=runtime.git_executable,
-    )
-    if status.returncode != 0 or status.stdout:
+    try:
+        status, _ = _git_stdout_bounded(
+            runtime.operator_root,
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            executable=runtime.git_executable,
+            max_bytes=_MAX_STATUS_BYTES,
+            retain=True,
+            limit_label="review control plane status",
+        )
+    except ValueError as exc:
+        raise ValueError("review control plane worktree is not exact") from exc
+    if status:
         raise ValueError("review control plane worktree is not exact")
     for relative in _CONTROL_PLANE_PATHS:
         tree_entry = _git(
@@ -2257,6 +2287,7 @@ def main() -> int:
             candidate_repo = review_directory / (
                 f"candidate-{os.path.basename(directory).rsplit('-', 1)[-1]}"
             )
+            primary_error: BaseException | None = None
             try:
                 # The reviewer must never see the mutable operator checkout.
                 # Materialize the exact candidate tree from trusted Git objects
@@ -2366,10 +2397,14 @@ def main() -> int:
                 workflow_trace["spec_audit_sha256"] = hashlib.sha256(
                     spec_audit.read_bytes()
                 ).hexdigest()
+            except BaseException as exc:
+                primary_error = exc
+                raise
             finally:
-                _remove_candidate(
+                _remove_candidate_preserving_termination(
                     repo,
                     candidate_repo,
+                    primary_error=primary_error,
                     git_executable=runtime.git_executable,
                 )
         validate_workflow_result(result, manifest)

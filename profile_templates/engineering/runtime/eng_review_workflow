@@ -171,6 +171,55 @@ def git_output(git: Path, root: Path, *arguments: str) -> bytes:
     return completed.stdout
 
 
+def git_has_output(git: Path, root: Path, *arguments: str) -> bool:
+    with open(os.devnull, "wb") as stderr:
+        process = subprocess.Popen(
+            (
+                os.fspath(git),
+                "--no-replace-objects",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                os.fspath(root),
+                *arguments,
+            ),
+            env={
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_SYSTEM": "/dev/null",
+                "GIT_NO_REPLACE_OBJECTS": "1",
+                "HOME": os.fspath(root),
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "PATH": os.fspath(git.parent),
+                "TZ": "UTC",
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+        )
+        if process.stdout is None:
+            process.kill()
+            process.wait()
+            fail()
+        try:
+            has_output = bool(process.stdout.read(1))
+            if has_output:
+                process.kill()
+            returncode = process.wait(timeout=120)
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        finally:
+            process.stdout.close()
+        if not has_output and returncode != 0:
+            fail()
+        return has_output
+
+
 try:
     if any(os.environ.get(key) for key in UNSAFE_PRELAUNCH_ENV):
         fail()
@@ -251,7 +300,7 @@ try:
     control_commit = git_output(git, operator_root, "rev-parse", "--verify", "HEAD^{commit}")
     if not re.fullmatch(rb"[0-9a-f]{40}\n", control_commit):
         fail()
-    if git_output(
+    if git_has_output(
         git,
         operator_root,
         "status",
