@@ -59,7 +59,7 @@ First record `CARD_T0=$(date +%s)`; every deadline is measured from it.
    `"$HERMES_HOME/runtime/eng_review_workflow" --repo <worktree> --repository <owner/name>
    --base $BASE_GIT --head $HEAD_SHA --spec SPEC.md --expected-spec-sha256 <planner-spec-sha256>
    --kind security --model claude-opus-4-8
-   --max-budget-usd 5 --timeout 600`
+   --max-budget-usd 10 --timeout 600`
    The terminal CALL wrapping that string is: `background=true, notify_on_complete=true`, and
    NO `timeout` parameter — the wrapper's own `--timeout 600` bounds it, and the T+750 join
    deadline in step 10 bounds the wait. (`background=true` without `notify_on_complete=true`

@@ -2171,7 +2171,7 @@ def _write_receipt(receipt: Any, destination: Path) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-_WORKFLOW_BUDGETS = {"review": 4.0, "security": 5.0}
+_WORKFLOW_BUDGETS = {"review": 8.0, "security": 10.0}
 _MAX_WORKFLOW_TIMEOUT = 600
 
 
