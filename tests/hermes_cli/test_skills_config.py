@@ -16,6 +16,12 @@ class TestGetDisabledSkills:
         config = {"skills": {"disabled": ["skill-a", "skill-b"]}}
         assert get_disabled_skills(config) == {"skill-a", "skill-b"}
 
+    def test_canonicalizes_legacy_global_alias_for_cli_and_web_views(self):
+        from hermes_cli.skills_config import get_disabled_skills
+
+        config = {"skills": {"disabled": ["hermes-agent"]}}
+        assert get_disabled_skills(config) == {"opencomputer-agent"}
+
     def test_reads_platform_disabled(self):
         from hermes_cli.skills_config import get_disabled_skills
         config = {"skills": {
@@ -69,6 +75,18 @@ class TestGetDisabledSkills:
             "platform_disabled": {"telegram": "tg-skill"},
         }}
         assert get_disabled_skills(config, platform="telegram") == {"global-skill", "tg-skill"}
+
+    def test_canonicalizes_legacy_platform_alias_for_cli_and_web_views(self):
+        from hermes_cli.skills_config import get_disabled_skills
+
+        config = {
+            "skills": {
+                "platform_disabled": {"slack": ["hermes-agent"]},
+            }
+        }
+        assert get_disabled_skills(config, platform="slack") == {
+            "opencomputer-agent"
+        }
 
     def test_non_dict_skills_section(self):
         from hermes_cli.skills_config import get_disabled_skills

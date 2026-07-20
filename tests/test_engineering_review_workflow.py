@@ -541,6 +541,57 @@ def test_reviewer_git_rejects_external_diff_execution(
     assert not marker.exists()
 
 
+@pytest.mark.parametrize(
+    "format_option",
+    ("--format=%G?", "--pretty=format:%GS"),
+)
+def test_reviewer_git_rejects_signature_format_helpers(
+    tmp_path: Path,
+    format_option: str,
+):
+    repo, _, head = _repo(tmp_path)
+    wrapper = _review_git(tmp_path, repo)
+    marker = tmp_path / "repository-local-signature-helper-ran"
+    helper = tmp_path / "repository-local-signature-helper"
+    helper.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n", encoding="utf-8")
+    helper.chmod(0o700)
+    subprocess.run(
+        ("git", "-C", repo, "config", "--local", "gpg.program", str(helper)),
+        check=True,
+    )
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "show", format_option, "--no-patch", head),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 2
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "file_option",
+    ("-O/etc/hosts", "--output=/tmp/reviewer-output", "--pathspec-from-file=/etc/hosts"),
+)
+def test_reviewer_git_rejects_file_taking_options(
+    tmp_path: Path,
+    file_option: str,
+):
+    repo, _, _ = _repo(tmp_path)
+    wrapper = _review_git(tmp_path, repo)
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "diff", file_option, "HEAD"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 2
+
+
 def test_reviewer_git_ignores_repository_local_diff_external(tmp_path: Path):
     repo, base, head = _repo(tmp_path)
     wrapper = _review_git(tmp_path, repo)

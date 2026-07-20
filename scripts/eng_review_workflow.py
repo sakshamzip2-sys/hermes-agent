@@ -494,20 +494,130 @@ from pathlib import Path
 REPO = Path({str(repo)!r})
 GIT = {os.fspath(git_executable)!r}
 ALLOWED_COMMANDS = {{"diff", "show", "status"}}
-BLOCKED_OPTIONS = {{
-    "-c",
-    "--config-env",
-    "--exec-path",
-    "--ext-diff",
-    "--git-dir",
-    "--namespace",
-    "--no-index",
-    "--output",
-    "--path-format",
-    "--show-signature",
-    "--super-prefix",
-    "--textconv",
-    "--work-tree",
+COMMON_INSPECTION_OPTIONS = {{
+    "--abbrev",
+    "--binary",
+    "--check",
+    "--compact-summary",
+    "--find-copies",
+    "--find-copies-harder",
+    "--find-renames",
+    "--full-index",
+    "--histogram",
+    "--ignore-all-space",
+    "--ignore-blank-lines",
+    "--ignore-cr-at-eol",
+    "--ignore-space-at-eol",
+    "--ignore-space-change",
+    "--irreversible-delete",
+    "--minimal",
+    "--name-only",
+    "--name-status",
+    "--no-abbrev",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-patch",
+    "--no-renames",
+    "--no-textconv",
+    "--numstat",
+    "--patch",
+    "--patch-with-raw",
+    "--patch-with-stat",
+    "--patience",
+    "--raw",
+    "--rename-empty",
+    "--shortstat",
+    "--stat",
+    "--summary",
+    "--word-diff",
+    "-C",
+    "-D",
+    "-M",
+    "-p",
+    "-s",
+    "-u",
+}}
+ALLOWED_EXACT_OPTIONS = {{
+    "diff": COMMON_INSPECTION_OPTIONS,
+    "show": COMMON_INSPECTION_OPTIONS
+    | {{
+        "--abbrev-commit",
+        "--decorate",
+        "--no-abbrev-commit",
+        "--no-decorate",
+        "--no-notes",
+        "--oneline",
+        "--parents",
+        "--show-notes",
+    }},
+    "status": {{
+        "--ahead-behind",
+        "--branch",
+        "--ignored",
+        "--long",
+        "--no-ahead-behind",
+        "--no-column",
+        "--no-renames",
+        "--porcelain",
+        "--renames",
+        "--short",
+        "--show-stash",
+        "--untracked-files",
+        "--verbose",
+        "-b",
+        "-s",
+        "-uall",
+        "-uno",
+        "-unormal",
+        "-v",
+        "-z",
+    }},
+}}
+COMMON_INSPECTION_PREFIXES = (
+    "--abbrev=",
+    "--anchored=",
+    "--color-moved=",
+    "--color-moved-ws=",
+    "--diff-algorithm=",
+    "--diff-filter=",
+    "--dirstat=",
+    "--dirstat-by-file=",
+    "--dst-prefix=",
+    "--find-copies=",
+    "--find-renames=",
+    "--ignore-submodules=",
+    "--inter-hunk-context=",
+    "--line-prefix=",
+    "--relative=",
+    "--src-prefix=",
+    "--stat=",
+    "--stat-count=",
+    "--stat-graph-width=",
+    "--stat-name-width=",
+    "--stat-width=",
+    "--submodule=",
+    "--unified=",
+    "--word-diff=",
+    "--word-diff-regex=",
+)
+ALLOWED_OPTION_PREFIXES = {{
+    "diff": COMMON_INSPECTION_PREFIXES,
+    "show": COMMON_INSPECTION_PREFIXES
+    + (
+        "--date=",
+        "--decorate=",
+        "--encoding=",
+        "--format=",
+        "--notes=",
+        "--pretty=",
+    ),
+    "status": (
+        "--column=",
+        "--ignored=",
+        "--porcelain=",
+        "--renames=",
+        "--untracked-files=",
+    ),
 }}
 
 
@@ -527,22 +637,25 @@ def main() -> int:
     command_args = args[3:]
     if command not in ALLOWED_COMMANDS:
         return reject()
+    after_separator = False
     for argument in command_args:
         if not argument or any(character in argument for character in "\\x00\\r\\n"):
             return reject()
-        option = argument.split("=", 1)[0]
-        if option in BLOCKED_OPTIONS:
-            return reject()
-        if option.startswith("--") and len(option) > 2 and any(
-            blocked.startswith(option)
-            for blocked in BLOCKED_OPTIONS
-            if blocked.startswith("--")
-        ):
-            return reject()
-        if not argument.startswith("-"):
-            operand = Path(argument)
-            if operand.is_absolute() or ".." in operand.parts:
+        if argument == "--":
+            after_separator = True
+            continue
+        if not after_separator and argument.startswith("-"):
+            if argument not in ALLOWED_EXACT_OPTIONS[command] and not any(
+                argument.startswith(prefix)
+                for prefix in ALLOWED_OPTION_PREFIXES[command]
+            ):
                 return reject()
+            if "%G" in argument:
+                return reject()
+            continue
+        operand = Path(argument)
+        if operand.is_absolute() or ".." in operand.parts:
+            return reject()
 
     safe_command_options = ()
     if command in {{"diff", "show"}}:
@@ -573,6 +686,20 @@ def main() -> int:
             "color.ui=false",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "-c",
+            "diff.orderFile=",
+            "-c",
+            "gpg.program=false",
+            "-c",
+            "gpg.ssh.program=false",
+            "-c",
+            "mailmap.blob=",
+            "-c",
+            "mailmap.file=",
             "-C",
             os.fspath(REPO),
             command,
