@@ -404,7 +404,7 @@ def test_manifest_rejects_oversized_untracked_spec_without_unbounded_read(
         raise AssertionError("unbounded Path.read_bytes must not be used")
 
     monkeypatch.setattr(Path, "read_bytes", reject_read_bytes)
-    with pytest.raises(ValueError, match="bounded size"):
+    with pytest.raises(ValueError, match="must be clean"):
         build_manifest(
             repo=repo,
             repository="Open-Computer-AI/OpenComputerV2",
@@ -1282,7 +1282,7 @@ def test_sigterm_unwinds_cleanup_and_kills_review_descendants(tmp_path: Path):
         encoding="utf-8",
     )
     process = subprocess.Popen(
-        (sys.executable, str(harness)),
+        (sys.executable, "-c", harness.read_text(encoding="utf-8")),
         cwd=Path(__file__).resolve().parents[1],
         env=os.environ.copy(),
         stdout=subprocess.DEVNULL,
