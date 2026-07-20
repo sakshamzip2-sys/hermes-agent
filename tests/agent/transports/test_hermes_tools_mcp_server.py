@@ -1,14 +1,21 @@
-"""Tests for the hermes-tools-as-MCP server module surface.
+"""Tests for the hermes-tools-as-MCP server module and its live stdio session.
 
-We don't run a live MCP session in unit tests — that requires the codex
-subprocess + client + an event loop. These tests pin the static
-contract: the module imports, the EXPOSED_TOOLS list is sane, and the
-build helper assembles a server when the SDK is present.
+Most tests here pin the static contract: the module imports, the
+EXPOSED_TOOLS list is sane, and the build helper assembles a server when the
+SDK is present. In addition, ``test_live_stdio_session_*`` drives the real
+server end-to-end over a genuine stdio MCP session — a subprocess launched at
+the real ``python -m agent.transports.hermes_tools_mcp_server`` entry point,
+connected with the real ``mcp`` client/session (no transport, registration,
+schema, or dispatch mocking) — against a temporary HERMES_HOME.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -272,3 +279,103 @@ class TestMain:
         monkeypatch.setattr(m, "_build_server", lambda: CrashingServer())
         rc = m.main([])
         assert rc == 1
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REQUIRED_LAZY_TOOLS = ("skill_search", "skill_view", "skills_list", "plugins_list")
+
+
+class TestLiveStdioSession:
+    """End-to-end coverage over a real stdio MCP session.
+
+    Nothing here is mocked below the tool boundary: a real subprocess runs the
+    real server entry point, and a real ``mcp`` client speaks the real stdio
+    protocol to it. This proves transport, registration, schema resolution, and
+    client/server dispatch actually work — not just that the module imports.
+    """
+
+    @pytest.mark.asyncio
+    async def test_live_stdio_session_lists_schemas_calls_tool_and_fails_closed(
+        self, tmp_path
+    ):
+        # Real client APIs; skip cleanly (never silently pass) if mcp is absent.
+        stdio = pytest.importorskip("mcp.client.stdio")
+        pytest.importorskip("mcp")
+        from mcp import ClientSession, StdioServerParameters
+
+        hermes_home = tmp_path / "hermes_home"
+        (hermes_home / "skills").mkdir(parents=True)
+
+        # Hermetic subprocess env: temp HERMES_HOME, quiet banners, and the
+        # worktree on PYTHONPATH so the child imports these modules. No
+        # credentials, no network, no Maya, no codex.
+        server_env = {
+            "HERMES_HOME": str(hermes_home),
+            "HERMES_QUIET": "1",
+            "PYTHONPATH": str(_REPO_ROOT),
+            "PATH": os.environ.get("PATH", ""),
+        }
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "agent.transports.hermes_tools_mcp_server"],
+            env=server_env,
+            cwd=str(_REPO_ROOT),
+        )
+
+        async def _drive() -> None:
+            async with stdio.stdio_client(params) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+
+                    listed = await session.list_tools()
+                    tools = {tool.name: tool for tool in listed.tools}
+
+                    # Required lazy-discovery tools are served with the exact
+                    # authoritative OpenComputer schemas.
+                    for name in _REQUIRED_LAZY_TOOLS:
+                        assert name in tools, (
+                            f"missing {name!r}; served: {sorted(tools)}"
+                        )
+                    search_schema = tools["skill_search"].inputSchema
+                    assert search_schema["required"] == ["query"]
+                    assert set(search_schema["properties"]) == {
+                        "query",
+                        "limit",
+                        "category",
+                    }
+                    assert search_schema["properties"]["query"]["type"] == "string"
+                    assert tools["skill_view"].inputSchema["required"] == ["name"]
+                    assert set(tools["skills_list"].inputSchema["properties"]) == {
+                        "category"
+                    }
+                    assert set(tools["plugins_list"].inputSchema["properties"]) == {
+                        "status",
+                        "source",
+                    }
+
+                    # A safe tool call travels the real protocol and reaches the
+                    # OpenComputer dispatch handler, returning its JSON contract.
+                    ok = await session.call_tool("skills_list", {})
+                    assert ok.isError is False
+                    ok_payload = json.loads(ok.content[0].text)
+                    assert ok_payload["success"] is True
+                    assert ok_payload["count"] == 0
+
+                    # Malformed arguments fail closed: schema validation rejects
+                    # them before dispatch, returning a structured error.
+                    bad = await session.call_tool(
+                        "skill_search", {"query": {"not": "a string"}}
+                    )
+                    bad_payload = json.loads(bad.content[0].text)
+                    assert bad_payload["error"].startswith("Invalid arguments")
+                    assert bad_payload["tool"] == "skill_search"
+
+                    # A missing required argument is rejected by the transport's
+                    # own validation as an MCP error result.
+                    missing = await session.call_tool("skill_search", {})
+                    assert missing.isError is True
+
+        # Bounded startup/shutdown; the stdio_client context manager terminates
+        # the child on exit, and wait_for guarantees we never leak a hung
+        # subprocess past the timeout.
+        await asyncio.wait_for(_drive(), timeout=120)
