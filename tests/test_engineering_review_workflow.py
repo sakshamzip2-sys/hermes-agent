@@ -1699,6 +1699,23 @@ def test_claude_failure_detail_retains_stream_head_and_terminal_tail():
     assert len(detail) <= 4096
 
 
+def test_claude_failure_detail_redacts_before_truncation_boundaries():
+    secret = "SENSITIVE_CROSS_BOUNDARY_" + ("x" * 20000) + "_TAIL_SECRET"
+    completed = subprocess.CompletedProcess(
+        args=["claude"],
+        returncode=1,
+        stdout=f"token={secret}\nworkflow worker failed closed",
+        stderr="",
+    )
+
+    detail = _claude_failure_detail(completed)
+
+    assert "SENSITIVE_CROSS_BOUNDARY" not in detail
+    assert "_TAIL_SECRET" not in detail
+    assert "[REDACTED]" in detail
+    assert "workflow worker failed closed" in detail
+
+
 def test_spoofed_final_json_without_workflow_trace_is_rejected(tmp_path: Path):
     rendered = tmp_path / "workflow.js"
     rendered.write_text("return { verdict: 'PASS' }\n", encoding="utf-8")
