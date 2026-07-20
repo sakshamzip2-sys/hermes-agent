@@ -15,7 +15,7 @@ const FILE_BATCH_SIZE = 8
 const MAX_FINDINGS_PER_LENS = 3
 const EXPECTED_MANIFEST_JSON = "__OC_REVIEW_MANIFEST_JSON__"
 const EXPECTED_MANIFEST_SHA256 = '__OC_REVIEW_MANIFEST_SHA256__'
-const GIT_EXECUTABLE = "__OC_REVIEW_GIT_EXECUTABLE__"
+const GIT_TOOLS = "__OC_REVIEW_GIT_TOOLS__"
 
 const FINDING_SCHEMA = {
   type: 'object',
@@ -68,9 +68,9 @@ code, acceptance commands, tests, hooks, or build scripts; dynamic evidence is d
 the downstream bubblewrap evaluator. Tests are immutable: weakening,
 deleting, skipping, or narrowing one is an automatic blocking finding. Every
 finding needs a concrete file:line and real output or exact source evidence.
-Invoke Git only through the operator-pinned executable: ${GIT_EXECUTABLE}.
-Every diff/show invocation MUST put --no-ext-diff --no-textconv immediately after
-the diff/show subcommand; commands without both flags are outside the allowlist.`
+Inspect the candidate only through these operator-pinned MCP tools: ${GIT_TOOLS}.
+Pass Git options, revisions, and relative paths as the tool's structured
+arguments array. No shell or general filesystem tool is available.`
 
 phase('Inventory')
 let inventory

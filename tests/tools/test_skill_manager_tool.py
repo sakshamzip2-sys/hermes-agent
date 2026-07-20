@@ -54,6 +54,21 @@ description: Updated description.
 Step 1: Do the new thing.
 """
 
+OPENCOMPUTER_SKILL_CONTENT = VALID_SKILL_CONTENT.replace(
+    "name: test-skill",
+    "name: opencomputer-agent",
+)
+
+LEGACY_HERMES_SKILL_CONTENT = VALID_SKILL_CONTENT.replace(
+    "name: test-skill",
+    "name: hermes-agent",
+)
+
+LEGACY_HERMES_SKILL_CONTENT_2 = VALID_SKILL_CONTENT_2.replace(
+    "name: test-skill",
+    "name: hermes-agent",
+)
+
 
 # ---------------------------------------------------------------------------
 # _validate_name
@@ -226,8 +241,11 @@ class TestCreateSkill:
 
     def test_legacy_alias_cannot_shadow_canonical_skill(self, tmp_path):
         with _skill_dir(tmp_path):
-            _create_skill("opencomputer-agent", VALID_SKILL_CONTENT)
-            result = _create_skill("hermes-agent", VALID_SKILL_CONTENT)
+            _create_skill("opencomputer-agent", OPENCOMPUTER_SKILL_CONTENT)
+            result = _create_skill(
+                "hermes-agent",
+                LEGACY_HERMES_SKILL_CONTENT,
+            )
 
         assert result["success"] is False
         assert "already exists" in result["error"]
@@ -235,12 +253,26 @@ class TestCreateSkill:
 
     def test_legacy_alias_creates_only_canonical_directory(self, tmp_path):
         with _skill_dir(tmp_path):
-            result = _create_skill("hermes-agent", VALID_SKILL_CONTENT)
+            result = _create_skill(
+                "hermes-agent",
+                LEGACY_HERMES_SKILL_CONTENT,
+            )
 
         assert result["success"] is True
         assert result["path"] == "opencomputer-agent"
         assert (tmp_path / "opencomputer-agent" / "SKILL.md").exists()
         assert not (tmp_path / "hermes-agent").exists()
+        stored = (tmp_path / "opencomputer-agent" / "SKILL.md").read_text()
+        assert "name: opencomputer-agent" in stored
+        assert "name: hermes-agent" not in stored
+
+    def test_reserved_alias_rejects_unrelated_frontmatter_name(self, tmp_path):
+        with _skill_dir(tmp_path):
+            result = _create_skill("hermes-agent", VALID_SKILL_CONTENT)
+
+        assert result["success"] is False
+        assert "does not match reserved skill identity" in result["error"]
+        assert not (tmp_path / "opencomputer-agent").exists()
 
     def test_create_invalid_name(self, tmp_path):
         with _skill_dir(tmp_path):
@@ -289,14 +321,32 @@ class TestEditSkill:
 
     def test_legacy_alias_edits_canonical_skill(self, tmp_path):
         with _skill_dir(tmp_path):
-            _create_skill("opencomputer-agent", VALID_SKILL_CONTENT)
-            result = _edit_skill("hermes-agent", VALID_SKILL_CONTENT_2)
+            _create_skill("opencomputer-agent", OPENCOMPUTER_SKILL_CONTENT)
+            result = _edit_skill(
+                "hermes-agent",
+                LEGACY_HERMES_SKILL_CONTENT_2,
+            )
 
         assert result["success"] is True
         content = (
             tmp_path / "opencomputer-agent" / "SKILL.md"
         ).read_text()
         assert "Updated description" in content
+        assert "name: opencomputer-agent" in content
+        assert "name: hermes-agent" not in content
+
+    def test_reserved_alias_edit_rejects_unrelated_frontmatter_name(
+        self, tmp_path
+    ):
+        with _skill_dir(tmp_path):
+            _create_skill("opencomputer-agent", OPENCOMPUTER_SKILL_CONTENT)
+            result = _edit_skill("hermes-agent", VALID_SKILL_CONTENT_2)
+
+        assert result["success"] is False
+        assert "does not match reserved skill identity" in result["error"]
+        content = (tmp_path / "opencomputer-agent" / "SKILL.md").read_text()
+        assert "name: opencomputer-agent" in content
+        assert "Updated description" not in content
 
     def test_edit_nonexistent_skill(self, tmp_path):
         with _skill_dir(tmp_path):
@@ -369,6 +419,26 @@ word word
             _write_file("my-skill", "references/api.md", "old text here")
             result = _patch_skill("my-skill", "old text", "new text", file_path="references/api.md")
         assert result["success"] is True
+
+    def test_reserved_alias_patch_cannot_change_frontmatter_identity(
+        self, tmp_path
+    ):
+        with _skill_dir(tmp_path):
+            _create_skill(
+                "opencomputer-agent",
+                OPENCOMPUTER_SKILL_CONTENT,
+            )
+            result = _patch_skill(
+                "hermes-agent",
+                "name: opencomputer-agent",
+                "name: unrelated-name",
+            )
+
+        assert result["success"] is False
+        assert "does not match reserved skill identity" in result["error"]
+        content = (tmp_path / "opencomputer-agent" / "SKILL.md").read_text()
+        assert "name: opencomputer-agent" in content
+        assert "name: unrelated-name" not in content
 
     def test_patch_skill_not_found(self, tmp_path):
         with _skill_dir(tmp_path):

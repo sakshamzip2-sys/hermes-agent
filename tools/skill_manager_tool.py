@@ -561,6 +561,63 @@ def _validate_frontmatter(content: str) -> Optional[str]:
     return None
 
 
+_RESERVED_CANONICAL_SKILL_NAMES = frozenset(
+    {canonical_skill_name("hermes-agent")}
+)
+
+
+def _normalize_reserved_skill_identity(
+    name: str,
+    content: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Bind reserved skill frontmatter to its canonical on-disk identity."""
+    if name not in _RESERVED_CANONICAL_SKILL_NAMES:
+        return content, None
+
+    end_match = re.search(r'\n---\s*\n', content[3:])
+    if not end_match:
+        return None, "SKILL.md frontmatter is not closed."
+    yaml_content = content[3:end_match.start() + 3]
+    try:
+        parsed = yaml.safe_load(yaml_content)
+    except yaml.YAMLError as exc:
+        return None, f"YAML frontmatter parse error: {exc}"
+    declared = parsed.get("name") if isinstance(parsed, dict) else None
+    if not isinstance(declared, str) or not declared.strip():
+        return None, "Frontmatter 'name' must be a non-empty string."
+
+    declared = declared.strip()
+    if canonical_skill_name(declared) != name:
+        return None, (
+            f"Frontmatter name '{declared}' does not match reserved skill "
+            f"identity '{name}'."
+        )
+    if declared == name:
+        return content, None
+
+    matches = list(re.finditer(r"(?m)^name\s*:[^\n]*$", yaml_content))
+    if len(matches) != 1:
+        return None, (
+            "Legacy skill aliases require one simple top-level frontmatter "
+            "'name:' field so it can be canonicalized safely."
+        )
+    match = matches[0]
+    rewritten_yaml = (
+        yaml_content[:match.start()]
+        + f"name: {name}"
+        + yaml_content[match.end():]
+    )
+    normalized = (
+        content[:3]
+        + rewritten_yaml
+        + content[end_match.start() + 3:]
+    )
+    validation_error = _validate_frontmatter(normalized)
+    if validation_error:
+        return None, validation_error
+    return normalized, None
+
+
 def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[str]:
     """Check that content doesn't exceed the character limit for agent writes.
 
@@ -811,6 +868,10 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
     err = _validate_frontmatter(content)
     if err:
         return {"success": False, "error": err}
+    content, err = _normalize_reserved_skill_identity(name, content)
+    if err:
+        return {"success": False, "error": err}
+    assert content is not None
 
     err = _validate_content_size(content)
     if err:
@@ -870,6 +931,10 @@ def _edit_skill(name: str, content: str) -> Dict[str, Any]:
     err = _validate_frontmatter(content)
     if err:
         return {"success": False, "error": err}
+    content, err = _normalize_reserved_skill_identity(name, content)
+    if err:
+        return {"success": False, "error": err}
+    assert content is not None
 
     err = _validate_content_size(content)
     if err:
@@ -1009,6 +1074,13 @@ def _patch_skill(
                 "success": False,
                 "error": f"Patch would break SKILL.md structure: {err}",
             }
+        new_content, err = _normalize_reserved_skill_identity(name, new_content)
+        if err:
+            return {
+                "success": False,
+                "error": f"Patch would break SKILL.md identity: {err}",
+            }
+        assert new_content is not None
 
     original_content = content  # for rollback
     _atomic_write_text(target, new_content)

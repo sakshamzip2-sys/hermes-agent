@@ -40,10 +40,16 @@ _TRUSTED_GIT_OPTIONS = (
     "core.fsmonitor=false",
 )
 _EVALUATION_SUITE = "opencomputer.engineering"
-_CLAUDE_TOOLS = {"Workflow", "Read", "Glob", "Grep", "Bash"}
+_REVIEW_GIT_MCP_SERVER = "review_git"
+_REVIEW_GIT_MCP_TOOLS = {
+    "mcp__review_git__git_diff",
+    "mcp__review_git__git_show",
+    "mcp__review_git__git_status",
+}
+_CLAUDE_TOOLS = {"Workflow", *_REVIEW_GIT_MCP_TOOLS}
 _MANIFEST_JSON_TOKEN = "__OC_REVIEW_MANIFEST_JSON__"
 _MANIFEST_SHA_TOKEN = "__OC_REVIEW_MANIFEST_SHA256__"
-_GIT_EXECUTABLE_TOKEN = "__OC_REVIEW_GIT_EXECUTABLE__"
+_GIT_TOOLS_TOKEN = "__OC_REVIEW_GIT_TOOLS__"
 _RUNTIME_METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
 _RUNTIME_METADATA_KEYS = {
     "schema_version",
@@ -80,6 +86,7 @@ class ReviewRuntime:
     profile_home: Path
     operator_root: Path
     workflow: Path
+    python_executable: Path
     git_executable: Path
     claude_executable: Path
     bwrap_executable: Path
@@ -201,6 +208,10 @@ def _load_operator_runtime() -> ReviewRuntime:
     ):
         raise ValueError("engineering operator Git metadata is unsafe")
 
+    python_executable = _trusted_executable(
+        payload.get("python_executable"),
+        label="Python executable",
+    )
     git_executable = _trusted_executable(payload.get("git_executable"), label="Git executable")
     claude_executable = _trusted_executable(
         payload.get("claude_executable"),
@@ -253,6 +264,7 @@ def _load_operator_runtime() -> ReviewRuntime:
         profile_home=profile_home,
         operator_root=operator_root,
         workflow=workflow,
+        python_executable=python_executable,
         git_executable=git_executable,
         claude_executable=claude_executable,
         bwrap_executable=bwrap_executable,
@@ -303,6 +315,102 @@ def _load_profile_env(profile_home: Path, allowed_keys: set[str]) -> dict[str, s
             value = value[1:-1]
         values[key] = value
     return values
+
+
+def _reviewer_child_environment(
+    runtime: ReviewRuntime,
+    isolated_home: Path,
+) -> dict[str, str]:
+    """Build the minimal child environment without exposing the profile home.
+
+    Authentication values may be required to start Claude, so they remain in
+    the process environment. The reviewer receives no shell or general
+    filesystem tools; its only repository surface is a narrow MCP server whose
+    subprocess environment is separately scrubbed.
+    """
+    isolated_home.mkdir(mode=0o700)
+    environment = _load_profile_env(
+        runtime.profile_home,
+        _CLAUDE_PROFILE_ENV_KEYS,
+    )
+    environment.update(
+        {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "HOME": os.fspath(isolated_home),
+            "HERMES_HOME": os.fspath(isolated_home),
+            "XDG_CONFIG_HOME": os.fspath(isolated_home / ".config"),
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+            "PATH": os.pathsep.join(
+                dict.fromkeys(
+                    (
+                        os.fspath(runtime.git_executable.parent),
+                        "/usr/bin",
+                        "/bin",
+                    )
+                )
+            ),
+            "TZ": os.environ.get("TZ", "UTC"),
+        }
+    )
+    return environment
+
+
+def _build_claude_command(
+    runtime: ReviewRuntime,
+    *,
+    prompt: str,
+    model: str,
+    reviewer_mcp_server: Path,
+    budget: float,
+) -> list[str]:
+    """Build the reviewer command with no shell or host-filesystem tools."""
+    mcp_config = json.dumps(
+        {
+            "mcpServers": {
+                _REVIEW_GIT_MCP_SERVER: {
+                    "type": "stdio",
+                    "command": os.fspath(runtime.python_executable),
+                    "args": ["-I", os.fspath(reviewer_mcp_server)],
+                }
+            }
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return [
+        os.fspath(runtime.claude_executable),
+        "-p",
+        prompt,
+        "--model",
+        model,
+        "--effort",
+        "xhigh",
+        "--tools",
+        ",".join(sorted(_CLAUDE_TOOLS)),
+        "--allowedTools",
+        "Workflow",
+        *sorted(_REVIEW_GIT_MCP_TOOLS),
+        "--permission-mode",
+        "dontAsk",
+        "--setting-sources",
+        "local",
+        "--disable-slash-commands",
+        "--strict-mcp-config",
+        "--mcp-config",
+        mcp_config,
+        "--no-chrome",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--max-budget-usd",
+        str(budget),
+        "--no-session-persistence",
+    ]
 
 
 def _git(
@@ -542,21 +650,21 @@ def render_workflow(
     template: str,
     manifest: dict[str, Any],
     *,
-    git_executable: str | Path = "git",
+    git_tools: str,
 ) -> str:
     if (
         template.count(_MANIFEST_JSON_TOKEN) != 1
         or template.count(_MANIFEST_SHA_TOKEN) != 1
-        or template.count(_GIT_EXECUTABLE_TOKEN) != 1
+        or template.count(_GIT_TOOLS_TOKEN) != 1
     ):
         raise ValueError("workflow template does not contain exactly one candidate binding")
     manifest_json = _canonical_json(manifest).decode("utf-8")
     escaped_manifest = json.dumps(manifest_json, ensure_ascii=True)[1:-1]
-    escaped_git = json.dumps(os.fspath(git_executable), ensure_ascii=True)[1:-1]
+    escaped_tools = json.dumps(git_tools, ensure_ascii=True)[1:-1]
     return (
         template.replace(_MANIFEST_JSON_TOKEN, escaped_manifest)
         .replace(_MANIFEST_SHA_TOKEN, manifest["manifestSha256"])
-        .replace(_GIT_EXECUTABLE_TOKEN, escaped_git)
+        .replace(_GIT_TOOLS_TOKEN, escaped_tools)
     )
 
 
@@ -808,6 +916,157 @@ if __name__ == "__main__":
     raise SystemExit(main())
 """
     destination.write_text(wrapper, encoding="utf-8")
+    destination.chmod(0o500)
+
+
+def _write_reviewer_mcp_server(
+    destination: Path,
+    *,
+    reviewer_git: Path,
+    repo: Path,
+) -> None:
+    """Create a narrow stdio MCP facade over the hardened Git wrapper.
+
+    Claude Code treats several read-only shell commands as implicitly allowed,
+    even in ``dontAsk`` mode. Exposing Bash would therefore let candidate
+    instructions read the reviewer's authentication environment. This server
+    keeps Bash out of the model tool surface and accepts only structured
+    argument arrays for three read-only Git operations.
+    """
+    reviewer_git = reviewer_git.resolve(strict=True)
+    repo = repo.resolve(strict=True)
+    server = f"""#!{Path(sys.executable).resolve()}
+from __future__ import annotations
+
+import logging
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+WRAPPER = Path({os.fspath(reviewer_git)!r})
+REPO = Path({os.fspath(repo)!r})
+MAX_ARGUMENTS = 128
+MAX_ARGUMENT_BYTES = 65536
+MAX_OUTPUT_BYTES = 4194304
+
+
+def fail(message: str) -> RuntimeError:
+    return RuntimeError(message)
+
+
+def trusted_file(path: Path, *, executable: bool = False) -> None:
+    if not path.is_absolute() or path.is_symlink():
+        raise fail("review MCP configuration is unsafe")
+    metadata = path.lstat()
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != os.geteuid()
+        or metadata.st_mode & 0o077
+        or (executable and not metadata.st_mode & 0o100)
+    ):
+        raise fail("review MCP configuration is unsafe")
+
+
+def validate_startup() -> None:
+    trusted_file(WRAPPER, executable=True)
+    if REPO.is_symlink() or not REPO.is_dir():
+        raise fail("review MCP candidate is unsafe")
+    metadata = REPO.stat()
+    if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+        raise fail("review MCP candidate is unsafe")
+
+
+def normalize_arguments(arguments: Any) -> list[str]:
+    if arguments is None:
+        return []
+    if not isinstance(arguments, list) or len(arguments) > MAX_ARGUMENTS:
+        raise fail("Git arguments must be a bounded string array")
+    normalized: list[str] = []
+    total = 0
+    for value in arguments:
+        if not isinstance(value, str) or not value:
+            raise fail("Git arguments must be non-empty strings")
+        total += len(value.encode("utf-8"))
+        if total > MAX_ARGUMENT_BYTES or any(char in value for char in "\\x00\\r\\n"):
+            raise fail("Git arguments exceed the review policy")
+        normalized.append(value)
+    return normalized
+
+
+def run_git(command: str, arguments: Any = None) -> str:
+    args = normalize_arguments(arguments)
+    environment = {{
+        "HOME": os.fspath(REPO),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+        "PATH": os.pathsep.join((os.fspath(WRAPPER.parent), "/usr/bin", "/bin")),
+        "TZ": os.environ.get("TZ", "UTC"),
+    }}
+    completed = subprocess.run(
+        (os.fspath(WRAPPER), "-C", os.fspath(REPO), command, *args),
+        cwd=REPO,
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise fail("review Git command was rejected or failed")
+    if len(completed.stdout) > MAX_OUTPUT_BYTES:
+        raise fail("review Git output is too large; narrow the requested paths")
+    return completed.stdout.decode("utf-8", errors="replace")
+
+
+def build_server():
+    from mcp.server.fastmcp import FastMCP
+
+    mcp = FastMCP(
+        "review-git",
+        instructions=(
+            "Read-only inspection of the exact Git-derived review candidate. "
+            "No shell, filesystem, network, environment, or mutation tools exist."
+        ),
+    )
+
+    @mcp.tool()
+    def git_diff(arguments: list[str] | None = None) -> str:
+        \"\"\"Inspect candidate diffs using Git diff arguments and relative paths.\"\"\"
+        return run_git("diff", arguments)
+
+    @mcp.tool()
+    def git_show(arguments: list[str] | None = None) -> str:
+        \"\"\"Inspect committed candidate objects and files with Git show.\"\"\"
+        return run_git("show", arguments)
+
+    @mcp.tool()
+    def git_status(arguments: list[str] | None = None) -> str:
+        \"\"\"Inspect the pristine candidate worktree status.\"\"\"
+        return run_git("status", arguments)
+
+    return mcp
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    try:
+        validate_startup()
+        build_server().run()
+    except KeyboardInterrupt:
+        return 0
+    except Exception:
+        print("review Git MCP server failed closed", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+    destination.write_text(server, encoding="utf-8")
     destination.chmod(0o500)
 
 
@@ -1081,16 +1340,17 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="oc-review-workflow-") as directory:
             review_directory = Path(directory)
             reviewer_git = review_directory / "review-git"
+            reviewer_mcp_server = review_directory / "review-git-mcp.py"
             candidate_repo = review_directory / (
                 f"candidate-{os.path.basename(directory).rsplit('-', 1)[-1]}"
             )
             try:
                 # The reviewer must never see the mutable operator checkout.
                 # Materialize the exact candidate tree from trusted Git objects
-                # into an isolated, owner-only worktree and point every reviewer
-                # surface (Git wrapper, Bash allowlist, --add-dir, workflow
-                # manifest) at it. See _materialize_candidate for why this closes
-                # the ignored-file review-influence hole.
+                # into an isolated, owner-only worktree and point the narrow Git
+                # MCP facade and workflow manifest at it. See
+                # _materialize_candidate for why this closes the ignored-file
+                # review-influence hole.
                 _materialize_candidate(
                     repo,
                     manifest["head"],
@@ -1106,6 +1366,11 @@ def main() -> int:
                     repo=candidate_repo,
                     git_executable=runtime.git_executable,
                 )
+                _write_reviewer_mcp_server(
+                    reviewer_mcp_server,
+                    reviewer_git=reviewer_git,
+                    repo=candidate_repo,
+                )
                 # ``worktree`` is a post-digest field, so repointing it to the
                 # isolated checkout binds the reviewer to Git-derived bytes
                 # without changing manifestSha256 or any receipt identity. The
@@ -1115,7 +1380,7 @@ def main() -> int:
                 rendered = render_workflow(
                     workflow_bytes.decode("utf-8"),
                     render_manifest,
-                    git_executable=reviewer_git,
+                    git_tools=", ".join(sorted(_REVIEW_GIT_MCP_TOOLS)),
                 )
                 rendered_path = review_directory / "engineering-review.js"
                 rendered_path.write_text(rendered, encoding="utf-8")
@@ -1125,59 +1390,16 @@ def main() -> int:
                     f"{rendered_path}. Do not create or substitute another workflow. Return only its "
                     "structured result. The repository is read-only."
                 )
-                command = [
-                    os.fspath(runtime.claude_executable),
-                    "-p",
-                    prompt,
-                    "--model",
-                    args.model,
-                    "--effort",
-                    "xhigh",
-                    "--tools",
-                    "Workflow,Read,Glob,Grep,Bash",
-                    "--allowedTools",
-                    "Workflow",
-                    "Read",
-                    "Glob",
-                    "Grep",
-                    f"Bash({reviewer_git} -C {candidate_repo} diff*)",
-                    f"Bash({reviewer_git} -C {candidate_repo} show*)",
-                    f"Bash({reviewer_git} -C {candidate_repo} status*)",
-                    "--permission-mode",
-                    "dontAsk",
-                    "--setting-sources",
-                    "local",
-                    "--disable-slash-commands",
-                    "--strict-mcp-config",
-                    "--mcp-config",
-                    '{"mcpServers":{}}',
-                    "--no-chrome",
-                    "--add-dir",
-                    str(candidate_repo),
-                    "--output-format",
-                    "stream-json",
-                    "--verbose",
-                    "--max-budget-usd",
-                    str(budget),
-                    "--no-session-persistence",
-                ]
-                child_env = _load_profile_env(runtime.profile_home, _CLAUDE_PROFILE_ENV_KEYS)
-                child_env.update(
-                    {
-                        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-                        "HOME": os.fspath(runtime.profile_home),
-                        "HERMES_HOME": os.fspath(runtime.profile_home),
-                        "GIT_NO_REPLACE_OBJECTS": "1",
-                        "GIT_OPTIONAL_LOCKS": "0",
-                        "GIT_CONFIG_GLOBAL": os.devnull,
-                        "GIT_CONFIG_SYSTEM": os.devnull,
-                        "LANG": os.environ.get("LANG", "C.UTF-8"),
-                        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
-                        "PATH": os.pathsep.join(
-                            dict.fromkeys((os.fspath(runtime.git_executable.parent), "/usr/bin", "/bin"))
-                        ),
-                        "TZ": os.environ.get("TZ", "UTC"),
-                    }
+                command = _build_claude_command(
+                    runtime,
+                    prompt=prompt,
+                    model=args.model,
+                    reviewer_mcp_server=reviewer_mcp_server,
+                    budget=budget,
+                )
+                child_env = _reviewer_child_environment(
+                    runtime,
+                    review_directory / "home",
                 )
                 completed = subprocess.run(
                     command,

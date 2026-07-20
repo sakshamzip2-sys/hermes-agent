@@ -5,16 +5,23 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from scripts.eng_review_workflow import (
+    _build_claude_command,
+    _CLAUDE_TOOLS,
     _claude_failure_detail,
     _materialize_candidate,
+    _REVIEW_GIT_MCP_TOOLS,
     _remove_candidate,
+    _reviewer_child_environment,
     _validated_workflow_limits,
     _write_reviewer_git_wrapper,
+    _write_reviewer_mcp_server,
+    ReviewRuntime,
     build_manifest,
     parse_workflow_trace,
     render_workflow,
@@ -96,7 +103,7 @@ def _workflow_stream(
             "type": "system",
             "subtype": "init",
             "cwd": str(tmp_path),
-            "tools": ["Workflow", "Read", "Glob", "Grep", "Bash"],
+            "tools": ["Workflow", *_REVIEW_GIT_MCP_TOOLS],
             "mcp_servers": [],
             "slash_commands": [],
             "skills": [],
@@ -318,14 +325,14 @@ def test_rendered_workflow_contains_exact_manifest_and_no_placeholder(tmp_path: 
     rendered = render_workflow(
         WORKFLOW.read_text(encoding="utf-8"),
         manifest,
-        git_executable="/operator/bin/git",
+        git_tools=", ".join(sorted(_REVIEW_GIT_MCP_TOOLS)),
     )
 
     assert "__OC_REVIEW_" not in rendered
     assert manifest["manifestSha256"] in rendered
     assert base in rendered
     assert head in rendered
-    assert "/operator/bin/git" in rendered
+    assert "mcp__review_git__git_diff" in rendered
     assert "--no-replace-objects" not in rendered
     assert "--no-index" not in rendered
 
@@ -433,6 +440,74 @@ def test_materialized_candidate_is_pristine_and_matches_bound_head(tmp_path: Pat
         assert status == ""
     finally:
         _remove_candidate(repo, destination)
+
+
+def test_reviewer_child_has_isolated_home_and_only_structured_git_tools(
+    tmp_path: Path,
+):
+    profile_home = tmp_path / "profile"
+    profile_home.mkdir()
+    (profile_home / ".env").write_text(
+        "ANTHROPIC_API_KEY=test-only-marker\n"
+        "UNRELATED_SECRET=must-not-propagate\n",
+        encoding="utf-8",
+    )
+    (profile_home / ".env").chmod(0o600)
+    executable = Path(sys.executable).resolve()
+    runtime = ReviewRuntime(
+        profile_home=profile_home,
+        operator_root=tmp_path,
+        workflow=tmp_path / "workflow.js",
+        python_executable=executable,
+        git_executable=executable,
+        claude_executable=executable,
+        bwrap_executable=executable,
+        ssh_executable=executable,
+        scp_executable=executable,
+    )
+    isolated_home = tmp_path / "isolated-home"
+
+    environment = _reviewer_child_environment(runtime, isolated_home)
+
+    assert _CLAUDE_TOOLS == {"Workflow", *_REVIEW_GIT_MCP_TOOLS}
+    assert "Bash" not in _CLAUDE_TOOLS
+    assert "Read" not in _CLAUDE_TOOLS
+    assert "Glob" not in _CLAUDE_TOOLS
+    assert "Grep" not in _CLAUDE_TOOLS
+    assert environment["HOME"] == str(isolated_home)
+    assert environment["HERMES_HOME"] == str(isolated_home)
+    assert environment["XDG_CONFIG_HOME"] == str(isolated_home / ".config")
+    assert environment["HOME"] != str(profile_home)
+    assert environment["ANTHROPIC_API_KEY"] == "test-only-marker"
+    assert "UNRELATED_SECRET" not in environment
+
+    command = _build_claude_command(
+        runtime,
+        prompt="review",
+        model="claude-opus-4-8",
+        reviewer_mcp_server=tmp_path / "review-git-mcp.py",
+        budget=10.0,
+    )
+    tools_index = command.index("--tools")
+    assert set(command[tools_index + 1].split(",")) == _CLAUDE_TOOLS
+    assert "Bash" not in command[tools_index + 1]
+    assert "Read" not in command
+    assert "Glob" not in command
+    assert "Grep" not in command
+    assert "--add-dir" not in command
+    allowed_index = command.index("--allowedTools")
+    allowed_tail = command[
+        allowed_index + 1:command.index("--permission-mode")
+    ]
+    assert allowed_tail[0] == "Workflow"
+    assert set(allowed_tail[1:]) == _REVIEW_GIT_MCP_TOOLS
+    mcp_config = json.loads(command[command.index("--mcp-config") + 1])
+    review_git = mcp_config["mcpServers"]["review_git"]
+    assert review_git["command"] == str(executable)
+    assert review_git["args"] == [
+        "-I",
+        str(tmp_path / "review-git-mcp.py"),
+    ]
 
 
 def test_materialized_candidate_ignores_operator_worktree_modifications(
@@ -620,6 +695,69 @@ def _review_git(tmp_path: Path, repo: Path) -> Path:
     ).resolve()
     _write_reviewer_git_wrapper(wrapper, repo=repo, git_executable=git)
     return wrapper
+
+
+@pytest.mark.asyncio
+async def test_reviewer_mcp_real_stdio_exposes_only_bounded_git(
+    tmp_path: Path,
+):
+    stdio = pytest.importorskip("mcp.client.stdio")
+    pytest.importorskip("mcp")
+    from mcp import ClientSession, StdioServerParameters
+
+    repo, base, head = _repo(tmp_path)
+    repo.chmod(0o700)
+    wrapper = _review_git(tmp_path, repo)
+    server = tmp_path / "review-git-mcp.py"
+    _write_reviewer_mcp_server(
+        server,
+        reviewer_git=wrapper,
+        repo=repo,
+    )
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-I", str(server)],
+        env={
+            "ANTHROPIC_API_KEY": "must-not-escape",
+            "PATH": os.environ.get("PATH", ""),
+        },
+        cwd=str(tmp_path),
+    )
+
+    async with stdio.stdio_client(params) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            listed = await session.list_tools()
+            assert {tool.name for tool in listed.tools} == {
+                "git_diff",
+                "git_show",
+                "git_status",
+            }
+
+            diff = await session.call_tool(
+                "git_diff",
+                {"arguments": ["--stat", f"{base}..{head}"]},
+            )
+            assert diff.isError is False
+            diff_text = "".join(
+                block.text
+                for block in diff.content
+                if getattr(block, "type", None) == "text"
+            )
+            assert "change-0.txt" in diff_text
+            assert "must-not-escape" not in diff_text
+
+            rejected = await session.call_tool(
+                "git_diff",
+                {"arguments": ["--no-index", os.devnull, "/etc/passwd"]},
+            )
+            assert rejected.isError is True
+            rejected_text = "".join(
+                block.text
+                for block in rejected.content
+                if getattr(block, "type", None) == "text"
+            )
+            assert "must-not-escape" not in rejected_text
 
 
 def test_reviewer_git_preserves_read_only_repo_inspection(tmp_path: Path):

@@ -845,6 +845,40 @@ class TestSkillView:
         assert result["name"] == "opencomputer-agent"
         assert "Step 1" in result["content"]
 
+    def test_reserved_directory_ignores_mismatched_frontmatter_identity(
+        self, tmp_path, monkeypatch
+    ):
+        _make_skill(tmp_path, "opencomputer-agent")
+        skill_md = tmp_path / "opencomputer-agent" / "SKILL.md"
+        skill_md.write_text(
+            skill_md.read_text().replace(
+                "name: opencomputer-agent",
+                "name: unrelated-name",
+            )
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_get_disabled_skill_names",
+            lambda: {"opencomputer-agent"},
+        )
+        skills_tool_module._SKILLS_CACHE.clear()
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            assert skills_tool_module._find_all_skills() == []
+            inventory = skills_tool_module._find_all_skills(
+                skip_disabled=True
+            )
+            legacy_raw = skill_view("hermes-agent")
+            canonical_raw = skill_view("opencomputer-agent")
+
+        assert [skill["name"] for skill in inventory] == [
+            "opencomputer-agent"
+        ]
+        for raw in (legacy_raw, canonical_raw):
+            result = json.loads(raw)
+            assert result["success"] is False
+            assert "disabled" in result["error"].lower()
+
     def test_scoped_model_wrapper_honors_legacy_hermes_agent_alias(
         self, tmp_path, monkeypatch
     ):

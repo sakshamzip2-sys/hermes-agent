@@ -717,6 +717,19 @@ def _is_skill_disabled(name: str, platform: str = None) -> bool:
         return False
 
 
+def _resolved_local_skill_name(
+    frontmatter: Dict[str, Any],
+    skill_dir: Path,
+) -> str:
+    """Resolve local identity while protecting reserved canonical directories."""
+    directory_name = _canonical_skill_name(skill_dir.name)
+    reserved_name = _canonical_skill_name("hermes-agent")
+    if directory_name == reserved_name:
+        return reserved_name
+    declared = frontmatter.get("name", skill_dir.name)
+    return _canonical_skill_name(str(declared))[:MAX_NAME_LENGTH]
+
+
 def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     """Recursively find all skills in ~/.hermes/skills/ and external dirs.
 
@@ -794,7 +807,7 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
                 if not skill_matches_environment(frontmatter):
                     continue
 
-                name = frontmatter.get("name", skill_dir.name)[:MAX_NAME_LENGTH]
+                name = _resolved_local_skill_name(frontmatter, skill_dir)
                 if name in seen_names:
                     continue
                 if name in disabled:
@@ -1523,7 +1536,10 @@ def skill_view(
             )
 
         # Check if the skill is disabled by the user
-        resolved_name = parsed_frontmatter.get("name", skill_md.parent.name)
+        resolved_name = _resolved_local_skill_name(
+            parsed_frontmatter,
+            skill_md.parent,
+        )
         if _is_skill_disabled(resolved_name):
             return json.dumps(
                 {
@@ -1724,8 +1740,12 @@ def skill_view(
         except ValueError:
             # External skill — use path relative to the skill's own parent dir
             rel_path = str(skill_md.relative_to(skill_md.parent.parent)) if skill_md.parent.parent else skill_md.name
-        skill_name = frontmatter.get(
-            "name", skill_md.stem if not skill_dir else skill_dir.name
+        skill_name = (
+            _resolved_local_skill_name(frontmatter, skill_dir)
+            if skill_dir
+            else _canonical_skill_name(
+                str(frontmatter.get("name", skill_md.stem))
+            )
         )
         legacy_env_vars, _ = _collect_prerequisite_values(frontmatter)
         required_env_vars = _get_required_environment_variables(
