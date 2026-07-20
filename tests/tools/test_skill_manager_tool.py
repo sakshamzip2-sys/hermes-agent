@@ -371,6 +371,36 @@ class TestEditSkill:
         assert "name: opencomputer-agent" in content
         assert "Do the edited thing." in content
 
+    def test_reserved_alias_edit_rejects_duplicate_physical_installations(
+        self, tmp_path
+    ):
+        canonical_dir = tmp_path / "opencomputer-agent"
+        legacy_dir = tmp_path / "hermes-agent"
+        canonical_dir.mkdir()
+        legacy_dir.mkdir()
+        (canonical_dir / "SKILL.md").write_text(
+            OPENCOMPUTER_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _edit_skill(
+                "opencomputer-agent",
+                OPENCOMPUTER_SKILL_CONTENT.replace(
+                    "Do the thing.",
+                    "Must not be written.",
+                ),
+            )
+
+        assert result["success"] is False
+        assert "ambiguous" in result["error"]
+        assert "Must not be written." not in (canonical_dir / "SKILL.md").read_text()
+        assert "Must not be written." not in (legacy_dir / "SKILL.md").read_text()
+
     def test_reserved_alias_edit_rejects_unrelated_frontmatter_name(
         self, tmp_path
     ):
@@ -495,6 +525,34 @@ word word
         content = (legacy_dir / "SKILL.md").read_text(encoding="utf-8")
         assert "name: opencomputer-agent" in content
         assert "Do the patched thing." in content
+
+    def test_reserved_alias_patch_rejects_duplicate_physical_installations(
+        self, tmp_path
+    ):
+        canonical_dir = tmp_path / "opencomputer-agent"
+        legacy_dir = tmp_path / "hermes-agent"
+        canonical_dir.mkdir()
+        legacy_dir.mkdir()
+        (canonical_dir / "SKILL.md").write_text(
+            OPENCOMPUTER_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _patch_skill(
+                "hermes-agent",
+                "Do the thing.",
+                "Must not be written.",
+            )
+
+        assert result["success"] is False
+        assert "ambiguous" in result["error"]
+        assert "Must not be written." not in (canonical_dir / "SKILL.md").read_text()
+        assert "Must not be written." not in (legacy_dir / "SKILL.md").read_text()
 
     def test_patch_skill_not_found(self, tmp_path):
         with _skill_dir(tmp_path):

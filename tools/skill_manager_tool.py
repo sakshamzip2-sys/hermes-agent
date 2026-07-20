@@ -416,6 +416,8 @@ def _background_review_preflight(action: str, name: str) -> Optional[Dict[str, A
     existing = _find_skill(name)
     if not existing:
         return None
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
     return _background_review_write_guard(name, existing["path"], action)
 
 
@@ -662,6 +664,7 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
     """
     from agent.skill_utils import get_all_skills_dirs, is_excluded_skill_path
     name = canonical_skill_name(name)
+    matches: List[Path] = []
     for skills_dir in get_all_skills_dirs():
         if not skills_dir.exists():
             continue
@@ -669,8 +672,19 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
             if is_excluded_skill_path(skill_md):
                 continue
             if canonical_skill_name(skill_md.parent.name) == name:
-                return {"path": skill_md.parent, "name": name}
-    return None
+                matches.append(skill_md.parent)
+    if len(matches) > 1:
+        paths = ", ".join(sorted(str(path) for path in matches))
+        return {
+            "error": (
+                f"Skill alias '{name}' is ambiguous across multiple installations: "
+                f"{paths}. Remove or rename the duplicate before modifying it."
+            ),
+            "name": name,
+        }
+    if not matches:
+        return None
+    return {"path": matches[0], "name": name}
 
 
 def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
@@ -733,7 +747,7 @@ def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
             for skill_md in skills_dir.rglob("SKILL.md"):
                 if is_excluded_skill_path(skill_md):
                     continue
-                if skill_md.parent.name == name:
+                if canonical_skill_name(skill_md.parent.name) == name:
                     matches.append((profile_name, skill_md.parent))
                     break  # one match per profile is enough
         except OSError:
@@ -891,6 +905,8 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
     # Check for name collisions across all directories
     existing = _find_skill(name)
     if existing:
+        if existing.get("error"):
+            return {"success": False, "error": existing["error"]}
         return {
             "success": False,
             "error": f"A skill named '{name}' already exists at {existing['path']}."
@@ -954,6 +970,8 @@ def _edit_skill(name: str, content: str) -> Dict[str, Any]:
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
     guard = _background_review_write_guard(name, existing["path"], "edit")
     if guard:
         return guard
@@ -1015,6 +1033,8 @@ def _patch_skill(
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
 
     skill_dir = existing["path"]
     guard = _background_review_write_guard(name, skill_dir, "patch")
@@ -1130,6 +1150,8 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
     guard = _background_review_write_guard(name, existing["path"], "delete")
     if guard:
         return guard
@@ -1168,6 +1190,8 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
                     f"Create or patch the umbrella skill first, then retry the delete."
                 ),
             }
+        if target.get("error"):
+            return {"success": False, "error": target["error"]}
 
     skill_dir = existing["path"]
     skills_root = _containing_skills_root(skill_dir)
@@ -1247,6 +1271,8 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name, " Create it first with action='create'.")}
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
     guard = _background_review_write_guard(name, existing["path"], "write_file")
     if guard:
         return guard
@@ -1291,6 +1317,8 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
 
     skill_dir = existing["path"]
     guard = _background_review_write_guard(name, skill_dir, "remove_file")

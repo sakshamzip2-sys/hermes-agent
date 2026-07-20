@@ -108,7 +108,7 @@ def _workflow_stream(
             "subtype": "init",
             "cwd": str(tmp_path),
             "tools": ["Workflow", *_REVIEW_GIT_MCP_TOOLS],
-            "mcp_servers": [],
+            "mcp_servers": [{"name": "review_git", "status": "connected"}],
             "slash_commands": [],
             "skills": [],
             "plugins": [],
@@ -492,6 +492,8 @@ def test_reviewer_child_has_isolated_home_and_only_structured_git_tools(
     assert environment["XDG_CONFIG_HOME"] == str(isolated_home / ".config")
     assert environment["HOME"] != str(profile_home)
     assert environment["ANTHROPIC_API_KEY"] == "test-only-marker"
+    assert environment["MCP_CONNECTION_NONBLOCKING"] == "0"
+    assert environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
     assert "UNRELATED_SECRET" not in environment
 
     command = _build_claude_command(
@@ -516,6 +518,7 @@ def test_reviewer_child_has_isolated_home_and_only_structured_git_tools(
     assert set(allowed_tail[1:]) == _REVIEW_GIT_MCP_TOOLS
     mcp_config = json.loads(command[command.index("--mcp-config") + 1])
     review_git = mcp_config["mcpServers"]["review_git"]
+    assert review_git["alwaysLoad"] is True
     assert review_git["command"] == "/usr/bin/env"
     assert review_git["args"][-3:] == [
         str(executable),
@@ -616,13 +619,21 @@ def test_inspection_audit_requires_every_batch_and_exact_result_binding(tmp_path
         _validate_inspection_evidence({"inspectionEvidence": records[:1]}, records)
 
 
-def test_claude_timeout_kills_descendant_process_group(tmp_path: Path):
+@pytest.mark.skipif(
+    sys.platform != "linux"
+    or not hasattr(os, "geteuid")
+    or os.geteuid() != 0
+    or not Path("/usr/bin/systemd-run").is_file(),
+    reason="authoritative detached-descendant containment requires root systemd",
+)
+def test_claude_timeout_kills_detached_descendant_cgroup(tmp_path: Path):
     marker = tmp_path / "descendant-survived"
     script = tmp_path / "parent.py"
     script.write_text(
         "import subprocess, sys, time\n"
         "subprocess.Popen([sys.executable, '-c', "
-        f"\"import time; time.sleep(2); open({str(marker)!r}, 'w').write('alive')\"])\n"
+        f"\"import time; time.sleep(2); open({str(marker)!r}, 'w').write('alive')\"], "
+        "start_new_session=True)\n"
         "time.sleep(60)\n",
         encoding="utf-8",
     )
@@ -636,6 +647,21 @@ def test_claude_timeout_kills_descendant_process_group(tmp_path: Path):
         )
     time.sleep(2.5)
     assert not marker.exists()
+
+
+def test_workflow_trace_rejects_pending_review_mcp_server(tmp_path: Path):
+    stream, rendered, rendered_workflow = _workflow_stream(tmp_path)
+    events = [json.loads(line) for line in stream.splitlines()]
+    events[0]["mcp_servers"][0]["status"] = "pending"
+
+    with pytest.raises(ValueError, match="not connected"):
+        parse_workflow_trace(
+            "\n".join(json.dumps(event) for event in events),
+            rendered_path=rendered,
+            rendered_workflow=rendered_workflow,
+            expected_cwd=tmp_path,
+            minimum_agents=2,
+        )
 
 
 def test_claude_failure_detail_uses_stdout_and_redacts_secrets():
@@ -917,6 +943,34 @@ def test_reviewer_git_preserves_read_only_repo_inspection(tmp_path: Path):
             check=False,
         )
         assert completed.returncode == 0, completed.stderr
+
+
+def test_reviewer_git_treats_manifest_pathspec_magic_as_literal(tmp_path: Path):
+    repo, _base, prior_head = _repo(tmp_path)
+    hostile_name = ":(exclude)**"
+    marker = "LITERAL_PATHSPEC_CONTENT"
+    (repo / hostile_name).write_text(marker + "\n", encoding="utf-8")
+    _git(repo, "--literal-pathspecs", "add", "--", hostile_name)
+    _git(repo, "commit", "-qm", "pathspec magic filename")
+    head = _git(repo, "rev-parse", "HEAD")
+    wrapper = _review_git(
+        tmp_path,
+        repo,
+        base=prior_head,
+        head=head,
+        material_files=[hostile_name],
+    )
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "diff", "0"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert hostile_name in completed.stdout
+    assert marker in completed.stdout
 
 
 def test_reviewer_git_rejects_no_index_host_file_reads(tmp_path: Path):

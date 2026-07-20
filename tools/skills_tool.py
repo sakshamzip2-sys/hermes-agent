@@ -733,6 +733,14 @@ def _resolved_local_skill_name(
     return declared_name[:MAX_NAME_LENGTH]
 
 
+def _canonical_local_skill_lookup(name: str) -> str:
+    """Canonicalize a reserved alias in the final component of a local path."""
+    prefix, separator, leaf = name.rpartition("/")
+    if not separator:
+        return _canonical_skill_name(name)
+    return f"{prefix}/{_canonical_skill_name(leaf)}"
+
+
 def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     """Recursively find all skills in ~/.hermes/skills/ and external dirs.
 
@@ -1243,7 +1251,7 @@ def skill_view(
         JSON string with skill content or error message
     """
     try:
-        name = _canonical_skill_name(name)
+        name = _canonical_local_skill_lookup(name)
         # Validate before the ':' qualified-name dispatch so a Windows drive
         # path (e.g. C:\skills\foo) can't be reinterpreted as a plugin
         # namespace, and so a traversal/absolute name never reaches the
@@ -1425,7 +1433,13 @@ def skill_view(
                 candidate_directory_name = _canonical_skill_name(
                     found_skill_md.parent.name
                 )
-                if candidate_directory_name == name:
+                candidate_relative_name = _canonical_local_skill_lookup(
+                    found_skill_md.parent.relative_to(search_dir).as_posix()
+                )
+                if (
+                    candidate_directory_name == name
+                    or candidate_relative_name == name
+                ):
                     _record(found_skill_md.parent, found_skill_md)
                     continue
                 try:

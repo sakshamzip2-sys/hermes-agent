@@ -52,6 +52,8 @@ _MANIFEST_JSON_TOKEN = "__OC_REVIEW_MANIFEST_JSON__"
 _MANIFEST_SHA_TOKEN = "__OC_REVIEW_MANIFEST_SHA256__"
 _GIT_TOOLS_TOKEN = "__OC_REVIEW_GIT_TOOLS__"
 _RUNTIME_METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
+_SYSTEMD_RUN = Path("/usr/bin/systemd-run")
+_SYSTEMCTL = Path("/usr/bin/systemctl")
 _RUNTIME_METADATA_KEYS = {
     "schema_version",
     "operator_root",
@@ -337,6 +339,7 @@ def _reviewer_child_environment(
     environment.update(
         {
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
             "HOME": os.fspath(isolated_home),
             "HERMES_HOME": os.fspath(isolated_home),
             "XDG_CONFIG_HOME": os.fspath(isolated_home / ".config"),
@@ -346,6 +349,7 @@ def _reviewer_child_environment(
             "GIT_CONFIG_SYSTEM": os.devnull,
             "LANG": os.environ.get("LANG", "C.UTF-8"),
             "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+            "MCP_CONNECTION_NONBLOCKING": "0",
             "PATH": os.pathsep.join(
                 dict.fromkeys(
                     (
@@ -382,6 +386,7 @@ def _build_claude_command(
             "mcpServers": {
                 _REVIEW_GIT_MCP_SERVER: {
                     "type": "stdio",
+                    "alwaysLoad": True,
                     "command": os.fspath(env_executable),
                     "args": [
                         "-i",
@@ -852,6 +857,7 @@ def main() -> int:
         "GIT_ATTR_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_LITERAL_PATHSPECS": "1",
         "GIT_NO_REPLACE_OBJECTS": "1",
         "GIT_OPTIONAL_LOCKS": "0",
         "GIT_PAGER": "cat",
@@ -867,6 +873,7 @@ def main() -> int:
         (
             GIT,
             "--no-optional-locks",
+            "--literal-pathspecs",
             "-c",
             "core.pager=cat",
             "-c",
@@ -1148,9 +1155,22 @@ def _run_claude_process(
     env: dict[str, str],
     timeout: int,
 ) -> subprocess.CompletedProcess[str]:
-    """Run Claude in its own session and reap the entire process group on timeout."""
+    """Run Claude in a transient cgroup and kill every descendant on timeout."""
+    _trusted_regular_file(_SYSTEMD_RUN, label="systemd-run", executable=True)
+    _trusted_regular_file(_SYSTEMCTL, label="systemctl", executable=True)
+    unit_name = f"opencomputer-review-{os.getpid()}-{secrets.token_hex(8)}"
+    supervised_command = [
+        os.fspath(_SYSTEMD_RUN),
+        "--quiet",
+        "--scope",
+        "--collect",
+        f"--unit={unit_name}",
+        "--property=KillMode=control-group",
+        "--",
+        *command,
+    ]
     process = subprocess.Popen(
-        command,
+        supervised_command,
         cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -1162,12 +1182,35 @@ def _run_claude_process(
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            stdout, stderr = process.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            stdout, stderr = process.communicate()
+        control_environment = {
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PATH": "/usr/bin:/bin",
+            "TZ": "UTC",
+        }
+        killed = subprocess.run(
+            (
+                os.fspath(_SYSTEMCTL),
+                "kill",
+                "--kill-whom=all",
+                "--signal=SIGKILL",
+                f"{unit_name}.scope",
+            ),
+            env=control_environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if killed.returncode != 0:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            raise RuntimeError("failed to kill the Claude review cgroup") from exc
+        stdout, stderr = process.communicate(timeout=10)
         raise subprocess.TimeoutExpired(
             command,
             timeout,
@@ -1226,7 +1269,17 @@ def parse_workflow_trace(
     init = init_events[0]
     if set(init.get("tools") or []) != _CLAUDE_TOOLS:
         raise ValueError("Claude initialized with an unexpected tool surface")
-    if any(init.get(key) for key in ("mcp_servers", "slash_commands", "skills", "plugins")):
+    mcp_servers = init.get("mcp_servers")
+    if not isinstance(mcp_servers, list) or len(mcp_servers) != 1:
+        raise ValueError("Claude initialization omitted its unique review MCP server")
+    mcp_server = mcp_servers[0]
+    if (
+        not isinstance(mcp_server, dict)
+        or mcp_server.get("name") != _REVIEW_GIT_MCP_SERVER
+        or mcp_server.get("status") != "connected"
+    ):
+        raise ValueError("Claude review MCP server was not connected")
+    if any(init.get(key) for key in ("slash_commands", "skills", "plugins")):
         raise ValueError("Claude initialized with unexpected customizations")
     # Bind the model Claude actually initialized with. The receipt attests that
     # the review ran on the requested model; a stream reporting a different
