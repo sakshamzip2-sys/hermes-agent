@@ -710,18 +710,6 @@ def build_manifest(
     ):
         raise ValueError("review spec ownership or mode is unsafe")
 
-    status, _ = _git_stdout_bounded(
-        repo,
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--ignore-submodules=none",
-        "--untracked-files=all",
-        executable=git_executable,
-        max_bytes=_MAX_STATUS_BYTES,
-        retain=True,
-        limit_label="review worktree status",
-    )
     tree_entry = _git(
         repo,
         "--literal-pathspecs",
@@ -734,6 +722,30 @@ def build_manifest(
         executable=git_executable,
     ).stdout
     entries = [entry for entry in tree_entry.split(b"\0") if entry]
+    expected_status = (
+        b"" if entries else b"?? " + spec_relative.encode("utf-8") + b"\0"
+    )
+    try:
+        status, _ = _git_stdout_bounded(
+            repo,
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignore-submodules=none",
+            "--untracked-files=all",
+            executable=git_executable,
+            max_bytes=max(_MAX_STATUS_BYTES, len(expected_status)),
+            retain=True,
+            limit_label="review worktree status",
+        )
+    except ValueError as exc:
+        if entries:
+            raise ValueError(
+                "review worktree must be clean so the candidate is exact"
+            ) from exc
+        raise ValueError(
+            "review worktree may contain only the untracked operator-bound specification"
+        ) from exc
     if entries:
         if len(entries) != 1 or b"\t" not in entries[0] or status:
             raise ValueError("review worktree must be clean so the candidate is exact")
@@ -760,7 +772,6 @@ def build_manifest(
             limit_label="review spec",
         )
     else:
-        expected_status = b"?? " + spec_relative.encode("utf-8") + b"\0"
         if status != expected_status:
             raise ValueError(
                 "review worktree may contain only the untracked operator-bound specification"
