@@ -817,7 +817,7 @@ def test_prod_install_requires_root_for_gateway_access_probe():
                 "--home",
                 str(home),
                 "--repo",
-                str(REPO),
+                str(test_root),
             ],
             capture_output=True,
             text=True,
