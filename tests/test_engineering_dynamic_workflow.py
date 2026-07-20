@@ -30,6 +30,7 @@ def test_review_and_security_skills_invoke_operator_workflow_read_only_with_budg
         assert "--model claude-opus-4-8" in text
         assert "Workflow" in text
         assert "--max-budget-usd" in text
+        assert "--expected-spec-sha256 <planner-spec-sha256>" in text
         assert "read-only" in text.lower()
         assert "--repo <worktree>" in text
 

@@ -194,12 +194,12 @@ gap and blocks PASS. Empty findings is valid only after inspection.`, {
   }),
   (result, job) => {
     const lane = `batch-${job.batchIndex + 1}`
-    if (!result) return { lens: lane, inspectionEvidence: null, specEvidence: null, verified: [], unverified: [{ reason: 'review agent returned no result' }] }
+    if (!result) return { lens: lane, inspectionEvidence: null, specEvidence: null, verifierInspectionEvidence: [], verifierSpecEvidence: [], verified: [], unverified: [{ reason: 'review agent returned no result' }] }
     const findings = result.findings || []
     if (result.overflow || findings.length > MAX_FINDINGS_PER_LENS) {
-      return { lens: lane, inspectionEvidence: result.inspectionEvidence, specEvidence: result.specEvidence, verified: [], unverified: [{ reason: 'finding bound overflowed; split the review scope' }] }
+      return { lens: lane, inspectionEvidence: result.inspectionEvidence, specEvidence: result.specEvidence, verifierInspectionEvidence: [], verifierSpecEvidence: [], verified: [], unverified: [{ reason: 'finding bound overflowed; split the review scope' }] }
     }
-    if (findings.length === 0) return { lens: lane, inspectionEvidence: result.inspectionEvidence, specEvidence: result.specEvidence, verified: [], unverified: [] }
+    if (findings.length === 0) return { lens: lane, inspectionEvidence: result.inspectionEvidence, specEvidence: result.specEvidence, verifierInspectionEvidence: [], verifierSpecEvidence: [], verified: [], unverified: [] }
     return parallel(findings.map((finding) => () =>
       agent(`${COMMON}
 You are the adversarial verifier and did not perform the first review. Try to
@@ -221,13 +221,21 @@ Proposed finding: ${JSON.stringify(finding)}`, {
     )).then((items) => {
       const verifierEvidenceGap = items.some(
         (item) => !item || !item.verdict ||
-          JSON.stringify(item.verdict.specEvidence) !== JSON.stringify(result.specEvidence) ||
-          JSON.stringify(item.verdict.inspectionEvidence) !== JSON.stringify(result.inspectionEvidence),
+          !item.verdict.specEvidence || !item.verdict.inspectionEvidence ||
+          item.verdict.specEvidence.specPath !== result.specEvidence.specPath ||
+          item.verdict.specEvidence.specSha256 !== result.specEvidence.specSha256 ||
+          item.verdict.specEvidence.evidenceNonce === result.specEvidence.evidenceNonce ||
+          item.verdict.inspectionEvidence.batchIndex !== result.inspectionEvidence.batchIndex ||
+          item.verdict.inspectionEvidence.contentSha256 !== result.inspectionEvidence.contentSha256 ||
+          JSON.stringify(item.verdict.inspectionEvidence.files) !== JSON.stringify(result.inspectionEvidence.files) ||
+          item.verdict.inspectionEvidence.evidenceNonce === result.inspectionEvidence.evidenceNonce,
       )
       return {
         lens: lane,
         inspectionEvidence: result.inspectionEvidence,
         specEvidence: result.specEvidence,
+        verifierInspectionEvidence: items.filter((item) => item && item.verdict).map((item) => item.verdict.inspectionEvidence),
+        verifierSpecEvidence: items.filter((item) => item && item.verdict).map((item) => item.verdict.specEvidence),
         verified: items.filter((item) => item && item.verdict && item.verdict.is_real),
         unverified: [
           ...items.filter((item) => !item || !item.verdict),
@@ -258,14 +266,16 @@ const unverified = reviewed.filter(Boolean).flatMap((item) => item.unverified ||
 if (synthesis && Array.isArray(synthesis.unverified)) {
   unverified.push(...synthesis.unverified)
 }
-const inspectionEvidence = reviewed.filter(Boolean).map((item) => item.inspectionEvidence)
-const specEvidenceItems = reviewed.filter(Boolean).map((item) => item.specEvidence)
-const specEvidence = specEvidenceItems[0] || null
-if (
-  !specEvidence ||
-  specEvidenceItems.some((item) => JSON.stringify(item) !== JSON.stringify(specEvidence))
-) {
-  unverified.push({ reason: 'review lanes did not bind the same committed specification' })
+const inspectionEvidence = reviewed.filter(Boolean).flatMap(
+  (item) => [item.inspectionEvidence, ...(item.verifierInspectionEvidence || [])],
+).filter(Boolean)
+const specEvidence = reviewed.filter(Boolean).flatMap(
+  (item) => [item.specEvidence, ...(item.verifierSpecEvidence || [])],
+).filter(Boolean)
+if (specEvidence.some(
+  (item) => item.specPath !== inventory.spec || item.specSha256 !== inventory.specSha256,
+)) {
+  unverified.push({ reason: 'review lanes did not bind the exact specification' })
 }
 if (reviewed.filter(Boolean).length !== REVIEW_JOBS.length) {
   unverified.push({ reason: 'one or more review lanes returned no result' })

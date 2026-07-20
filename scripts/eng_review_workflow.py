@@ -500,11 +500,13 @@ def _git(
     *args: str,
     check: bool = True,
     executable: str | Path = "git",
+    input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     result = subprocess.run(
         (os.fspath(executable), *_TRUSTED_GIT_OPTIONS, *args),
         cwd=repo,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if input_bytes is None else None,
+        input=input_bytes,
         capture_output=True,
         env=_git_env(),
         timeout=120,
@@ -744,6 +746,14 @@ def _load_bound_spec(
     ):
         raise ValueError("review spec changed after the candidate was bound")
     return payload
+
+
+def _validate_expected_spec_digest(manifest: dict[str, Any], expected: str) -> None:
+    if (
+        not _SHA256_RE.fullmatch(expected)
+        or manifest["specSha256"] != expected
+    ):
+        raise ValueError("review spec does not match the planner handoff digest")
 
 
 def _materialize_candidate(
@@ -1183,6 +1193,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import stat
 import subprocess
 import sys
@@ -1271,7 +1282,12 @@ def append_audit(path: Path, record: dict[str, Any]) -> None:
         if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
             raise fail("review MCP audit log is unsafe")
         payload = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\\n"
-        os.write(descriptor, payload.encode("utf-8"))
+        remaining = memoryview(payload.encode("utf-8"))
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                raise fail("review MCP audit log write was incomplete")
+            remaining = remaining[written:]
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -1300,7 +1316,7 @@ def build_server():
         content = run_git("diff", str(batch_index))
         digest = hashlib.sha256(content).hexdigest()
         nonce = hashlib.sha256(
-            f"{{EVIDENCE_SEED}}:{{batch_index}}:{{digest}}".encode()
+            f"{{EVIDENCE_SEED}}:{{secrets.token_hex(32)}}:{{batch_index}}:{{digest}}".encode()
         ).hexdigest()
         record = {{
             "batchIndex": batch_index,
@@ -1326,7 +1342,7 @@ def build_server():
         if digest != SPEC_SHA256:
             raise fail("review specification digest does not match the manifest")
         nonce = hashlib.sha256(
-            f"{{EVIDENCE_SEED}}:spec:{{SPEC_PATH}}:{{digest}}".encode()
+            f"{{EVIDENCE_SEED}}:{{secrets.token_hex(32)}}:spec:{{SPEC_PATH}}:{{digest}}".encode()
         ).hexdigest()
         record = {{
             "specPath": SPEC_PATH,
@@ -1367,7 +1383,7 @@ def _load_inspection_audit(
     *,
     material_files: list[str],
 ) -> list[dict[str, Any]]:
-    """Load one trustworthy evidence record for every manifest diff batch."""
+    """Load every unique inspection call and require coverage of each diff batch."""
     if audit_log.is_symlink() or not audit_log.is_file():
         raise ValueError("review workflow omitted its Git inspection audit")
     metadata = audit_log.stat()
@@ -1384,7 +1400,8 @@ def _load_inspection_audit(
         raise ValueError("review Git inspection audit is malformed") from exc
 
     expected_batches = math.ceil(len(material_files) / _FILE_BATCH_SIZE)
-    by_index: dict[int, dict[str, Any]] = {}
+    seen_nonces: set[str] = set()
+    covered_batches: set[int] = set()
     for record in records:
         index = record.get("batchIndex")
         expected_files = material_files[index * _FILE_BATCH_SIZE:(index + 1) * _FILE_BATCH_SIZE] if isinstance(index, int) else []
@@ -1398,13 +1415,14 @@ def _load_inspection_audit(
             or not _SHA256_RE.fullmatch(str(record.get("evidenceNonce", "")))
         ):
             raise ValueError("review Git inspection audit contains an invalid record")
-        prior = by_index.get(index)
-        if prior is not None and prior != record:
-            raise ValueError("review Git inspection audit contains conflicting evidence")
-        by_index[index] = record
-    if set(by_index) != set(range(expected_batches)):
+        nonce = record["evidenceNonce"]
+        if nonce in seen_nonces:
+            raise ValueError("review Git inspection audit contains replayed evidence")
+        seen_nonces.add(nonce)
+        covered_batches.add(index)
+    if covered_batches != set(range(expected_batches)):
         raise ValueError("review workflow did not inspect every manifest batch")
-    return [by_index[index] for index in range(expected_batches)]
+    return sorted(records, key=lambda record: (record["batchIndex"], record["evidenceNonce"]))
 
 
 def _load_spec_audit(
@@ -1412,8 +1430,8 @@ def _load_spec_audit(
     *,
     spec_path: str,
     spec_sha256: str,
-) -> dict[str, Any]:
-    """Load the unique exact-spec evidence record emitted by the MCP server."""
+) -> list[dict[str, Any]]:
+    """Load every unique exact-spec inspection emitted by the MCP server."""
     if audit_log.is_symlink() or not audit_log.is_file():
         raise ValueError("review workflow omitted its Git specification audit")
     metadata = audit_log.stat()
@@ -1426,7 +1444,8 @@ def _load_spec_audit(
         ]
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError("review Git specification audit is malformed") from exc
-    expected: dict[str, Any] | None = None
+    expected: list[dict[str, Any]] = []
+    seen_nonces: set[str] = set()
     for record in records:
         if (
             not isinstance(record, dict)
@@ -1436,23 +1455,37 @@ def _load_spec_audit(
             or set(record) != {"specPath", "specSha256", "evidenceNonce"}
         ):
             raise ValueError("review Git specification audit contains an invalid record")
-        if expected is not None and record != expected:
-            raise ValueError("review Git specification audit contains conflicting evidence")
-        expected = record
-    if expected is None:
+        nonce = record["evidenceNonce"]
+        if nonce in seen_nonces:
+            raise ValueError("review Git specification audit contains replayed evidence")
+        seen_nonces.add(nonce)
+        expected.append(record)
+    if not expected:
         raise ValueError("review workflow did not inspect the committed specification")
-    return expected
+    return sorted(expected, key=lambda record: record["evidenceNonce"])
 
 
 def _validate_inspection_evidence(
     result: dict[str, Any],
     audit_records: list[dict[str, Any]],
-    spec_record: dict[str, Any],
+    spec_records: list[dict[str, Any]],
 ) -> None:
     supplied = result.get("inspectionEvidence")
-    if not isinstance(supplied, list) or supplied != audit_records:
+    if (
+        not isinstance(supplied, list)
+        or sorted(
+            supplied,
+            key=lambda record: (record["batchIndex"], record["evidenceNonce"]),
+        )
+        != audit_records
+    ):
         raise ValueError("workflow result is not bound to the Git inspection audit")
-    if result.get("specEvidence") != spec_record:
+    supplied_specs = result.get("specEvidence")
+    if (
+        not isinstance(supplied_specs, list)
+        or sorted(supplied_specs, key=lambda record: record["evidenceNonce"])
+        != spec_records
+    ):
         raise ValueError("workflow result is not bound to the Git specification audit")
 
 
@@ -1933,6 +1966,53 @@ def _independent_control_plane_commit(
     return control_plane_commit
 
 
+def _read_committed_control_plane_file(
+    runtime: ReviewRuntime,
+    *,
+    control_plane_commit: str,
+    relative: str,
+) -> bytes:
+    """Read once, then prove those exact in-memory bytes match the commit."""
+    tree_entry = _git(
+        runtime.operator_root,
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        control_plane_commit,
+        "--",
+        relative,
+        executable=runtime.git_executable,
+    ).stdout
+    entries = [entry for entry in tree_entry.split(b"\0") if entry]
+    if len(entries) != 1 or b"\t" not in entries[0]:
+        raise ValueError("review control plane file is not bound to its commit")
+    metadata, raw_path = entries[0].split(b"\t", 1)
+    parts = metadata.decode("ascii", errors="strict").split()
+    if (
+        len(parts) != 3
+        or parts[0] not in {"100644", "100755"}
+        or parts[1] != "blob"
+        or not _SHA_RE.fullmatch(parts[2])
+        or raw_path.decode("utf-8", errors="strict") != relative
+    ):
+        raise ValueError("review control plane file is not a regular committed blob")
+    source = runtime.operator_root / relative
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("review control plane file is unsafe")
+    payload = source.read_bytes()
+    actual = _git(
+        runtime.operator_root,
+        "hash-object",
+        "--stdin",
+        executable=runtime.git_executable,
+        input_bytes=payload,
+    ).stdout.decode("ascii", errors="strict").strip()
+    if actual != parts[2]:
+        raise ValueError("review control plane file changed after commit validation")
+    return payload
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True)
@@ -1940,6 +2020,7 @@ def main() -> int:
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--spec", type=Path, default=Path("SPEC.md"))
+    parser.add_argument("--expected-spec-sha256", required=True)
     parser.add_argument("--kind", choices=("review", "security"), required=True)
     parser.add_argument("--model", default="claude-opus-4-8")
     parser.add_argument("--max-budget-usd", type=float, default=None)
@@ -1962,6 +2043,7 @@ def main() -> int:
             manifest,
             git_executable=runtime.git_executable,
         )
+        _validate_expected_spec_digest(manifest, args.expected_spec_sha256)
         control_plane_commit = _independent_control_plane_commit(
             runtime,
             candidate_head=manifest["head"],
@@ -1973,7 +2055,14 @@ def main() -> int:
         if not attestation_key:
             raise ValueError("OC_REVIEW_ATTESTATION_KEY is required")
 
-        workflow_bytes = runtime.workflow.read_bytes()
+        workflow_bytes = _read_committed_control_plane_file(
+            runtime,
+            control_plane_commit=control_plane_commit,
+            relative=(
+                "profile_templates/engineering/skills/eng-review/workflows/"
+                "engineering-review.js"
+            ),
+        )
         workflow_sha256 = hashlib.sha256(workflow_bytes).hexdigest()
         with tempfile.TemporaryDirectory(prefix="oc-review-workflow-") as directory:
             review_directory = Path(directory)
