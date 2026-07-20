@@ -1261,6 +1261,8 @@ def _prepare(args: argparse.Namespace) -> int:
                             "--frozen",
                             "--offline",
                             "--no-dev",
+                            "--extra",
+                            "mcp",
                             "--no-install-project",
                             "--link-mode",
                             "copy",
@@ -1293,7 +1295,9 @@ def _prepare(args: argparse.Namespace) -> int:
                                 "import pathlib, sys\n"
                                 "import gateway.platforms.api_server as gateway_module\n"
                                 "import hermes_cli.main as cli_module\n"
+                                "from mcp.server.fastmcp import FastMCP\n"
                                 "root = pathlib.Path(sys.argv[1]).resolve()\n"
+                                "assert FastMCP is not None\n"
                                 "for module in (gateway_module, cli_module):\n"
                                 "    source = pathlib.Path(module.__file__).resolve()\n"
                                 "    if not source.is_relative_to(root):\n"

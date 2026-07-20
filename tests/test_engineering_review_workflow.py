@@ -205,6 +205,20 @@ def test_trusted_python_allows_owner_trusted_venv_symlink(tmp_path: Path):
     assert review_workflow_module._trusted_python(str(python)) == python
 
 
+def test_trusted_python_allows_owner_trusted_venv_symlink_chain(tmp_path: Path):
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    target = tmp_path / "python-real"
+    target.write_text("#!/bin/sh\n", encoding="ascii")
+    target.chmod(0o500)
+    python3 = venv_bin / "python3"
+    python3.symlink_to(target)
+    python = venv_bin / "python"
+    python.symlink_to("python3")
+
+    assert review_workflow_module._trusted_python(str(python)) == python
+
+
 def test_trusted_python_rejects_group_writable_ancestor(tmp_path: Path):
     target_dir = tmp_path / "runtime"
     target_dir.mkdir()
@@ -235,7 +249,7 @@ def test_trusted_python_rejects_symlinked_target_ancestor(tmp_path: Path):
     python = venv_dir / "python"
     python.symlink_to(alias / "python-real")
 
-    with pytest.raises(ValueError, match="directly to its canonical target"):
+    with pytest.raises(ValueError, match="symlink target path is unsafe"):
         review_workflow_module._trusted_python(str(python))
 
 
