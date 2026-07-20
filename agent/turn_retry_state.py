@@ -58,6 +58,9 @@ class TurnRetryState:
     # ── Transport / rate-limit recovery ──────────────────────────────────
     primary_recovery_attempted: bool = False
     has_retried_429: bool = False
+    # A Cloudflare 524 already consumed the origin-read budget. At most one
+    # usable fallback is attempted for it; another 524 ends the turn safely.
+    upstream_timeout_fallback_attempted: bool = False
 
     # ── Auth-failure provider failover ───────────────────────────────────
     # Set once we've escalated a persistent 401/403 (after the per-provider
