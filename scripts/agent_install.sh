@@ -402,10 +402,20 @@ else
   # and that uid must be the declared gateway-worker uid. Without this, workers still run
   # as root and the "isolation" is cosmetic (the recon finding this preflight now closes).
   base_cfg="$DEFAULT_HOME/config.yaml"
-  stage_profiles="${HERMES_ENGINEERING_STAGE_PROFILES:-engineering,swe-oc}"
+  # An explicit list is authoritative and every entry must be isolated. Without
+  # one, support both the canonical and legacy profile names by validating every
+  # alias actually configured in worker_uid_map (and require at least one).
+  stage_profiles="${HERMES_ENGINEERING_STAGE_PROFILES:-}"
   mapped_profiles="$(awk -v profiles="$stage_profiles" '
     BEGIN {
-      count=split(profiles, wanted, ",")
+      explicit=(profiles != "")
+      if (explicit) {
+        count=split(profiles, wanted, ",")
+      } else {
+        count=2
+        wanted[1]="engineering"
+        wanted[2]="swe-oc"
+      }
       for (i=1; i<=count; i++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", wanted[i])
       in_kanban=0
       in_map=0
@@ -419,9 +429,14 @@ else
       for (i=1; i<=count; i++) if (key == wanted[i]) found[key]=value
     }
     END {
+      emitted=0
       for (i=1; i<=count; i++) {
-        if (wanted[i] != "") print wanted[i] ":" found[wanted[i]]
+        if (wanted[i] != "" && (explicit || wanted[i] in found)) {
+          print wanted[i] ":" found[wanted[i]]
+          emitted=1
+        }
       }
+      if (!explicit && !emitted) print "engineering:"
     }
   ' "$base_cfg" 2>/dev/null || true)"
   while IFS=: read -r stage_profile mapped_user; do

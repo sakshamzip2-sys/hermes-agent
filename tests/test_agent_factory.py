@@ -1963,7 +1963,6 @@ def test_prod_install_requires_every_stage_profile_to_use_restricted_uid(
         "HERMES_HOME": str(home),
         "HOME": str(fake_home),
         "HERMES_GATEWAY_UID": daemon_uid,
-        "HERMES_ENGINEERING_STAGE_PROFILES": "engineering,swe-oc",
     }
     installer = _factory_control(home / ".test-factory-control")
 
