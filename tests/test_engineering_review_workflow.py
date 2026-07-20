@@ -404,7 +404,7 @@ def test_manifest_rejects_oversized_untracked_spec_without_unbounded_read(
         raise AssertionError("unbounded Path.read_bytes must not be used")
 
     monkeypatch.setattr(Path, "read_bytes", reject_read_bytes)
-    with pytest.raises(ValueError, match="must be clean"):
+    with pytest.raises(ValueError, match="bounded size"):
         build_manifest(
             repo=repo,
             repository="Open-Computer-AI/OpenComputerV2",
@@ -473,7 +473,7 @@ os.execv({str(real_git)!r}, ({str(real_git)!r}, *args))
     )
     fake_git.chmod(0o700)
 
-    with pytest.raises(ValueError, match="bounded size"):
+    with pytest.raises(ValueError, match="must be clean"):
         build_manifest(
             repo=repo,
             repository="Open-Computer-AI/OpenComputerV2",
