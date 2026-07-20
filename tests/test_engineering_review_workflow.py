@@ -4,6 +4,8 @@ import base64
 import hashlib
 import json
 import os
+import runpy
+import shutil
 import signal
 import subprocess
 import sys
@@ -327,6 +329,64 @@ def test_manifest_binds_only_untracked_operator_spec_and_reloads_exact_bytes(
     (repo / "SPEC.md").write_text("# changed\n", encoding="utf-8")
     with pytest.raises(ValueError, match="changed after"):
         _load_bound_spec(repo, manifest, git_executable="git")
+
+
+def test_manifest_rejects_oversized_untracked_spec_without_unbounded_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, base, _head = _repo(tmp_path)
+    _git(repo, "rm", "SPEC.md")
+    _git(repo, "commit", "-qm", "remove committed spec")
+    head = _git(repo, "rev-parse", "HEAD")
+    (repo / "SPEC.md").write_bytes(b"s" * (review_workflow_module._MAX_SPEC_BYTES + 1))
+
+    def reject_read_bytes(_path: Path) -> bytes:
+        raise AssertionError("unbounded Path.read_bytes must not be used")
+
+    monkeypatch.setattr(Path, "read_bytes", reject_read_bytes)
+    with pytest.raises(ValueError, match="bounded size"):
+        build_manifest(
+            repo=repo,
+            repository="Open-Computer-AI/OpenComputerV2",
+            base=base,
+            head=head,
+            spec=Path("SPEC.md"),
+        )
+
+
+def test_manifest_streams_and_rejects_oversized_binary_diff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, base, head = _repo(tmp_path)
+    real_git = Path(shutil.which("git") or "").resolve(strict=True)
+    fake_git = tmp_path / "bounded-git"
+    fake_git.write_text(
+        f"""#!{sys.executable}
+import os
+import sys
+
+args = sys.argv[1:]
+if "diff" in args and "--binary" in args:
+    sys.stdout.buffer.write(b"x" * 2048)
+    raise SystemExit(0)
+os.execv({str(real_git)!r}, ({str(real_git)!r}, *args))
+""",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o700)
+    monkeypatch.setattr(review_workflow_module, "_MAX_DIFF_BYTES", 1024)
+
+    with pytest.raises(ValueError, match="diff exceeds"):
+        build_manifest(
+            repo=repo,
+            repository="Open-Computer-AI/OpenComputerV2",
+            base=base,
+            head=head,
+            spec=Path("SPEC.md"),
+            git_executable=fake_git,
+        )
 
 
 def test_manifest_ignores_replace_refs_and_inherited_git_environment(
@@ -1543,6 +1603,42 @@ def test_reviewer_git_preserves_read_only_repo_inspection(tmp_path: Path):
             check=False,
         )
         assert completed.returncode == 0, completed.stderr
+
+
+def test_reviewer_mcp_kills_git_when_output_crosses_bound(tmp_path: Path):
+    repo, _, _ = _repo(tmp_path)
+    marker = tmp_path / "unbounded-git-completed"
+    wrapper = tmp_path / "review-git"
+    wrapper.write_text(
+        f"""#!{sys.executable}
+import sys
+from pathlib import Path
+
+for _ in range(8):
+    sys.stdout.buffer.write(b"x" * 1048576)
+    sys.stdout.buffer.flush()
+Path({str(marker)!r}).write_text("completed", encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o500)
+    server = tmp_path / "review-git-mcp.py"
+    _write_reviewer_mcp_server(
+        server,
+        reviewer_git=wrapper,
+        repo=repo,
+        material_files=["SPEC.md", "change-0.txt"],
+        audit_log=tmp_path / "inspection-audit.jsonl",
+        spec_path="SPEC.md",
+        spec_sha256=hashlib.sha256((repo / "SPEC.md").read_bytes()).hexdigest(),
+        spec_audit_log=tmp_path / "spec-audit.jsonl",
+        evidence_seed="e" * 64,
+    )
+    module = runpy.run_path(str(server))
+
+    with pytest.raises(RuntimeError, match="too large"):
+        module["run_git"]("diff", "0")
+    assert not marker.exists()
 
 
 def test_reviewer_git_treats_manifest_pathspec_magic_as_literal(tmp_path: Path):

@@ -62,7 +62,8 @@ def test_engineering_runtime_launchers_are_operator_pinned():
     runtime = ENG / "runtime"
     review_text = (runtime / "eng_review_workflow").read_text(encoding="utf-8")
     assert "review-runtime.json" in review_text
-    assert "os.execve" in review_text
+    assert "os.memfd_create" in review_text
+    assert "pass_fds" in review_text
     assert "<worktree>" not in review_text
     eval_text = (runtime / "eng_eval").read_text(encoding="utf-8")
     assert "review-runtime.json" in eval_text
@@ -177,6 +178,57 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
         )
         assert rejected.returncode == 78
         assert "trusted engineering" in rejected.stderr
+
+    real_git = Path(shutil.which("git") or "").resolve(strict=True)
+    race_git = runtime / "race-git"
+    race_git.write_text(
+        f"""#!{sys.executable}
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+completed = subprocess.run(
+    ({str(real_git)!r}, *args),
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    check=False,
+)
+if (
+    completed.returncode == 0
+    and "hash-object" in args
+    and args[-2:] == ["--", "scripts/eng_review_workflow.py"]
+):
+    Path({str(scripts / "eng_review_workflow.py")!r}).write_text(
+        "print('TAMPERED-RUNNER-EXECUTED')\\n",
+        encoding="utf-8",
+    )
+sys.stdout.buffer.write(completed.stdout)
+sys.stderr.buffer.write(completed.stderr)
+raise SystemExit(completed.returncode)
+""",
+        encoding="utf-8",
+    )
+    race_git.chmod(0o700)
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["git_executable"] = str(race_git)
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    metadata_path.chmod(0o600)
+
+    raced = subprocess.run(
+        (str(review_launcher), "sealed-commit-runner"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert raced.returncode == 0, raced.stderr
+    assert raced.stdout.strip() == "sealed-commit-runner"
+    assert "TAMPERED-RUNNER-EXECUTED" not in raced.stdout
+    assert "TAMPERED-RUNNER-EXECUTED" in (
+        scripts / "eng_review_workflow.py"
+    ).read_text(encoding="utf-8")
 
     python.parent.chmod(0o777)
     unsafe_python = subprocess.run(
