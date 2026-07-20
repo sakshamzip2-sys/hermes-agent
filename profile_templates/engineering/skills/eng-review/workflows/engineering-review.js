@@ -81,8 +81,8 @@ finding needs a concrete file:line and real output or exact source evidence.
 Inspect the candidate only through these operator-pinned MCP tools: ${GIT_TOOLS}.
 Each tool accepts only the structured parameters documented below.
 git_diff accepts only a zero-based manifest batch_index. git_show accepts only
-revision="base" or revision="head" plus a manifest path. No shell or general
-filesystem tool is available.`
+revision="base" or revision="head" plus a manifest path.
+No shell or general filesystem tool is available.`
 
 phase('Inventory')
 let inventory
