@@ -1575,6 +1575,16 @@ def build_skills_system_prompt(
             if "plugins_list" in available_tools
             else "Do not infer installed plugins from skill names or skill counts."
         )
+        # Only mention skill_manage when it is actually available: read-only
+        # surfaces (e.g. hermes-slack-safe) deliberately exclude it, and
+        # guidance to call a missing tool is confusing and misleading.
+        skill_manage_instruction = (
+            " Use skill_manage only when the user asks to create or change a "
+            "skill, or when repairing a loaded skill is necessary to complete "
+            "the task."
+            if "skill_manage" in available_tools
+            else ""
+        )
         return (
             "## Skills (on-demand)\n"
             "<skill_discovery>\n"
@@ -1589,9 +1599,8 @@ def build_skills_system_prompt(
             "skill inventory, categories, or count. "
             f"{plugin_instruction}\n"
             "Follow any loaded skill faithfully. If none of the search results "
-            "are relevant, continue without loading one. Use skill_manage only "
-            "when the user asks to create or change a skill, or when repairing "
-            "a loaded skill is necessary to complete the task.\n"
+            "are relevant, continue without loading one."
+            f"{skill_manage_instruction}\n"
             "</skill_discovery>"
         )
 

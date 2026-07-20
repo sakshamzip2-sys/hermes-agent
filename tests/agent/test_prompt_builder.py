@@ -438,6 +438,34 @@ class TestBuildSkillsSystemPrompt:
         assert "ordinary conversation" in result
         assert "plugins_list" in result
 
+    def test_lazy_discovery_omits_skill_manage_when_unavailable(
+        self, monkeypatch, tmp_path
+    ):
+        # Read-only surfaces (e.g. hermes-slack-safe) deliberately exclude
+        # skill_manage; the lazy block must not tell the agent to call a tool
+        # it does not have (ISS-A2).
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        result = build_skills_system_prompt(
+            available_tools={"skill_search", "skill_view", "skills_list"},
+        )
+        assert "<skill_discovery>" in result
+        assert "skill_manage" not in result
+
+    def test_lazy_discovery_mentions_skill_manage_when_available(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        result = build_skills_system_prompt(
+            available_tools={
+                "skill_search",
+                "skill_view",
+                "skills_list",
+                "skill_manage",
+            },
+        )
+        assert "skill_manage" in result
+        assert len(result.encode("utf-8")) < 2048
+
     def test_index_mode_remains_legacy_compatible(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         skills_dir = tmp_path / "skills" / "coding" / "python-debug"
