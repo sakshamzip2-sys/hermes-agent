@@ -416,7 +416,11 @@ def _reviewer_child_environment(
     environment.update(
         {
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-            "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
+            # Claude's generic scrub forces dontAsk back to default even with
+            # an explicit allowlist. This reviewer has no shell tools, and its
+            # only subprocess (the MCP server) is independently launched by
+            # /usr/bin/env -i with no authentication variables.
+            "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "0",
             "HOME": os.fspath(isolated_home),
             "HERMES_HOME": os.fspath(isolated_home),
             "XDG_CONFIG_HOME": os.fspath(isolated_home / ".config"),
