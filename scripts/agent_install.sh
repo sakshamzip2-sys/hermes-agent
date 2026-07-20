@@ -403,25 +403,37 @@ else
   # as root and the "isolation" is cosmetic (the recon finding this preflight now closes).
   base_cfg="$DEFAULT_HOME/config.yaml"
   stage_profiles="${HERMES_ENGINEERING_STAGE_PROFILES:-engineering,swe-oc}"
-  mapped_user="$(awk -v profiles="$stage_profiles" '
-    BEGIN { split(profiles, wanted, ","); in_kanban=0; in_map=0 }
+  mapped_profiles="$(awk -v profiles="$stage_profiles" '
+    BEGIN {
+      count=split(profiles, wanted, ",")
+      for (i=1; i<=count; i++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", wanted[i])
+      in_kanban=0
+      in_map=0
+    }
     /^[^[:space:]]/ { in_kanban = ($0 ~ /^kanban:[[:space:]]*$/); in_map=0 }
     in_kanban && /^  worker_uid_map:[[:space:]]*$/ { in_map=1; next }
     in_map && /^  [^[:space:]]/ { in_map=0 }
     in_map && /^    [A-Za-z0-9_-]+:[[:space:]]*/ {
       line=$0; sub(/^    /, "", line); key=line; sub(/:.*/, "", key)
       value=line; sub(/^[^:]+:[[:space:]]*/, "", value); gsub(/^["'\'' ]+|["'\'' ]+$/, "", value)
-      for (i in wanted) if (key == wanted[i]) { print value; exit }
+      for (i=1; i<=count; i++) if (key == wanted[i]) found[key]=value
+    }
+    END {
+      for (i=1; i<=count; i++) {
+        if (wanted[i] != "") print wanted[i] ":" found[wanted[i]]
+      }
     }
   ' "$base_cfg" 2>/dev/null || true)"
-  mapped_uid="$(id -u "$mapped_user" 2>/dev/null || echo ERR)"
-  case "$mapped_uid" in
-    "$gw_uid") ;;
-    *)
-    echo "  isolation: base config kanban.worker_uid_map does not map any stage profile (${stage_profiles}) to the gateway-worker uid ($gw_uid); the drop is not active (got: ${mapped_uid})" >&2
-    isolation_ok=0
-    ;;
-  esac
+  while IFS=: read -r stage_profile mapped_user; do
+    [ -n "$stage_profile" ] || continue
+    mapped_uid="$(id -u "$mapped_user" 2>/dev/null || echo ERR)"
+    if [ "$mapped_uid" != "$gw_uid" ]; then
+      echo "  isolation: base config kanban.worker_uid_map does not map stage profile '$stage_profile' to the gateway-worker uid ($gw_uid); the drop is not active (got: ${mapped_uid})" >&2
+      isolation_ok=0
+    fi
+  done <<EOF
+$mapped_profiles
+EOF
   if [ "$isolation_ok" -ne 1 ]; then
     echo "agent_install.sh: REFUSE — OS-isolation preflight failed (Gate 1). A production install requires a" >&2
     echo "  separate ops uid the gateway cannot read. Provision it or run --sandbox against a non-production" >&2
