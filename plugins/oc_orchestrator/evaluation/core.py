@@ -21,17 +21,15 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,79}$")
 _SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,79}$")
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_SECRET_KEY_PATTERN = (
-    r"(?:[a-z0-9]+[_-])*"
-    r"(?:api[_-]?key|authorization|cookie|password|secret|token)"
-    r"(?:[_-][a-z0-9]+)*"
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_SECRET_KEY_PARTS = frozenset(
+    {"authorization", "cookie", "password", "secret", "token"}
 )
-_SECRET_KEY_RE = re.compile(rf"(?i)^(?:{_SECRET_KEY_PATTERN})$")
 _COOKIE_HEADER_RE = re.compile(
     r"(?im)^(?P<label>(?:set-)?cookie\s*:\s*)(?P<value>[^\r\n]*)$"
 )
-_SECRET_RE = re.compile(
-    rf"(?i)(?P<label>[\"']?(?:{_SECRET_KEY_PATTERN})[\"']?)"
+_KEY_VALUE_RE = re.compile(
+    r"(?P<label>[\"']?[A-Za-z][A-Za-z0-9_-]*[\"']?)"
     r"(?P<sep>\s*[:=]\s*|\s+bearer\s+)"
     r"(?P<value>(?:(?:bearer|basic|token)\s+)?(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*'))"
 )
@@ -50,15 +48,28 @@ def _sha256(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value)).hexdigest()
 
 
+def _is_secret_key(value: str) -> bool:
+    unquoted = value.strip("\"'")
+    canonical = _CAMEL_BOUNDARY_RE.sub("_", unquoted)
+    parts = tuple(part for part in re.split(r"[^A-Za-z0-9]+", canonical.lower()) if part)
+    return bool(
+        _SECRET_KEY_PARTS.intersection(parts)
+        or any(left == "api" and right == "key" for left, right in zip(parts, parts[1:]))
+    )
+
+
 def redact_evaluation_text(value: str) -> str:
     value = _COOKIE_HEADER_RE.sub(
         lambda match: f"{match.group('label')}[REDACTED]",
         value,
     )
-    return _SECRET_RE.sub(
-        lambda match: f"{match.group('label')}{match.group('sep')}[REDACTED]",
-        value,
-    )
+
+    def redact_match(match: re.Match[str]) -> str:
+        if not _is_secret_key(match.group("label")):
+            return match.group(0)
+        return f"{match.group('label')}{match.group('sep')}[REDACTED]"
+
+    return _KEY_VALUE_RE.sub(redact_match, value)
 
 
 def _redact_structure(value: Any) -> Any:
@@ -72,7 +83,7 @@ def _redact_structure(value: Any) -> Any:
         return {
             str(key): (
                 "[REDACTED]"
-                if _SECRET_KEY_RE.fullmatch(str(key))
+                if _is_secret_key(str(key))
                 else _redact_structure(item)
             )
             for key, item in value.items()

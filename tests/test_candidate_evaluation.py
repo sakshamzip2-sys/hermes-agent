@@ -449,6 +449,10 @@ def test_review_receipt_redacts_secret_shaped_evidence():
                 "api_key": "nested-secret",
                 "refresh_token": "refresh-token-secret",
                 "client_secret": "client-secret-value",
+                "accessToken": "camel-access-secret",
+                "refreshToken": "camel-refresh-secret",
+                "clientSecret": "camel-client-secret",
+                "authToken": "camel-auth-secret",
             },
         },
         attestation_key=ATTESTATION_KEY,
@@ -467,6 +471,10 @@ def test_review_receipt_redacts_secret_shaped_evidence():
         "nested-secret",
         "refresh-token-secret",
         "client-secret-value",
+        "camel-access-secret",
+        "camel-refresh-secret",
+        "camel-client-secret",
+        "camel-auth-secret",
     ):
         assert secret not in receipt.evidence
     assert "[REDACTED]" in receipt.evidence
