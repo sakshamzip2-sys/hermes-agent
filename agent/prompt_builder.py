@@ -1584,24 +1584,37 @@ def build_skills_system_prompt(
             if "skill_manage" in available_tools
             else ""
         )
+        # The three rules below are a precedence ladder, not a set of
+        # independent mandates. An earlier revision stated "for every
+        # actionable task you MUST call skill_search" AND "if the user names a
+        # skill, call skill_view directly without searching" as peers, which is
+        # a direct contradiction for the named-skill case. Rules are numbered,
+        # matched in order, and the search mandate is explicitly scoped to
+        # "any other actionable task" so it can never be read as universal.
         return (
             "## Skills (on-demand)\n"
             "<skill_discovery>\n"
-            "Skills contain task-specific workflows and instructions. Keep "
-            "ordinary conversation direct: greetings, simple questions, and "
-            "general discussion must not trigger skill discovery.\n"
-            "For every actionable task, you MUST call skill_search once with "
-            "the task or topic before acting. If it returns a relevant skill, "
-            "you MUST load the best relevant match with skill_view and follow "
-            "it, even when general tools could complete the task. If the user "
-            "names a skill, call skill_view directly without searching. Use "
-            "skills_list only when the user explicitly asks for the available "
-            "skill inventory, categories, or count. "
+            "Skills contain task-specific workflows and instructions. Apply "
+            "these rules in precedence order and stop at the first rule that "
+            "matches the user's message.\n"
+            "1. Conversation: keep ordinary conversation direct. Greetings, "
+            "simple questions, and general discussion must not trigger skill "
+            "discovery; call neither skill_search nor skill_view.\n"
+            "2. Named skill: if the user names a specific skill, call "
+            "skill_view directly for that skill and do NOT call skill_search "
+            "first. This rule takes precedence over rule 3.\n"
+            "3. Any other actionable task: you MUST call skill_search once "
+            "with the task or topic before acting. If it returns a relevant "
+            "skill, you MUST load the best relevant match with skill_view and "
+            "follow it, even when general tools could complete the task. If no "
+            "search result is relevant, continue without loading one.\n"
+            "Independent of rules 1-3: for OpenComputer configuration, setup, "
+            "installation, modification, or troubleshooting, you MUST load the "
+            "`hermes-agent` skill first (it resolves to the bundled "
+            "`opencomputer-agent` skill). Use skills_list only when the user "
+            "explicitly asks for the available skill inventory, categories, or "
+            "count. "
             f"{plugin_instruction}\n"
-            "For OpenComputer configuration, setup, installation, modification, "
-            "or troubleshooting, you MUST load the `hermes-agent` skill first "
-            "(it resolves to the bundled `opencomputer-agent` skill). If no "
-            "search result is relevant, continue without loading one. "
             f"{mutation_instruction}"
             "</skill_discovery>"
         )
