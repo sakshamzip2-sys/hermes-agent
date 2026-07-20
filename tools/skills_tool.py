@@ -83,6 +83,7 @@ from hermes_cli.config import cfg_get
 from utils import env_var_enabled
 from agent.skill_utils import (
     EXCLUDED_SKILL_DIRS as _EXCLUDED_SKILL_DIRS,
+    canonical_skill_name as _canonical_skill_name,
     is_skill_support_path as _is_skill_support_path,
 )
 
@@ -102,7 +103,6 @@ _SKILLS_CACHE: dict = {}          # {cache_key: (signature, timestamp, skills_li
 _SKILLS_CACHE_TTL_SECONDS = 30.0
 _SKILLS_CACHE_KEY_DISABLED = "with_disabled"
 _SKILLS_CACHE_KEY_FILTERED = "filtered"
-
 
 def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
     """Cheap change-signature for the skill scan inputs.
@@ -860,9 +860,9 @@ def _find_plugin_skills(
 
         disabled_skills = _get_disabled_skill_names()
         profile_scope = resolve_profile_skill_scope()
-    except Exception:
-        logger.debug("Could not discover plugin skills", exc_info=True)
-        return []
+    except Exception as exc:
+        logger.warning("Could not discover plugin skills", exc_info=True)
+        raise RuntimeError("plugin skill discovery failed") from exc
 
     skills: List[Dict[str, Any]] = []
     for entry in entries:
@@ -1039,21 +1039,9 @@ def skills_list(category: str = None, task_id: str = None) -> str:
         JSON string with minimal skill info: name, description, category
     """
     try:
-        active_skills_dir = _skills_dir()
-        if not active_skills_dir.exists():
-            active_skills_dir.mkdir(parents=True, exist_ok=True)
-            return json.dumps(
-                {
-                    "success": True,
-                    "skills": [],
-                    "categories": [],
-                    "message": f"No skills found. Skills directory created at {display_hermes_home()}/skills/",
-                },
-                ensure_ascii=False,
-            )
-
-        # Find all skills
-        all_skills = _find_all_skills()
+        # Inventory is the union of local/external and enabled plugin skills.
+        # Qualified plugin names keep the two namespaces unambiguous.
+        all_skills = _find_all_skills() + _find_plugin_skills()
 
         if not all_skills:
             return json.dumps(
@@ -1061,7 +1049,8 @@ def skills_list(category: str = None, task_id: str = None) -> str:
                     "success": True,
                     "skills": [],
                     "categories": [],
-                    "message": "No skills found in skills/ directory.",
+                    "count": 0,
+                    "message": "No skills found in skills/ directory or enabled plugins.",
                 },
                 ensure_ascii=False,
             )
@@ -1089,8 +1078,9 @@ def skills_list(category: str = None, task_id: str = None) -> str:
             ensure_ascii=False,
         )
 
-    except Exception as e:
-        return tool_error(str(e), success=False)
+    except Exception:
+        logger.warning("skills_list failed", exc_info=True)
+        return tool_error("Unable to list available skills.", success=False)
 
 
 # ── Plugin skill serving ──────────────────────────────────────────────────
@@ -1222,6 +1212,7 @@ def skill_view(
         JSON string with skill content or error message
     """
     try:
+        name = _canonical_skill_name(name)
         # Validate before the ':' qualified-name dispatch so a Windows drive
         # path (e.g. C:\skills\foo) can't be reinterpreted as a plugin
         # namespace, and so a traversal/absolute name never reaches the
@@ -2021,7 +2012,7 @@ registry.register(
 def _skill_view_with_bump(args, **kw):
     """Invoke skill_view, then bump view_count on success. Best-effort: a
     telemetry failure never breaks the tool call."""
-    name = args.get("name", "")
+    name = _canonical_skill_name(args.get("name", ""))
     # Enforce the active profile's skill scope on the MODEL tool path, mirroring
     # skill_run. A scoped profile must not load a skill outside its curated set
     # even by name — otherwise the per-profile "unique set" is only a discovery
