@@ -22,6 +22,8 @@ from typing import Dict, List, Optional, Any
 
 logger = logging.getLogger(__name__)
 
+_SESSION_DB_UNSET = object()
+
 
 def _now() -> datetime:
     """Return the current local time."""
@@ -1012,8 +1014,14 @@ class SessionStore:
     Falls back to legacy JSONL files if SQLite is unavailable.
     """
     
-    def __init__(self, sessions_dir: Path, config: GatewayConfig,
-                 has_active_processes_fn=None):
+    def __init__(
+        self,
+        sessions_dir: Path,
+        config: GatewayConfig,
+        has_active_processes_fn=None,
+        *,
+        session_db: Any = _SESSION_DB_UNSET,
+    ):
         self.sessions_dir = sessions_dir
         self.config = config
         self._entries: Dict[str, SessionEntry] = {}
@@ -1035,13 +1043,19 @@ class SessionStore:
             getattr(config, "write_sessions_json", True)
         )
         
-        # Initialize SQLite session database
-        self._db = None
-        try:
-            from hermes_state import SessionDB
-            self._db = SessionDB()
-        except Exception as e:
-            print(f"[gateway] Warning: SQLite session store unavailable, falling back to JSONL: {e}")
+        # Initialize SQLite session database. Multiplexed gateways inject the
+        # profile-local SessionDB here so routing metadata and transcripts use
+        # the same profile database. Omitting the argument preserves the legacy
+        # constructor path, including its JSONL fallback.
+        if session_db is not _SESSION_DB_UNSET:
+            self._db = session_db
+        else:
+            self._db = None
+            try:
+                from hermes_state import SessionDB
+                self._db = SessionDB()
+            except Exception as e:
+                print(f"[gateway] Warning: SQLite session store unavailable, falling back to JSONL: {e}")
     
     def _ensure_loaded(self) -> None:
         """Load sessions index from disk if not already loaded."""
