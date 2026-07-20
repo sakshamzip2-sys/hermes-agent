@@ -534,6 +534,37 @@ def test_reviewer_git_ignores_repository_local_diff_external(tmp_path: Path):
     assert not marker.exists()
 
 
+def test_reviewer_git_ignores_replace_refs(tmp_path: Path):
+    repo, base, approved = _repo(tmp_path)
+    original_subject = _git(
+        repo,
+        "--no-replace-objects",
+        "show",
+        "--format=%s",
+        "--no-patch",
+        approved,
+    )
+    _git(repo, "--no-replace-objects", "checkout", "-qb", "replacement", base)
+    (repo / "replacement.txt").write_text("not approved\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "replacement")
+    replacement = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "--no-replace-objects", "checkout", "-q", "--detach", approved)
+    _git(repo, "replace", approved, replacement)
+    assert _git(repo, "show", "--format=%s", "--no-patch", approved) == "replacement"
+    wrapper = _review_git(tmp_path, repo)
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "show", "--format=%s", "--no-patch", approved),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == original_subject
+
+
 @pytest.mark.parametrize(
     ("kind", "budget"),
     (("review", 4.0), ("security", 5.0)),
