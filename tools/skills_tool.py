@@ -1333,7 +1333,9 @@ def skill_view(
             # gateway prompts, so preserve that form and translate it to the
             # on-disk `category/skill` path during the local scan below.
             if bare:
-                local_category_name = f"{namespace}/{bare}"
+                local_category_name = (
+                    f"{namespace}/{_canonical_skill_name(bare)}"
+                )
 
         from agent.skill_utils import get_external_skills_dirs
 
@@ -1436,9 +1438,10 @@ def skill_view(
                 candidate_relative_name = _canonical_local_skill_lookup(
                     found_skill_md.parent.relative_to(search_dir).as_posix()
                 )
+                requested_local_name = local_category_name or name
                 if (
-                    candidate_directory_name == name
-                    or candidate_relative_name == name
+                    candidate_directory_name == requested_local_name
+                    or candidate_relative_name == requested_local_name
                 ):
                     _record(found_skill_md.parent, found_skill_md)
                     continue
@@ -1447,7 +1450,7 @@ def skill_view(
                     fm, _ = _parse_frontmatter(fm_content)
                 except Exception:
                     fm = {}
-                if (
+                if not local_category_name and (
                     _resolved_local_skill_name(fm, found_skill_md.parent)
                     == name
                 ):

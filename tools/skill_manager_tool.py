@@ -654,6 +654,19 @@ def _resolve_skill_dir(name: str, category: str = None) -> Path:
     return _skills_dir() / name
 
 
+def _canonical_local_skill_lookup(name: str) -> str:
+    """Canonicalize a local category-qualified skill mutation target."""
+    value = name.strip()
+    if "/" not in value and value.count(":") == 1:
+        category, leaf = value.split(":", 1)
+        if category and leaf:
+            value = f"{category}/{leaf}"
+    prefix, separator, leaf = value.rpartition("/")
+    if not separator:
+        return canonical_skill_name(value)
+    return f"{prefix}/{canonical_skill_name(leaf)}"
+
+
 def _find_skill(name: str) -> Optional[Dict[str, Any]]:
     """
     Find a skill by name across all skill directories.
@@ -663,7 +676,8 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
     {"path": Path} or None.
     """
     from agent.skill_utils import get_all_skills_dirs, is_excluded_skill_path
-    name = canonical_skill_name(name)
+    name = _canonical_local_skill_lookup(name)
+    qualified = "/" in name
     matches: List[Path] = []
     for skills_dir in get_all_skills_dirs():
         if not skills_dir.exists():
@@ -671,7 +685,18 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
         for skill_md in skills_dir.rglob("SKILL.md"):
             if is_excluded_skill_path(skill_md):
                 continue
-            if canonical_skill_name(skill_md.parent.name) == name:
+            try:
+                relative_name = _canonical_local_skill_lookup(
+                    skill_md.parent.relative_to(skills_dir).as_posix()
+                )
+            except ValueError:
+                continue
+            if (
+                qualified
+                and relative_name == name
+                or not qualified
+                and canonical_skill_name(skill_md.parent.name) == name
+            ):
                 matches.append(skill_md.parent)
     if len(matches) > 1:
         paths = ", ".join(sorted(str(path) for path in matches))
@@ -954,11 +979,12 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
 
 def _edit_skill(name: str, content: str) -> Dict[str, Any]:
     """Replace the SKILL.md of any existing skill (full rewrite)."""
-    name = canonical_skill_name(name)
+    name = _canonical_local_skill_lookup(name)
     err = _validate_frontmatter(content)
     if err:
         return {"success": False, "error": err}
-    content, err = _normalize_reserved_skill_identity(name, content)
+    identity_name = canonical_skill_name(name.rsplit("/", 1)[-1])
+    content, err = _normalize_reserved_skill_identity(identity_name, content)
     if err:
         return {"success": False, "error": err}
     assert content is not None
@@ -1024,7 +1050,7 @@ def _patch_skill(
     Defaults to SKILL.md. Use file_path to patch a supporting file instead.
     Requires a unique match unless replace_all is True.
     """
-    name = canonical_skill_name(name)
+    name = _canonical_local_skill_lookup(name)
     if not old_string:
         return {"success": False, "error": "old_string is required for 'patch'."}
     if new_string is None:
@@ -1106,7 +1132,10 @@ def _patch_skill(
                 "success": False,
                 "error": f"Patch would break SKILL.md structure: {err}",
             }
-        new_content, err = _normalize_reserved_skill_identity(name, new_content)
+        identity_name = canonical_skill_name(name.rsplit("/", 1)[-1])
+        new_content, err = _normalize_reserved_skill_identity(
+            identity_name, new_content
+        )
         if err:
             return {
                 "success": False,
@@ -1453,9 +1482,12 @@ def skill_manage(
 
     Returns JSON string with results.
     """
-    name = canonical_skill_name(name)
+    if action == "create":
+        name = canonical_skill_name(name)
+    else:
+        name = _canonical_local_skill_lookup(name)
     if absorbed_into:
-        absorbed_into = canonical_skill_name(absorbed_into)
+        absorbed_into = _canonical_local_skill_lookup(absorbed_into)
     preflight = _background_review_preflight(action, name)
     if preflight is not None:
         return json.dumps(preflight, ensure_ascii=False)

@@ -47,6 +47,7 @@ _REVIEW_GIT_MCP_SERVER = "review_git"
 _REVIEW_GIT_MCP_TOOLS = {
     "mcp__review_git__git_diff",
     "mcp__review_git__git_show",
+    "mcp__review_git__git_spec",
 }
 _CLAUDE_TOOLS = {"Workflow", *_REVIEW_GIT_MCP_TOOLS}
 _MANIFEST_JSON_TOKEN = "__OC_REVIEW_MANIFEST_JSON__"
@@ -520,8 +521,38 @@ def build_manifest(
         spec_relative = spec_path.relative_to(repo).as_posix()
     except ValueError as exc:
         raise ValueError("review spec must be inside the candidate repository") from exc
-    if not spec_path.is_file():
-        raise ValueError("review spec does not exist")
+    tree_entry = _git(
+        repo,
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        head_sha,
+        "--",
+        spec_relative,
+        executable=git_executable,
+    ).stdout
+    entries = [entry for entry in tree_entry.split(b"\0") if entry]
+    if len(entries) != 1 or b"\t" not in entries[0]:
+        raise ValueError("review spec must be a tracked file at the exact review head")
+    metadata, raw_path = entries[0].split(b"\t", 1)
+    metadata_parts = metadata.decode("ascii", errors="strict").split()
+    if (
+        len(metadata_parts) != 3
+        or metadata_parts[0] not in {"100644", "100755"}
+        or metadata_parts[1] != "blob"
+        or not _SHA_RE.fullmatch(metadata_parts[2])
+        or raw_path.decode("utf-8", errors="strict") != spec_relative
+    ):
+        raise ValueError("review spec must be a regular Git blob at the exact review head")
+    spec_blob_sha = metadata_parts[2]
+    spec_bytes = _git(
+        repo,
+        "cat-file",
+        "blob",
+        spec_blob_sha,
+        executable=git_executable,
+    ).stdout
 
     changed_raw = _git(
         repo,
@@ -572,7 +603,8 @@ def build_manifest(
             tree_sha,
         ),
         "spec": spec_relative,
-        "specSha256": hashlib.sha256(spec_path.read_bytes()).hexdigest(),
+        "specBlobSha": spec_blob_sha,
+        "specSha256": hashlib.sha256(spec_bytes).hexdigest(),
         "diffSha256": hashlib.sha256(diff).hexdigest(),
         "materialFiles": changed_files,
         "totalChangedFiles": len(changed_files),
@@ -676,6 +708,7 @@ def _write_reviewer_git_wrapper(
     base: str,
     head: str,
     material_files: list[str],
+    spec_path: str,
 ) -> None:
     """Create the only Git entry point exposed to the untrusted reviewer."""
     repo = repo.resolve(strict=True)
@@ -692,7 +725,8 @@ GIT = {os.fspath(git_executable)!r}
 BASE = {base!r}
 HEAD = {head!r}
 MATERIAL_FILES = {material_files!r}
-ALLOWED_COMMANDS = {{"diff", "show"}}
+SPEC_PATH = {spec_path!r}
+ALLOWED_COMMANDS = {{"diff", "show", "spec"}}
 COMMON_INSPECTION_OPTIONS = {{
     "--abbrev",
     "--binary",
@@ -823,6 +857,11 @@ def main() -> int:
             return reject()
         bound_sha = BASE if revision == "base" else HEAD
         command_args = [f"{{bound_sha}}:{{path}}"]
+    elif command == "spec":
+        if command_args:
+            return reject()
+        command = "show"
+        command_args = [f"{{HEAD}}:{{SPEC_PATH}}"]
     after_separator = False
     for argument in command_args:
         if not argument or any(character in argument for character in "\\x00\\r\\n"):
@@ -921,6 +960,9 @@ def _write_reviewer_mcp_server(
     repo: Path,
     material_files: list[str],
     audit_log: Path,
+    spec_path: str,
+    spec_sha256: str,
+    spec_audit_log: Path,
     evidence_seed: str,
 ) -> None:
     """Create a narrow stdio MCP facade over the hardened Git wrapper.
@@ -934,6 +976,7 @@ def _write_reviewer_mcp_server(
     reviewer_git = reviewer_git.resolve(strict=True)
     repo = repo.resolve(strict=True)
     audit_log = audit_log.resolve()
+    spec_audit_log = spec_audit_log.resolve()
     server = f"""#!{Path(sys.executable).resolve()}
 from __future__ import annotations
 
@@ -950,8 +993,11 @@ from typing import Any
 WRAPPER = Path({os.fspath(reviewer_git)!r})
 REPO = Path({os.fspath(repo)!r})
 AUDIT_LOG = Path({os.fspath(audit_log)!r})
+SPEC_AUDIT_LOG = Path({os.fspath(spec_audit_log)!r})
 EVIDENCE_SEED = {evidence_seed!r}
 MATERIAL_FILES = {material_files!r}
+SPEC_PATH = {spec_path!r}
+SPEC_SHA256 = {spec_sha256!r}
 BATCH_SIZE = {_FILE_BATCH_SIZE}
 MAX_OUTPUT_BYTES = 4194304
 FORBIDDEN_ENV = {{
@@ -989,8 +1035,9 @@ def validate_startup() -> None:
     if FORBIDDEN_ENV.intersection(os.environ):
         raise fail("review MCP inherited a forbidden authentication environment")
     AUDIT_LOG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if AUDIT_LOG.exists():
-        trusted_file(AUDIT_LOG)
+    for audit_path in (AUDIT_LOG, SPEC_AUDIT_LOG):
+        if audit_path.exists():
+            trusted_file(audit_path)
 
 
 def run_git(command: str, *arguments: str) -> bytes:
@@ -1017,9 +1064,9 @@ def run_git(command: str, *arguments: str) -> bytes:
     return completed.stdout
 
 
-def append_audit(record: dict[str, Any]) -> None:
+def append_audit(path: Path, record: dict[str, Any]) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-    descriptor = os.open(AUDIT_LOG, flags, 0o600)
+    descriptor = os.open(path, flags, 0o600)
     try:
         metadata = os.fstat(descriptor)
         if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
@@ -1062,7 +1109,7 @@ def build_server():
             "evidenceNonce": nonce,
             "files": files,
         }}
-        append_audit(record)
+        append_audit(AUDIT_LOG, record)
         return json.dumps({{**record, "diff": content.decode("utf-8", errors="replace")}})
 
     @mcp.tool()
@@ -1071,6 +1118,27 @@ def build_server():
         if revision not in {{"base", "head"}} or path not in MATERIAL_FILES:
             raise fail("revision or path is outside the manifest")
         return run_git("show", revision, path).decode("utf-8", errors="replace")
+
+    @mcp.tool()
+    def git_spec() -> str:
+        \"\"\"Read the exact committed review specification and return audit evidence.\"\"\"
+        content = run_git("spec")
+        digest = hashlib.sha256(content).hexdigest()
+        if digest != SPEC_SHA256:
+            raise fail("review specification digest does not match the manifest")
+        nonce = hashlib.sha256(
+            f"{{EVIDENCE_SEED}}:spec:{{SPEC_PATH}}:{{digest}}".encode()
+        ).hexdigest()
+        record = {{
+            "specPath": SPEC_PATH,
+            "specSha256": digest,
+            "evidenceNonce": nonce,
+        }}
+        append_audit(SPEC_AUDIT_LOG, record)
+        return json.dumps({{
+            **record,
+            "spec": content.decode("utf-8", errors="replace"),
+        }})
 
     return mcp
 
@@ -1140,13 +1208,109 @@ def _load_inspection_audit(
     return [by_index[index] for index in range(expected_batches)]
 
 
+def _load_spec_audit(
+    audit_log: Path,
+    *,
+    spec_path: str,
+    spec_sha256: str,
+) -> dict[str, Any]:
+    """Load the unique exact-spec evidence record emitted by the MCP server."""
+    if audit_log.is_symlink() or not audit_log.is_file():
+        raise ValueError("review workflow omitted its Git specification audit")
+    metadata = audit_log.stat()
+    if metadata.st_uid != _current_euid() or metadata.st_mode & 0o077:
+        raise ValueError("review Git specification audit ownership or mode is unsafe")
+    try:
+        records = [
+            json.loads(line)
+            for line in audit_log.read_text(encoding="utf-8").splitlines()
+        ]
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("review Git specification audit is malformed") from exc
+    expected: dict[str, Any] | None = None
+    for record in records:
+        if (
+            not isinstance(record, dict)
+            or record.get("specPath") != spec_path
+            or record.get("specSha256") != spec_sha256
+            or not _SHA256_RE.fullmatch(str(record.get("evidenceNonce", "")))
+            or set(record) != {"specPath", "specSha256", "evidenceNonce"}
+        ):
+            raise ValueError("review Git specification audit contains an invalid record")
+        if expected is not None and record != expected:
+            raise ValueError("review Git specification audit contains conflicting evidence")
+        expected = record
+    if expected is None:
+        raise ValueError("review workflow did not inspect the committed specification")
+    return expected
+
+
 def _validate_inspection_evidence(
     result: dict[str, Any],
     audit_records: list[dict[str, Any]],
+    spec_record: dict[str, Any],
 ) -> None:
     supplied = result.get("inspectionEvidence")
     if not isinstance(supplied, list) or supplied != audit_records:
         raise ValueError("workflow result is not bound to the Git inspection audit")
+    if result.get("specEvidence") != spec_record:
+        raise ValueError("workflow result is not bound to the Git specification audit")
+
+
+def _review_scope_active(unit_name: str) -> bool:
+    control_environment = {
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PATH": "/usr/bin:/bin",
+        "TZ": "UTC",
+    }
+    completed = subprocess.run(
+        (
+            os.fspath(_SYSTEMCTL),
+            "is-active",
+            "--quiet",
+            f"{unit_name}.scope",
+        ),
+        env=control_environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+        check=False,
+    )
+    if completed.returncode == 0:
+        return True
+    if completed.returncode in {3, 4}:
+        return False
+    raise RuntimeError("failed to inspect the Claude review cgroup")
+
+
+def _kill_review_scope(unit_name: str) -> None:
+    if not _review_scope_active(unit_name):
+        return
+    control_environment = {
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PATH": "/usr/bin:/bin",
+        "TZ": "UTC",
+    }
+    killed = subprocess.run(
+        (
+            os.fspath(_SYSTEMCTL),
+            "kill",
+            "--kill-whom=all",
+            "--signal=SIGKILL",
+            f"{unit_name}.scope",
+        ),
+        env=control_environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+        check=False,
+    )
+    if killed.returncode != 0:
+        raise RuntimeError("failed to kill the Claude review cgroup")
 
 
 def _run_claude_process(
@@ -1156,7 +1320,7 @@ def _run_claude_process(
     env: dict[str, str],
     timeout: int,
 ) -> subprocess.CompletedProcess[str]:
-    """Run Claude in a transient cgroup and kill every descendant on timeout."""
+    """Run Claude in a transient cgroup and remove descendants on every exit."""
     _trusted_regular_file(_SYSTEMD_RUN, label="systemd-run", executable=True)
     _trusted_regular_file(_SYSTEMCTL, label="systemctl", executable=True)
     unit_name = f"opencomputer-review-{os.getpid()}-{secrets.token_hex(8)}"
@@ -1180,44 +1344,31 @@ def _run_claude_process(
         text=True,
         start_new_session=True,
     )
+    timeout_error: subprocess.TimeoutExpired | None = None
+    stdout = ""
+    stderr = ""
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        control_environment = {
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "PATH": "/usr/bin:/bin",
-            "TZ": "UTC",
-        }
-        killed = subprocess.run(
-            (
-                os.fspath(_SYSTEMCTL),
-                "kill",
-                "--kill-whom=all",
-                "--signal=SIGKILL",
-                f"{unit_name}.scope",
-            ),
-            env=control_environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=10,
-            check=False,
-        )
-        if killed.returncode != 0:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.communicate()
-            raise RuntimeError("failed to kill the Claude review cgroup") from exc
+        timeout_error = exc
+    try:
+        _kill_review_scope(unit_name)
+    except RuntimeError:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+        raise
+    if process.poll() is None:
         stdout, stderr = process.communicate(timeout=10)
+    if timeout_error is not None:
         raise subprocess.TimeoutExpired(
             command,
             timeout,
-            output=stdout or exc.output,
-            stderr=stderr or exc.stderr,
-        ) from exc
+            output=stdout or timeout_error.output,
+            stderr=stderr or timeout_error.stderr,
+        ) from timeout_error
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
@@ -1503,6 +1654,7 @@ def main() -> int:
             reviewer_git = review_directory / "review-git"
             reviewer_mcp_server = review_directory / "review-git-mcp.py"
             inspection_audit = review_directory / "inspection-audit.jsonl"
+            spec_audit = review_directory / "spec-audit.jsonl"
             evidence_seed = secrets.token_hex(32)
             candidate_repo = review_directory / (
                 f"candidate-{os.path.basename(directory).rsplit('-', 1)[-1]}"
@@ -1531,6 +1683,7 @@ def main() -> int:
                     base=manifest["base"],
                     head=manifest["head"],
                     material_files=manifest["materialFiles"],
+                    spec_path=manifest["spec"],
                 )
                 _write_reviewer_mcp_server(
                     reviewer_mcp_server,
@@ -1538,6 +1691,9 @@ def main() -> int:
                     repo=candidate_repo,
                     material_files=manifest["materialFiles"],
                     audit_log=inspection_audit,
+                    spec_path=manifest["spec"],
+                    spec_sha256=manifest["specSha256"],
+                    spec_audit_log=spec_audit,
                     evidence_seed=evidence_seed,
                 )
                 # ``worktree`` is a post-digest field, so repointing it to the
@@ -1594,9 +1750,21 @@ def main() -> int:
                     inspection_audit,
                     material_files=manifest["materialFiles"],
                 )
-                _validate_inspection_evidence(result, inspection_records)
+                spec_record = _load_spec_audit(
+                    spec_audit,
+                    spec_path=manifest["spec"],
+                    spec_sha256=manifest["specSha256"],
+                )
+                _validate_inspection_evidence(
+                    result,
+                    inspection_records,
+                    spec_record,
+                )
                 workflow_trace["inspection_audit_sha256"] = hashlib.sha256(
                     inspection_audit.read_bytes()
+                ).hexdigest()
+                workflow_trace["spec_audit_sha256"] = hashlib.sha256(
+                    spec_audit.read_bytes()
                 ).hexdigest()
             finally:
                 _remove_candidate(

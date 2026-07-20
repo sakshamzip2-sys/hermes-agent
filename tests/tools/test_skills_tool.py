@@ -908,6 +908,20 @@ class TestSkillView:
             assert result["name"] == "opencomputer-agent"
             assert "Step 1" in result["content"]
 
+    def test_colon_categorized_aliases_load_actual_legacy_directory(
+        self, tmp_path
+    ):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "hermes-agent", category="category")
+            canonical_raw = skill_view("category:opencomputer-agent")
+            legacy_raw = skill_view("category:hermes-agent")
+
+        for raw in (canonical_raw, legacy_raw):
+            result = json.loads(raw)
+            assert result["success"] is True
+            assert result["name"] == "opencomputer-agent"
+            assert "Step 1" in result["content"]
+
     def test_shadow_frontmatter_cannot_claim_reserved_identity(
         self, tmp_path
     ):

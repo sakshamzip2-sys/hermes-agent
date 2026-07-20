@@ -16,6 +16,7 @@ from scripts.eng_review_workflow import (
     _CLAUDE_TOOLS,
     _claude_failure_detail,
     _load_inspection_audit,
+    _load_spec_audit,
     _materialize_candidate,
     _REVIEW_GIT_MCP_TOOLS,
     _remove_candidate,
@@ -171,8 +172,42 @@ def test_manifest_deterministically_binds_repo_diff_spec_and_tree(tmp_path: Path
     assert manifest["tree"] == _git(repo, "rev-parse", "HEAD^{tree}")
     assert manifest["totalChangedFiles"] == 2
     assert manifest["materialFiles"] == ["SPEC.md", "change-0.txt"]
+    assert manifest["specSha256"] == hashlib.sha256(
+        b"# Acceptance\n\n- prove it\n"
+    ).hexdigest()
+    assert manifest["specBlobSha"] == _git(repo, "rev-parse", "HEAD:SPEC.md")
     assert len(manifest["manifestSha256"]) == 64
     assert len(manifest["candidateCodeDigest"]) == 64
+
+
+def test_manifest_binds_unchanged_spec_from_exact_head(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Review Test")
+    _git(repo, "config", "user.email", "review@example.invalid")
+    spec_bytes = b"# Stable acceptance contract\n"
+    (repo / "SPEC.md").write_bytes(spec_bytes)
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base with specification")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "change.txt").write_text("candidate\n", encoding="utf-8")
+    _git(repo, "add", "change.txt")
+    _git(repo, "commit", "-qm", "candidate without spec edit")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    manifest = build_manifest(
+        repo=repo,
+        repository="Open-Computer-AI/OpenComputerV2",
+        base=base,
+        head=head,
+        spec=Path("SPEC.md"),
+    )
+
+    assert manifest["materialFiles"] == ["change.txt"]
+    assert manifest["specSha256"] == hashlib.sha256(spec_bytes).hexdigest()
+    assert manifest["specBlobSha"] == _git(repo, "rev-parse", "HEAD:SPEC.md")
 
 
 def test_manifest_ignores_replace_refs_and_inherited_git_environment(
@@ -374,6 +409,44 @@ def test_wrapper_rejects_dirty_or_oversized_candidate(tmp_path: Path):
             base=large_base,
             head=large_head,
             spec=Path("SPEC.md"),
+        )
+
+
+def test_manifest_rejects_ignored_untracked_spec(tmp_path: Path):
+    repo, base, _head = _repo(tmp_path)
+    (repo / ".gitignore").write_text("IGNORED-SPEC.md\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore alternate spec")
+    head = _git(repo, "rev-parse", "HEAD")
+    (repo / "IGNORED-SPEC.md").write_text(
+        "# Attacker-controlled specification\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="tracked file at the exact review head"):
+        build_manifest(
+            repo=repo,
+            repository="Open-Computer-AI/OpenComputerV2",
+            base=base,
+            head=head,
+            spec=Path("IGNORED-SPEC.md"),
+        )
+
+
+def test_manifest_rejects_committed_symlink_spec(tmp_path: Path):
+    repo, base, _head = _repo(tmp_path)
+    (repo / "LINKED-SPEC.md").symlink_to("SPEC.md")
+    _git(repo, "add", "LINKED-SPEC.md")
+    _git(repo, "commit", "-qm", "add linked spec")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        build_manifest(
+            repo=repo,
+            repository="Open-Computer-AI/OpenComputerV2",
+            base=base,
+            head=head,
+            spec=Path("LINKED-SPEC.md"),
         )
 
 
@@ -610,13 +683,64 @@ def test_inspection_audit_requires_every_batch_and_exact_result_binding(tmp_path
     audit.chmod(0o600)
 
     loaded = _load_inspection_audit(audit, material_files=material_files)
-    _validate_inspection_evidence({"inspectionEvidence": loaded}, loaded)
+    spec_record = {
+        "specPath": "SPEC.md",
+        "specSha256": "e" * 64,
+        "evidenceNonce": "f" * 64,
+    }
+    _validate_inspection_evidence(
+        {
+            "inspectionEvidence": loaded,
+            "specEvidence": spec_record,
+        },
+        loaded,
+        spec_record,
+    )
 
     audit.write_text(json.dumps(records[0]) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="every manifest batch"):
         _load_inspection_audit(audit, material_files=material_files)
     with pytest.raises(ValueError, match="not bound"):
-        _validate_inspection_evidence({"inspectionEvidence": records[:1]}, records)
+        _validate_inspection_evidence(
+            {
+                "inspectionEvidence": records[:1],
+                "specEvidence": spec_record,
+            },
+            records,
+            spec_record,
+        )
+
+
+def test_spec_audit_requires_exact_committed_spec_evidence(tmp_path: Path):
+    record = {
+        "specPath": "SPEC.md",
+        "specSha256": "a" * 64,
+        "evidenceNonce": "b" * 64,
+    }
+    audit = tmp_path / "spec-audit.jsonl"
+    audit.write_text(
+        json.dumps(record) + "\n" + json.dumps(record) + "\n",
+        encoding="utf-8",
+    )
+    audit.chmod(0o600)
+
+    assert _load_spec_audit(
+        audit,
+        spec_path="SPEC.md",
+        spec_sha256="a" * 64,
+    ) == record
+
+    conflicting = {**record, "evidenceNonce": "c" * 64}
+    audit.write_text(
+        json.dumps(record) + "\n" + json.dumps(conflicting) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="conflicting evidence"):
+        _load_spec_audit(
+            audit,
+            spec_path="SPEC.md",
+            spec_sha256="a" * 64,
+        )
 
 
 @pytest.mark.skipif(
@@ -645,6 +769,37 @@ def test_claude_timeout_kills_detached_descendant_cgroup(tmp_path: Path):
             env=os.environ.copy(),
             timeout=1,
         )
+    time.sleep(2.5)
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux"
+    or not hasattr(os, "geteuid")
+    or os.geteuid() != 0
+    or not Path("/usr/bin/systemd-run").is_file(),
+    reason="authoritative detached-descendant containment requires root systemd",
+)
+def test_claude_success_kills_detached_descendant_cgroup(tmp_path: Path):
+    marker = tmp_path / "successful-descendant-survived"
+    script = tmp_path / "successful-parent.py"
+    script.write_text(
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', "
+        f"\"import time; time.sleep(2); open({str(marker)!r}, 'w').write('alive')\"], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+        "stderr=subprocess.DEVNULL, start_new_session=True)\n",
+        encoding="utf-8",
+    )
+
+    completed = _run_claude_process(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        env=os.environ.copy(),
+        timeout=10,
+    )
+
+    assert completed.returncode == 0
     time.sleep(2.5)
     assert not marker.exists()
 
@@ -807,6 +962,7 @@ def _review_git(
         base=base,
         head=head,
         material_files=material_files,
+        spec_path="SPEC.md",
     )
     return wrapper
 
@@ -824,12 +980,19 @@ async def test_reviewer_mcp_real_stdio_exposes_only_bounded_git(
     wrapper = _review_git(tmp_path, repo, base=base, head=head)
     server = tmp_path / "review-git-mcp.py"
     audit_log = tmp_path / "inspection-audit.jsonl"
+    spec_audit_log = tmp_path / "spec-audit.jsonl"
+    spec_sha256 = hashlib.sha256(
+        (repo / "SPEC.md").read_bytes()
+    ).hexdigest()
     _write_reviewer_mcp_server(
         server,
         reviewer_git=wrapper,
         repo=repo,
-        material_files=["SPEC.md", "change-0.txt"],
+        material_files=["change-0.txt"],
         audit_log=audit_log,
+        spec_path="SPEC.md",
+        spec_sha256=spec_sha256,
+        spec_audit_log=spec_audit_log,
         evidence_seed="e" * 64,
     )
     params = StdioServerParameters(
@@ -856,7 +1019,21 @@ async def test_reviewer_mcp_real_stdio_exposes_only_bounded_git(
             assert {tool.name for tool in listed.tools} == {
                 "git_diff",
                 "git_show",
+                "git_spec",
             }
+
+            spec = await session.call_tool("git_spec", {})
+            assert spec.isError is False
+            spec_text = "".join(
+                block.text
+                for block in spec.content
+                if getattr(block, "type", None) == "text"
+            )
+            spec_payload = json.loads(spec_text)
+            assert spec_payload["specPath"] == "SPEC.md"
+            assert spec_payload["specSha256"] == spec_sha256
+            assert "# Acceptance" in spec_payload["spec"]
+            assert "must-not-escape" not in spec_text
 
             diff = await session.call_tool(
                 "git_diff",
@@ -869,7 +1046,7 @@ async def test_reviewer_mcp_real_stdio_exposes_only_bounded_git(
                 if getattr(block, "type", None) == "text"
             )
             diff_payload = json.loads(diff_text)
-            assert diff_payload["files"] == ["SPEC.md", "change-0.txt"]
+            assert diff_payload["files"] == ["change-0.txt"]
             assert "change-0.txt" in diff_payload["diff"]
             assert "must-not-escape" not in diff_text
 
@@ -886,7 +1063,7 @@ async def test_reviewer_mcp_real_stdio_exposes_only_bounded_git(
             assert "must-not-escape" not in rejected_text
     audit_records = _load_inspection_audit(
         audit_log,
-        material_files=["SPEC.md", "change-0.txt"],
+        material_files=["change-0.txt"],
     )
     assert audit_records == [
         {
@@ -894,6 +1071,14 @@ async def test_reviewer_mcp_real_stdio_exposes_only_bounded_git(
             for key in ("batchIndex", "contentSha256", "evidenceNonce", "files")
         }
     ]
+    assert _load_spec_audit(
+        spec_audit_log,
+        spec_path="SPEC.md",
+        spec_sha256=spec_sha256,
+    ) == {
+        key: spec_payload[key]
+        for key in ("specPath", "specSha256", "evidenceNonce")
+    }
 
 
 def test_reviewer_mcp_fails_closed_if_auth_environment_is_inherited(tmp_path: Path):
@@ -907,6 +1092,9 @@ def test_reviewer_mcp_fails_closed_if_auth_environment_is_inherited(tmp_path: Pa
         repo=repo,
         material_files=["SPEC.md", "change-0.txt"],
         audit_log=tmp_path / "inspection-audit.jsonl",
+        spec_path="SPEC.md",
+        spec_sha256=hashlib.sha256((repo / "SPEC.md").read_bytes()).hexdigest(),
+        spec_audit_log=tmp_path / "spec-audit.jsonl",
         evidence_seed="e" * 64,
     )
     environment = os.environ.copy()
@@ -1152,6 +1340,7 @@ Path({str(captured)!r}).write_text(
         base=base,
         head=head,
         material_files=["SPEC.md", "change-0.txt"],
+        spec_path="SPEC.md",
     )
 
     completed = subprocess.run(
@@ -1240,6 +1429,7 @@ Path({str(captured)!r}).write_text(
         base=base,
         head=head,
         material_files=["SPEC.md", "change-0.txt"],
+        spec_path="SPEC.md",
     )
 
     completed = subprocess.run(

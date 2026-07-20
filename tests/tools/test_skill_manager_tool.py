@@ -526,6 +526,74 @@ word word
         assert "name: opencomputer-agent" in content
         assert "Do the patched thing." in content
 
+    @pytest.mark.parametrize(
+        "qualified_name",
+        (
+            "category/opencomputer-agent",
+            "category/hermes-agent",
+            "category:opencomputer-agent",
+            "category:hermes-agent",
+        ),
+    )
+    def test_category_qualified_alias_patches_exact_nested_skill(
+        self, tmp_path, qualified_name
+    ):
+        legacy_dir = tmp_path / "category" / "hermes-agent"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+        sibling_dir = tmp_path / "other" / "hermes-agent"
+        sibling_dir.mkdir(parents=True)
+        (sibling_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _patch_skill(
+                qualified_name,
+                "Do the thing.",
+                "Do the category thing.",
+            )
+
+        assert result["success"] is True
+        assert "Do the category thing." in (
+            legacy_dir / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        assert "Do the category thing." not in (
+            sibling_dir / "SKILL.md"
+        ).read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize(
+        "qualified_name",
+        ("category/opencomputer-agent", "category:hermes-agent"),
+    )
+    def test_category_qualified_alias_edits_exact_nested_skill(
+        self, tmp_path, qualified_name
+    ):
+        legacy_dir = tmp_path / "category" / "hermes-agent"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _edit_skill(
+                qualified_name,
+                OPENCOMPUTER_SKILL_CONTENT.replace(
+                    "Do the thing.",
+                    "Do the edited category thing.",
+                ),
+            )
+
+        assert result["success"] is True
+        content = (legacy_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert "name: opencomputer-agent" in content
+        assert "Do the edited category thing." in content
+
     def test_reserved_alias_patch_rejects_duplicate_physical_installations(
         self, tmp_path
     ):

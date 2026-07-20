@@ -19,7 +19,7 @@ const GIT_TOOLS = "__OC_REVIEW_GIT_TOOLS__"
 
 const FINDING_SCHEMA = {
   type: 'object',
-  required: ['lens', 'findings', 'overflow', 'inspectionEvidence'],
+  required: ['lens', 'findings', 'overflow', 'inspectionEvidence', 'specEvidence'],
   properties: {
     lens: { type: 'string' },
     overflow: { type: 'boolean' },
@@ -31,6 +31,15 @@ const FINDING_SCHEMA = {
         contentSha256: { type: 'string' },
         evidenceNonce: { type: 'string' },
         files: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    specEvidence: {
+      type: 'object',
+      required: ['specPath', 'specSha256', 'evidenceNonce'],
+      properties: {
+        specPath: { type: 'string' },
+        specSha256: { type: 'string' },
+        evidenceNonce: { type: 'string' },
       },
     },
     findings: {
@@ -80,7 +89,8 @@ deleting, skipping, or narrowing one is an automatic blocking finding. Every
 finding needs a concrete file:line and real output or exact source evidence.
 Inspect the candidate only through these operator-pinned MCP tools: ${GIT_TOOLS}.
 Each tool accepts only the structured parameters documented below.
-git_diff accepts only a zero-based manifest batch_index. git_show accepts only
+git_spec accepts no parameters and returns the committed specification plus
+its audit evidence. git_diff accepts only a zero-based manifest batch_index. git_show accepts only
 revision="base" or revision="head" plus a manifest path.
 No shell or general filesystem tool is available.`
 
@@ -147,9 +157,11 @@ Exact candidate: ${inventory.base}..${inventory.head}
 Spec: ${inventory.spec}
 This is file batch ${job.batchIndex + 1} of ${FILE_BATCHES.length}.
 Material files in this batch: ${JSON.stringify(job.files)}
-Your first action must be git_diff with batch_index=${job.batchIndex}. Inspect
-the returned diff, then copy its batchIndex, contentSha256, evidenceNonce, and
-files fields exactly into inspectionEvidence.
+Your first action must be git_spec with no parameters. Copy its specPath,
+specSha256, and evidenceNonce fields exactly into specEvidence. Your second
+action must be git_diff with batch_index=${job.batchIndex}. Inspect the returned
+specification and diff, then copy the diff's batchIndex, contentSha256,
+evidenceNonce, and files fields exactly into inspectionEvidence.
 Apply every review lens independently within this batch:
 ${LENSES.map((lens) => `- ${lens.key}: ${lens.prompt}`).join('\n')}
 Set lens=batch-${job.batchIndex + 1}. Return at most ${MAX_FINDINGS_PER_LENS} highest-severity
@@ -161,12 +173,12 @@ gap and blocks PASS. Empty findings is valid only after inspection.`, {
   }),
   (result, job) => {
     const lane = `batch-${job.batchIndex + 1}`
-    if (!result) return { lens: lane, inspectionEvidence: null, verified: [], unverified: [{ reason: 'review agent returned no result' }] }
+    if (!result) return { lens: lane, inspectionEvidence: null, specEvidence: null, verified: [], unverified: [{ reason: 'review agent returned no result' }] }
     const findings = result.findings || []
     if (result.overflow || findings.length > MAX_FINDINGS_PER_LENS) {
-      return { lens: lane, inspectionEvidence: result.inspectionEvidence, verified: [], unverified: [{ reason: 'finding bound overflowed; split the review scope' }] }
+      return { lens: lane, inspectionEvidence: result.inspectionEvidence, specEvidence: result.specEvidence, verified: [], unverified: [{ reason: 'finding bound overflowed; split the review scope' }] }
     }
-    if (findings.length === 0) return { lens: lane, inspectionEvidence: result.inspectionEvidence, verified: [], unverified: [] }
+    if (findings.length === 0) return { lens: lane, inspectionEvidence: result.inspectionEvidence, specEvidence: result.specEvidence, verified: [], unverified: [] }
     return parallel(findings.map((finding) => () =>
       agent(`${COMMON}
 You are the adversarial verifier and did not perform the first review. Try to
@@ -182,6 +194,7 @@ Proposed finding: ${JSON.stringify(finding)}`, {
     )).then((items) => ({
       lens: lane,
       inspectionEvidence: result.inspectionEvidence,
+      specEvidence: result.specEvidence,
       verified: items.filter((item) => item && item.verdict && item.verdict.is_real),
       unverified: items.filter((item) => !item || !item.verdict),
     }))
@@ -205,6 +218,14 @@ Panel: ${JSON.stringify(reviewed)}`, {
 const verified = reviewed.filter(Boolean).flatMap((item) => item.verified || [])
 const unverified = reviewed.filter(Boolean).flatMap((item) => item.unverified || [])
 const inspectionEvidence = reviewed.filter(Boolean).map((item) => item.inspectionEvidence)
+const specEvidenceItems = reviewed.filter(Boolean).map((item) => item.specEvidence)
+const specEvidence = specEvidenceItems[0] || null
+if (
+  !specEvidence ||
+  specEvidenceItems.some((item) => JSON.stringify(item) !== JSON.stringify(specEvidence))
+) {
+  unverified.push({ reason: 'review lanes did not bind the same committed specification' })
+}
 if (reviewed.filter(Boolean).length !== REVIEW_JOBS.length) {
   unverified.push({ reason: 'one or more review lanes returned no result' })
 }
@@ -218,6 +239,7 @@ if (!synthesis || unverified.length > 0) {
     verifiedFindings: verified,
     unverified,
     inspectionEvidence,
+    specEvidence,
     candidateManifestSha256: EXPECTED_MANIFEST_SHA256,
   }
 }
@@ -228,6 +250,7 @@ if (severe.length > 0 && synthesis.verdict !== 'REJECT') {
     verifiedFindings: verified,
     unverified: [],
     inspectionEvidence,
+    specEvidence,
     candidateManifestSha256: EXPECTED_MANIFEST_SHA256,
   }
 }
@@ -238,6 +261,7 @@ if (medium.length > 0 && synthesis.verdict === 'PASS') {
     verifiedFindings: verified,
     unverified: [],
     inspectionEvidence,
+    specEvidence,
     candidateManifestSha256: EXPECTED_MANIFEST_SHA256,
   }
 }
@@ -248,5 +272,6 @@ return {
   verifiedFindings: verified,
   unverified: [],
   inspectionEvidence,
+  specEvidence,
   candidateManifestSha256: EXPECTED_MANIFEST_SHA256,
 }
