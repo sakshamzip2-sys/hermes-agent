@@ -1275,7 +1275,7 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
     if curator_pass:
         try:
             from tools.skill_usage import archive_skill
-            ok, archive_msg = archive_skill(identity)
+            ok, archive_msg = archive_skill(identity, skill_dir=skill_dir)
         except Exception as e:
             return {"success": False, "error": f"failed to archive '{name}': {e}"}
         if not ok:
@@ -1540,6 +1540,12 @@ def skill_manage(
     if gate_result is not None:
         return gate_result
 
+    telemetry_identity = name
+    if action != "create":
+        telemetry_target = _find_skill(name)
+        if telemetry_target and not telemetry_target.get("error"):
+            telemetry_identity = _existing_skill_identity(telemetry_target)
+
     if action == "create":
         if not content:
             return tool_error("content is required for 'create'. Provide the full SKILL.md text (frontmatter + body).", success=False)
@@ -1594,13 +1600,13 @@ def skill_manage(
                 if is_background_review():
                     mark_agent_created(name)
             elif action in {"patch", "edit", "write_file", "remove_file"}:
-                bump_patch(name)
+                bump_patch(telemetry_identity)
             elif action == "delete":
                 # A recoverable curator archive (routed through archive_skill)
                 # keeps its usage record as STATE_ARCHIVED so `hermes curator
                 # status`/`restore` still see it. Only a hard delete forgets.
                 if not result.get("_archived"):
-                    forget(name)
+                    forget(telemetry_identity)
         except Exception:
             pass
 

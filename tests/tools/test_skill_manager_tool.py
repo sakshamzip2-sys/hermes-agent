@@ -1271,6 +1271,86 @@ class TestExternalSkillMutations:
             skill_dir / "SKILL.md"
         ).read_text(encoding="utf-8")
 
+    def test_category_qualified_mutation_uses_bare_telemetry_key(self, tmp_path):
+        skill_dir = tmp_path / "category" / "my-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            VALID_SKILL_CONTENT.replace("name: test-skill", "name: my-skill"),
+            encoding="utf-8",
+        )
+
+        with (
+            _skill_dir(tmp_path),
+            patch("tools.skill_usage.bump_patch") as bump_patch,
+        ):
+            result = json.loads(
+                skill_manage(
+                    action="patch",
+                    name="category:my-skill",
+                    old_string="Do the thing.",
+                    new_string="Do the new thing.",
+                )
+            )
+
+        assert result["success"] is True
+        bump_patch.assert_called_once_with("my-skill")
+
+    def test_category_qualified_hard_delete_forgets_bare_telemetry_key(
+        self, tmp_path
+    ):
+        skill_dir = tmp_path / "category" / "my-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            VALID_SKILL_CONTENT.replace("name: test-skill", "name: my-skill"),
+            encoding="utf-8",
+        )
+
+        with (
+            _skill_dir(tmp_path),
+            patch("tools.skill_usage.forget") as forget,
+        ):
+            result = json.loads(
+                skill_manage(action="delete", name="category/my-skill")
+            )
+
+        assert result["success"] is True
+        forget.assert_called_once_with("my-skill")
+
+    def test_category_qualified_background_archive_targets_resolved_sibling(
+        self, tmp_path
+    ):
+        for category in ("category-a", "category-b"):
+            skill_dir = tmp_path / category / "duplicate"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                VALID_SKILL_CONTENT.replace(
+                    "name: test-skill",
+                    "name: duplicate",
+                ),
+                encoding="utf-8",
+            )
+        umbrella = tmp_path / "umbrella"
+        umbrella.mkdir()
+        (umbrella / "SKILL.md").write_text(
+            VALID_SKILL_CONTENT.replace("name: test-skill", "name: umbrella"),
+            encoding="utf-8",
+        )
+
+        with (
+            _skill_dir(tmp_path),
+            patch("tools.skill_usage._skills_dir", return_value=tmp_path),
+            patch("tools.skill_provenance.is_background_review", return_value=True),
+        ):
+            result = _delete_skill(
+                "category-a/duplicate",
+                absorbed_into="umbrella",
+            )
+
+        assert result["success"] is True
+        assert not (tmp_path / "category-a" / "duplicate").exists()
+        assert (tmp_path / "category-b" / "duplicate" / "SKILL.md").is_file()
+        assert (tmp_path / ".archive" / "duplicate" / "SKILL.md").is_file()
+
     def test_background_review_unpinned_skill_not_blocked_by_pin_guard(self, tmp_path):
         """The pin guard must not over-block: an unpinned agent-owned skill is
         still writable by the review fork."""

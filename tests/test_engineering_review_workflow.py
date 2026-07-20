@@ -929,6 +929,92 @@ def test_claude_control_failure_fails_closed_after_process_group_fallback(
 
     assert killed == [(24680, signal.SIGKILL)]
 
+
+def test_claude_control_failure_after_parent_exit_uses_direct_cgroup_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    direct_cleanup: list[str] = []
+    process_group_cleanup: list[tuple[int, int]] = []
+
+    class ExitedProcess:
+        pid = 97531
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return "", ""
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: ExitedProcess())
+    monkeypatch.setattr(
+        review_workflow_module,
+        "_kill_review_scope",
+        lambda _unit: (_ for _ in ()).throw(OSError("systemctl failed")),
+    )
+    monkeypatch.setattr(
+        review_workflow_module,
+        "_kill_review_cgroup_direct",
+        lambda unit: direct_cleanup.append(unit),
+    )
+    monkeypatch.setattr(
+        os,
+        "killpg",
+        lambda pid, sig: process_group_cleanup.append((pid, sig)),
+    )
+
+    with pytest.raises(RuntimeError, match="failed to clean up"):
+        _run_claude_process(
+            [sys.executable, "-c", "pass"],
+            cwd=tmp_path,
+            env=os.environ.copy(),
+            timeout=10,
+        )
+
+    assert len(direct_cleanup) == 1
+    assert process_group_cleanup == []
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux"
+    or not hasattr(os, "geteuid")
+    or os.geteuid() != 0
+    or not Path("/usr/bin/systemd-run").is_file()
+    or not Path("/sys/fs/cgroup/system.slice").is_dir(),
+    reason="authoritative direct cgroup cleanup requires root cgroup v2",
+)
+def test_claude_systemctl_failure_kills_detached_descendant_directly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    marker = tmp_path / "direct-cgroup-descendant-survived"
+    script = tmp_path / "exited-parent.py"
+    script.write_text(
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', "
+        f"\"import time; time.sleep(2); open({str(marker)!r}, 'w').write('alive')\"], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, "
+        "stderr=subprocess.DEVNULL, start_new_session=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        review_workflow_module,
+        "_kill_review_scope",
+        lambda _unit: (_ for _ in ()).throw(OSError("systemctl unavailable")),
+    )
+
+    with pytest.raises(RuntimeError, match="failed to clean up"):
+        _run_claude_process(
+            [sys.executable, str(script)],
+            cwd=tmp_path,
+            env=os.environ.copy(),
+            timeout=10,
+        )
+    time.sleep(2.5)
+    assert not marker.exists()
+
+
 def test_workflow_trace_rejects_pending_review_mcp_server(tmp_path: Path):
     stream, rendered, rendered_workflow = _workflow_stream(tmp_path)
     events = [json.loads(line) for line in stream.splitlines()]

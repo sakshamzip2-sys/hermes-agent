@@ -552,6 +552,65 @@ class TestSkillSearch:
         assert result["success"] is False
         assert "unavailable" in result["error"]
 
+    def test_filtered_plugin_denial_cannot_fall_back_to_visible_local_category(
+        self, monkeypatch
+    ):
+        loaded = False
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda **_kwargs: []
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_registered_plugin_skill_exists", lambda _name: True
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [{"name": "skill", "category": "namespace"}],
+        )
+
+        def load_skill(*_args, **_kwargs):
+            nonlocal loaded
+            loaded = True
+            return json.dumps({"success": True})
+
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_skill)
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump({"name": "namespace:skill"})
+        )
+
+        assert result["success"] is False
+        assert "unavailable" in result["error"]
+        assert loaded is False
+
+    def test_unregistered_plugin_form_can_resolve_visible_local_category(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda **_kwargs: []
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_registered_plugin_skill_exists", lambda _name: False
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [{"name": "skill", "category": "namespace"}],
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "skill_view",
+            lambda *_args, **_kwargs: json.dumps(
+                {"success": True, "name": "skill", "content": "local"}
+            ),
+        )
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump({"name": "namespace:skill"})
+        )
+
+        assert result["success"] is True
+        assert result["content"] == "local"
+
     def test_plugin_model_view_fails_closed_when_discovery_fails(self, monkeypatch):
         loaded = False
 
@@ -1039,6 +1098,23 @@ class TestSkillView:
         result = json.loads(raw)
         assert result["success"] is True
         assert result["name"] == "opencomputer-agent"
+
+    def test_local_skill_cache_is_bound_to_active_profile_scope(
+        self, tmp_path, monkeypatch
+    ):
+        scope = {"value": frozenset({"category"})}
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope",
+            lambda: scope["value"],
+        )
+        skills_tool_module._SKILLS_CACHE.clear()
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            _make_skill(tmp_path, "visible-skill", category="category")
+            assert [
+                skill["name"] for skill in skills_tool_module._find_all_skills()
+            ] == ["visible-skill"]
+            scope["value"] = frozenset({"other-category"})
+            assert skills_tool_module._find_all_skills() == []
 
     def test_view_skill_by_frontmatter_name_when_dir_differs(self, tmp_path):
         # The on-disk directory ("alias-dir") differs from the skill's

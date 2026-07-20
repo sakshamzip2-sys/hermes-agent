@@ -56,6 +56,8 @@ _GIT_TOOLS_TOKEN = "__OC_REVIEW_GIT_TOOLS__"
 _RUNTIME_METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
 _SYSTEMD_RUN = Path("/usr/bin/systemd-run")
 _SYSTEMCTL = Path("/usr/bin/systemctl")
+_CGROUP_SYSTEM_SLICE = Path("/sys/fs/cgroup/system.slice")
+_REVIEW_UNIT_RE = re.compile(r"^opencomputer-review-[0-9]+-[0-9a-f]{16}$")
 _RUNTIME_METADATA_KEYS = {
     "schema_version",
     "operator_root",
@@ -1332,6 +1334,28 @@ def _kill_review_scope(unit_name: str) -> None:
         raise RuntimeError("failed to kill the Claude review cgroup")
 
 
+def _kill_review_cgroup_direct(unit_name: str) -> None:
+    """Kill the review cgroup through the kernel when systemctl is unavailable."""
+    if not _REVIEW_UNIT_RE.fullmatch(unit_name):
+        raise RuntimeError("invalid Claude review cgroup name")
+    scope = _CGROUP_SYSTEM_SLICE / f"{unit_name}.scope"
+    try:
+        metadata = scope.lstat()
+    except FileNotFoundError:
+        return
+    if scope.is_symlink() or not stat.S_ISDIR(metadata.st_mode):
+        raise RuntimeError("Claude review cgroup path is unsafe")
+    kill_file = scope / "cgroup.kill"
+    try:
+        fd = os.open(kill_file, os.O_WRONLY | os.O_CLOEXEC)
+        try:
+            os.write(fd, b"1\n")
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise RuntimeError("failed to kill the Claude review cgroup directly") from exc
+
+
 def _run_claude_process(
     command: list[str],
     *,
@@ -1375,6 +1399,10 @@ def _run_claude_process(
         _kill_review_scope(unit_name)
     except BaseException as exc:
         cleanup_error = exc
+        try:
+            _kill_review_cgroup_direct(unit_name)
+        except BaseException as direct_exc:
+            cleanup_error = direct_exc
         if process.poll() is None:
             try:
                 os.killpg(process.pid, signal.SIGKILL)

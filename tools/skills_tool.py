@@ -104,7 +104,7 @@ _SKILLS_CACHE_TTL_SECONDS = 30.0
 _SKILLS_CACHE_KEY_DISABLED = "with_disabled"
 _SKILLS_CACHE_KEY_FILTERED = "filtered"
 
-def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
+def _skills_scan_signature(dirs_to_scan, disabled, profile_scope=None) -> tuple:
     """Cheap change-signature for the skill scan inputs.
 
     O(#dirs + #categories) stat calls, not a recursive walk. Includes the
@@ -134,7 +134,12 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
         except OSError:
             pass
         sig.append((str(d), m))
-    return (tuple(sig), frozenset(disabled), platform)
+    return (
+        tuple(sig),
+        frozenset(disabled),
+        platform,
+        None if profile_scope is None else frozenset(profile_scope),
+    )
 
 
 # All skills live in ~/.hermes/skills/ (seeded from bundled skills/ on install).
@@ -782,7 +787,7 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
         dirs_to_scan.append(active_skills_dir)
     dirs_to_scan.extend(get_external_skills_dirs())
 
-    signature = _skills_scan_signature(dirs_to_scan, disabled)
+    signature = _skills_scan_signature(dirs_to_scan, disabled, profile_scope)
     now = time.monotonic()
 
     cached = _SKILLS_CACHE.get(cache_key)
@@ -948,6 +953,18 @@ def _find_plugin_skills(
             }
         )
     return [skill for skill in skills if skill["name"]]
+
+
+def _registered_plugin_skill_exists(name: str) -> bool:
+    """Return whether plugin dispatch would claim this qualified skill name."""
+    try:
+        from hermes_cli.plugins import discover_plugins, get_plugin_manager
+
+        discover_plugins()
+        return get_plugin_manager().find_plugin_skill(name) is not None
+    except Exception as exc:
+        logger.warning("Could not inspect plugin skill registry", exc_info=True)
+        raise RuntimeError("plugin skill registry inspection failed") from exc
 
 
 def skill_search(
@@ -2102,6 +2119,7 @@ def _skill_view_with_bump(args, **kw):
                     s["name"]
                     for s in _find_plugin_skills(filter_compatibility=False)
                 }
+                plugin_registered = _registered_plugin_skill_exists(name)
                 namespace, bare = name.split(":", 1)
                 local_name = (
                     f"{namespace}/{_canonical_skill_name(bare)}"
@@ -2109,7 +2127,12 @@ def _skill_view_with_bump(args, **kw):
                     else ""
                 )
                 local_visible = bool(local_name and _local_visible(local_name))
-                if name not in plugin_visible and not local_visible:
+                if (
+                    plugin_registered
+                    and name not in plugin_visible
+                    or not plugin_registered
+                    and not local_visible
+                ):
                     return json.dumps(
                         {
                             "success": False,
