@@ -1395,7 +1395,8 @@ def test_claude_process_has_cgroup_limits_and_bounded_capture(
 
     assert "--property=MemoryMax=1073741824" in commands[0]
     assert "--property=TasksMax=64" in commands[0]
-    assert "--property=LimitFSIZE=17" in commands[0]
+    assert "/usr/bin/prlimit" in commands[0]
+    assert "--fsize=17" in commands[0]
 
 
 def test_claude_control_failure_fails_closed_after_process_group_fallback(
