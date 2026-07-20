@@ -25,6 +25,7 @@ from scripts.eng_review_workflow import (
     _materialize_candidate,
     _REVIEW_GIT_MCP_TOOLS,
     _remove_candidate,
+    _remove_candidate_preserving_termination,
     _reviewer_child_environment,
     _run_claude_process,
     _validate_expected_spec_digest,
@@ -445,6 +446,43 @@ os.execv({str(real_git)!r}, ({str(real_git)!r}, *args))
             spec=Path("SPEC.md"),
             git_executable=fake_git,
         )
+
+
+def test_manifest_rejects_dirty_status_without_buffering_full_output(
+    tmp_path: Path,
+):
+    repo, base, head = _repo(tmp_path)
+    real_git = Path(shutil.which("git") or "").resolve(strict=True)
+    marker = tmp_path / "status-finished"
+    fake_git = tmp_path / "bounded-status-git"
+    fake_git.write_text(
+        f"""#!{sys.executable}
+import os
+import sys
+
+args = sys.argv[1:]
+if "status" in args:
+    for _ in range(8192):
+        sys.stdout.buffer.write(b"x" * 1024)
+        sys.stdout.buffer.flush()
+    open({str(marker)!r}, "w").close()
+    raise SystemExit(0)
+os.execv({str(real_git)!r}, ({str(real_git)!r}, *args))
+""",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o700)
+
+    with pytest.raises(ValueError, match="bounded size"):
+        build_manifest(
+            repo=repo,
+            repository="Open-Computer-AI/OpenComputerV2",
+            base=base,
+            head=head,
+            spec=Path("SPEC.md"),
+            git_executable=fake_git,
+        )
+    assert not marker.exists()
 
 
 def test_manifest_streams_and_rejects_oversized_changed_file_list(
@@ -1344,6 +1382,62 @@ def test_claude_control_failure_fails_closed_after_process_group_fallback(
         )
 
     assert killed == [(24680, signal.SIGKILL)]
+
+
+def test_claude_cleanup_failure_does_not_mask_sigterm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    class InterruptedProcess:
+        pid = 24681
+        returncode = -signal.SIGTERM
+
+        def communicate(self, timeout=None):
+            raise review_workflow_module._ReviewTermination(signal.SIGTERM)
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: InterruptedProcess())
+    monkeypatch.setattr(
+        review_workflow_module,
+        "_kill_review_scope",
+        lambda _unit: (_ for _ in ()).throw(OSError("cleanup failed")),
+    )
+    monkeypatch.setattr(
+        review_workflow_module,
+        "_kill_review_cgroup_direct",
+        lambda _unit: (_ for _ in ()).throw(OSError("fallback failed")),
+    )
+
+    with pytest.raises(review_workflow_module._ReviewTermination):
+        _run_claude_process(
+            [sys.executable, "-c", "pass"],
+            cwd=tmp_path,
+            env=os.environ.copy(),
+            timeout=10,
+        )
+
+
+def test_candidate_cleanup_failure_does_not_mask_sigterm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    termination = review_workflow_module._ReviewTermination(signal.SIGTERM)
+    monkeypatch.setattr(
+        review_workflow_module,
+        "_remove_candidate",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("cleanup failed")),
+    )
+
+    with pytest.raises(review_workflow_module._ReviewTermination) as raised:
+        _remove_candidate_preserving_termination(
+            tmp_path,
+            tmp_path / "candidate",
+            primary_error=termination,
+        )
+
+    assert raised.value is termination
 
 
 def test_claude_control_failure_after_parent_exit_uses_direct_cgroup_cleanup(

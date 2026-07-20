@@ -190,6 +190,41 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
         assert rejected.returncode == 78
         assert "trusted engineering" in rejected.stderr
 
+    marker = tmp_path / "unbounded-status-completed"
+    fake_git = runtime / "git"
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        "case \" $* \" in\n"
+        "  *\" status \"*)\n"
+        "    i=0\n"
+        "    while [ \"$i\" -lt 16384 ]; do printf '%1024s' x; i=$((i + 1)); done\n"
+        f"    : > {marker}\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "esac\n"
+        f"exec {git_executable} \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o700)
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["git_executable"] = str(fake_git)
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    metadata_path.chmod(0o600)
+
+    rejected = subprocess.run(
+        (str(review_launcher), "worktree-ok"),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+
+    assert rejected.returncode == 78
+    assert not marker.exists()
+    metadata["git_executable"] = str(git_executable)
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    metadata_path.chmod(0o600)
+
     pid_file = tmp_path / "sealed-runner.pid"
     signal_probe = subprocess.Popen(
         (str(review_launcher), "signal-probe", str(pid_file)),
