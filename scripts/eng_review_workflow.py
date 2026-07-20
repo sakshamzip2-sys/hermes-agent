@@ -199,7 +199,7 @@ def _trusted_python_ancestors(path: Path) -> None:
 
 
 def _trusted_python(value: Any) -> Path:
-    """Validate a venv Python while preserving its environment-selecting symlink."""
+    """Validate a venv Python symlink chain without trusting symlinked ancestors."""
     if not isinstance(value, str) or not _SAFE_EXECUTABLE_RE.fullmatch(value):
         raise ValueError("Python executable path is not an absolute safe path")
     path = Path(value)

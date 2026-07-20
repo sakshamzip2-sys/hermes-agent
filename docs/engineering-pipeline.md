@@ -58,7 +58,8 @@ The release path has four distinct operator-controlled phases:
 1. **Prepare.** After human approval, the installed commit-bound
    `/opt/opencomputer/deploy-control/eng_deploy_release.py prepare` validates the
    pinned commit and staged wheel, rebuilds the exact wheel for comparison, creates a fresh
-   lock-bound environment directly at its final path, copies the commit-pinned launcher,
+   lock-bound environment with the reviewer's locked MCP runtime directly at its final path,
+   copies the commit-pinned launcher,
    verifier, and systemd drop-in, seals the release tree, and writes an unsigned canonical
    `manifest.json`. Preparation does not switch or restart the service.
    Before preparation, the operator extracts `scripts/eng_deploy_control_install.py` directly
