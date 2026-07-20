@@ -38,8 +38,10 @@ def test_versioned_review_workflow_has_bounded_adversarial_fanout():
     assert "synth" in text.lower()
     assert "unverified" in text.lower()
     assert text.count("Repository path: ${inventory.worktree}") >= 2
-    assert "diff/show subcommand" in text
-    assert "--no-ext-diff --no-textconv" in text
+    assert 'const GIT_TOOLS = "__OC_REVIEW_GIT_TOOLS__"' in text
+    assert "operator-pinned MCP tools: ${GIT_TOOLS}" in text
+    assert "structured" in text
+    assert "No shell or general filesystem tool is available." in text
     assert "Edit" not in text
     assert "Write" not in text
 
