@@ -3254,7 +3254,14 @@ def run_conversation(
                     or _immediate_upstream_timeout
                     or (_is_transport_failure and retry_count >= 2)
                 )
-                if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
+                if (
+                    _should_fallback
+                    and agent._fallback_index < len(agent._fallback_chain)
+                    and not (
+                        _immediate_upstream_timeout
+                        and _retry.upstream_timeout_fallback_attempted
+                    )
+                ):
                     # Don't eagerly fallback if credential pool rotation may
                     # still recover.  See _pool_may_recover_from_rate_limit
                     # for the single-credential-pool exception.  Fixes #11314.
@@ -3274,6 +3281,8 @@ def run_conversation(
                         )
                     )
                     if not pool_may_recover:
+                        if _immediate_upstream_timeout:
+                            _retry.upstream_timeout_fallback_attempted = True
                         if _is_upstream:
                             _upstream_name = (classified.error_context or {}).get(
                                 "upstream_provider", "aggregator"

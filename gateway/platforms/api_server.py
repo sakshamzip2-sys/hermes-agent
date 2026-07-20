@@ -3369,7 +3369,9 @@ class APIServerAdapter(BasePlatformAdapter):
                 }))
             except Exception as exc:
                 logger.exception("[api_server] session chat stream failed")
-                await queue.put(_event_payload("error", {"message": _redact_api_error_text(exc)}))
+                await queue.put(_event_payload("error", {
+                    "message": _humanize_agent_error(str(exc)),
+                }))
             finally:
                 self._run_approval_sessions.pop(run_id, None)
                 await queue.put(_event_payload("done", {}))
@@ -3952,9 +3954,10 @@ class APIServerAdapter(BasePlatformAdapter):
         # Hard-fail path: no usable assistant text AND a real failure → 5xx
         # with OpenAI-style error envelope so SDK clients raise instead of
         # silently rendering the internal failure string as message.content.
+        public_error = _humanize_agent_error(err_msg or "")
         if not final_response and (is_failed or is_partial):
             err_body = _openai_error(
-                err_msg or "Agent run did not produce a response.",
+                public_error,
                 err_type="server_error",
                 code="agent_incomplete",
             )
@@ -4002,13 +4005,13 @@ class APIServerAdapter(BasePlatformAdapter):
                 "completed": completed,
                 "partial": is_partial,
                 "failed": is_failed,
-                "error": err_msg,
+                "error": public_error,
                 "error_code": "output_truncated" if finish_reason == "length" else "agent_error",
             }
             response_headers["X-OpenComputer-Completed"] = "false"
             response_headers["X-OpenComputer-Partial"] = "true" if is_partial else "false"
             if err_msg:
-                response_headers["X-OpenComputer-Error"] = _redact_api_error_text(err_msg, limit=200)
+                response_headers["X-OpenComputer-Error"] = public_error
 
         return web.json_response(response_data, headers=response_headers)
 
