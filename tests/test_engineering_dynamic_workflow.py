@@ -91,7 +91,7 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
         "plugins/__init__.py": "",
         "plugins/oc_orchestrator/__init__.py": "",
         "plugins/oc_orchestrator/evaluation/__init__.py": "",
-        "plugins/oc_orchestrator/evaluation/core.py": "",
+        "plugins/oc_orchestrator/evaluation/core.py": "SOURCE = 'sealed-archive'\n",
         "profile_templates/engineering/runtime/eng_review_workflow": (
             ENG / "runtime" / "eng_review_workflow"
         ).read_text(encoding="utf-8"),
@@ -104,6 +104,9 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
             "import sys\n"
             "import time\n"
             "from pathlib import Path\n"
+            "from plugins.oc_orchestrator.evaluation.core import SOURCE\n"
+            "assert SOURCE == 'sealed-archive'\n"
+            "assert sys.path[0].startswith('/proc/self/fd/')\n"
             "assert sys.pycache_prefix is None\n"
             "assert sys.dont_write_bytecode\n"
             "if sys.argv[-2:-1] == ['signal-probe']:\n"
