@@ -2449,7 +2449,7 @@ def test_reviewer_git_ignores_replace_refs(tmp_path: Path):
 
 @pytest.mark.parametrize(
     ("kind", "budget"),
-    (("review", 4.0), ("security", 5.0)),
+    (("review", 8.0), ("security", 10.0)),
 )
 def test_workflow_limits_accept_documented_caps(kind: str, budget: float):
     assert _validated_workflow_limits(kind, None, 600) == (budget, 600)
@@ -2459,10 +2459,10 @@ def test_workflow_limits_accept_documented_caps(kind: str, budget: float):
 @pytest.mark.parametrize(
     ("kind", "budget", "timeout"),
     (
-        ("review", 4.01, 600),
-        ("security", 5.01, 600),
-        ("review", 4.0, 601),
-        ("security", 5.0, 0),
+        ("review", 8.01, 600),
+        ("security", 10.01, 600),
+        ("review", 8.0, 601),
+        ("security", 10.0, 0),
     ),
 )
 def test_workflow_limits_reject_caller_expansion(kind: str, budget: float, timeout: int):
