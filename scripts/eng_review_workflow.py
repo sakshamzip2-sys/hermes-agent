@@ -32,6 +32,7 @@ from plugins.oc_orchestrator.evaluation.core import ReviewContext  # noqa: E402
 
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_CHANGED_FILES = 128
 _FILE_BATCH_SIZE = 8
 _TRUSTED_GIT_OPTIONS = (
@@ -1126,8 +1127,8 @@ def _load_inspection_audit(
             or index < 0
             or index >= expected_batches
             or record.get("files") != expected_files
-            or not _SHA_RE.fullmatch(str(record.get("contentSha256", "")))
-            or not _SHA_RE.fullmatch(str(record.get("evidenceNonce", "")))
+            or not _SHA256_RE.fullmatch(str(record.get("contentSha256", "")))
+            or not _SHA256_RE.fullmatch(str(record.get("evidenceNonce", "")))
         ):
             raise ValueError("review Git inspection audit contains an invalid record")
         prior = by_index.get(index)

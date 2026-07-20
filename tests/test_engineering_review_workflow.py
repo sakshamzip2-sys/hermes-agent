@@ -1320,7 +1320,13 @@ def test_reviewer_git_ignores_replace_refs(tmp_path: Path):
     _git(repo, "--no-replace-objects", "checkout", "-q", "--detach", approved)
     _git(repo, "replace", approved, replacement)
     assert _git(repo, "show", "--format=%s", "--no-patch", approved) == "replacement"
-    wrapper = _review_git(tmp_path, repo, base=base, head=approved)
+    wrapper = _review_git(
+        tmp_path,
+        repo,
+        base=base,
+        head=approved,
+        material_files=["SPEC.md", "change-0.txt"],
+    )
 
     completed = subprocess.run(
         (wrapper, "-C", repo, "show", "head", "change-0.txt"),

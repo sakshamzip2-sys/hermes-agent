@@ -78,7 +78,7 @@ code, acceptance commands, tests, hooks, or build scripts; dynamic evidence is d
 the downstream bubblewrap evaluator. Tests are immutable: weakening,
 deleting, skipping, or narrowing one is an automatic blocking finding. Every
 finding needs a concrete file:line and real output or exact source evidence.
-Inspect the candidate only through these operator-pinned MCP tools: ${GIT_TOOLS}.
+Inspect the candidate only through these operator-pinned structured MCP tools: ${GIT_TOOLS}.
 git_diff accepts only a zero-based manifest batch_index. git_show accepts only
 revision="base" or revision="head" plus a manifest path. No shell or general
 filesystem tool is available.`
