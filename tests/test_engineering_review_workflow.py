@@ -182,6 +182,36 @@ def test_manifest_deterministically_binds_repo_diff_spec_and_tree(tmp_path: Path
     assert len(manifest["candidateCodeDigest"]) == 64
 
 
+def test_trusted_python_allows_owner_trusted_venv_symlink(tmp_path: Path):
+    target_dir = tmp_path / "runtime"
+    target_dir.mkdir()
+    target = target_dir / "python-real"
+    target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target.chmod(0o700)
+    venv_dir = tmp_path / "venv" / "bin"
+    venv_dir.mkdir(parents=True)
+    python = venv_dir / "python"
+    python.symlink_to(target)
+
+    assert review_workflow_module._trusted_python(str(python)) == python
+
+
+def test_trusted_python_rejects_group_writable_parent(tmp_path: Path):
+    target_dir = tmp_path / "runtime"
+    target_dir.mkdir()
+    target = target_dir / "python-real"
+    target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target.chmod(0o700)
+    venv_dir = tmp_path / "venv" / "bin"
+    venv_dir.mkdir(parents=True)
+    python = venv_dir / "python"
+    python.symlink_to(target)
+    venv_dir.chmod(0o770)
+
+    with pytest.raises(ValueError, match="parent ownership or mode"):
+        review_workflow_module._trusted_python(str(python))
+
+
 def test_manifest_binds_unchanged_spec_from_exact_head(tmp_path: Path):
     repo = tmp_path / "repo"
     repo.mkdir()

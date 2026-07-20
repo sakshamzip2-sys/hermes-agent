@@ -144,6 +144,34 @@ def _trusted_executable(value: Any, *, label: str) -> Path:
     return path
 
 
+def _trusted_python(value: Any) -> Path:
+    """Validate a venv Python while preserving its environment-selecting symlink."""
+    if not isinstance(value, str) or not _SAFE_EXECUTABLE_RE.fullmatch(value):
+        raise ValueError("Python executable path is not an absolute safe path")
+    path = Path(value)
+    if not path.is_absolute() or path.parent.is_symlink():
+        raise ValueError("Python executable path is unsafe")
+    metadata = path.lstat()
+    current_euid = _current_euid()
+    if stat.S_ISLNK(metadata.st_mode):
+        if metadata.st_uid not in {0, current_euid}:
+            raise ValueError("Python executable symlink ownership is unsafe")
+    elif not stat.S_ISREG(metadata.st_mode):
+        raise ValueError("Python executable is not a regular file")
+    parent_metadata = path.parent.stat()
+    if (
+        not stat.S_ISDIR(parent_metadata.st_mode)
+        or parent_metadata.st_uid not in {0, current_euid}
+        or parent_metadata.st_mode & 0o022
+    ):
+        raise ValueError("Python executable parent ownership or mode is unsafe")
+    _trusted_executable(
+        os.fspath(path.resolve(strict=True)),
+        label="Python executable target",
+    )
+    return path
+
+
 def _load_operator_runtime() -> ReviewRuntime:
     raw_metadata_path = os.environ.pop(_RUNTIME_METADATA_ENV, "")
     metadata_path = Path(raw_metadata_path)
@@ -215,10 +243,7 @@ def _load_operator_runtime() -> ReviewRuntime:
     ):
         raise ValueError("engineering operator Git metadata is unsafe")
 
-    python_executable = _trusted_executable(
-        payload.get("python_executable"),
-        label="Python executable",
-    )
+    python_executable = _trusted_python(payload.get("python_executable"))
     git_executable = _trusted_executable(payload.get("git_executable"), label="Git executable")
     claude_executable = _trusted_executable(
         payload.get("claude_executable"),
