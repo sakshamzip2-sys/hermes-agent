@@ -613,6 +613,40 @@ def test_reviewer_git_allows_explicit_safe_pretty_formats(
     assert "candidate" in completed.stdout
 
 
+def test_reviewer_git_neutralizes_every_signature_backend(tmp_path: Path):
+    repo, _, head = _repo(tmp_path)
+    captured = tmp_path / "captured-git-arguments"
+    fake_git = tmp_path / "fake-git"
+    fake_git.write_text(
+        f"""#!{os.sys.executable}
+import sys
+from pathlib import Path
+
+Path({str(captured)!r}).write_text(
+    "\\n".join(sys.argv[1:]) + "\\n",
+    encoding="utf-8",
+)
+""",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o700)
+    wrapper = tmp_path / "review-git"
+    _write_reviewer_git_wrapper(wrapper, repo=repo, git_executable=fake_git)
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "show", "--format=%s", "--no-patch", head),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    arguments = captured.read_text(encoding="utf-8").splitlines()
+    assert "gpg.program=false" in arguments
+    assert "gpg.ssh.program=false" in arguments
+    assert "gpg.x509.program=false" in arguments
+
+
 @pytest.mark.parametrize(
     "file_option",
     ("-O/etc/hosts", "--output=/tmp/reviewer-output", "--pathspec-from-file=/etc/hosts"),

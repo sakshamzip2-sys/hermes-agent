@@ -12721,10 +12721,15 @@ def _disable_unselected_skills(profile_dir: Path, keep: List[str]) -> int:
     install.) Scoped to the profile via the HERMES_HOME override. Returns the
     number of skills newly disabled.
     """
+    from agent.skill_utils import canonical_skill_name
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from hermes_cli.skills_config import get_disabled_skills, save_disabled_skills
 
-    keep_set = {s.strip() for s in keep if s and s.strip()}
+    keep_set = {
+        canonical_skill_name(s.strip())
+        for s in keep
+        if s and s.strip()
+    }
     disabled_count = 0
     token = set_hermes_home_override(str(profile_dir))
     try:

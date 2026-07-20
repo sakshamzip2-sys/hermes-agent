@@ -4079,13 +4079,13 @@ class TestNewEndpoints:
 
         monkeypatch.setattr(profiles_mod, "create_wrapper_script", lambda name: None)
 
-        # Seed two known skills so keep-skills "replace" has something to act on.
+        # Seed known skills so keep-skills "replace" and the legacy alias are covered.
         def fake_seed(profile_dir, quiet=False):
-            for skill in ("keep-me", "drop-me"):
+            for skill in ("keep-me", "drop-me", "opencomputer-agent"):
                 d = profile_dir / "skills" / "custom" / skill
                 d.mkdir(parents=True)
                 (d / "SKILL.md").write_text(f"---\nname: {skill}\n---\n", encoding="utf-8")
-            return {"copied": ["keep-me", "drop-me"]}
+            return {"copied": ["keep-me", "drop-me", "opencomputer-agent"]}
 
         monkeypatch.setattr(profiles_mod, "seed_profile_skills", fake_seed)
 
@@ -4111,7 +4111,7 @@ class TestNewEndpoints:
                     {"name": "ctx7", "url": "https://mcp.context7.com/mcp"},
                     {"name": "bogus"},  # no url/command -> must be skipped, no 500
                 ],
-                "keep_skills": ["keep-me"],
+                "keep_skills": ["keep-me", "hermes-agent"],
                 "hub_skills": ["someuser/some-skill"],
             },
         )
@@ -4142,6 +4142,7 @@ class TestNewEndpoints:
             disabled = get_disabled_skills(cfg)
             assert "drop-me" in disabled
             assert "keep-me" not in disabled
+            assert "opencomputer-agent" not in disabled
         finally:
             reset_hermes_home_override(token)
 
