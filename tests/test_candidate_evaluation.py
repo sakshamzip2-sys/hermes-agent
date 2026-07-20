@@ -453,7 +453,8 @@ def test_review_receipt_redacts_secret_shaped_evidence():
                     'token=top-secret {"authorization":"Bearer json-secret"} '
                     "Authorization: Basic basic-secret "
                     "Authorization: Token token-scheme-secret\n"
-                    "Cookie: session=cookie-secret; refresh=cookie-refresh-secret"
+                    "Cookie: session=cookie-secret; refresh=cookie-refresh-secret\n"
+                    '{"accessToken":"camel-text-secret"}'
                 ),
             }
         ],
@@ -481,6 +482,7 @@ def test_review_receipt_redacts_secret_shaped_evidence():
         "token-scheme-secret",
         "cookie-secret",
         "cookie-refresh-secret",
+        "camel-text-secret",
         "bearer-value",
         "structured-secret",
         "access-token-secret",
