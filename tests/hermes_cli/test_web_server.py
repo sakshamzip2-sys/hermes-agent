@@ -4389,6 +4389,42 @@ class TestNewEndpoints:
             },
         ]
 
+    def test_skills_toggle_enables_legacy_alias_canonically(self):
+        from hermes_cli.config import load_config, save_config
+
+        save_config({"skills": {"disabled": ["hermes-agent"]}})
+
+        resp = self.client.put(
+            "/api/skills/toggle",
+            json={"name": "hermes-agent", "enabled": True},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "ok": True,
+            "name": "opencomputer-agent",
+            "enabled": True,
+        }
+        assert load_config()["skills"]["disabled"] == []
+
+    def test_skills_toggle_disables_legacy_alias_canonically(self):
+        from hermes_cli.config import load_config, save_config
+
+        save_config({"skills": {"disabled": []}})
+
+        resp = self.client.put(
+            "/api/skills/toggle",
+            json={"name": "hermes-agent", "enabled": False},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "ok": True,
+            "name": "opencomputer-agent",
+            "enabled": False,
+        }
+        assert load_config()["skills"]["disabled"] == ["opencomputer-agent"]
+
     def test_toolsets_list(self):
         resp = self.client.get("/api/tools/toolsets")
         assert resp.status_code == 200

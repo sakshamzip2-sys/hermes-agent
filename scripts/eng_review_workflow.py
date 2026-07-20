@@ -645,6 +645,10 @@ def main() -> int:
             after_separator = True
             continue
         if not after_separator and argument.startswith("-"):
+            if argument.startswith("--pretty=") and not argument.startswith(
+                ("--pretty=format:", "--pretty=tformat:")
+            ):
+                return reject()
             if argument not in ALLOWED_EXACT_OPTIONS[command] and not any(
                 argument.startswith(prefix)
                 for prefix in ALLOWED_OPTION_PREFIXES[command]
@@ -696,6 +700,8 @@ def main() -> int:
             "gpg.program=false",
             "-c",
             "gpg.ssh.program=false",
+            "-c",
+            "gpg.x509.program=false",
             "-c",
             "mailmap.blob=",
             "-c",

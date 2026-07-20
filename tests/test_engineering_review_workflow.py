@@ -543,7 +543,11 @@ def test_reviewer_git_rejects_external_diff_execution(
 
 @pytest.mark.parametrize(
     "format_option",
-    ("--format=%G?", "--pretty=format:%GS"),
+    (
+        "--format=%G?",
+        "--pretty=format:%GS",
+        "--pretty=audit",
+    ),
 )
 def test_reviewer_git_rejects_signature_format_helpers(
     tmp_path: Path,
@@ -559,6 +563,22 @@ def test_reviewer_git_rejects_signature_format_helpers(
         ("git", "-C", repo, "config", "--local", "gpg.program", str(helper)),
         check=True,
     )
+    subprocess.run(
+        (
+            "git",
+            "-C",
+            repo,
+            "config",
+            "--local",
+            "pretty.audit",
+            "format:%G?",
+        ),
+        check=True,
+    )
+    subprocess.run(
+        ("git", "-C", repo, "config", "--local", "gpg.x509.program", str(helper)),
+        check=True,
+    )
 
     completed = subprocess.run(
         (wrapper, "-C", repo, "show", format_option, "--no-patch", head),
@@ -569,6 +589,28 @@ def test_reviewer_git_rejects_signature_format_helpers(
 
     assert completed.returncode == 2
     assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "format_option",
+    ("--pretty=format:%h %s", "--pretty=tformat:%h %s"),
+)
+def test_reviewer_git_allows_explicit_safe_pretty_formats(
+    tmp_path: Path,
+    format_option: str,
+):
+    repo, _, head = _repo(tmp_path)
+    wrapper = _review_git(tmp_path, repo)
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "show", format_option, "--no-patch", head),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "candidate" in completed.stdout
 
 
 @pytest.mark.parametrize(

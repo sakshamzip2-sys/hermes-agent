@@ -111,11 +111,30 @@ class TestSaveDisabledSkills:
         mock_save.assert_called_once()
 
     @patch("hermes_cli.skills_config.save_config")
+    def test_saves_legacy_alias_as_canonical_name(self, mock_save):
+        from hermes_cli.skills_config import save_disabled_skills
+
+        config = {}
+        save_disabled_skills(config, {"hermes-agent"})
+        assert config["skills"]["disabled"] == ["opencomputer-agent"]
+        mock_save.assert_called_once()
+
+    @patch("hermes_cli.skills_config.save_config")
     def test_saves_platform_disabled(self, mock_save):
         from hermes_cli.skills_config import save_disabled_skills
         config = {}
         save_disabled_skills(config, {"skill-x"}, platform="telegram")
         assert config["skills"]["platform_disabled"]["telegram"] == ["skill-x"]
+
+    @patch("hermes_cli.skills_config.save_config")
+    def test_saves_platform_legacy_alias_as_canonical_name(self, mock_save):
+        from hermes_cli.skills_config import save_disabled_skills
+
+        config = {}
+        save_disabled_skills(config, {"hermes-agent"}, platform="slack")
+        assert config["skills"]["platform_disabled"]["slack"] == [
+            "opencomputer-agent"
+        ]
 
     @patch("hermes_cli.skills_config.save_config")
     def test_saves_empty(self, mock_save):

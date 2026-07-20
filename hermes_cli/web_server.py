@@ -13246,16 +13246,18 @@ async def get_skills(profile: Optional[str] = None):
 
 @app.put("/api/skills/toggle")
 async def toggle_skill(body: SkillToggle, profile: Optional[str] = None):
+    from agent.skill_utils import canonical_skill_name
     from hermes_cli.skills_config import get_disabled_skills, save_disabled_skills
+    skill_name = canonical_skill_name(body.name)
     with _profile_scope(body.profile or profile):
         config = load_config()
         disabled = get_disabled_skills(config)
         if body.enabled:
-            disabled.discard(body.name)
+            disabled.discard(skill_name)
         else:
-            disabled.add(body.name)
+            disabled.add(skill_name)
         save_disabled_skills(config, disabled)
-    return {"ok": True, "name": body.name, "enabled": body.enabled}
+    return {"ok": True, "name": skill_name, "enabled": body.enabled}
 
 
 class SkillCreate(BaseModel):

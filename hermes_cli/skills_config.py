@@ -70,12 +70,13 @@ def get_disabled_skills(config: dict, platform: Optional[str] = None) -> Set[str
 
 def save_disabled_skills(config: dict, disabled: Set[str], platform: Optional[str] = None):
     """Persist disabled skill names to config."""
+    canonical_disabled = {canonical_skill_name(name) for name in disabled}
     config.setdefault("skills", {})
     if platform is None:
-        config["skills"]["disabled"] = sorted(disabled)
+        config["skills"]["disabled"] = sorted(canonical_disabled)
     else:
         config["skills"].setdefault("platform_disabled", {})
-        config["skills"]["platform_disabled"][platform] = sorted(disabled)
+        config["skills"]["platform_disabled"][platform] = sorted(canonical_disabled)
     save_config(config)
 
 
