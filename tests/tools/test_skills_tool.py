@@ -502,7 +502,9 @@ class TestSkillSearch:
         assert skills_tool_module._find_plugin_skills() == []
 
     def test_plugin_model_view_cannot_bypass_filtered_catalog(self, monkeypatch):
-        monkeypatch.setattr(skills_tool_module, "_find_plugin_skills", lambda: [])
+        monkeypatch.setattr(
+            skills_tool_module, "_find_plugin_skills", lambda **_kwargs: []
+        )
 
         result = json.loads(
             skills_tool_module._skill_view_with_bump(
@@ -512,6 +514,59 @@ class TestSkillSearch:
 
         assert result["success"] is False
         assert "unavailable" in result["error"]
+
+    def test_named_plugin_view_bypasses_offer_time_environment_filter(
+        self, tmp_path, monkeypatch
+    ):
+        skill_md = tmp_path / "SKILL.md"
+        skill_md.write_text(
+            "---\n"
+            "name: writing-plans\n"
+            "description: Plan implementation work.\n"
+            "environments: [remote-only]\n"
+            "---\n",
+            encoding="utf-8",
+        )
+
+        class FakePluginManager:
+            def list_plugin_skill_metadata(self):
+                return [
+                    {
+                        "name": "superpowers:writing-plans",
+                        "description": "Plan implementation work.",
+                        "plugin": "superpowers",
+                        "path": skill_md,
+                    }
+                ]
+
+        monkeypatch.setattr("hermes_cli.plugins.discover_plugins", lambda: None)
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_plugin_manager",
+            lambda: FakePluginManager(),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins._get_disabled_plugins", lambda: set()
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "_get_disabled_skill_names", lambda: set()
+        )
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope", lambda: None
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "skill_matches_platform", lambda _fm: True
+        )
+        monkeypatch.setattr(
+            skills_tool_module, "skill_matches_environment", lambda _fm: False
+        )
+
+        assert skills_tool_module._find_plugin_skills() == []
+        direct = skills_tool_module._find_plugin_skills(
+            filter_compatibility=False
+        )
+        assert [skill["name"] for skill in direct] == [
+            "superpowers:writing-plans"
+        ]
 
     def test_search_failure_does_not_expose_internal_error_details(self, monkeypatch):
         monkeypatch.setattr(

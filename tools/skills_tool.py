@@ -833,7 +833,10 @@ def _sort_skills(skills: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return sorted(skills, key=lambda s: (s.get("category") or "", s["name"]))
 
 
-def _find_plugin_skills() -> List[Dict[str, Any]]:
+def _find_plugin_skills(
+    *,
+    filter_compatibility: bool = True,
+) -> List[Dict[str, Any]]:
     """Return searchable metadata for enabled, compatible plugin skills.
 
     Plugin paths are used only to read frontmatter for the same platform and
@@ -887,10 +890,11 @@ def _find_plugin_skills() -> List[Dict[str, Any]]:
         except (OSError, UnicodeError):
             logger.debug("Could not read plugin skill metadata", exc_info=True)
             continue
-        if not skill_matches_platform(frontmatter):
-            continue
-        if not skill_matches_environment(frontmatter):
-            continue
+        if filter_compatibility:
+            if not skill_matches_platform(frontmatter):
+                continue
+            if not skill_matches_environment(frontmatter):
+                continue
         description = str(
             entry.get("description") or frontmatter.get("description") or ""
         )
@@ -2031,7 +2035,10 @@ def _skill_view_with_bump(args, **kw):
             from agent.skill_utils import resolve_profile_skill_scope
 
             if ":" in name:
-                visible = {s["name"] for s in _find_plugin_skills()}
+                visible = {
+                    s["name"]
+                    for s in _find_plugin_skills(filter_compatibility=False)
+                }
                 if name not in visible:
                     return json.dumps(
                         {
