@@ -2101,8 +2101,8 @@ def _skill_view_with_bump(args, **kw):
     name = _canonical_local_skill_lookup(args.get("name", ""))
 
     def _local_visible(local_name: str) -> bool:
-        category, separator, leaf = local_name.partition("/")
-        canonical_leaf = _canonical_skill_name(leaf if separator else category)
+        category, separator, leaf = local_name.rpartition("/")
+        canonical_leaf = _canonical_skill_name(leaf if separator else local_name)
         for skill in _find_all_skills():
             if _canonical_skill_name(str(skill.get("name") or "")) != canonical_leaf:
                 continue

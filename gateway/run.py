@@ -3204,7 +3204,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         """Check if the hermes-agent-setup skill is installed."""
         try:
             from tools.skill_manager_tool import _find_skill
-            return _find_skill("hermes-agent-setup") is not None
+            found = _find_skill("hermes-agent-setup")
+            return found is not None and not found.get("error")
         except Exception:
             return False
 

@@ -574,22 +574,31 @@ def test_install_filters_creds_by_risk_class_not_union(tmp_path, monkeypatch):
         (d / "CREDENTIALS.md").read_text() + "\n${OC_ROUTER_API_KEY} ${TELEGRAM_BOT_TOKEN}\n", encoding="utf-8")
     h = _hash(d)
 
-    # A prod home; reach the non-sandbox cred-injection path via the single-uid operator
-    # override (the isolation preflight is a separate concern, tested elsewhere).
+    # A production home with the real distinct-UID isolation preflight satisfied.
     fake_home = tmp_path / "fh"
     ops = fake_home / ".hermes" / "profiles" / "engineering-ops"
     ops.mkdir(parents=True)
+    (ops / ".ops-sentinel").write_text("isolated\n", encoding="utf-8")
     (ops / ".env").write_text("OC_ROUTER_API_KEY=routerval\nTELEGRAM_BOT_TOKEN=telegramval\n")
     (ops / ".env").chmod(0o600)
     home = fake_home / ".hermes"
+    (home / "config.yaml").write_text(
+        "kanban:\n  worker_uid_map:\n    engineering: daemon\n",
+        encoding="utf-8",
+    )
     monkeypatch.setenv("HOME", str(fake_home))
     appr = _mk_approval_board(home, "research-only", h)
-    env = {**os.environ, "HERMES_HOME": str(home), "HOME": str(fake_home)}
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        "HOME": str(fake_home),
+        "HERMES_GATEWAY_UID": str(pwd.getpwnam("daemon").pw_uid),
+    }
     installer = _factory_control(home / ".test-factory-control")
     r = subprocess.run(["bash", str(installer), "--profile-dir", str(d), "--approval-task", appr,
-                        "--home", str(home), "--repo", str(REPO), "--accept-shared-uid-risk"],  # NON-sandbox
+                        "--home", str(home), "--repo", str(REPO)],  # NON-sandbox
                        env=env, capture_output=True, text=True)
-    assert r.returncode == 0, f"prod install (single-uid path) should succeed: rc={r.returncode} {r.stdout} {r.stderr}"
+    assert r.returncode == 0, f"isolated prod install should succeed: rc={r.returncode} {r.stdout} {r.stderr}"
     injected = (home / "profiles" / "research-only" / ".env")
     body = injected.read_text() if injected.exists() else ""
     assert "OC_ROUTER_API_KEY=routerval" in body, "in-class cred must be injected"
@@ -972,7 +981,6 @@ def test_production_install_refuses_when_parent_home_is_unset(tmp_path, monkeypa
             appr,
             "--home",
             str(home),
-            "--accept-shared-uid-risk",
         ],
         env=env,
         capture_output=True,
@@ -1841,10 +1849,8 @@ def test_monitor_reports_missing_install(tmp_path):
     assert r.returncode == 91 and "MISSING" in r.stderr
 
 
-def test_accept_shared_uid_installs_to_default_home_but_keeps_gates(tmp_path, monkeypatch):
-    """Single-uid production path: --accept-shared-uid-risk waives ONLY the exit-79 OS-isolation
-    preflight (which a single-root-uid box like the Maya VM can never satisfy), while the
-    human-approval (77), hash-binding (78), and lint gates all still enforce."""
+def test_accept_shared_uid_risk_is_not_an_in_band_production_bypass(tmp_path, monkeypatch):
+    """The removed shared-UID waiver is rejected and cannot mint a production agent."""
     fake_home = tmp_path / "fh"
     (fake_home / ".hermes").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(fake_home))
@@ -1854,21 +1860,28 @@ def test_accept_shared_uid_installs_to_default_home_but_keeps_gates(tmp_path, mo
     appr = _mk_approval_board(home, "uidprobe", h)
     env = {**os.environ, "HERMES_HOME": str(home), "HOME": str(fake_home)}
     installer = _factory_control(home / ".test-factory-control")
-    # Without the override: non-sandbox install into the default home w/o isolation -> 79.
+    # The production path structurally refuses failed isolation.
     r = subprocess.run(["bash", str(installer), "--profile-dir", str(d), "--approval-task", appr,
                         "--home", str(home), "--repo", str(REPO)], env=env, capture_output=True, text=True)
-    assert r.returncode == 79, f"no override must exit 79: {r.returncode} {r.stderr}"
-    # With the override: installs, with a loud warning.
+    assert r.returncode == 79, f"failed isolation must exit 79: {r.returncode} {r.stderr}"
+    assert "no in-band bypass" in r.stderr
+
+    # The historical waiver is no longer a recognized option.
     r = subprocess.run(["bash", str(installer), "--profile-dir", str(d), "--approval-task", appr,
                         "--home", str(home), "--repo", str(REPO), "--accept-shared-uid-risk"],
                        env=env, capture_output=True, text=True)
-    assert r.returncode == 0 and "INSTALL: OK" in r.stdout and "WARNING" in r.stderr
-    assert (home / "profiles" / "uidprobe" / "SOUL.md").is_file()
-    # The override does NOT waive the human gate: a bad approval still 77.
-    r = subprocess.run(["bash", str(installer), "--profile-dir", str(d), "--approval-task", "nope",
-                        "--home", str(home), "--repo", str(REPO), "--accept-shared-uid-risk"],
-                       env=env, capture_output=True, text=True)
-    assert r.returncode == 77, f"override must still enforce the human gate: {r.returncode}"
+    assert r.returncode == 64
+    assert "unknown arg: --accept-shared-uid-risk" in r.stderr
+    assert not (home / "profiles" / "uidprobe").exists()
+
+    help_result = subprocess.run(
+        ["bash", str(installer), "--help"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert help_result.returncode == 0
+    assert "--accept-shared-uid-risk" not in help_result.stdout
 
 
 def test_prod_install_accepts_explicit_legacy_swe_oc_stage_profile_alias(tmp_path, monkeypatch):

@@ -1978,11 +1978,16 @@ def _get_cron_approval_mode() -> str:
 
 
 def _get_permissions_ask_mode() -> str:
-    """Return whether ``permissions.ask`` prompts or acts as a hard deny."""
+    """Return whether ``permissions.ask`` prompts or acts as a hard deny.
+
+    The policy is most-restrictive across user/profile, managed, and merged
+    configuration: any applicable explicit ``deny`` remains a deny.
+    """
     try:
         from hermes_cli.config import fast_safe_load, get_config_path, load_config
         from hermes_cli.managed_scope import get_managed_dir
 
+        source_modes: list[str] = []
         config_path = get_config_path()
         if config_path.exists():
             with config_path.open(encoding="utf-8") as handle:
@@ -1997,10 +2002,9 @@ def _get_permissions_ask_mode() -> str:
                     raw_mode = str(
                         raw_approvals["permissions_ask_mode"]
                     ).lower().strip()
-                    if raw_mode == "deny":
+                    if raw_mode not in {"approve", "deny"}:
                         return "deny"
-                    if raw_mode != "approve":
-                        return "deny"
+                    source_modes.append(raw_mode)
 
         # load_config() intentionally ignores a malformed managed file so an
         # unrelated admin typo cannot brick startup. This security floor is
@@ -2024,6 +2028,10 @@ def _get_permissions_ask_mode() -> str:
                         ).lower().strip()
                         if managed_mode not in {"approve", "deny"}:
                             return "deny"
+                        source_modes.append(managed_mode)
+
+        if "deny" in source_modes:
+            return "deny"
 
         config = load_config()
         approvals = config.get("approvals", {})

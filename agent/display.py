@@ -713,6 +713,8 @@ def _resolve_skill_manage_paths(args: dict) -> list[Path]:
         return [skill_dir / "SKILL.md"]
 
     existing = _find_skill(name)
+    if existing is not None and existing.get("error"):
+        return []
     if not existing:
         return []
 
@@ -1459,5 +1461,4 @@ def get_cute_tool_message(
 # =========================================================================
 # Honcho session line (one-liner with clickable OSC 8 hyperlink)
 # =========================================================================
-
 

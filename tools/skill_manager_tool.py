@@ -315,7 +315,7 @@ def _background_review_write_guard(
         return None
 
     duplicate = _find_skill(name)
-    if duplicate and duplicate.get("error"):
+    if duplicate is not None and duplicate.get("error"):
         return {
             "success": False,
             "error": (
@@ -425,10 +425,10 @@ def _background_review_preflight(action: str, name: str) -> Optional[Dict[str, A
     if action not in {"edit", "patch", "delete", "write_file", "remove_file"}:
         return None
     existing = _find_skill(name)
+    if existing is not None and existing.get("error"):
+        return {"success": False, "error": existing["error"]}
     if not existing:
         return None
-    if existing.get("error"):
-        return {"success": False, "error": existing["error"]}
     return _background_review_write_guard(
         _existing_skill_identity(existing),
         existing["path"],
@@ -687,8 +687,9 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
     Find a skill by name across all skill directories.
 
     Searches the local skills dir (~/.hermes/skills/) first, then any
-    external dirs configured via skills.external_dirs.  Returns
-    {"path": Path} or None.
+    external dirs configured via skills.external_dirs. Returns a path result,
+    ``None``, or a structured error when the name is ambiguous. Callers must
+    handle the error before dereferencing ``path``.
     """
     from agent.skill_utils import get_all_skills_dirs, is_excluded_skill_path
     name = _canonical_local_skill_lookup(name)
@@ -959,7 +960,7 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
 
     # Check for name collisions across all directories
     existing = _find_skill(name)
-    if existing:
+    if existing is not None:
         if existing.get("error"):
             return {"success": False, "error": existing["error"]}
         return {
@@ -1024,10 +1025,10 @@ def _edit_skill(name: str, content: str) -> Dict[str, Any]:
         return {"success": False, "error": err}
 
     existing = _find_skill(name)
+    if existing is not None and existing.get("error"):
+        return {"success": False, "error": existing["error"]}
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
-    if existing.get("error"):
-        return {"success": False, "error": existing["error"]}
     identity = _existing_skill_identity(existing)
     guard = _background_review_write_guard(identity, existing["path"], "edit")
     if guard:
@@ -1088,10 +1089,10 @@ def _patch_skill(
         return {"success": False, "error": "new_string is required for 'patch'. Use an empty string to delete matched text."}
 
     existing = _find_skill(name)
+    if existing is not None and existing.get("error"):
+        return {"success": False, "error": existing["error"]}
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
-    if existing.get("error"):
-        return {"success": False, "error": existing["error"]}
 
     skill_dir = existing["path"]
     identity = _existing_skill_identity(existing)
@@ -1209,10 +1210,10 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
         umbrella that doesn't exist.
     """
     existing = _find_skill(name)
+    if existing is not None and existing.get("error"):
+        return {"success": False, "error": existing["error"]}
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
-    if existing.get("error"):
-        return {"success": False, "error": existing["error"]}
     identity = _existing_skill_identity(existing)
     guard = _background_review_write_guard(identity, existing["path"], "delete")
     if guard:
@@ -1244,6 +1245,8 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
                 "error": f"absorbed_into='{target_name}' cannot equal the skill being deleted.",
             }
         target = _find_skill(target_name)
+        if target is not None and target.get("error"):
+            return {"success": False, "error": target["error"]}
         if not target:
             return {
                 "success": False,
@@ -1252,8 +1255,6 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
                     f"Create or patch the umbrella skill first, then retry the delete."
                 ),
             }
-        if target.get("error"):
-            return {"success": False, "error": target["error"]}
         if target["path"] == existing["path"]:
             return {
                 "success": False,
@@ -1338,10 +1339,10 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
         return {"success": False, "error": err}
 
     existing = _find_skill(name)
+    if existing is not None and existing.get("error"):
+        return {"success": False, "error": existing["error"]}
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name, " Create it first with action='create'.")}
-    if existing.get("error"):
-        return {"success": False, "error": existing["error"]}
     identity = _existing_skill_identity(existing)
     guard = _background_review_write_guard(
         identity,
@@ -1389,10 +1390,10 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
         return {"success": False, "error": err}
 
     existing = _find_skill(name)
+    if existing is not None and existing.get("error"):
+        return {"success": False, "error": existing["error"]}
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
-    if existing.get("error"):
-        return {"success": False, "error": existing["error"]}
 
     skill_dir = existing["path"]
     identity = _existing_skill_identity(existing)
@@ -1554,10 +1555,10 @@ def skill_manage(
     telemetry_identity: Optional[str] = name
     if action != "create":
         telemetry_target = _find_skill(name)
-        if telemetry_target and not telemetry_target.get("error"):
+        if telemetry_target is not None and not telemetry_target.get("error"):
             telemetry_identity = _existing_skill_identity(telemetry_target)
             duplicate = _find_skill(telemetry_identity)
-            if duplicate and duplicate.get("error"):
+            if duplicate is not None and duplicate.get("error"):
                 telemetry_identity = None
 
     if action == "create":

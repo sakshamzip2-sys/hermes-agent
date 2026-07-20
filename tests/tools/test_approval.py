@@ -2256,6 +2256,39 @@ def test_permissions_ask_mode_honors_managed_deny_over_raw_approve(
     assert approval_module._get_permissions_ask_mode() == "deny"
 
 
+def test_permissions_ask_mode_preserves_profile_deny_over_managed_approve(
+    tmp_path, monkeypatch
+):
+    from hermes_cli import config as config_module
+    from hermes_cli import managed_scope
+    from tools import approval as approval_module
+
+    profile_path = tmp_path / "profile-config.yaml"
+    profile_path.write_text(
+        "approvals:\n"
+        "  permissions_ask_mode: deny\n",
+        encoding="utf-8",
+    )
+    managed_dir = tmp_path / "managed"
+    managed_dir.mkdir()
+    (managed_dir / "config.yaml").write_text(
+        "approvals:\n"
+        "  permissions_ask_mode: approve\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(config_module, "get_config_path", lambda: profile_path)
+    monkeypatch.setattr(
+        config_module,
+        "load_config",
+        lambda: {"approvals": {"permissions_ask_mode": "approve"}},
+    )
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed_dir))
+    managed_scope.invalidate_managed_cache()
+
+    assert approval_module._get_permissions_ask_mode() == "deny"
+
+
 def test_permissions_ask_mode_fails_closed_on_invalid_merged_managed_value(
     tmp_path, monkeypatch
 ):

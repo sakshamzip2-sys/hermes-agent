@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from tools.skill_manager_tool import (
+    _find_skill,
     _validate_name,
     _validate_category,
     _validate_frontmatter,
@@ -68,6 +69,23 @@ LEGACY_HERMES_SKILL_CONTENT_2 = VALID_SKILL_CONTENT_2.replace(
     "name: test-skill",
     "name: hermes-agent",
 )
+
+
+def test_ambiguous_lookup_preserves_structured_error_without_a_path(tmp_path):
+    for category in ("category-a", "category-b"):
+        skill_dir = tmp_path / category / "duplicate"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            VALID_SKILL_CONTENT.replace("name: test-skill", "name: duplicate"),
+            encoding="utf-8",
+        )
+
+    with _skill_dir(tmp_path):
+        result = _find_skill("duplicate")
+
+    assert result is not None
+    assert "ambiguous" in result["error"]
+    assert "path" not in result
 
 
 # ---------------------------------------------------------------------------

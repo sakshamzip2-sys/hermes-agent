@@ -1146,6 +1146,66 @@ class TestSkillView:
         assert result["success"] is True
         assert result["name"] == "opencomputer-agent"
 
+    def test_scoped_model_wrapper_allows_exact_nested_category_path(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope",
+            lambda: frozenset({"knowledge-work"}),
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [{"name": "my-skill", "category": "knowledge-work/data"}],
+        )
+        dispatched: list[str] = []
+
+        def load_local(name, **_kwargs):
+            dispatched.append(name)
+            return json.dumps({"success": True, "name": "my-skill"})
+
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_local)
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump(
+                {"name": "knowledge-work/data/my-skill"}
+            )
+        )
+
+        assert result["success"] is True
+        assert dispatched == ["knowledge-work/data/my-skill"]
+
+    def test_scoped_model_wrapper_does_not_widen_nested_category_path(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope",
+            lambda: frozenset({"knowledge-work"}),
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "_find_all_skills",
+            lambda: [{"name": "my-skill", "category": "knowledge-work/private"}],
+        )
+        loaded = False
+
+        def load_local(*_args, **_kwargs):
+            nonlocal loaded
+            loaded = True
+            return json.dumps({"success": True})
+
+        monkeypatch.setattr(skills_tool_module, "skill_view", load_local)
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump(
+                {"name": "knowledge-work/data/my-skill"}
+            )
+        )
+
+        assert result["success"] is False
+        assert "curated skill set" in result["error"]
+        assert loaded is False
+
     def test_local_skill_cache_is_bound_to_active_profile_scope(
         self, tmp_path, monkeypatch
     ):

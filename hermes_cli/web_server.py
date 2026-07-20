@@ -13298,6 +13298,8 @@ async def get_skill_content(name: str, profile: Optional[str] = None):
 
     with _profile_scope(profile):
         found = _find_skill(name)
+        if found is not None and found.get("error"):
+            raise HTTPException(status_code=409, detail=str(found["error"]))
         if not found:
             raise HTTPException(status_code=404, detail=f"Skill '{name}' not found.")
         skill_md = found["path"] / "SKILL.md"
