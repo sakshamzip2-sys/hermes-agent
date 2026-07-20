@@ -269,7 +269,7 @@ def _verify_receipt(
     source: str,
     paths: list[str],
     lesson_sha256: str,
-) -> tuple[str, bytes, bytes]:
+) -> tuple[str, bytes, bytes, str]:
     receipt_bytes = receipt_path.read_bytes()
     try:
         parsed = json.loads(receipt_bytes.decode("ascii"))
@@ -336,7 +336,12 @@ def _verify_receipt(
     changed_paths = set(changed.stdout.splitlines())
     if not set(paths).issubset(changed_paths):
         raise ValueError("lesson paths are not bound to changes in the trusted commit")
-    return hashlib.sha256(canonical).hexdigest(), canonical, signature
+    return (
+        hashlib.sha256(canonical).hexdigest(),
+        canonical,
+        signature,
+        receipt["observed_at"],
+    )
 
 
 def _provenance_paths(store: Path, receipt_sha256: str) -> tuple[Path, Path]:
@@ -432,6 +437,7 @@ def _verify_record_provenance(store: Path, record: dict, public_key) -> None:
         or receipt["commit"] != record["commit"]
         or receipt["source"] != record["source"]
         or receipt["paths"] != record["paths"]
+        or receipt["observed_at"] != record["recorded_at"]
         or receipt["lesson_sha256"]
         != hashlib.sha256(record["lesson"].encode("utf-8")).hexdigest()
     ):
@@ -443,27 +449,27 @@ def _verify_record_provenance(store: Path, record: dict, public_key) -> None:
 
 
 def _records(store: Path, public_key_path: Path) -> list[dict]:
+    public_key = _trusted_public_key(public_key_path)
     if not store.exists():
         return []
-    public_key = _trusted_public_key(public_key_path)
     records: list[dict] = []
-    candidate_count = 0
+    rejected_count = 0
     for line in store.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
-        candidate_count += 1
         try:
             item = json.loads(line)
             if item == SCHEMA_RECORD:
-                candidate_count -= 1
                 continue
             record = _validate_record(item)
             _verify_record_provenance(store, record, public_key)
             records.append(record)
         except (json.JSONDecodeError, OSError, TypeError, ValueError):
-            continue
-    if candidate_count and not records:
-        raise ValueError("no lesson records passed provenance verification")
+            rejected_count += 1
+    if rejected_count:
+        raise ValueError(
+            f"{rejected_count} lesson record(s) failed provenance verification"
+        )
     return records
 
 
@@ -486,7 +492,12 @@ def append_lesson(args: argparse.Namespace) -> int:
     ):
         raise ValueError("the production lesson store requires the fixed trusted public key")
     lesson = _clean_lesson(args.lesson)
-    receipt_sha256, receipt_bytes, receipt_signature = _verify_receipt(
+    (
+        receipt_sha256,
+        receipt_bytes,
+        receipt_signature,
+        observed_at,
+    ) = _verify_receipt(
         receipt_path=args.receipt,
         signature_path=args.receipt_signature,
         public_key_path=args.public_key,
@@ -503,7 +514,7 @@ def append_lesson(args: argparse.Namespace) -> int:
         "source": args.source,
         "paths": paths,
         "lesson": lesson,
-        "recorded_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "recorded_at": observed_at,
         "receipt_sha256": receipt_sha256,
     }
     args.store.parent.mkdir(parents=True, exist_ok=True)

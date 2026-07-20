@@ -429,6 +429,7 @@ class TestBuildSkillsSystemPrompt:
                 "skill_view",
                 "skills_list",
                 "plugins_list",
+                "skill_manage",
             },
         )
 
@@ -437,6 +438,72 @@ class TestBuildSkillsSystemPrompt:
         assert len(result.encode("utf-8")) < 2048
         assert "ordinary conversation" in result
         assert "plugins_list" in result
+        assert "MUST call skill_search" in result
+        assert "MUST load the best relevant match" in result
+        assert "MUST load the `hermes-agent` skill" in result
+        assert "bundled `opencomputer-agent`" in result
+        assert "offer to save it as a skill" in result
+        assert "ask the user before updating it" in result
+
+    def test_lazy_discovery_precedence_is_unambiguous(self, monkeypatch, tmp_path):
+        """The named-skill exception and the actionable-task search mandate
+        must not contradict each other.
+
+        The previous wording said both "for every actionable task you MUST call
+        skill_search" AND "if the user names a skill, call skill_view directly
+        without searching" as independent mandates — a direct conflict for the
+        named-skill case. This asserts the resolved precedence, not the mere
+        coexistence of the two phrases.
+        """
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        result = build_skills_system_prompt(
+            available_tools={
+                "skill_search",
+                "skill_view",
+                "skills_list",
+                "plugins_list",
+                "skill_manage",
+            },
+        )
+
+        # The old contradictory universal mandate must be gone: the search
+        # mandate is scoped to "any other actionable task", never "every".
+        assert "every actionable task" not in result
+        assert "Any other actionable task" in result
+
+        # The named-skill rule explicitly wins over the search mandate...
+        named_idx = result.index("2. Named skill")
+        search_idx = result.index("3. Any other actionable task")
+        assert named_idx < search_idx, "named-skill rule must precede the search rule"
+        named_rule = result[named_idx:search_idx]
+        assert "skill_view directly" in named_rule
+        assert "do NOT call skill_search" in named_rule
+        assert "takes precedence over rule 3" in named_rule
+
+        # ...and the ordinary-conversation path triggers no discovery at all.
+        conversation_idx = result.index("1. Conversation")
+        assert conversation_idx < named_idx
+        conversation_rule = result[conversation_idx:named_idx]
+        assert "neither skill_search nor skill_view" in conversation_rule
+
+        # The hermes-agent mandate is stated as independent of the 1-3 ladder,
+        # so it is not weakened by the named-skill/search precedence.
+        assert "Independent of rules 1-3" in result
+        assert "MUST load the `hermes-agent` skill" in result
+
+    def test_lazy_discovery_omits_mutation_guidance_without_skill_manage(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        result = build_skills_system_prompt(
+            available_tools={"skill_search", "skill_view", "skills_list"},
+        )
+
+        assert "skill_manage" not in result
+        assert "save it as a skill" not in result
+        assert "updating it" not in result
 
     def test_index_mode_remains_legacy_compatible(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))

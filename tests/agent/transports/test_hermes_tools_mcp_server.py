@@ -1,14 +1,23 @@
-"""Tests for the hermes-tools-as-MCP server module surface.
+"""Tests for the hermes-tools-as-MCP server module and its live stdio session.
 
-We don't run a live MCP session in unit tests — that requires the codex
-subprocess + client + an event loop. These tests pin the static
-contract: the module imports, the EXPOSED_TOOLS list is sane, and the
-build helper assembles a server when the SDK is present.
+Most tests here pin the static contract: the module imports, the
+EXPOSED_TOOLS list is sane, and the build helper assembles a server when the
+SDK is present. In addition, ``test_live_stdio_session_*`` drives the real
+server end-to-end over a genuine stdio MCP session — a subprocess launched at
+the real ``python -m agent.transports.hermes_tools_mcp_server`` entry point,
+connected with the real ``mcp`` client/session (no transport, registration,
+schema, or dispatch mocking) — against a temporary HERMES_HOME.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
 
+import pytest
 
 
 class TestModuleSurface:
@@ -45,9 +54,148 @@ class TestModuleSurface:
             "browser_navigate",
             "vision_analyze",
             "image_generate",
+            "skill_search",
             "skill_view",
+            "skills_list",
+            "plugins_list",
         ):
             assert required in EXPOSED_TOOLS, f"missing {required!r}"
+
+    @pytest.mark.asyncio
+    async def test_lazy_discovery_tools_register_exact_schemas_and_dispatch(
+        self, monkeypatch
+    ):
+        import agent.transports.hermes_tools_mcp_server as m
+        import model_tools
+
+        definitions = {
+            "skill_search": {
+                "type": "function",
+                "function": {
+                    "name": "skill_search",
+                    "description": "Search skills.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string"},
+                            "limit": {"type": "integer", "default": 5},
+                        },
+                        "required": ["query"],
+                    },
+                },
+            },
+            "plugins_list": {
+                "type": "function",
+                "function": {
+                    "name": "plugins_list",
+                    "description": "List plugins.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "status": {
+                                "type": "string",
+                                "enum": ["enabled", "disabled"],
+                            }
+                        },
+                        "required": [],
+                    },
+                },
+            },
+            "skill_view": {
+                "type": "function",
+                "function": {
+                    "name": "skill_view",
+                    "description": "View a skill.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "file_path": {"type": "string"},
+                        },
+                        "required": ["name"],
+                    },
+                },
+            },
+            "skills_list": {
+                "type": "function",
+                "function": {
+                    "name": "skills_list",
+                    "description": "List skills.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "category": {"type": "string"},
+                        },
+                        "required": [],
+                    },
+                },
+            },
+        }
+        calls = []
+        monkeypatch.setattr(m, "EXPOSED_TOOLS", tuple(definitions))
+        monkeypatch.setattr(
+            model_tools,
+            "get_tool_definitions",
+            lambda quiet_mode=True: list(definitions.values()),
+        )
+        monkeypatch.setattr(
+            model_tools,
+            "handle_function_call",
+            lambda name, args: calls.append((name, args))
+            or json.dumps({"success": True}),
+        )
+
+        server = m._build_server()
+        search = server._tool_manager.get_tool("skill_search")
+        plugins = server._tool_manager.get_tool("plugins_list")
+
+        assert search is not None
+        assert plugins is not None
+        assert search.parameters == definitions["skill_search"]["function"]["parameters"]
+        assert plugins.parameters == definitions["plugins_list"]["function"]["parameters"]
+        await server._tool_manager.call_tool(
+            "skill_search", {"query": "security review", "limit": 3}
+        )
+        await server._tool_manager.call_tool(
+            "plugins_list", {"status": "enabled"}
+        )
+        await server._tool_manager.call_tool(
+            "skill_search", {"query": "release process"}
+        )
+        await server._tool_manager.call_tool(
+            "skill_view", {"name": "hermes-agent"}
+        )
+        await server._tool_manager.call_tool("skills_list", {})
+        await server._tool_manager.call_tool("plugins_list", {})
+        assert calls == [
+            ("skill_search", {"query": "security review", "limit": 3}),
+            ("plugins_list", {"status": "enabled"}),
+            ("skill_search", {"query": "release process", "limit": 5}),
+            ("skill_view", {"name": "hermes-agent"}),
+            ("skills_list", {}),
+            ("plugins_list", {}),
+        ]
+
+        await server._tool_manager.call_tool(
+            "skill_search", {"query": {"not": "text"}, "limit": 3}
+        )
+        await server._tool_manager.call_tool(
+            "plugins_list", {"status": "not-a-valid-status"}
+        )
+        await server._tool_manager.call_tool(
+            "skills_list", {"category": None}
+        )
+        await server._tool_manager.call_tool(
+            "plugins_list", {"status": None}
+        )
+        assert calls == [
+            ("skill_search", {"query": "security review", "limit": 3}),
+            ("plugins_list", {"status": "enabled"}),
+            ("skill_search", {"query": "release process", "limit": 5}),
+            ("skill_view", {"name": "hermes-agent"}),
+            ("skills_list", {}),
+            ("plugins_list", {}),
+        ]
 
     def test_agent_loop_tools_not_exposed(self):
         """delegate_task / memory / session_search / todo require the
@@ -131,3 +279,104 @@ class TestMain:
         monkeypatch.setattr(m, "_build_server", lambda: CrashingServer())
         rc = m.main([])
         assert rc == 1
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REQUIRED_LAZY_TOOLS = ("skill_search", "skill_view", "skills_list", "plugins_list")
+
+
+class TestLiveStdioSession:
+    """End-to-end coverage over a real stdio MCP session.
+
+    Nothing here is mocked below the tool boundary: a real subprocess runs the
+    real server entry point, and a real ``mcp`` client speaks the real stdio
+    protocol to it. This proves transport, registration, schema resolution, and
+    client/server dispatch actually work — not just that the module imports.
+    """
+
+    @pytest.mark.asyncio
+    async def test_live_stdio_session_lists_schemas_calls_tool_and_fails_closed(
+        self, tmp_path
+    ):
+        # Real client APIs; skip cleanly (never silently pass) if mcp is absent.
+        stdio = pytest.importorskip("mcp.client.stdio")
+        pytest.importorskip("mcp")
+        from mcp import ClientSession, StdioServerParameters
+
+        hermes_home = tmp_path / "hermes_home"
+        (hermes_home / "skills").mkdir(parents=True)
+
+        # Hermetic subprocess env: temp HERMES_HOME, quiet banners, and the
+        # worktree on PYTHONPATH so the child imports these modules. No
+        # credentials, no network, no Maya, no codex.
+        server_env = {
+            "HERMES_HOME": str(hermes_home),
+            "HERMES_QUIET": "1",
+            "PYTHONPATH": str(_REPO_ROOT),
+            "PATH": os.environ.get("PATH", ""),
+        }
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "agent.transports.hermes_tools_mcp_server"],
+            env=server_env,
+            cwd=str(_REPO_ROOT),
+        )
+
+        async def _drive() -> None:
+            async with stdio.stdio_client(params) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+
+                    listed = await session.list_tools()
+                    tools = {tool.name: tool for tool in listed.tools}
+
+                    # Required lazy-discovery tools are served with the exact
+                    # authoritative OpenComputer schemas.
+                    for name in _REQUIRED_LAZY_TOOLS:
+                        assert name in tools, (
+                            f"missing {name!r}; served: {sorted(tools)}"
+                        )
+                    search_schema = tools["skill_search"].inputSchema
+                    assert search_schema["required"] == ["query"]
+                    assert set(search_schema["properties"]) == {
+                        "query",
+                        "limit",
+                        "category",
+                    }
+                    assert search_schema["properties"]["query"]["type"] == "string"
+                    assert tools["skill_view"].inputSchema["required"] == ["name"]
+                    assert set(tools["skills_list"].inputSchema["properties"]) == {
+                        "category"
+                    }
+                    assert set(tools["plugins_list"].inputSchema["properties"]) == {
+                        "status",
+                        "source",
+                    }
+
+                    # A safe tool call travels the real protocol and reaches the
+                    # OpenComputer dispatch handler, returning its JSON contract.
+                    ok = await session.call_tool("skills_list", {})
+                    assert ok.isError is False
+                    ok_payload = json.loads(ok.content[0].text)
+                    assert ok_payload["success"] is True
+                    assert isinstance(ok_payload["skills"], list)
+                    assert ok_payload["count"] == len(ok_payload["skills"])
+
+                    # Malformed arguments fail closed: schema validation rejects
+                    # them before dispatch, returning a structured error.
+                    bad = await session.call_tool(
+                        "skill_search", {"query": {"not": "a string"}}
+                    )
+                    bad_payload = json.loads(bad.content[0].text)
+                    assert bad_payload["error"].startswith("Invalid arguments")
+                    assert bad_payload["tool"] == "skill_search"
+
+                    # A missing required argument is rejected by the transport's
+                    # own validation as an MCP error result.
+                    missing = await session.call_tool("skill_search", {})
+                    assert missing.isError is True
+
+        # Bounded startup/shutdown; the stdio_client context manager terminates
+        # the child on exit, and wait_for guarantees we never leak a hung
+        # subprocess past the timeout.
+        await asyncio.wait_for(_drive(), timeout=120)

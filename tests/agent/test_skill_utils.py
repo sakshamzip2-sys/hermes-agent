@@ -172,6 +172,26 @@ def test_skill_config_raw_cache_invalidates_on_config_edit(tmp_path, monkeypatch
     assert get_disabled_skill_names() == {"new-skill"}
 
 
+def test_disabled_skill_names_canonicalize_legacy_alias(tmp_path, monkeypatch):
+    from agent import skill_utils
+
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    (hermes_home / "config.yaml").write_text(
+        "skills:\n"
+        "  disabled: [hermes-agent]\n"
+        "  platform_disabled:\n"
+        "    slack: hermes-agent\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    skill_utils._external_dirs_cache_clear()
+
+    assert get_disabled_skill_names() == {"opencomputer-agent"}
+    assert get_disabled_skill_names("slack") == {"opencomputer-agent"}
+
+
 def test_is_external_skill_path_matches_configured_external_dir(tmp_path, monkeypatch):
     from agent import skill_utils
 

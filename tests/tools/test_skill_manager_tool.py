@@ -54,6 +54,21 @@ description: Updated description.
 Step 1: Do the new thing.
 """
 
+OPENCOMPUTER_SKILL_CONTENT = VALID_SKILL_CONTENT.replace(
+    "name: test-skill",
+    "name: opencomputer-agent",
+)
+
+LEGACY_HERMES_SKILL_CONTENT = VALID_SKILL_CONTENT.replace(
+    "name: test-skill",
+    "name: hermes-agent",
+)
+
+LEGACY_HERMES_SKILL_CONTENT_2 = VALID_SKILL_CONTENT_2.replace(
+    "name: test-skill",
+    "name: hermes-agent",
+)
+
 
 # ---------------------------------------------------------------------------
 # _validate_name
@@ -224,6 +239,54 @@ class TestCreateSkill:
         assert result["success"] is False
         assert "already exists" in result["error"]
 
+    def test_legacy_alias_cannot_shadow_canonical_skill(self, tmp_path):
+        with _skill_dir(tmp_path):
+            _create_skill("opencomputer-agent", OPENCOMPUTER_SKILL_CONTENT)
+            result = _create_skill(
+                "hermes-agent",
+                LEGACY_HERMES_SKILL_CONTENT,
+            )
+
+        assert result["success"] is False
+        assert "already exists" in result["error"]
+        assert not (tmp_path / "hermes-agent").exists()
+
+    def test_legacy_alias_creates_only_canonical_directory(self, tmp_path):
+        with _skill_dir(tmp_path):
+            result = _create_skill(
+                "hermes-agent",
+                LEGACY_HERMES_SKILL_CONTENT,
+            )
+
+        assert result["success"] is True
+        assert result["path"] == "opencomputer-agent"
+        assert (tmp_path / "opencomputer-agent" / "SKILL.md").exists()
+        assert not (tmp_path / "hermes-agent").exists()
+        stored = (tmp_path / "opencomputer-agent" / "SKILL.md").read_text()
+        assert "name: opencomputer-agent" in stored
+        assert "name: hermes-agent" not in stored
+
+    def test_reserved_alias_rejects_unrelated_frontmatter_name(self, tmp_path):
+        with _skill_dir(tmp_path):
+            result = _create_skill("hermes-agent", VALID_SKILL_CONTENT)
+
+        assert result["success"] is False
+        assert "does not match reserved skill identity" in result["error"]
+        assert not (tmp_path / "opencomputer-agent").exists()
+
+    def test_non_reserved_directory_cannot_claim_reserved_frontmatter(
+        self, tmp_path
+    ):
+        with _skill_dir(tmp_path):
+            result = _create_skill(
+                "shadow",
+                OPENCOMPUTER_SKILL_CONTENT,
+            )
+
+        assert result["success"] is False
+        assert "claims reserved skill identity" in result["error"]
+        assert not (tmp_path / "shadow").exists()
+
     def test_create_invalid_name(self, tmp_path):
         with _skill_dir(tmp_path):
             result = _create_skill("Invalid Name!", VALID_SKILL_CONTENT)
@@ -268,6 +331,88 @@ class TestEditSkill:
         assert result["success"] is True
         content = (tmp_path / "my-skill" / "SKILL.md").read_text()
         assert "Updated description" in content
+
+    def test_legacy_alias_edits_canonical_skill(self, tmp_path):
+        with _skill_dir(tmp_path):
+            _create_skill("opencomputer-agent", OPENCOMPUTER_SKILL_CONTENT)
+            result = _edit_skill(
+                "hermes-agent",
+                LEGACY_HERMES_SKILL_CONTENT_2,
+            )
+
+        assert result["success"] is True
+        content = (
+            tmp_path / "opencomputer-agent" / "SKILL.md"
+        ).read_text()
+        assert "Updated description" in content
+        assert "name: opencomputer-agent" in content
+        assert "name: hermes-agent" not in content
+
+    def test_canonical_alias_edits_actual_legacy_directory(self, tmp_path):
+        legacy_dir = tmp_path / "hermes-agent"
+        legacy_dir.mkdir()
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _edit_skill(
+                "opencomputer-agent",
+                OPENCOMPUTER_SKILL_CONTENT.replace(
+                    "Do the thing.",
+                    "Do the edited thing.",
+                ),
+            )
+
+        assert result["success"] is True
+        assert not (tmp_path / "opencomputer-agent").exists()
+        content = (legacy_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert "name: opencomputer-agent" in content
+        assert "Do the edited thing." in content
+
+    def test_reserved_alias_edit_rejects_duplicate_physical_installations(
+        self, tmp_path
+    ):
+        canonical_dir = tmp_path / "opencomputer-agent"
+        legacy_dir = tmp_path / "hermes-agent"
+        canonical_dir.mkdir()
+        legacy_dir.mkdir()
+        (canonical_dir / "SKILL.md").write_text(
+            OPENCOMPUTER_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _edit_skill(
+                "opencomputer-agent",
+                OPENCOMPUTER_SKILL_CONTENT.replace(
+                    "Do the thing.",
+                    "Must not be written.",
+                ),
+            )
+
+        assert result["success"] is False
+        assert "ambiguous" in result["error"]
+        assert "Must not be written." not in (canonical_dir / "SKILL.md").read_text()
+        assert "Must not be written." not in (legacy_dir / "SKILL.md").read_text()
+
+    def test_reserved_alias_edit_rejects_unrelated_frontmatter_name(
+        self, tmp_path
+    ):
+        with _skill_dir(tmp_path):
+            _create_skill("opencomputer-agent", OPENCOMPUTER_SKILL_CONTENT)
+            result = _edit_skill("hermes-agent", VALID_SKILL_CONTENT_2)
+
+        assert result["success"] is False
+        assert "does not match reserved skill identity" in result["error"]
+        content = (tmp_path / "opencomputer-agent" / "SKILL.md").read_text()
+        assert "name: opencomputer-agent" in content
+        assert "Updated description" not in content
 
     def test_edit_nonexistent_skill(self, tmp_path):
         with _skill_dir(tmp_path):
@@ -340,6 +485,142 @@ word word
             _write_file("my-skill", "references/api.md", "old text here")
             result = _patch_skill("my-skill", "old text", "new text", file_path="references/api.md")
         assert result["success"] is True
+
+    def test_reserved_alias_patch_cannot_change_frontmatter_identity(
+        self, tmp_path
+    ):
+        with _skill_dir(tmp_path):
+            _create_skill(
+                "opencomputer-agent",
+                OPENCOMPUTER_SKILL_CONTENT,
+            )
+            result = _patch_skill(
+                "hermes-agent",
+                "name: opencomputer-agent",
+                "name: unrelated-name",
+            )
+
+        assert result["success"] is False
+        assert "does not match reserved skill identity" in result["error"]
+        content = (tmp_path / "opencomputer-agent" / "SKILL.md").read_text()
+        assert "name: opencomputer-agent" in content
+        assert "name: unrelated-name" not in content
+
+    def test_legacy_alias_patches_actual_legacy_directory(self, tmp_path):
+        legacy_dir = tmp_path / "hermes-agent"
+        legacy_dir.mkdir()
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _patch_skill(
+                "hermes-agent",
+                "Do the thing.",
+                "Do the patched thing.",
+            )
+
+        assert result["success"] is True
+        content = (legacy_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert "name: opencomputer-agent" in content
+        assert "Do the patched thing." in content
+
+    @pytest.mark.parametrize(
+        "qualified_name",
+        (
+            "category/opencomputer-agent",
+            "category/hermes-agent",
+            "category:opencomputer-agent",
+            "category:hermes-agent",
+        ),
+    )
+    def test_category_qualified_alias_patches_exact_nested_skill(
+        self, tmp_path, qualified_name
+    ):
+        legacy_dir = tmp_path / "category" / "hermes-agent"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+        sibling_dir = tmp_path / "other" / "hermes-agent"
+        sibling_dir.mkdir(parents=True)
+        (sibling_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _patch_skill(
+                qualified_name,
+                "Do the thing.",
+                "Do the category thing.",
+            )
+
+        assert result["success"] is True
+        assert "Do the category thing." in (
+            legacy_dir / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        assert "Do the category thing." not in (
+            sibling_dir / "SKILL.md"
+        ).read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize(
+        "qualified_name",
+        ("category/opencomputer-agent", "category:hermes-agent"),
+    )
+    def test_category_qualified_alias_edits_exact_nested_skill(
+        self, tmp_path, qualified_name
+    ):
+        legacy_dir = tmp_path / "category" / "hermes-agent"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _edit_skill(
+                qualified_name,
+                OPENCOMPUTER_SKILL_CONTENT.replace(
+                    "Do the thing.",
+                    "Do the edited category thing.",
+                ),
+            )
+
+        assert result["success"] is True
+        content = (legacy_dir / "SKILL.md").read_text(encoding="utf-8")
+        assert "name: opencomputer-agent" in content
+        assert "Do the edited category thing." in content
+
+    def test_reserved_alias_patch_rejects_duplicate_physical_installations(
+        self, tmp_path
+    ):
+        canonical_dir = tmp_path / "opencomputer-agent"
+        legacy_dir = tmp_path / "hermes-agent"
+        canonical_dir.mkdir()
+        legacy_dir.mkdir()
+        (canonical_dir / "SKILL.md").write_text(
+            OPENCOMPUTER_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+        (legacy_dir / "SKILL.md").write_text(
+            LEGACY_HERMES_SKILL_CONTENT,
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            result = _patch_skill(
+                "hermes-agent",
+                "Do the thing.",
+                "Must not be written.",
+            )
+
+        assert result["success"] is False
+        assert "ambiguous" in result["error"]
+        assert "Must not be written." not in (canonical_dir / "SKILL.md").read_text()
+        assert "Must not be written." not in (legacy_dir / "SKILL.md").read_text()
 
     def test_patch_skill_not_found(self, tmp_path):
         with _skill_dir(tmp_path):
@@ -944,6 +1225,160 @@ class TestExternalSkillMutations:
         assert result["success"] is False
         assert "pinned" in result["error"].lower()
 
+    def test_category_qualified_background_patch_uses_bare_ownership_key(
+        self, tmp_path
+    ):
+        from tools.skill_provenance import (
+            BACKGROUND_REVIEW,
+            reset_current_write_origin,
+            set_current_write_origin,
+        )
+        from tools.skill_manager_tool import mark_background_review_skill_read
+
+        skill_dir = tmp_path / "category" / "bundled"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            VALID_SKILL_CONTENT.replace("name: test-skill", "name: bundled"),
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            mark_background_review_skill_read(skill_dir / "SKILL.md")
+            token = set_current_write_origin(BACKGROUND_REVIEW)
+            try:
+                with (
+                    patch("tools.skill_usage.get_record", return_value={"pinned": False}),
+                    patch("tools.skill_usage.is_protected_builtin", return_value=False),
+                    patch("tools.skill_usage.is_hub_installed", return_value=False),
+                    patch(
+                        "tools.skill_usage.is_bundled",
+                        side_effect=lambda name: name == "bundled",
+                    ),
+                ):
+                    raw = skill_manage(
+                        action="patch",
+                        name="category:bundled",
+                        old_string="Do the thing.",
+                        new_string="Must not be written.",
+                    )
+            finally:
+                reset_current_write_origin(token)
+
+        result = json.loads(raw)
+        assert result["success"] is False
+        assert "bundled" in result["error"].lower()
+        assert "Must not be written." not in (
+            skill_dir / "SKILL.md"
+        ).read_text(encoding="utf-8")
+
+    def test_category_qualified_mutation_uses_bare_telemetry_key(self, tmp_path):
+        skill_dir = tmp_path / "category" / "my-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            VALID_SKILL_CONTENT.replace("name: test-skill", "name: my-skill"),
+            encoding="utf-8",
+        )
+
+        with (
+            _skill_dir(tmp_path),
+            patch("tools.skill_usage.bump_patch") as bump_patch,
+        ):
+            result = json.loads(
+                skill_manage(
+                    action="patch",
+                    name="category:my-skill",
+                    old_string="Do the thing.",
+                    new_string="Do the new thing.",
+                )
+            )
+
+        assert result["success"] is True
+        bump_patch.assert_called_once_with("my-skill")
+
+    def test_category_qualified_hard_delete_forgets_bare_telemetry_key(
+        self, tmp_path
+    ):
+        skill_dir = tmp_path / "category" / "my-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            VALID_SKILL_CONTENT.replace("name: test-skill", "name: my-skill"),
+            encoding="utf-8",
+        )
+
+        with (
+            _skill_dir(tmp_path),
+            patch("tools.skill_usage.forget") as forget,
+        ):
+            result = json.loads(
+                skill_manage(action="delete", name="category/my-skill")
+            )
+
+        assert result["success"] is True
+        forget.assert_called_once_with("my-skill")
+
+    def test_category_qualified_background_archive_rejects_duplicate_identity(
+        self, tmp_path
+    ):
+        for category in ("category-a", "category-b"):
+            skill_dir = tmp_path / category / "duplicate"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                VALID_SKILL_CONTENT.replace(
+                    "name: test-skill",
+                    "name: duplicate",
+                ),
+                encoding="utf-8",
+            )
+        umbrella = tmp_path / "umbrella"
+        umbrella.mkdir()
+        (umbrella / "SKILL.md").write_text(
+            VALID_SKILL_CONTENT.replace("name: test-skill", "name: umbrella"),
+            encoding="utf-8",
+        )
+
+        with (
+            _skill_dir(tmp_path),
+            patch("tools.skill_usage._skills_dir", return_value=tmp_path),
+            patch("tools.skill_provenance.is_background_review", return_value=True),
+        ):
+            result = _delete_skill(
+                "category-a/duplicate",
+                absorbed_into="umbrella",
+            )
+
+        assert result["success"] is False
+        assert "multiple categorized skills" in result["error"]
+        assert (tmp_path / "category-a" / "duplicate" / "SKILL.md").is_file()
+        assert (tmp_path / "category-b" / "duplicate" / "SKILL.md").is_file()
+        assert not (tmp_path / ".archive").exists()
+
+    def test_duplicate_identity_foreground_delete_preserves_shared_telemetry(
+        self, tmp_path
+    ):
+        for category in ("category-a", "category-b"):
+            skill_dir = tmp_path / category / "duplicate"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                VALID_SKILL_CONTENT.replace(
+                    "name: test-skill",
+                    "name: duplicate",
+                ),
+                encoding="utf-8",
+            )
+
+        with (
+            _skill_dir(tmp_path),
+            patch("tools.skill_usage.forget") as forget,
+        ):
+            result = json.loads(
+                skill_manage(action="delete", name="category-a/duplicate")
+            )
+
+        assert result["success"] is True
+        assert not (tmp_path / "category-a" / "duplicate").exists()
+        assert (tmp_path / "category-b" / "duplicate" / "SKILL.md").is_file()
+        forget.assert_not_called()
+
     def test_background_review_unpinned_skill_not_blocked_by_pin_guard(self, tmp_path):
         """The pin guard must not over-block: an unpinned agent-owned skill is
         still writable by the review fork."""
@@ -1039,6 +1474,28 @@ class TestPinnedGuard:
         assert "oc curator unpin my-skill" in result["error"]
         # Skill still exists
         assert (tmp_path / "my-skill" / "SKILL.md").exists()
+
+    @pytest.mark.parametrize(
+        "qualified_name",
+        ("category/my-skill", "category:my-skill"),
+    )
+    def test_category_qualified_delete_refuses_bare_identity_pin(
+        self, tmp_path, qualified_name
+    ):
+        skill_dir = tmp_path / "category" / "my-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            VALID_SKILL_CONTENT.replace("name: test-skill", "name: my-skill"),
+            encoding="utf-8",
+        )
+
+        with _skill_dir(tmp_path):
+            with self._pin("my-skill"):
+                result = _delete_skill(qualified_name)
+
+        assert result["success"] is False
+        assert "pinned" in result["error"].lower()
+        assert (skill_dir / "SKILL.md").exists()
 
     def test_write_file_allowed_when_pinned(self, tmp_path):
         with _skill_dir(tmp_path):

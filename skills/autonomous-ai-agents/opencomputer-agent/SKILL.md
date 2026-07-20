@@ -145,7 +145,7 @@ opencomputer mcp configure NAME   Toggle tool selection
 
 How the built-in MCP client connects servers (stdio/HTTP), auto-discovers
 their tools, and exposes them as first-class tools, plus catalog install
-(`opencomputer mcp install <name>`): `skill_view(name="hermes-agent", file_path="references/native-mcp.md")`.
+(`opencomputer mcp install <name>`): `skill_view(name="opencomputer-agent", file_path="references/native-mcp.md")`.
 
 ### Gateway (Messaging Platforms)
 
@@ -196,7 +196,7 @@ opencomputer webhook test NAME    Send a test POST
 ```
 
 Full setup, route config, payload templating, and event-driven agent-run
-patterns: `skill_view(name="hermes-agent", file_path="references/webhooks.md")`.
+patterns: `skill_view(name="opencomputer-agent", file_path="references/webhooks.md")`.
 
 ### Profiles
 

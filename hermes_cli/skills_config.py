@@ -13,6 +13,7 @@ Config stored in ~/.hermes/config.yaml under:
 """
 from typing import List, Optional, Set
 
+from agent.skill_utils import canonical_skill_name
 from hermes_cli.config import cfg_get, load_config, save_config
 from hermes_cli.colors import Colors, color
 from hermes_cli.platforms import PLATFORMS as _PLATFORMS
@@ -52,23 +53,30 @@ def get_disabled_skills(config: dict, platform: Optional[str] = None) -> Set[str
     skills_cfg = config.get("skills") or {}
     if not isinstance(skills_cfg, dict):
         return set()
-    global_disabled = _normalize_skill_names(skills_cfg.get("disabled"))
+    global_disabled = {
+        canonical_skill_name(name)
+        for name in _normalize_skill_names(skills_cfg.get("disabled"))
+    }
     if platform is None:
         return global_disabled
     platform_disabled = cfg_get(skills_cfg, "platform_disabled", platform)
     if platform_disabled is None:
         return global_disabled
-    return global_disabled | _normalize_skill_names(platform_disabled)
+    return global_disabled | {
+        canonical_skill_name(name)
+        for name in _normalize_skill_names(platform_disabled)
+    }
 
 
 def save_disabled_skills(config: dict, disabled: Set[str], platform: Optional[str] = None):
     """Persist disabled skill names to config."""
+    canonical_disabled = {canonical_skill_name(name) for name in disabled}
     config.setdefault("skills", {})
     if platform is None:
-        config["skills"]["disabled"] = sorted(disabled)
+        config["skills"]["disabled"] = sorted(canonical_disabled)
     else:
         config["skills"].setdefault("platform_disabled", {})
-        config["skills"]["platform_disabled"][platform] = sorted(disabled)
+        config["skills"]["platform_disabled"][platform] = sorted(canonical_disabled)
     save_config(config)
 
 

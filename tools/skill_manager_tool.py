@@ -42,6 +42,7 @@ import contextvars as _ctxvars
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.skill_utils import canonical_skill_name
 from hermes_constants import get_hermes_home, display_hermes_home
 from utils import atomic_replace, is_truthy_value
 from hermes_cli.config import cfg_get
@@ -313,6 +314,17 @@ def _background_review_write_guard(
     except Exception:
         return None
 
+    duplicate = _find_skill(name)
+    if duplicate and duplicate.get("error"):
+        return {
+            "success": False,
+            "error": (
+                f"Refusing background curator {action} for skill '{name}': "
+                "multiple categorized skills share this telemetry identity. "
+                "Rename the duplicates before autonomous maintenance."
+            ),
+        }
+
     # Pin must be respected by autonomous maintenance. The curator already
     # skips pinned skills from every auto-transition; the background review
     # fork is the same kind of autonomous, no-user-present actor, so it must
@@ -415,7 +427,13 @@ def _background_review_preflight(action: str, name: str) -> Optional[Dict[str, A
     existing = _find_skill(name)
     if not existing:
         return None
-    return _background_review_write_guard(name, existing["path"], action)
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
+    return _background_review_write_guard(
+        _existing_skill_identity(existing),
+        existing["path"],
+        action,
+    )
 
 
 def _curator_consolidation_delete_guard(
@@ -560,6 +578,74 @@ def _validate_frontmatter(content: str) -> Optional[str]:
     return None
 
 
+_RESERVED_CANONICAL_SKILL_NAMES = frozenset(
+    {canonical_skill_name("hermes-agent")}
+)
+
+
+def _normalize_reserved_skill_identity(
+    name: str,
+    content: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Bind reserved skill frontmatter to its canonical on-disk identity."""
+    end_match = re.search(r'\n---\s*\n', content[3:])
+    if not end_match:
+        return None, "SKILL.md frontmatter is not closed."
+    yaml_content = content[3:end_match.start() + 3]
+    try:
+        parsed = yaml.safe_load(yaml_content)
+    except yaml.YAMLError as exc:
+        return None, f"YAML frontmatter parse error: {exc}"
+    declared = parsed.get("name") if isinstance(parsed, dict) else None
+    if not isinstance(declared, str) or not declared.strip():
+        if name in _RESERVED_CANONICAL_SKILL_NAMES:
+            return None, "Frontmatter 'name' must be a non-empty string."
+        return content, None
+
+    declared = declared.strip()
+    declared_canonical = canonical_skill_name(declared)
+    if (
+        declared_canonical in _RESERVED_CANONICAL_SKILL_NAMES
+        and name != declared_canonical
+    ):
+        return None, (
+            f"Frontmatter name '{declared}' claims reserved skill identity "
+            f"'{declared_canonical}', but the requested skill is '{name}'."
+        )
+    if name not in _RESERVED_CANONICAL_SKILL_NAMES:
+        return content, None
+
+    if declared_canonical != name:
+        return None, (
+            f"Frontmatter name '{declared}' does not match reserved skill "
+            f"identity '{name}'."
+        )
+    if declared == name:
+        return content, None
+
+    matches = list(re.finditer(r"(?m)^name\s*:[^\n]*$", yaml_content))
+    if len(matches) != 1:
+        return None, (
+            "Legacy skill aliases require one simple top-level frontmatter "
+            "'name:' field so it can be canonicalized safely."
+        )
+    match = matches[0]
+    rewritten_yaml = (
+        yaml_content[:match.start()]
+        + f"name: {name}"
+        + yaml_content[match.end():]
+    )
+    normalized = (
+        content[:3]
+        + rewritten_yaml
+        + content[end_match.start() + 3:]
+    )
+    validation_error = _validate_frontmatter(normalized)
+    if validation_error:
+        return None, validation_error
+    return normalized, None
+
+
 def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[str]:
     """Check that content doesn't exceed the character limit for agent writes.
 
@@ -577,9 +663,23 @@ def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[st
 
 def _resolve_skill_dir(name: str, category: str = None) -> Path:
     """Build the directory path for a new skill, optionally under a category."""
+    name = canonical_skill_name(name)
     if category:
         return _skills_dir() / category / name
     return _skills_dir() / name
+
+
+def _canonical_local_skill_lookup(name: str) -> str:
+    """Canonicalize a local category-qualified skill mutation target."""
+    value = name.strip()
+    if "/" not in value and value.count(":") == 1:
+        category, leaf = value.split(":", 1)
+        if category and leaf:
+            value = f"{category}/{leaf}"
+    prefix, separator, leaf = value.rpartition("/")
+    if not separator:
+        return canonical_skill_name(value)
+    return f"{prefix}/{canonical_skill_name(leaf)}"
 
 
 def _find_skill(name: str) -> Optional[Dict[str, Any]]:
@@ -591,15 +691,55 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
     {"path": Path} or None.
     """
     from agent.skill_utils import get_all_skills_dirs, is_excluded_skill_path
+    name = _canonical_local_skill_lookup(name)
+    qualified = "/" in name
+    matches: List[Path] = []
     for skills_dir in get_all_skills_dirs():
         if not skills_dir.exists():
             continue
         for skill_md in skills_dir.rglob("SKILL.md"):
             if is_excluded_skill_path(skill_md):
                 continue
-            if skill_md.parent.name == name:
-                return {"path": skill_md.parent}
-    return None
+            try:
+                relative_name = _canonical_local_skill_lookup(
+                    skill_md.parent.relative_to(skills_dir).as_posix()
+                )
+            except ValueError:
+                continue
+            if (
+                qualified
+                and relative_name == name
+                or not qualified
+                and canonical_skill_name(skill_md.parent.name) == name
+            ):
+                matches.append(skill_md.parent)
+    if len(matches) > 1:
+        paths = ", ".join(sorted(str(path) for path in matches))
+        return {
+            "error": (
+                f"Skill alias '{name}' is ambiguous across multiple installations: "
+                f"{paths}. Remove or rename the duplicate before modifying it."
+            ),
+            "name": name,
+        }
+    if not matches:
+        return None
+    return {
+        "path": matches[0],
+        "name": name,
+        "identity": canonical_skill_name(matches[0].name),
+    }
+
+
+def _existing_skill_identity(existing: Dict[str, Any]) -> str:
+    """Return the bare telemetry/protection identity for a resolved skill."""
+    identity = existing.get("identity")
+    if isinstance(identity, str) and identity:
+        return canonical_skill_name(identity)
+    path = existing.get("path")
+    if not isinstance(path, Path):
+        raise ValueError("resolved skill omitted its filesystem identity")
+    return canonical_skill_name(path.name)
 
 
 def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
@@ -611,6 +751,7 @@ def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
     when profile discovery fails — fail-quiet, the caller falls back to
     the plain "not found" error).
     """
+    name = canonical_skill_name(name)
     matches: List[Tuple[str, Path]] = []
     try:
         from hermes_constants import get_default_hermes_root
@@ -661,7 +802,7 @@ def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
             for skill_md in skills_dir.rglob("SKILL.md"):
                 if is_excluded_skill_path(skill_md):
                     continue
-                if skill_md.parent.name == name:
+                if canonical_skill_name(skill_md.parent.name) == name:
                     matches.append((profile_name, skill_md.parent))
                     break  # one match per profile is enough
         except OSError:
@@ -677,6 +818,7 @@ def _skill_not_found_error(name: str, suffix: str = "") -> str:
     (e.g. ``" Create it first with action='create'."``).
     """
     from agent.file_safety import _resolve_active_profile_name
+    name = canonical_skill_name(name)
     active = _resolve_active_profile_name()
     base = f"Skill '{name}' not found in active profile '{active}'."
 
@@ -792,6 +934,7 @@ def _atomic_write_text(file_path: Path, content: str, encoding: str = "utf-8") -
 
 def _create_skill(name: str, content: str, category: str = None) -> Dict[str, Any]:
     """Create a new user skill with SKILL.md content."""
+    name = canonical_skill_name(name)
     # Validate name
     err = _validate_name(name)
     if err:
@@ -805,6 +948,10 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
     err = _validate_frontmatter(content)
     if err:
         return {"success": False, "error": err}
+    content, err = _normalize_reserved_skill_identity(name, content)
+    if err:
+        return {"success": False, "error": err}
+    assert content is not None
 
     err = _validate_content_size(content)
     if err:
@@ -813,6 +960,8 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
     # Check for name collisions across all directories
     existing = _find_skill(name)
     if existing:
+        if existing.get("error"):
+            return {"success": False, "error": existing["error"]}
         return {
             "success": False,
             "error": f"A skill named '{name}' already exists at {existing['path']}."
@@ -860,9 +1009,15 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
 
 def _edit_skill(name: str, content: str) -> Dict[str, Any]:
     """Replace the SKILL.md of any existing skill (full rewrite)."""
+    name = _canonical_local_skill_lookup(name)
     err = _validate_frontmatter(content)
     if err:
         return {"success": False, "error": err}
+    identity_name = canonical_skill_name(name.rsplit("/", 1)[-1])
+    content, err = _normalize_reserved_skill_identity(identity_name, content)
+    if err:
+        return {"success": False, "error": err}
+    assert content is not None
 
     err = _validate_content_size(content)
     if err:
@@ -871,13 +1026,16 @@ def _edit_skill(name: str, content: str) -> Dict[str, Any]:
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
-    guard = _background_review_write_guard(name, existing["path"], "edit")
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
+    identity = _existing_skill_identity(existing)
+    guard = _background_review_write_guard(identity, existing["path"], "edit")
     if guard:
         return guard
 
     skill_md = existing["path"] / "SKILL.md"
     read_guard = _background_review_read_before_write_guard(
-        name, skill_md, "edit", "SKILL.md"
+        identity, skill_md, "edit", "SKILL.md"
     )
     if read_guard:
         return read_guard
@@ -923,6 +1081,7 @@ def _patch_skill(
     Defaults to SKILL.md. Use file_path to patch a supporting file instead.
     Requires a unique match unless replace_all is True.
     """
+    name = _canonical_local_skill_lookup(name)
     if not old_string:
         return {"success": False, "error": "old_string is required for 'patch'."}
     if new_string is None:
@@ -931,9 +1090,12 @@ def _patch_skill(
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
 
     skill_dir = existing["path"]
-    guard = _background_review_write_guard(name, skill_dir, "patch")
+    identity = _existing_skill_identity(existing)
+    guard = _background_review_write_guard(identity, skill_dir, "patch")
     if guard:
         return guard
 
@@ -954,7 +1116,7 @@ def _patch_skill(
         return {"success": False, "error": f"File not found: {target.relative_to(skill_dir)}"}
 
     read_guard = _background_review_read_before_write_guard(
-        name,
+        identity,
         target,
         "patch",
         "SKILL.md" if not file_path else file_path,
@@ -1002,6 +1164,16 @@ def _patch_skill(
                 "success": False,
                 "error": f"Patch would break SKILL.md structure: {err}",
             }
+        identity_name = canonical_skill_name(name.rsplit("/", 1)[-1])
+        new_content, err = _normalize_reserved_skill_identity(
+            identity_name, new_content
+        )
+        if err:
+            return {
+                "success": False,
+                "error": f"Patch would break SKILL.md identity: {err}",
+            }
+        assert new_content is not None
 
     original_content = content  # for rollback
     _atomic_write_text(target, new_content)
@@ -1039,18 +1211,21 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
-    guard = _background_review_write_guard(name, existing["path"], "delete")
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
+    identity = _existing_skill_identity(existing)
+    guard = _background_review_write_guard(identity, existing["path"], "delete")
     if guard:
         return guard
 
     # Fail closed on unverified deletes during the curator consolidation pass.
     # A bare prune (no absorbed_into) from the LLM umbrella pass is the
     # fail-open behavior reported in #29912 — refuse it; keep the skill active.
-    fail_closed = _curator_consolidation_delete_guard(name, absorbed_into)
+    fail_closed = _curator_consolidation_delete_guard(identity, absorbed_into)
     if fail_closed:
         return fail_closed
 
-    pinned_err = _pinned_guard(name)
+    pinned_err = _pinned_guard(identity)
     if pinned_err:
         return {"success": False, "error": pinned_err}
 
@@ -1075,6 +1250,15 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
                 "error": (
                     f"absorbed_into='{target_name}' does not exist. "
                     f"Create or patch the umbrella skill first, then retry the delete."
+                ),
+            }
+        if target.get("error"):
+            return {"success": False, "error": target["error"]}
+        if target["path"] == existing["path"]:
+            return {
+                "success": False,
+                "error": (
+                    f"absorbed_into='{target_name}' cannot equal the skill being deleted."
                 ),
             }
 
@@ -1102,7 +1286,7 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
     if curator_pass:
         try:
             from tools.skill_usage import archive_skill
-            ok, archive_msg = archive_skill(name)
+            ok, archive_msg = archive_skill(identity, skill_dir=skill_dir)
         except Exception as e:
             return {"success": False, "error": f"failed to archive '{name}': {e}"}
         if not ok:
@@ -1156,7 +1340,14 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name, " Create it first with action='create'.")}
-    guard = _background_review_write_guard(name, existing["path"], "write_file")
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
+    identity = _existing_skill_identity(existing)
+    guard = _background_review_write_guard(
+        identity,
+        existing["path"],
+        "write_file",
+    )
     if guard:
         return guard
 
@@ -1166,7 +1357,7 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
     assert target is not None
     if target.exists():
         read_guard = _background_review_read_before_write_guard(
-            name, target, "write_file", file_path
+            identity, target, "write_file", file_path
         )
         if read_guard:
             return read_guard
@@ -1200,9 +1391,12 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
+    if existing.get("error"):
+        return {"success": False, "error": existing["error"]}
 
     skill_dir = existing["path"]
-    guard = _background_review_write_guard(name, skill_dir, "remove_file")
+    identity = _existing_skill_identity(existing)
+    guard = _background_review_write_guard(identity, skill_dir, "remove_file")
     if guard:
         return guard
 
@@ -1226,7 +1420,7 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
         }
 
     read_guard = _background_review_read_before_write_guard(
-        name, target, "remove_file", file_path
+        identity, target, "remove_file", file_path
     )
     if read_guard:
         return read_guard
@@ -1334,6 +1528,12 @@ def skill_manage(
 
     Returns JSON string with results.
     """
+    if action == "create":
+        name = canonical_skill_name(name)
+    else:
+        name = _canonical_local_skill_lookup(name)
+    if absorbed_into:
+        absorbed_into = _canonical_local_skill_lookup(absorbed_into)
     preflight = _background_review_preflight(action, name)
     if preflight is not None:
         return json.dumps(preflight, ensure_ascii=False)
@@ -1350,6 +1550,15 @@ def skill_manage(
     )
     if gate_result is not None:
         return gate_result
+
+    telemetry_identity: Optional[str] = name
+    if action != "create":
+        telemetry_target = _find_skill(name)
+        if telemetry_target and not telemetry_target.get("error"):
+            telemetry_identity = _existing_skill_identity(telemetry_target)
+            duplicate = _find_skill(telemetry_identity)
+            if duplicate and duplicate.get("error"):
+                telemetry_identity = None
 
     if action == "create":
         if not content:
@@ -1405,13 +1614,14 @@ def skill_manage(
                 if is_background_review():
                     mark_agent_created(name)
             elif action in {"patch", "edit", "write_file", "remove_file"}:
-                bump_patch(name)
+                if telemetry_identity:
+                    bump_patch(telemetry_identity)
             elif action == "delete":
                 # A recoverable curator archive (routed through archive_skill)
                 # keeps its usage record as STATE_ARCHIVED so `hermes curator
                 # status`/`restore` still see it. Only a hard delete forgets.
-                if not result.get("_archived"):
-                    forget(name)
+                if not result.get("_archived") and telemetry_identity:
+                    forget(telemetry_identity)
         except Exception:
             pass
 
