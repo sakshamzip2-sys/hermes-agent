@@ -483,6 +483,52 @@ class TestBuildSkillsSystemPrompt:
         assert explicit_index == legacy_fallback
         assert "<available_skills>" in explicit_index
 
+    def test_index_omitted_when_toolset_cannot_view_skills(
+        self, monkeypatch, tmp_path
+    ):
+        # The index says "here are the skills, load one with skill_view". A
+        # toolset that has skill_search but no skill_view cannot act on it, so
+        # emitting tens of KB of skill inventory is pure token cost plus an
+        # inventory disclosure (ISS-SEC2).
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skills_dir = tmp_path / "skills" / "coding" / "python-debug"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
+        )
+
+        result = build_skills_system_prompt(
+            available_tools={"skill_search"},
+            discovery_mode="index",
+        )
+
+        assert result == ""
+        assert "<available_skills>" not in result
+        assert "skill_view" not in result
+
+    def test_index_still_emitted_when_skill_view_available(
+        self, monkeypatch, tmp_path
+    ):
+        # Counterpart to the guard above: the legacy index must survive for a
+        # toolset that CAN load a skill, including tool sets that never pass
+        # available_tools at all.
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skills_dir = tmp_path / "skills" / "coding" / "python-debug"
+        skills_dir.mkdir(parents=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
+        )
+
+        with_view = build_skills_system_prompt(
+            available_tools={"skill_search", "skill_view"},
+            discovery_mode="index",
+        )
+        unknown_tools = build_skills_system_prompt(discovery_mode="index")
+
+        assert "<available_skills>" in with_view
+        assert "python-debug" in with_view
+        assert "<available_skills>" in unknown_tools
+
     def test_restricted_toolset_falls_back_to_index(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         skills_dir = tmp_path / "skills" / "coding" / "python-debug"
@@ -1498,6 +1544,13 @@ class TestSkillShouldShow:
 
 
 class TestBuildSkillsSystemPromptConditional:
+    """Toolset-conditional skill visibility in the legacy index.
+
+    Every case here passes skill_view in available_tools: the index is only
+    emitted to a tool set that can actually load a skill (ISS-SEC2), and the
+    subject under test is the *toolset* condition, not that gate.
+    """
+
     @pytest.fixture(autouse=True)
     def _clear_skills_cache(self):
         from agent.prompt_builder import clear_skills_system_prompt_cache
@@ -1513,7 +1566,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: duckduckgo\ndescription: Free web search\nmetadata:\n  hermes:\n    fallback_for_toolsets: [web]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets={"web"},
         )
         assert "duckduckgo" not in result
@@ -1526,7 +1579,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: duckduckgo\ndescription: Free web search\nmetadata:\n  hermes:\n    fallback_for_toolsets: [web]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "duckduckgo" in result
@@ -1539,7 +1592,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: openhue\ndescription: Hue lights\nmetadata:\n  hermes:\n    requires_toolsets: [terminal]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "openhue" not in result
@@ -1552,7 +1605,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: openhue\ndescription: Hue lights\nmetadata:\n  hermes:\n    requires_toolsets: [terminal]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets={"terminal"},
         )
         assert "openhue" in result
@@ -1565,7 +1618,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: notes\ndescription: Take notes\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "notes" in result
@@ -1591,7 +1644,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: safe-skill\ndescription: Survives null metadata\nmetadata:\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "safe-skill" in result
@@ -1605,7 +1658,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: nested-null\ndescription: Null hermes key\nmetadata:\n  hermes:\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "nested-null" in result

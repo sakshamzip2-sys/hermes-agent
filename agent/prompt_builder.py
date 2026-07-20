@@ -1519,8 +1519,9 @@ def build_skills_system_prompt(
     """Build lazy skill guidance or the compatibility skill index.
 
     Lazy discovery is used when configured and ``skill_search`` is available.
-    Restricted toolsets without ``skill_search`` automatically retain the
-    legacy index so skill discovery never disappears.
+    Restricted toolsets without ``skill_search`` retain the legacy index so
+    skill discovery never disappears — but only when they can actually load a
+    skill: a known tool set lacking ``skill_view`` gets nothing at all.
 
     The legacy index uses a two-layer cache:
       1. In-process LRU dict keyed by (skills_dir, tools, toolsets, hidden)
@@ -1603,6 +1604,15 @@ def build_skills_system_prompt(
             f"{skill_manage_instruction}\n"
             "</skill_discovery>"
         )
+
+    # The legacy index exists to say "here are the skills, load one with
+    # skill_view". A toolset without skill_view cannot act on it, so the index
+    # would be pure cost: tens of KB of prompt plus an inventory disclosure,
+    # ending in an instruction to call a tool the model does not have. Emit
+    # nothing instead. ``available_tools is None`` stays the compatibility case
+    # (direct callers that prove nothing about their tools keep the old index).
+    if available_tools is not None and "skill_view" not in available_tools:
+        return ""
 
     skills_dir = get_skills_dir()
     external_dirs = get_all_skills_dirs()[1:]  # skip local (index 0)
