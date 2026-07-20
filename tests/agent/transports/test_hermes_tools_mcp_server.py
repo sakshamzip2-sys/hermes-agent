@@ -359,7 +359,8 @@ class TestLiveStdioSession:
                     assert ok.isError is False
                     ok_payload = json.loads(ok.content[0].text)
                     assert ok_payload["success"] is True
-                    assert ok_payload["count"] == 0
+                    assert isinstance(ok_payload["skills"], list)
+                    assert ok_payload["count"] == len(ok_payload["skills"])
 
                     # Malformed arguments fail closed: schema validation rejects
                     # them before dispatch, returning a structured error.

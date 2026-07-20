@@ -1066,8 +1066,13 @@ def skills_list(category: str = None, task_id: str = None) -> str:
         JSON string with minimal skill info: name, description, category
     """
     try:
-        # Inventory is the union of local/external and enabled plugin skills.
-        # Qualified plugin names keep the two namespaces unambiguous.
+        active_skills_dir = _skills_dir()
+        if not active_skills_dir.exists():
+            active_skills_dir.mkdir(parents=True, exist_ok=True)
+
+        # Explicit inventory includes every model-visible skill source. Plugin
+        # skills retain their qualified names so they remain unambiguous and
+        # directly loadable with skill_view.
         all_skills = _find_all_skills() + _find_plugin_skills()
 
         if not all_skills:

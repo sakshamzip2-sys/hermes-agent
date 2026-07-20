@@ -76,9 +76,10 @@ You can also trigger skills through natural conversation — ask Hermes to use a
 
 Skills use a token-efficient loading pattern. The agent doesn't load everything at once:
 
-1. **`skills_list()`** — compact list of all skills (~3k tokens). Loaded at session start.
-2. **`skill_view(name)`** — full SKILL.md content for one skill. Loaded when the agent decides it needs that skill.
-3. **`skill_view(name, file_path)`** — a specific reference file within the skill. Only loaded if needed.
+1. **`skill_search(query)`** — compact matching metadata, used once for an actionable task that may benefit from a skill.
+2. **`skills_list()`** — complete filtered inventory, used only when you explicitly ask for skill names, categories, or counts.
+3. **`skill_view(name)`** — full SKILL.md content for one skill. Loaded when the agent decides it needs that skill.
+4. **`skill_view(name, file_path)`** — a specific reference file within the skill. Only loaded if needed.
 
 This means skills don't cost tokens until they're actually used.
 
@@ -133,7 +134,10 @@ skill_view("superpowers:writing-plans")
 skill_view("writing-plans")
 ```
 
-Plugin skills are **not** listed in the system prompt and don't appear in `skills_list`. They're opt-in — load them explicitly when you know a plugin provides one. When loaded, the agent sees a banner listing sibling skills from the same plugin.
+Plugin skills are **not** listed in the system prompt. They appear by qualified
+name in `skill_search` results and in the explicit `skills_list` inventory, and
+load on demand through `skill_view`. When loaded, the agent sees a banner
+listing sibling skills from the same plugin.
 
 For how to ship skills in your own plugin, see [Build a Hermes Plugin → Bundle skills](/developer-guide/plugins#bundle-skills).
 
