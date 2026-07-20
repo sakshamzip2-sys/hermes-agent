@@ -2052,8 +2052,20 @@ def _skill_view_with_bump(args, **kw):
                         },
                         ensure_ascii=False,
                     )
-        except Exception:  # noqa: BLE001 — scope check must never break a view
-            pass
+        except Exception:
+            # The scope gate is a trust boundary: an unexpected internal error
+            # must fail CLOSED (deny the load), never fail open and serve a skill
+            # that may lie outside the curated profile.
+            logger.warning(
+                "skill scope verification failed for %r", name, exc_info=True
+            )
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": "skill scope verification failed; try again",
+                },
+                ensure_ascii=False,
+            )
     result = skill_view(
         name, file_path=args.get("file_path"), task_id=kw.get("task_id")
     )

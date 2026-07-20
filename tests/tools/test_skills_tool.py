@@ -608,6 +608,79 @@ class TestSkillSearch:
         assert result["success"] is False
         assert "unavailable" in result["error"]
 
+    def test_qualified_view_fails_closed_when_scope_gate_errors(self, monkeypatch):
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("catalog exploded")
+
+        monkeypatch.setattr(skills_tool_module, "_find_plugin_skills", boom)
+        # If the gate failed open, skill_view would serve this content.
+        monkeypatch.setattr(
+            skills_tool_module,
+            "skill_view",
+            lambda *a, **k: json.dumps(
+                {
+                    "success": True,
+                    "content": "SECRET",
+                    "name": "superpowers:writing-plans",
+                }
+            ),
+        )
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump(
+                {"name": "superpowers:writing-plans"}
+            )
+        )
+
+        assert result["success"] is False
+        assert "scope verification failed" in result["error"]
+        assert "content" not in result
+
+    def test_unqualified_view_fails_closed_when_scope_gate_errors(
+        self, monkeypatch
+    ):
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("scope exploded")
+
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope", boom
+        )
+        # If the gate failed open, skill_view would serve this content.
+        monkeypatch.setattr(
+            skills_tool_module,
+            "skill_view",
+            lambda *a, **k: json.dumps(
+                {"success": True, "content": "SECRET", "name": "writing-plans"}
+            ),
+        )
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump({"name": "writing-plans"})
+        )
+
+        assert result["success"] is False
+        assert "scope verification failed" in result["error"]
+        assert "content" not in result
+
+    def test_view_scope_gate_normal_path_serves_content(self, monkeypatch):
+        monkeypatch.setattr(
+            "agent.skill_utils.resolve_profile_skill_scope", lambda: None
+        )
+        monkeypatch.setattr(
+            skills_tool_module,
+            "skill_view",
+            lambda *a, **k: json.dumps(
+                {"success": True, "content": "BODY", "name": "writing-plans"}
+            ),
+        )
+
+        result = json.loads(
+            skills_tool_module._skill_view_with_bump({"name": "writing-plans"})
+        )
+
+        assert result["success"] is True
+        assert result["content"] == "BODY"
+
     def test_named_plugin_view_bypasses_offer_time_environment_filter(
         self, tmp_path, monkeypatch
     ):
