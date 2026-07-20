@@ -2106,11 +2106,16 @@ def _claude_failure_detail(completed: subprocess.CompletedProcess[str]) -> str:
     raw = completed.stderr.strip() or completed.stdout.strip()
     if not raw:
         return "no diagnostic output"
-    if len(raw) <= 16384:
-        bounded = raw
+    redacted_raw = redact_evaluation_text(raw)
+    if len(redacted_raw) <= 16384:
+        bounded = redacted_raw
     else:
         marker = "\n...[diagnostic stream truncated]...\n"
-        bounded = raw[:4096] + marker + raw[-(16384 - 4096 - len(marker)) :]
+        bounded = (
+            redacted_raw[:4096]
+            + marker
+            + redacted_raw[-(16384 - 4096 - len(marker)) :]
+        )
     try:
         payload = json.loads(bounded)
     except json.JSONDecodeError:
