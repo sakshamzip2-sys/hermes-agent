@@ -2106,7 +2106,11 @@ def _claude_failure_detail(completed: subprocess.CompletedProcess[str]) -> str:
     raw = completed.stderr.strip() or completed.stdout.strip()
     if not raw:
         return "no diagnostic output"
-    bounded = raw[:16384]
+    if len(raw) <= 16384:
+        bounded = raw
+    else:
+        marker = "\n...[diagnostic stream truncated]...\n"
+        bounded = raw[:4096] + marker + raw[-(16384 - 4096 - len(marker)) :]
     try:
         payload = json.loads(bounded)
     except json.JSONDecodeError:
@@ -2129,7 +2133,11 @@ def _claude_failure_detail(completed: subprocess.CompletedProcess[str]) -> str:
             )
         else:
             detail = bounded
-    return redact_evaluation_text(detail)[:4096]
+    redacted = redact_evaluation_text(detail)
+    if len(redacted) <= 4096:
+        return redacted
+    marker = "\n...[diagnostic detail truncated]...\n"
+    return redacted[:1024] + marker + redacted[-(4096 - 1024 - len(marker)) :]
 
 
 def validate_workflow_result(result: dict[str, Any], manifest: dict[str, Any]) -> None:

@@ -1672,6 +1672,33 @@ def test_claude_failure_detail_uses_stdout_and_redacts_secrets():
     assert "[REDACTED]" in detail
 
 
+def test_claude_failure_detail_retains_stream_head_and_terminal_tail():
+    completed = subprocess.CompletedProcess(
+        args=["claude"],
+        returncode=1,
+        stdout="\n".join(
+            (
+                json.dumps({"type": "system", "subtype": "init"}),
+                "x" * 20000,
+                json.dumps(
+                    {
+                        "type": "result",
+                        "subtype": "error",
+                        "terminal_reason": "workflow worker failed closed",
+                    }
+                ),
+            )
+        ),
+        stderr="",
+    )
+
+    detail = _claude_failure_detail(completed)
+
+    assert '"subtype": "init"' in detail
+    assert "workflow worker failed closed" in detail
+    assert len(detail) <= 4096
+
+
 def test_spoofed_final_json_without_workflow_trace_is_rejected(tmp_path: Path):
     rendered = tmp_path / "workflow.js"
     rendered.write_text("return { verdict: 'PASS' }\n", encoding="utf-8")
