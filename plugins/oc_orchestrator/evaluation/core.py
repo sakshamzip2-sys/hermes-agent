@@ -21,10 +21,27 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,79}$")
 _SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,79}$")
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_SECRET_KEY_PARTS = frozenset(
+    {"authorization", "cookie", "password", "secret", "token"}
+)
+_SECRET_KEY_PATTERN = (
+    r"(?:[a-z0-9]+[_-])*"
+    r"(?:api[_-]?key|authorization|cookie|password|secret|token)"
+    r"(?:[_-][a-z0-9]+)*"
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"(?im)^(?P<label>(?:set-)?cookie\s*:\s*)(?P<value>[^\r\n]*)$"
+)
 _SECRET_RE = re.compile(
-    r"(?i)(?P<key>api[_-]?key|authorization|cookie|password|secret|token)"
+    rf"(?i)(?P<label>[\"']?(?:{_SECRET_KEY_PATTERN})[\"']?)"
     r"(?P<sep>\s*[:=]\s*|\s+bearer\s+)"
-    r"(?P<value>[^\s,;\"']+|\"[^\"]*\"|'[^']*')"
+    r"(?P<value>(?:(?:bearer|basic|token)\s+)?(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*'))"
+)
+_CAMEL_SECRET_RE = re.compile(
+    r"(?P<label>[\"']?[A-Za-z0-9]*(?:Token|Secret|Password|Cookie|Authorization|ApiKey)[\"']?)"
+    r"(?P<sep>\s*[:=]\s*|\s+bearer\s+)"
+    r"(?P<value>(?:(?:bearer|basic|token)\s+)?(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*'))"
 )
 
 
@@ -41,9 +58,27 @@ def _sha256(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value)).hexdigest()
 
 
+def _is_secret_key(value: str) -> bool:
+    unquoted = value.strip("\"'")
+    canonical = _CAMEL_BOUNDARY_RE.sub("_", unquoted)
+    parts = tuple(part for part in re.split(r"[^A-Za-z0-9]+", canonical.lower()) if part)
+    return bool(
+        _SECRET_KEY_PARTS.intersection(parts)
+        or any(left == "api" and right == "key" for left, right in zip(parts, parts[1:]))
+    )
+
+
 def redact_evaluation_text(value: str) -> str:
-    return _SECRET_RE.sub(
-        lambda match: f"{match.group('key')}{match.group('sep')}[REDACTED]",
+    value = _COOKIE_HEADER_RE.sub(
+        lambda match: f"{match.group('label')}[REDACTED]",
+        value,
+    )
+    value = _SECRET_RE.sub(
+        lambda match: f"{match.group('label')}{match.group('sep')}[REDACTED]",
+        value,
+    )
+    return _CAMEL_SECRET_RE.sub(
+        lambda match: f"{match.group('label')}{match.group('sep')}[REDACTED]",
         value,
     )
 
@@ -56,7 +91,14 @@ def _redact_structure(value: Any) -> Any:
     if isinstance(value, tuple):
         return [_redact_structure(item) for item in value]
     if isinstance(value, dict):
-        return {str(key): _redact_structure(item) for key, item in value.items()}
+        return {
+            str(key): (
+                "[REDACTED]"
+                if _is_secret_key(str(key))
+                else _redact_structure(item)
+            )
+            for key, item in value.items()
+        }
     return value
 
 

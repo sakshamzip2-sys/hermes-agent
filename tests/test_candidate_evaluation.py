@@ -429,13 +429,56 @@ def test_review_receipt_redacts_secret_shaped_evidence():
         kind="review",
         candidate_code_digest=candidate.code_digest,
         context=_review_context(candidate),
-        checks=[{"name": "review", "passed": True, "evidence": "token=top-secret"}],
-        details={"log": "authorization: bearer-value"},
+        checks=[
+            {
+                "name": "review",
+                "passed": True,
+                "evidence": (
+                    'token=top-secret {"authorization":"Bearer json-secret"} '
+                    "Authorization: Basic basic-secret "
+                    "Authorization: Token token-scheme-secret\n"
+                    "Cookie: session=cookie-secret; refresh=cookie-refresh-secret\n"
+                    '{"accessToken":"camel-text-secret"}'
+                ),
+            }
+        ],
+        details={
+            "log": "authorization: bearer-value",
+            "authorization": "Bearer structured-secret",
+            "access_token": "access-token-secret",
+            "nested": {
+                "api_key": "nested-secret",
+                "refresh_token": "refresh-token-secret",
+                "client_secret": "client-secret-value",
+                "accessToken": "camel-access-secret",
+                "refreshToken": "camel-refresh-secret",
+                "clientSecret": "camel-client-secret",
+                "authToken": "camel-auth-secret",
+            },
+        },
         attestation_key=ATTESTATION_KEY,
     )
 
-    assert "top-secret" not in receipt.evidence
-    assert "bearer-value" not in receipt.evidence
+    for secret in (
+        "top-secret",
+        "json-secret",
+        "basic-secret",
+        "token-scheme-secret",
+        "cookie-secret",
+        "cookie-refresh-secret",
+        "camel-text-secret",
+        "bearer-value",
+        "structured-secret",
+        "access-token-secret",
+        "nested-secret",
+        "refresh-token-secret",
+        "client-secret-value",
+        "camel-access-secret",
+        "camel-refresh-secret",
+        "camel-client-secret",
+        "camel-auth-secret",
+    ):
+        assert secret not in receipt.evidence
     assert "[REDACTED]" in receipt.evidence
 
 

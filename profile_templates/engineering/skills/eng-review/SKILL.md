@@ -57,7 +57,8 @@ Use native read/search tools plus the pinned read-only review workflow.
    - IF the diff touches anything under the spec's OUT OF SCOPE → **BLOCKING**.
 
 4. **Run the attested workflow (tree must remain clean; this is read-only):**
-   `"$HERMES_HOME/runtime/eng_review_workflow" --repo <worktree> --repository <owner/name> --base <full-base-sha> --head <full-head-sha> --spec SPEC.md --kind review --model claude-opus-4-8 --max-budget-usd 4 --timeout 600` (timeout=660). Launcher and template come from the operator checkout, never the candidate branch. Parse verdict + `spec_sha256, workflow_sha256, model, evaluation_suite, receipt_path`; post cost + these to the blackboard. Dead or missing verifier output is unverified and blocks PASS.
+   Read the planner's exact `spec_sha256` from its card/blackboard handoff; missing or malformed means BLOCK.
+   `"$HERMES_HOME/runtime/eng_review_workflow" --repo <worktree> --repository <owner/name> --base <full-base-sha> --head <full-head-sha> --spec SPEC.md --expected-spec-sha256 <planner-spec-sha256> --kind review --model claude-opus-4-8 --max-budget-usd 8 --timeout 600` (timeout=660). Launcher and template come from the operator checkout, never the candidate branch. Parse verdict + `spec_sha256, workflow_sha256, model, evaluation_suite, receipt_path`; post cost + these to the blackboard. Dead or missing verifier output is unverified and blocks PASS.
    - **Flake adjudication:** a dead/unparseable wrapper run gets exactly one retry; **BLOCKED requires two consecutive dead runs**, and both attempts' outcomes appear in VERIFIED BY RUNNING (`WORKFLOW attempts=<1|2>`).
    - IF the workflow verdict is REVISE/REJECT/BLOCKED → adopt it (floor rule); still finish steps 5–7 cheaply to enrich the block reason, then go to step 8.
 

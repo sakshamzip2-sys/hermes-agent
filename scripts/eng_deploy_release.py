@@ -909,9 +909,23 @@ def _review_runtime_metadata(
 ) -> dict[str, object]:
     if set(executables) != set(DEFAULT_REVIEW_EXECUTABLES):
         raise RuntimeError("engineering review executable set is incomplete")
+    control_commit = _run_git(
+        [
+            "-C",
+            os.fspath(operator_root),
+            "rev-parse",
+            "--verify",
+            "HEAD^{commit}",
+        ],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", control_commit):
+        raise RuntimeError("engineering review control commit is invalid")
     payload: dict[str, object] = {
         "schema_version": 1,
         "operator_root": os.fspath(operator_root.resolve(strict=True)),
+        "approved_control_plane_commit": control_commit,
         "python_executable": os.fspath(release_python.absolute()),
     }
     for name, configured_path in executables.items():

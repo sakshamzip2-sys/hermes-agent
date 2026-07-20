@@ -53,11 +53,13 @@ First record `CARD_T0=$(date +%s)`; every deadline is measured from it.
      NOT remediated: re-BLOCK immediately, carrying the finding forward with `class: unremediated`.
      Skip re-deriving the step-4 STRIDE table when the delta outside the fix hunks is unchanged;
      spend the reclaimed time on fresh discovery in the fix hunks themselves.
-2. **Launch the attested workflow FIRST, in the background.** The command STRING is verbatim
+2. **Launch the attested workflow FIRST, in the background.** Read the planner's exact
+   `spec_sha256` from its card/blackboard handoff; missing or malformed means BLOCK. The command STRING is verbatim
    from the skeleton:
    `"$HERMES_HOME/runtime/eng_review_workflow" --repo <worktree> --repository <owner/name>
-   --base $BASE_GIT --head $HEAD_SHA --spec SPEC.md --kind security --model claude-opus-4-8
-   --max-budget-usd 5 --timeout 600`
+   --base $BASE_GIT --head $HEAD_SHA --spec SPEC.md --expected-spec-sha256 <planner-spec-sha256>
+   --kind security --model claude-opus-4-8
+   --max-budget-usd 10 --timeout 600`
    The terminal CALL wrapping that string is: `background=true, notify_on_complete=true`, and
    NO `timeout` parameter — the wrapper's own `--timeout 600` bounds it, and the T+750 join
    deadline in step 10 bounds the wait. (`background=true` without `notify_on_complete=true`
@@ -75,7 +77,7 @@ First record `CARD_T0=$(date +%s)`; every deadline is measured from it.
    manifests/lockfiles; P7 everything else. The P-classes ARE the ranking; no further scoring.
    Stay in the diff hunks; open a full file ONLY to confirm whether a sanitizer/check the hunk
    depends on actually exists.
-   - IF >96 files changed, THEN the wrapper will refuse the candidate (it enforces a 96-file
+   - IF >128 files changed, THEN the wrapper will refuse the candidate (it enforces a 128-file
      bound) and the card ends BLOCK regardless — your own pass still covers the top 10 by rank
      so the fix loop is seeded with findings, and the truncation goes in RESIDUAL RISK. Do not
      imply the card can pass.
