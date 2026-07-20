@@ -457,6 +457,87 @@ def build_manifest(
     return manifest
 
 
+def _materialize_candidate(
+    operator_repo: Path,
+    head_sha: str,
+    destination: Path,
+    *,
+    git_executable: str | Path = "git",
+) -> Path:
+    """Check out the exact candidate tree into an isolated, owner-only worktree.
+
+    The reviewer's filesystem view (``--add-dir`` Read/Glob/Grep) and its Git
+    inspection must be derived only from trusted Git objects, never from the
+    mutable operator checkout. ``build_manifest`` rejects a *dirty* operator
+    worktree, but it deliberately does not pass ``--ignored``: an ignored file
+    (matched by ``.gitignore``) can sit in the operator checkout, pass the
+    cleanliness gate, and still be readable by the reviewer through
+    ``--add-dir``. A fresh ``git worktree`` checkout of ``head_sha`` contains
+    only the committed tree, so ignored, untracked, and modified
+    operator-worktree files are structurally absent from what the reviewer
+    sees. Object reads go through the hardened ``_git`` wrapper
+    (``--no-replace-objects``, hooks/fsmonitor disabled, scrubbed ``GIT_*``
+    env), so replacement refs and host git config cannot influence the
+    checkout either.
+    """
+    _git(
+        operator_repo,
+        "worktree",
+        "add",
+        "--detach",
+        os.fspath(destination),
+        head_sha,
+        executable=git_executable,
+    )
+    os.chmod(destination, 0o700)
+    checked_out = _resolve_commit(destination, "HEAD", git_executable=git_executable)
+    if checked_out != head_sha:
+        raise ValueError("candidate checkout HEAD does not match the bound head")
+    # Defense in depth: a fresh checkout is pristine by construction; assert it
+    # so any future regression (e.g. materializing by copy) fails closed instead
+    # of silently leaking untracked/ignored operator files into the review.
+    residue = _git(
+        destination,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--ignore-submodules=none",
+        "--untracked-files=all",
+        "--ignored=matching",
+        executable=git_executable,
+    ).stdout
+    if residue:
+        raise ValueError(
+            "candidate checkout is not pristine; refusing to expose a worktree "
+            "that carries untracked or ignored files to the reviewer"
+        )
+    return destination
+
+
+def _remove_candidate(
+    operator_repo: Path,
+    destination: Path,
+    *,
+    git_executable: str | Path = "git",
+) -> None:
+    """Best-effort teardown of the ephemeral candidate worktree.
+
+    Cleanup runs on both success and failure. The enclosing
+    ``TemporaryDirectory`` deletes the files regardless; this additionally drops
+    the worktree administrative entry from the operator repository. ``check`` is
+    false so teardown never masks the original error on a failure path.
+    """
+    _git(
+        operator_repo,
+        "worktree",
+        "remove",
+        "--force",
+        os.fspath(destination),
+        check=False,
+        executable=git_executable,
+    )
+
+
 def render_workflow(
     template: str,
     manifest: dict[str, Any],
@@ -1000,103 +1081,133 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="oc-review-workflow-") as directory:
             review_directory = Path(directory)
             reviewer_git = review_directory / "review-git"
-            if not _SAFE_EXECUTABLE_RE.fullmatch(os.fspath(repo)):
-                raise ValueError("review repository path is unsafe for the command policy")
-            _write_reviewer_git_wrapper(
-                reviewer_git,
-                repo=repo,
-                git_executable=runtime.git_executable,
+            candidate_repo = review_directory / (
+                f"candidate-{os.path.basename(directory).rsplit('-', 1)[-1]}"
             )
-            rendered = render_workflow(
-                workflow_bytes.decode("utf-8"),
-                manifest,
-                git_executable=reviewer_git,
-            )
-            rendered_path = review_directory / "engineering-review.js"
-            rendered_path.write_text(rendered, encoding="utf-8")
-            rendered_path.chmod(0o600)
-            prompt = (
-                "ultracode: Use the Workflow tool to run the already-rendered workflow at "
-                f"{rendered_path}. Do not create or substitute another workflow. Return only its "
-                "structured result. The repository is read-only."
-            )
-            command = [
-                os.fspath(runtime.claude_executable),
-                "-p",
-                prompt,
-                "--model",
-                args.model,
-                "--effort",
-                "xhigh",
-                "--tools",
-                "Workflow,Read,Glob,Grep,Bash",
-                "--allowedTools",
-                "Workflow",
-                "Read",
-                "Glob",
-                "Grep",
-                f"Bash({reviewer_git} -C {repo} diff*)",
-                f"Bash({reviewer_git} -C {repo} show*)",
-                f"Bash({reviewer_git} -C {repo} status*)",
-                "--permission-mode",
-                "dontAsk",
-                "--setting-sources",
-                "local",
-                "--disable-slash-commands",
-                "--strict-mcp-config",
-                "--mcp-config",
-                '{"mcpServers":{}}',
-                "--no-chrome",
-                "--add-dir",
-                str(repo),
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--max-budget-usd",
-                str(budget),
-                "--no-session-persistence",
-            ]
-            child_env = _load_profile_env(runtime.profile_home, _CLAUDE_PROFILE_ENV_KEYS)
-            child_env.update(
-                {
-                    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-                    "HOME": os.fspath(runtime.profile_home),
-                    "HERMES_HOME": os.fspath(runtime.profile_home),
-                    "GIT_NO_REPLACE_OBJECTS": "1",
-                    "GIT_OPTIONAL_LOCKS": "0",
-                    "GIT_CONFIG_GLOBAL": os.devnull,
-                    "GIT_CONFIG_SYSTEM": os.devnull,
-                    "LANG": os.environ.get("LANG", "C.UTF-8"),
-                    "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
-                    "PATH": os.pathsep.join(
-                        dict.fromkeys((os.fspath(runtime.git_executable.parent), "/usr/bin", "/bin"))
-                    ),
-                    "TZ": os.environ.get("TZ", "UTC"),
-                }
-            )
-            completed = subprocess.run(
-                command,
-                cwd=rendered_path.parent,
-                env=child_env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=workflow_timeout,
-                check=False,
-            )
-            if completed.returncode != 0:
-                raise ValueError(
-                    f"Claude workflow failed with exit {completed.returncode}: "
-                    f"{_claude_failure_detail(completed)}"
+            try:
+                # The reviewer must never see the mutable operator checkout.
+                # Materialize the exact candidate tree from trusted Git objects
+                # into an isolated, owner-only worktree and point every reviewer
+                # surface (Git wrapper, Bash allowlist, --add-dir, workflow
+                # manifest) at it. See _materialize_candidate for why this closes
+                # the ignored-file review-influence hole.
+                _materialize_candidate(
+                    repo,
+                    manifest["head"],
+                    candidate_repo,
+                    git_executable=runtime.git_executable,
                 )
-            result, workflow_trace = parse_workflow_trace(
-                completed.stdout,
-                rendered_path=rendered_path,
-                rendered_workflow=rendered,
-                expected_cwd=rendered_path.parent,
-                minimum_agents=math.ceil(manifest["totalChangedFiles"] / _FILE_BATCH_SIZE) + 1,
-                expected_model=args.model,
-            )
+                if not _SAFE_EXECUTABLE_RE.fullmatch(os.fspath(candidate_repo)):
+                    raise ValueError(
+                        "review candidate path is unsafe for the command policy"
+                    )
+                _write_reviewer_git_wrapper(
+                    reviewer_git,
+                    repo=candidate_repo,
+                    git_executable=runtime.git_executable,
+                )
+                # ``worktree`` is a post-digest field, so repointing it to the
+                # isolated checkout binds the reviewer to Git-derived bytes
+                # without changing manifestSha256 or any receipt identity. The
+                # canonical ``manifest`` (operator worktree) is left untouched so
+                # the post-run drift re-check and the receipt stay byte-stable.
+                render_manifest = {**manifest, "worktree": str(candidate_repo)}
+                rendered = render_workflow(
+                    workflow_bytes.decode("utf-8"),
+                    render_manifest,
+                    git_executable=reviewer_git,
+                )
+                rendered_path = review_directory / "engineering-review.js"
+                rendered_path.write_text(rendered, encoding="utf-8")
+                rendered_path.chmod(0o600)
+                prompt = (
+                    "ultracode: Use the Workflow tool to run the already-rendered workflow at "
+                    f"{rendered_path}. Do not create or substitute another workflow. Return only its "
+                    "structured result. The repository is read-only."
+                )
+                command = [
+                    os.fspath(runtime.claude_executable),
+                    "-p",
+                    prompt,
+                    "--model",
+                    args.model,
+                    "--effort",
+                    "xhigh",
+                    "--tools",
+                    "Workflow,Read,Glob,Grep,Bash",
+                    "--allowedTools",
+                    "Workflow",
+                    "Read",
+                    "Glob",
+                    "Grep",
+                    f"Bash({reviewer_git} -C {candidate_repo} diff*)",
+                    f"Bash({reviewer_git} -C {candidate_repo} show*)",
+                    f"Bash({reviewer_git} -C {candidate_repo} status*)",
+                    "--permission-mode",
+                    "dontAsk",
+                    "--setting-sources",
+                    "local",
+                    "--disable-slash-commands",
+                    "--strict-mcp-config",
+                    "--mcp-config",
+                    '{"mcpServers":{}}',
+                    "--no-chrome",
+                    "--add-dir",
+                    str(candidate_repo),
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--max-budget-usd",
+                    str(budget),
+                    "--no-session-persistence",
+                ]
+                child_env = _load_profile_env(runtime.profile_home, _CLAUDE_PROFILE_ENV_KEYS)
+                child_env.update(
+                    {
+                        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+                        "HOME": os.fspath(runtime.profile_home),
+                        "HERMES_HOME": os.fspath(runtime.profile_home),
+                        "GIT_NO_REPLACE_OBJECTS": "1",
+                        "GIT_OPTIONAL_LOCKS": "0",
+                        "GIT_CONFIG_GLOBAL": os.devnull,
+                        "GIT_CONFIG_SYSTEM": os.devnull,
+                        "LANG": os.environ.get("LANG", "C.UTF-8"),
+                        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+                        "PATH": os.pathsep.join(
+                            dict.fromkeys((os.fspath(runtime.git_executable.parent), "/usr/bin", "/bin"))
+                        ),
+                        "TZ": os.environ.get("TZ", "UTC"),
+                    }
+                )
+                completed = subprocess.run(
+                    command,
+                    cwd=rendered_path.parent,
+                    env=child_env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=workflow_timeout,
+                    check=False,
+                )
+                if completed.returncode != 0:
+                    raise ValueError(
+                        f"Claude workflow failed with exit {completed.returncode}: "
+                        f"{_claude_failure_detail(completed)}"
+                    )
+                result, workflow_trace = parse_workflow_trace(
+                    completed.stdout,
+                    rendered_path=rendered_path,
+                    rendered_workflow=rendered,
+                    expected_cwd=rendered_path.parent,
+                    minimum_agents=math.ceil(manifest["totalChangedFiles"] / _FILE_BATCH_SIZE) + 1,
+                    expected_model=args.model,
+                )
+            finally:
+                _remove_candidate(
+                    repo,
+                    candidate_repo,
+                    git_executable=runtime.git_executable,
+                )
         validate_workflow_result(result, manifest)
         if build_manifest(
             repo=repo,
