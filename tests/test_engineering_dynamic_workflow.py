@@ -15,6 +15,15 @@ ENG = REPO / "profile_templates" / "engineering"
 WORKFLOW = ENG / "skills" / "eng-review" / "workflows" / "engineering-review.js"
 
 
+def _head(repo: Path) -> str:
+    return subprocess.run(
+        ("git", "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
 def _trusted_runtime_bin(tmp_path: Path) -> tuple[Path, Path]:
     trusted_bin = tmp_path / "trusted-bin"
     trusted_bin.mkdir()
@@ -148,6 +157,7 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
             {
                 "schema_version": 1,
                 "operator_root": str(operator),
+                "approved_control_plane_commit": _head(operator),
                 "python_executable": str(python),
                 "git_executable": str(git_executable),
                 "claude_executable": str(trusted_claude),
@@ -189,6 +199,22 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
         )
         assert rejected.returncode == 78
         assert "trusted engineering" in rejected.stderr
+
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    approved_commit = metadata["approved_control_plane_commit"]
+    metadata["approved_control_plane_commit"] = "0" * 40
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    metadata_path.chmod(0o600)
+    rejected = subprocess.run(
+        (str(review_launcher), "worktree-ok"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rejected.returncode == 78
+    metadata["approved_control_plane_commit"] = approved_commit
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    metadata_path.chmod(0o600)
 
     marker = tmp_path / "unbounded-status-completed"
     fake_git = runtime / "git"
@@ -347,6 +373,7 @@ def test_eval_launcher_preserves_review_attestation_key(tmp_path: Path):
             {
                 "schema_version": 1,
                 "operator_root": str(operator),
+                "approved_control_plane_commit": _head(operator),
                 "python_executable": str(python),
                 "git_executable": str(Path(shutil.which("git") or "").resolve(strict=True)),
                 "claude_executable": str(runtime / "claude"),
@@ -420,6 +447,7 @@ def test_eval_launcher_does_not_forward_caller_supplied_api_url(tmp_path: Path):
             {
                 "schema_version": 1,
                 "operator_root": str(operator),
+                "approved_control_plane_commit": _head(operator),
                 "python_executable": str(python),
                 "git_executable": str(Path(shutil.which("git") or "").resolve(strict=True)),
                 "claude_executable": str(runtime / "claude"),

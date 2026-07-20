@@ -19,6 +19,7 @@ METADATA_PAYLOAD_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_PAYLOAD"
 METADATA_KEYS = {
     "schema_version",
     "operator_root",
+    "approved_control_plane_commit",
     "python_executable",
     "git_executable",
     "claude_executable",
@@ -299,6 +300,13 @@ try:
         fail()
     control_commit = git_output(git, operator_root, "rev-parse", "--verify", "HEAD^{commit}")
     if not re.fullmatch(rb"[0-9a-f]{40}\n", control_commit):
+        fail()
+    approved_control_commit = payload.get("approved_control_plane_commit")
+    if (
+        not isinstance(approved_control_commit, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", approved_control_commit)
+        or approved_control_commit.encode("ascii") != control_commit.strip()
+    ):
         fail()
     if git_has_output(
         git,

@@ -14,6 +14,7 @@ METADATA_ENV = "OC_ENGINEERING_REVIEW_RUNTIME_METADATA"
 METADATA_KEYS = {
     "schema_version",
     "operator_root",
+    "approved_control_plane_commit",
     "python_executable",
     "git_executable",
     "claude_executable",

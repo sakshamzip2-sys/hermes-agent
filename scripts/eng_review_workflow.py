@@ -84,6 +84,7 @@ _CONTROL_PLANE_PATHS = (
 _RUNTIME_METADATA_KEYS = {
     "schema_version",
     "operator_root",
+    "approved_control_plane_commit",
     "python_executable",
     "git_executable",
     "claude_executable",
@@ -133,6 +134,7 @@ class ReviewRuntime:
     bwrap_executable: Path
     ssh_executable: Path
     scp_executable: Path
+    approved_control_plane_commit: str = ""
 
 
 def _trusted_regular_file(
@@ -272,6 +274,11 @@ def _load_operator_runtime() -> ReviewRuntime:
     if not isinstance(operator_value, str) or not Path(operator_value).is_absolute():
         raise ValueError("engineering operator root is invalid")
     operator_root = Path(operator_value)
+    approved_control_plane_commit = payload.get("approved_control_plane_commit")
+    if not isinstance(approved_control_plane_commit, str) or not _SHA_RE.fullmatch(
+        approved_control_plane_commit
+    ):
+        raise ValueError("approved review control plane commit is invalid")
     if Path(root_value).resolve(strict=True) != operator_root.resolve(strict=True):
         raise ValueError("engineering operator root metadata is not pinned")
     canonical_operator_root = operator_root.resolve(strict=True)
@@ -357,6 +364,7 @@ def _load_operator_runtime() -> ReviewRuntime:
         bwrap_executable=bwrap_executable,
         ssh_executable=ssh_executable,
         scp_executable=scp_executable,
+        approved_control_plane_commit=approved_control_plane_commit,
     )
 
 
@@ -2180,7 +2188,7 @@ def _independent_control_plane_commit(
     *,
     candidate_head: str,
 ) -> str:
-    """Bind receipts to a trusted Git commit distinct from the candidate."""
+    """Bind receipts to an operator-approved strict ancestor of the candidate."""
     result = _git(
         runtime.operator_root,
         "rev-parse",
@@ -2193,8 +2201,21 @@ def _independent_control_plane_commit(
     control_plane_commit = result.stdout.decode("ascii", errors="strict").strip()
     if not _SHA_RE.fullmatch(control_plane_commit):
         raise ValueError("review control plane commit is invalid")
-    if control_plane_commit == candidate_head:
-        raise ValueError("candidate cannot execute its own review control plane")
+    if control_plane_commit != runtime.approved_control_plane_commit:
+        raise ValueError("review control plane is not the operator-approved commit")
+    ancestry = _git(
+        runtime.operator_root,
+        "merge-base",
+        "--is-ancestor",
+        control_plane_commit,
+        candidate_head,
+        check=False,
+        executable=runtime.git_executable,
+    )
+    if ancestry.returncode != 0 or control_plane_commit == candidate_head:
+        raise ValueError(
+            "review control plane must be an approved strict ancestor of the candidate"
+        )
     try:
         status, _ = _git_stdout_bounded(
             runtime.operator_root,

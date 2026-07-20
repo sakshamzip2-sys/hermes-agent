@@ -270,6 +270,7 @@ def test_runtime_uses_launcher_bound_metadata_not_reopened_path(
     payload = {
         "schema_version": 1,
         "operator_root": str(repo),
+        "approved_control_plane_commit": _git(repo, "rev-parse", "HEAD"),
         "python_executable": str(executable),
         "git_executable": str(git_executable),
         "claude_executable": str(executable),
@@ -942,9 +943,10 @@ def test_candidate_cannot_execute_its_own_review_control_plane(
         bwrap_executable=executable,
         ssh_executable=executable,
         scp_executable=executable,
+        approved_control_plane_commit=head,
     )
 
-    with pytest.raises(ValueError, match="cannot execute its own"):
+    with pytest.raises(ValueError, match="strict ancestor"):
         review_workflow_module._independent_control_plane_commit(
             runtime,
             candidate_head=head,
@@ -955,7 +957,8 @@ def test_distinct_control_plane_commit_is_bound(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    repo, base, _head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
+    _git(repo, "checkout", "--quiet", "--detach", base)
     monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("SPEC.md",))
     executable = Path(sys.executable).resolve()
     runtime = ReviewRuntime(
@@ -968,19 +971,68 @@ def test_distinct_control_plane_commit_is_bound(
         bwrap_executable=executable,
         ssh_executable=executable,
         scp_executable=executable,
+        approved_control_plane_commit=base,
     )
 
     assert review_workflow_module._independent_control_plane_commit(
         runtime,
-        candidate_head=base,
-    ) == _git(repo, "rev-parse", "HEAD")
+        candidate_head=head,
+    ) == base
+
+
+def test_control_plane_rejects_unapproved_or_candidate_descendant_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, base, head = _repo(tmp_path)
+    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("SPEC.md",))
+    executable = Path(sys.executable).resolve()
+
+    unapproved_runtime = ReviewRuntime(
+        profile_home=tmp_path,
+        operator_root=repo,
+        workflow=repo / "workflow.js",
+        python_executable=executable,
+        git_executable=Path("/usr/bin/git"),
+        claude_executable=executable,
+        bwrap_executable=executable,
+        ssh_executable=executable,
+        scp_executable=executable,
+        approved_control_plane_commit=base,
+    )
+    with pytest.raises(ValueError, match="operator-approved"):
+        review_workflow_module._independent_control_plane_commit(
+            unapproved_runtime,
+            candidate_head=head,
+        )
+
+    _git(repo, "commit", "--allow-empty", "-qm", "candidate descendant control")
+    descendant = _git(repo, "rev-parse", "HEAD")
+    descendant_runtime = ReviewRuntime(
+        profile_home=tmp_path,
+        operator_root=repo,
+        workflow=repo / "workflow.js",
+        python_executable=executable,
+        git_executable=Path("/usr/bin/git"),
+        claude_executable=executable,
+        bwrap_executable=executable,
+        ssh_executable=executable,
+        scp_executable=executable,
+        approved_control_plane_commit=descendant,
+    )
+    with pytest.raises(ValueError, match="strict ancestor"):
+        review_workflow_module._independent_control_plane_commit(
+            descendant_runtime,
+            candidate_head=head,
+        )
 
 
 def test_control_plane_rejects_dirty_or_non_blob_exact_bytes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    repo, base, _head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
+    _git(repo, "checkout", "--quiet", "--detach", base)
     monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("SPEC.md",))
     executable = Path(sys.executable).resolve()
     runtime = ReviewRuntime(
@@ -993,20 +1045,21 @@ def test_control_plane_rejects_dirty_or_non_blob_exact_bytes(
         bwrap_executable=executable,
         ssh_executable=executable,
         scp_executable=executable,
+        approved_control_plane_commit=base,
     )
 
     (repo / "untracked.txt").write_text("not exact\n", encoding="utf-8")
     with pytest.raises(ValueError, match="worktree is not exact"):
         review_workflow_module._independent_control_plane_commit(
             runtime,
-            candidate_head=base,
+            candidate_head=head,
         )
     (repo / "untracked.txt").unlink()
     (repo / "SPEC.md").write_text("tampered\n", encoding="utf-8")
     with pytest.raises(ValueError, match="worktree is not exact"):
         review_workflow_module._independent_control_plane_commit(
             runtime,
-            candidate_head=base,
+            candidate_head=head,
         )
 
 
