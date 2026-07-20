@@ -388,6 +388,10 @@ else
   gw_uid="${HERMES_GATEWAY_UID:-}"
   me="$(id -u)"
   isolation_ok=1
+  if [ "$me" != 0 ]; then
+    echo "  isolation: production factory installation requires root for the gateway uid access probe" >&2
+    isolation_ok=0
+  fi
   if [ ! -f "$ops_sentinel" ]; then echo "  isolation: missing ops sentinel $ops_sentinel" >&2; isolation_ok=0; fi
   if [ ! -e "$ops_env" ] && [ ! -L "$ops_env" ]; then
     echo "  isolation: missing ops .env $ops_env" >&2
