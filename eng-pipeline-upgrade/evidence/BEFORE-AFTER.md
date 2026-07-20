@@ -43,8 +43,10 @@ made review boundaries unclear.
 
 **AFTER:** The documented safe destination is profile-local
 `TRYOPENCOMPUTER_API_KEY`; removal is ordered after non-secret resolution proof.
-The interleaved rescue chain stays together for one release, with future work
-split by pipeline and operations ownership.
+The interleaved rescue chain explicitly includes memory/review, release
+hardening, and product-wide skill-discovery/tool-surface corrections. It stays
+together for one release, with future work split by pipeline, global discovery,
+and operations ownership.
 
 **PROOF:** No credential value appears in committed changes or evidence.
 

@@ -89,11 +89,14 @@ The disabled old credential was not copied into Git or this report.
 
 ## 5. Scope and no-mistakes
 
-The candidate combines the memory/review work with the release-hardening chain.
+The candidate combines memory/review work, release hardening, and the global
+skill-discovery/tool-surface corrections required to make scoped profiles find
+and invoke their authorized skills consistently. Those prompt, MCP, and skill
+tool changes are high-blast-radius product behavior, not incidental cleanup.
 Splitting the interleaved commits now would invalidate exact-SHA evidence. For
 this rescue release, keep the dependency chain together and require dedicated
-review/security/release gates. Future pipeline and operations changes should be
-separate PRs.
+review/security/release gates covering all three groups. Future pipeline,
+product-wide discovery, and operations changes should use separate PRs.
 
 The `no-mistakes` executable is absent on both Mac and Maya, so that named gate
 did not run. Compensating evidence is explicit: Ruff, compilation, exact-SHA
