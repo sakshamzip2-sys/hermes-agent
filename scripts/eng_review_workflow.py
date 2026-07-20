@@ -533,6 +533,16 @@ def main() -> int:
         option = argument.split("=", 1)[0]
         if option in BLOCKED_OPTIONS:
             return reject()
+        if option.startswith("--") and len(option) > 2 and any(
+            blocked.startswith(option)
+            for blocked in BLOCKED_OPTIONS
+            if blocked.startswith("--")
+        ):
+            return reject()
+        if not argument.startswith("-"):
+            operand = Path(argument)
+            if operand.is_absolute() or ".." in operand.parts:
+                return reject()
 
     safe_command_options = ()
     if command in {{"diff", "show"}}:

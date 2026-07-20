@@ -133,6 +133,14 @@ class TestIsSkillDisabled:
         assert _is_skill_disabled("good-skill") is False
 
     @patch("hermes_cli.config.load_config")
+    def test_legacy_alias_disables_canonical_skill(self, mock_load):
+        mock_load.return_value = {"skills": {"disabled": ["hermes-agent"]}}
+        from tools.skills_tool import _is_skill_disabled
+
+        assert _is_skill_disabled("opencomputer-agent") is True
+        assert _is_skill_disabled("hermes-agent") is True
+
+    @patch("hermes_cli.config.load_config")
     def test_platform_disabled(self, mock_load):
         mock_load.return_value = {"skills": {
             "disabled": [],

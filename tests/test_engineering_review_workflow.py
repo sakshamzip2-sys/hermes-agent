@@ -474,6 +474,37 @@ def test_reviewer_git_rejects_no_index_host_file_reads(tmp_path: Path):
     assert marker not in completed.stderr
 
 
+@pytest.mark.parametrize("option", ("--no-ind", "--no-index"))
+def test_reviewer_git_rejects_no_index_abbreviations(tmp_path: Path, option: str):
+    repo, _, _ = _repo(tmp_path)
+    wrapper = _review_git(tmp_path, repo)
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "diff", option, os.devnull, "/etc/hosts"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 2
+    assert "localhost" not in completed.stdout
+
+
+def test_reviewer_git_rejects_implicit_no_index_host_file_reads(tmp_path: Path):
+    repo, _, _ = _repo(tmp_path)
+    wrapper = _review_git(tmp_path, repo)
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "diff", os.devnull, "/etc/hosts"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 2
+    assert "localhost" not in completed.stdout
+
+
 @pytest.mark.parametrize(
     "arguments",
     (
