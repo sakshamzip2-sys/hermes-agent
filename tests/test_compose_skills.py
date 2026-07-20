@@ -190,6 +190,20 @@ def test_skill_view_tool_enforces_profile_scope(monkeypatch):
         "_find_plugin_skills",
         lambda *_a, **_k: [{"name": "someplugin:thing"}],
     )
+    monkeypatch.setattr(
+        st,
+        "_registered_plugin_skill_path",
+        lambda name: Path("/plugin/thing/SKILL.md")
+        if name == "someplugin:thing"
+        else None,
+    )
+    monkeypatch.setattr(
+        st,
+        "_serve_plugin_skill",
+        lambda *_a, **_k: json.dumps(
+            {"success": True, "name": "someplugin:thing", "content": "body"}
+        ),
+    )
 
     # Out-of-scope skill → the tool handler refuses before loading anything.
     blocked = json.loads(st._skill_view_with_bump({"name": "ai-governance-legal-ai-inventory"}))
