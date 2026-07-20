@@ -419,7 +419,7 @@ def _background_review_preflight(action: str, name: str) -> Optional[Dict[str, A
     if existing.get("error"):
         return {"success": False, "error": existing["error"]}
     return _background_review_write_guard(
-        existing["identity"],
+        _existing_skill_identity(existing),
         existing["path"],
         action,
     )
@@ -720,6 +720,17 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def _existing_skill_identity(existing: Dict[str, Any]) -> str:
+    """Return the bare telemetry/protection identity for a resolved skill."""
+    identity = existing.get("identity")
+    if isinstance(identity, str) and identity:
+        return canonical_skill_name(identity)
+    path = existing.get("path")
+    if not isinstance(path, Path):
+        raise ValueError("resolved skill omitted its filesystem identity")
+    return canonical_skill_name(path.name)
+
+
 def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
     """Look for ``name`` under SKILL.md across OTHER OpenComputer profiles.
 
@@ -1006,7 +1017,7 @@ def _edit_skill(name: str, content: str) -> Dict[str, Any]:
         return {"success": False, "error": _skill_not_found_error(name)}
     if existing.get("error"):
         return {"success": False, "error": existing["error"]}
-    identity = existing["identity"]
+    identity = _existing_skill_identity(existing)
     guard = _background_review_write_guard(identity, existing["path"], "edit")
     if guard:
         return guard
@@ -1072,7 +1083,7 @@ def _patch_skill(
         return {"success": False, "error": existing["error"]}
 
     skill_dir = existing["path"]
-    identity = existing["identity"]
+    identity = _existing_skill_identity(existing)
     guard = _background_review_write_guard(identity, skill_dir, "patch")
     if guard:
         return guard
@@ -1191,7 +1202,7 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
         return {"success": False, "error": _skill_not_found_error(name)}
     if existing.get("error"):
         return {"success": False, "error": existing["error"]}
-    identity = existing["identity"]
+    identity = _existing_skill_identity(existing)
     guard = _background_review_write_guard(identity, existing["path"], "delete")
     if guard:
         return guard
@@ -1320,7 +1331,7 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
         return {"success": False, "error": _skill_not_found_error(name, " Create it first with action='create'.")}
     if existing.get("error"):
         return {"success": False, "error": existing["error"]}
-    identity = existing["identity"]
+    identity = _existing_skill_identity(existing)
     guard = _background_review_write_guard(
         identity,
         existing["path"],
@@ -1373,7 +1384,7 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
         return {"success": False, "error": existing["error"]}
 
     skill_dir = existing["path"]
-    identity = existing["identity"]
+    identity = _existing_skill_identity(existing)
     guard = _background_review_write_guard(identity, skill_dir, "remove_file")
     if guard:
         return guard
