@@ -445,13 +445,35 @@ def test_review_receipt_redacts_secret_shaped_evidence():
         kind="review",
         candidate_code_digest=candidate.code_digest,
         context=_review_context(candidate),
-        checks=[{"name": "review", "passed": True, "evidence": "token=top-secret"}],
-        details={"log": "authorization: bearer-value"},
+        checks=[
+            {
+                "name": "review",
+                "passed": True,
+                "evidence": (
+                    'token=top-secret {"authorization":"Bearer json-secret"} '
+                    "Authorization: Basic basic-secret "
+                    "Authorization: Token token-scheme-secret"
+                ),
+            }
+        ],
+        details={
+            "log": "authorization: bearer-value",
+            "authorization": "Bearer structured-secret",
+            "nested": {"api_key": "nested-secret"},
+        },
         attestation_key=ATTESTATION_KEY,
     )
 
-    assert "top-secret" not in receipt.evidence
-    assert "bearer-value" not in receipt.evidence
+    for secret in (
+        "top-secret",
+        "json-secret",
+        "basic-secret",
+        "token-scheme-secret",
+        "bearer-value",
+        "structured-secret",
+        "nested-secret",
+    ):
+        assert secret not in receipt.evidence
     assert "[REDACTED]" in receipt.evidence
 
 
