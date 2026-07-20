@@ -419,9 +419,25 @@ else
     if [ -z "$gw_user" ] || [ ! -x /usr/sbin/runuser ]; then
       echo "  isolation: cannot resolve or impersonate the declared gateway uid for an access check" >&2
       isolation_ok=0
-    elif /usr/sbin/runuser -u "$gw_user" -- /usr/bin/test -r "$ops_env"; then
-      echo "  isolation: gateway uid can read the ops .env" >&2
+    elif ! gateway_access="$(
+      /usr/sbin/runuser -u "$gw_user" -- /bin/sh -c \
+        'if [ -r "$1" ]; then printf READABLE; else printf UNREADABLE; fi' \
+        sh "$ops_env" 2>/dev/null
+    )"; then
+      echo "  isolation: could not execute the gateway uid access probe" >&2
       isolation_ok=0
+    else
+      case "$gateway_access" in
+        UNREADABLE) : ;;
+        READABLE)
+        echo "  isolation: gateway uid can read the ops .env" >&2
+        isolation_ok=0
+        ;;
+        *)
+        echo "  isolation: gateway uid access probe returned an invalid result" >&2
+        isolation_ok=0
+        ;;
+      esac
     fi
   fi
   # The mechanism must be REAL, not a bare HERMES_GATEWAY_UID assertion: the base config
