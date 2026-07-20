@@ -8839,7 +8839,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # old gateway's connection holding the WAL lock until Python
             # actually exits — causing 'database is locked' errors when
             # the new gateway tries to open the same file.
-            self._close_session_databases()
+            GatewayRunner._close_session_databases(self)
             GatewayRunner._shutdown_executor(self)
             logger.info(
                 "Shutdown phase: SessionDB close done at +%.2fs",
@@ -9342,22 +9342,6 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         await adapter.send(source.chat_id, content, metadata=metadata)
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
-        """Bind the inbound source's profile-local runtime and session state."""
-        if not _multiplex_session_isolation_enabled(
-            getattr(self, "config", None)
-        ):
-            return await self._handle_message_inner(event)
-
-        source = getattr(event, "source", None)
-        if source is None:
-            raise MultiplexConfigError(
-                "Multiplexed inbound messages require an owning SessionSource"
-            )
-        with self._profile_session_scope(source) as bundle:
-            with _profile_runtime_scope(bundle.profile_home):
-                return await self._handle_message_inner(event)
-
-    async def _handle_message_inner(self, event: MessageEvent) -> Optional[str]:
         """
         Handle an incoming message from any platform.
         
@@ -9370,6 +9354,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         6. Run agent conversation
         7. Return response
         """
+        if (
+            _multiplex_session_isolation_enabled(getattr(self, "config", None))
+            and self._selected_profile_session_bundle() is None
+        ):
+            source = getattr(event, "source", None)
+            if source is None:
+                raise MultiplexConfigError(
+                    "Multiplexed inbound messages require an owning SessionSource"
+                )
+            with self._profile_session_scope(source) as bundle:
+                with _profile_runtime_scope(bundle.profile_home):
+                    return await self._handle_message(event)
+
         source = event.source
 
         # 🔴 Cross-session leak guard. This handler runs inside a per-message
