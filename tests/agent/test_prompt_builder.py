@@ -429,6 +429,7 @@ class TestBuildSkillsSystemPrompt:
                 "skill_view",
                 "skills_list",
                 "plugins_list",
+                "skill_manage",
             },
         )
 
@@ -437,6 +438,25 @@ class TestBuildSkillsSystemPrompt:
         assert len(result.encode("utf-8")) < 2048
         assert "ordinary conversation" in result
         assert "plugins_list" in result
+        assert "MUST call skill_search" in result
+        assert "MUST load the best relevant match" in result
+        assert "MUST load the `hermes-agent` skill" in result
+        assert "bundled `opencomputer-agent`" in result
+        assert "offer to save it as a skill" in result
+        assert "ask the user before updating it" in result
+
+    def test_lazy_discovery_omits_mutation_guidance_without_skill_manage(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        result = build_skills_system_prompt(
+            available_tools={"skill_search", "skill_view", "skills_list"},
+        )
+
+        assert "skill_manage" not in result
+        assert "save it as a skill" not in result
+        assert "updating it" not in result
 
     def test_index_mode_remains_legacy_compatible(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))

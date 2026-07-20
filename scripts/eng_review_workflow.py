@@ -467,16 +467,116 @@ def render_workflow(
         raise ValueError("workflow template does not contain exactly one candidate binding")
     manifest_json = _canonical_json(manifest).decode("utf-8")
     escaped_manifest = json.dumps(manifest_json, ensure_ascii=True)[1:-1]
-    git_command = (
-        f"{os.fspath(git_executable)} --no-replace-objects "
-        "-c core.hooksPath=/dev/null -c core.fsmonitor=false"
-    )
-    escaped_git = json.dumps(git_command, ensure_ascii=True)[1:-1]
+    escaped_git = json.dumps(os.fspath(git_executable), ensure_ascii=True)[1:-1]
     return (
         template.replace(_MANIFEST_JSON_TOKEN, escaped_manifest)
         .replace(_MANIFEST_SHA_TOKEN, manifest["manifestSha256"])
         .replace(_GIT_EXECUTABLE_TOKEN, escaped_git)
     )
+
+
+def _write_reviewer_git_wrapper(
+    destination: Path,
+    *,
+    repo: Path,
+    git_executable: Path,
+) -> None:
+    """Create the only Git entry point exposed to the untrusted reviewer."""
+    repo = repo.resolve(strict=True)
+    git_executable = git_executable.resolve(strict=True)
+    wrapper = f"""#!{Path(sys.executable).resolve()}
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+REPO = Path({str(repo)!r})
+GIT = {os.fspath(git_executable)!r}
+ALLOWED_COMMANDS = {{"diff", "show", "status"}}
+BLOCKED_OPTIONS = {{
+    "-c",
+    "--config-env",
+    "--exec-path",
+    "--ext-diff",
+    "--git-dir",
+    "--namespace",
+    "--no-index",
+    "--output",
+    "--path-format",
+    "--show-signature",
+    "--super-prefix",
+    "--textconv",
+    "--work-tree",
+}}
+
+
+def reject() -> int:
+    print("review Git command is outside the read-only policy", file=sys.stderr)
+    return 2
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if len(args) < 3 or args[0] != "-C":
+        return reject()
+    candidate_root = Path(args[1])
+    if not candidate_root.is_absolute() or candidate_root.resolve() != REPO:
+        return reject()
+    command = args[2]
+    command_args = args[3:]
+    if command not in ALLOWED_COMMANDS:
+        return reject()
+    for argument in command_args:
+        if not argument or any(character in argument for character in "\\x00\\r\\n"):
+            return reject()
+        option = argument.split("=", 1)[0]
+        if option in BLOCKED_OPTIONS:
+            return reject()
+
+    safe_command_options = ()
+    if command in {{"diff", "show"}}:
+        safe_command_options = ("--no-ext-diff", "--no-textconv")
+
+    environment = {{
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_PAGER": "cat",
+        "HOME": os.fspath(REPO),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+        "PAGER": "cat",
+        "PATH": os.pathsep.join((os.fspath(Path(GIT).parent), "/usr/bin", "/bin")),
+        "TZ": os.environ.get("TZ", "UTC"),
+    }}
+    os.execve(
+        GIT,
+        (
+            GIT,
+            "--no-optional-locks",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+            os.fspath(REPO),
+            command,
+            *safe_command_options,
+            *command_args,
+        ),
+        environment,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+    destination.write_text(wrapper, encoding="utf-8")
+    destination.chmod(0o500)
 
 
 def parse_workflow_result(stdout: str) -> dict[str, Any]:
@@ -746,13 +846,22 @@ def main() -> int:
 
         workflow_bytes = runtime.workflow.read_bytes()
         workflow_sha256 = hashlib.sha256(workflow_bytes).hexdigest()
-        rendered = render_workflow(
-            workflow_bytes.decode("utf-8"),
-            manifest,
-            git_executable=runtime.git_executable,
-        )
         with tempfile.TemporaryDirectory(prefix="oc-review-workflow-") as directory:
-            rendered_path = Path(directory) / "engineering-review.js"
+            review_directory = Path(directory)
+            reviewer_git = review_directory / "review-git"
+            if not _SAFE_EXECUTABLE_RE.fullmatch(os.fspath(repo)):
+                raise ValueError("review repository path is unsafe for the command policy")
+            _write_reviewer_git_wrapper(
+                reviewer_git,
+                repo=repo,
+                git_executable=runtime.git_executable,
+            )
+            rendered = render_workflow(
+                workflow_bytes.decode("utf-8"),
+                manifest,
+                git_executable=reviewer_git,
+            )
+            rendered_path = review_directory / "engineering-review.js"
             rendered_path.write_text(rendered, encoding="utf-8")
             rendered_path.chmod(0o600)
             prompt = (
@@ -775,9 +884,9 @@ def main() -> int:
                 "Read",
                 "Glob",
                 "Grep",
-                f"Bash({runtime.git_executable} --no-replace-objects -c core.hooksPath=/dev/null -c core.fsmonitor=false -C * diff --no-ext-diff --no-textconv*)",
-                f"Bash({runtime.git_executable} --no-replace-objects -c core.hooksPath=/dev/null -c core.fsmonitor=false -C * show --no-ext-diff --no-textconv*)",
-                f"Bash({runtime.git_executable} --no-replace-objects -c core.hooksPath=/dev/null -c core.fsmonitor=false -C * status*)",
+                f"Bash({reviewer_git} -C {repo} diff*)",
+                f"Bash({reviewer_git} -C {repo} show*)",
+                f"Bash({reviewer_git} -C {repo} status*)",
                 "--permission-mode",
                 "dontAsk",
                 "--setting-sources",

@@ -8,7 +8,9 @@ build helper assembles a server when the SDK is present.
 
 from __future__ import annotations
 
+import json
 
+import pytest
 
 
 class TestModuleSurface:
@@ -45,9 +47,148 @@ class TestModuleSurface:
             "browser_navigate",
             "vision_analyze",
             "image_generate",
+            "skill_search",
             "skill_view",
+            "skills_list",
+            "plugins_list",
         ):
             assert required in EXPOSED_TOOLS, f"missing {required!r}"
+
+    @pytest.mark.asyncio
+    async def test_lazy_discovery_tools_register_exact_schemas_and_dispatch(
+        self, monkeypatch
+    ):
+        import agent.transports.hermes_tools_mcp_server as m
+        import model_tools
+
+        definitions = {
+            "skill_search": {
+                "type": "function",
+                "function": {
+                    "name": "skill_search",
+                    "description": "Search skills.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string"},
+                            "limit": {"type": "integer", "default": 5},
+                        },
+                        "required": ["query"],
+                    },
+                },
+            },
+            "plugins_list": {
+                "type": "function",
+                "function": {
+                    "name": "plugins_list",
+                    "description": "List plugins.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "status": {
+                                "type": "string",
+                                "enum": ["enabled", "disabled"],
+                            }
+                        },
+                        "required": [],
+                    },
+                },
+            },
+            "skill_view": {
+                "type": "function",
+                "function": {
+                    "name": "skill_view",
+                    "description": "View a skill.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "file_path": {"type": "string"},
+                        },
+                        "required": ["name"],
+                    },
+                },
+            },
+            "skills_list": {
+                "type": "function",
+                "function": {
+                    "name": "skills_list",
+                    "description": "List skills.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "category": {"type": "string"},
+                        },
+                        "required": [],
+                    },
+                },
+            },
+        }
+        calls = []
+        monkeypatch.setattr(m, "EXPOSED_TOOLS", tuple(definitions))
+        monkeypatch.setattr(
+            model_tools,
+            "get_tool_definitions",
+            lambda quiet_mode=True: list(definitions.values()),
+        )
+        monkeypatch.setattr(
+            model_tools,
+            "handle_function_call",
+            lambda name, args: calls.append((name, args))
+            or json.dumps({"success": True}),
+        )
+
+        server = m._build_server()
+        search = server._tool_manager.get_tool("skill_search")
+        plugins = server._tool_manager.get_tool("plugins_list")
+
+        assert search is not None
+        assert plugins is not None
+        assert search.parameters == definitions["skill_search"]["function"]["parameters"]
+        assert plugins.parameters == definitions["plugins_list"]["function"]["parameters"]
+        await server._tool_manager.call_tool(
+            "skill_search", {"query": "security review", "limit": 3}
+        )
+        await server._tool_manager.call_tool(
+            "plugins_list", {"status": "enabled"}
+        )
+        await server._tool_manager.call_tool(
+            "skill_search", {"query": "release process"}
+        )
+        await server._tool_manager.call_tool(
+            "skill_view", {"name": "hermes-agent"}
+        )
+        await server._tool_manager.call_tool("skills_list", {})
+        await server._tool_manager.call_tool("plugins_list", {})
+        assert calls == [
+            ("skill_search", {"query": "security review", "limit": 3}),
+            ("plugins_list", {"status": "enabled"}),
+            ("skill_search", {"query": "release process", "limit": 5}),
+            ("skill_view", {"name": "hermes-agent"}),
+            ("skills_list", {}),
+            ("plugins_list", {}),
+        ]
+
+        await server._tool_manager.call_tool(
+            "skill_search", {"query": {"not": "text"}, "limit": 3}
+        )
+        await server._tool_manager.call_tool(
+            "plugins_list", {"status": "not-a-valid-status"}
+        )
+        await server._tool_manager.call_tool(
+            "skills_list", {"category": None}
+        )
+        await server._tool_manager.call_tool(
+            "plugins_list", {"status": None}
+        )
+        assert calls == [
+            ("skill_search", {"query": "security review", "limit": 3}),
+            ("plugins_list", {"status": "enabled"}),
+            ("skill_search", {"query": "release process", "limit": 5}),
+            ("skill_view", {"name": "hermes-agent"}),
+            ("skills_list", {}),
+            ("plugins_list", {}),
+        ]
 
     def test_agent_loop_tools_not_exposed(self):
         """delegate_task / memory / session_search / todo require the

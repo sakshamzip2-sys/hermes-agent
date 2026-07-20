@@ -12,6 +12,7 @@ import pytest
 from scripts.eng_review_workflow import (
     _claude_failure_detail,
     _validated_workflow_limits,
+    _write_reviewer_git_wrapper,
     build_manifest,
     parse_workflow_trace,
     render_workflow,
@@ -246,17 +247,8 @@ def test_rendered_workflow_contains_exact_manifest_and_no_placeholder(tmp_path: 
     assert base in rendered
     assert head in rendered
     assert "/operator/bin/git" in rendered
-    assert (
-        "/operator/bin/git --no-replace-objects -c core.hooksPath=/dev/null "
-        "-c core.fsmonitor=false"
-    ) in rendered
-    assert "--no-ext-diff --no-textconv" in rendered
-
-    wrapper = (Path(__file__).resolve().parents[1] / "scripts" / "eng_review_workflow.py").read_text(
-        encoding="utf-8"
-    )
-    assert "diff --no-ext-diff --no-textconv*" in wrapper
-    assert "show --no-ext-diff --no-textconv*" in wrapper
+    assert "--no-replace-objects" not in rendered
+    assert "--no-index" not in rendered
 
 
 def test_wrapper_rejects_dirty_or_oversized_candidate(tmp_path: Path):
@@ -429,6 +421,117 @@ def test_wrapper_has_no_public_workflow_override():
 
     assert completed.returncode == 0, completed.stderr
     assert "--workflow" not in completed.stdout
+
+
+def _review_git(tmp_path: Path, repo: Path) -> Path:
+    wrapper = tmp_path / "review-git"
+    git = Path(
+        subprocess.run(
+            ("which", "git"),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    ).resolve()
+    _write_reviewer_git_wrapper(wrapper, repo=repo, git_executable=git)
+    return wrapper
+
+
+def test_reviewer_git_preserves_read_only_repo_inspection(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
+    wrapper = _review_git(tmp_path, repo)
+
+    for command in (
+        ("diff", "--stat", f"{base}..{head}"),
+        ("show", "--stat", "--oneline", head),
+        ("status", "--short"),
+    ):
+        completed = subprocess.run(
+            (wrapper, "-C", repo, *command),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+
+
+def test_reviewer_git_rejects_no_index_host_file_reads(tmp_path: Path):
+    repo, _, _ = _repo(tmp_path)
+    wrapper = _review_git(tmp_path, repo)
+    host_file = tmp_path / "outside-repository.txt"
+    marker = "HOST_FILE_CONTENT_MUST_NOT_ESCAPE"
+    host_file.write_text(marker, encoding="utf-8")
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "diff", "--no-index", os.devnull, host_file),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 2
+    assert marker not in completed.stdout
+    assert marker not in completed.stderr
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    (
+        ("-c", "diff.external=/bin/sh", "diff", "--ext-diff"),
+        ("diff", "--ext-diff"),
+        ("show", "--textconv", "HEAD"),
+        ("show", "--show-signature", "HEAD"),
+    ),
+)
+def test_reviewer_git_rejects_external_diff_execution(
+    tmp_path: Path,
+    arguments: tuple[str, ...],
+):
+    repo, _, _ = _repo(tmp_path)
+    wrapper = _review_git(tmp_path, repo)
+    marker = tmp_path / "external-diff-ran"
+    helper = tmp_path / "external-diff"
+    helper.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+    helper.chmod(0o700)
+    (repo / "base.txt").write_text("changed after commit\n", encoding="utf-8")
+    expanded = tuple(
+        f"diff.external={helper}" if argument == "diff.external=/bin/sh" else argument
+        for argument in arguments
+    )
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, *expanded),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 2
+    assert not marker.exists()
+
+
+def test_reviewer_git_ignores_repository_local_diff_external(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
+    wrapper = _review_git(tmp_path, repo)
+    marker = tmp_path / "repository-local-external-diff-ran"
+    helper = tmp_path / "repository-local-external-diff"
+    helper.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+    helper.chmod(0o700)
+    subprocess.run(
+        ("git", "-C", repo, "config", "--local", "diff.external", str(helper)),
+        check=True,
+    )
+    (repo / "base.txt").write_text("changed after commit\n", encoding="utf-8")
+
+    completed = subprocess.run(
+        (wrapper, "-C", repo, "diff", "--stat", f"{base}..{head}"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize(

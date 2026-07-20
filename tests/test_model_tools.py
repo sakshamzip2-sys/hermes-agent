@@ -6,6 +6,7 @@ from unittest.mock import ANY, call, patch
 
 from model_tools import (
     handle_function_call,
+    get_tool_definitions,
     get_all_tool_names,
     get_toolset_for_tool,
     _AGENT_LOOP_TOOLS,
@@ -387,6 +388,33 @@ class TestLegacyToolsetMap:
             assert isinstance(tools, list), f"{name} is not a list"
             for tool in tools:
                 assert isinstance(tool, str), f"{name} contains non-string: {tool}"
+
+    def test_legacy_skills_alias_keeps_lazy_discovery_tools(self):
+        assert {
+            "skill_search",
+            "skills_list",
+            "skill_view",
+            "skill_manage",
+            "plugins_list",
+        } <= set(_LEGACY_TOOLSET_MAP["skills_tools"])
+
+    def test_legacy_skills_alias_resolves_lazy_discovery_tool_definitions(self):
+        definitions = get_tool_definitions(
+            enabled_toolsets=["skills_tools"],
+            quiet_mode=True,
+        )
+        names = {
+            definition["function"]["name"]
+            for definition in definitions
+        }
+
+        assert {
+            "skill_search",
+            "skills_list",
+            "skill_view",
+            "skill_manage",
+            "plugins_list",
+        } <= names
 
 
 # =========================================================================
