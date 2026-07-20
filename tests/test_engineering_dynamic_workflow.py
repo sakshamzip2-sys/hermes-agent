@@ -1,8 +1,10 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import yaml
@@ -63,7 +65,7 @@ def test_engineering_runtime_launchers_are_operator_pinned():
     review_text = (runtime / "eng_review_workflow").read_text(encoding="utf-8")
     assert "review-runtime.json" in review_text
     assert "os.memfd_create" in review_text
-    assert "pass_fds" in review_text
+    assert "os.execve" in review_text
     assert "<worktree>" not in review_text
     eval_text = (runtime / "eng_eval").read_text(encoding="utf-8")
     assert "review-runtime.json" in eval_text
@@ -97,10 +99,16 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
             WORKFLOW.read_text(encoding="utf-8")
         ),
         "scripts/eng_review_workflow.py": (
+            "import os\n"
+            "import signal\n"
             "import sys\n"
+            "import time\n"
             "from pathlib import Path\n"
-            "assert sys.pycache_prefix is not None\n"
-            "assert Path(sys.pycache_prefix).name == 'pycache-empty'\n"
+            "assert sys.pycache_prefix is None\n"
+            "assert sys.dont_write_bytecode\n"
+            "if sys.argv[-2:-1] == ['signal-probe']:\n"
+            "    Path(sys.argv[-1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "    time.sleep(60)\n"
             "print(sys.argv[-1])\n"
         ),
         "scripts/eng_eval.py": "import sys\nprint(sys.argv[-1])\n",
@@ -178,6 +186,22 @@ def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: P
         )
         assert rejected.returncode == 78
         assert "trusted engineering" in rejected.stderr
+
+    pid_file = tmp_path / "sealed-runner.pid"
+    signal_probe = subprocess.Popen(
+        (str(review_launcher), "signal-probe", str(pid_file)),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    for _ in range(100):
+        if pid_file.exists():
+            break
+        time.sleep(0.02)
+    assert pid_file.exists()
+    assert int(pid_file.read_text(encoding="utf-8")) == signal_probe.pid
+    signal_probe.terminate()
+    assert signal_probe.wait(timeout=5) == -signal.SIGTERM
 
     real_git = Path(shutil.which("git") or "").resolve(strict=True)
     race_git = runtime / "race-git"

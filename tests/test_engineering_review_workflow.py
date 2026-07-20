@@ -238,6 +238,64 @@ def test_trusted_python_rejects_symlinked_target_ancestor(tmp_path: Path):
         review_workflow_module._trusted_python(str(python))
 
 
+def test_runtime_uses_launcher_bound_metadata_not_reopened_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, _, _ = _repo(tmp_path)
+    workflow = (
+        repo
+        / "profile_templates"
+        / "engineering"
+        / "skills"
+        / "eng-review"
+        / "workflows"
+        / "engineering-review.js"
+    )
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("export default {};\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add workflow")
+    profile_home = tmp_path / "profile"
+    runtime_dir = profile_home / "runtime"
+    runtime_dir.mkdir(parents=True)
+    profile_home.chmod(0o700)
+    runtime_dir.chmod(0o700)
+    root_file = runtime_dir / "operator-root"
+    root_file.write_text(f"{repo}\n", encoding="utf-8")
+    root_file.chmod(0o600)
+    executable = Path(sys.executable).resolve(strict=True)
+    git_executable = Path(shutil.which("git") or "").resolve(strict=True)
+    payload = {
+        "schema_version": 1,
+        "operator_root": str(repo),
+        "python_executable": str(executable),
+        "git_executable": str(git_executable),
+        "claude_executable": str(executable),
+        "bwrap_executable": str(executable),
+        "ssh_executable": str(executable),
+        "scp_executable": str(executable),
+    }
+    metadata_path = runtime_dir / "review-runtime.json"
+    metadata_path.write_text(
+        json.dumps({**payload, "claude_executable": "/attacker/claude"}),
+        encoding="utf-8",
+    )
+    metadata_path.chmod(0o600)
+    monkeypatch.setenv(
+        review_workflow_module._RUNTIME_METADATA_ENV,
+        str(metadata_path),
+    )
+    monkeypatch.setenv(
+        review_workflow_module._RUNTIME_PAYLOAD_ENV,
+        json.dumps(payload, sort_keys=True, separators=(",", ":")),
+    )
+
+    runtime = review_workflow_module._load_operator_runtime()
+
+    assert runtime.claude_executable == executable
+
+
 def test_build_command_revalidates_python_symlink(tmp_path: Path):
     target = tmp_path / "python-real"
     target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -379,6 +437,40 @@ os.execv({str(real_git)!r}, ({str(real_git)!r}, *args))
     monkeypatch.setattr(review_workflow_module, "_MAX_DIFF_BYTES", 1024)
 
     with pytest.raises(ValueError, match="diff exceeds"):
+        build_manifest(
+            repo=repo,
+            repository="Open-Computer-AI/OpenComputerV2",
+            base=base,
+            head=head,
+            spec=Path("SPEC.md"),
+            git_executable=fake_git,
+        )
+
+
+def test_manifest_streams_and_rejects_oversized_changed_file_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, base, head = _repo(tmp_path)
+    real_git = Path(shutil.which("git") or "").resolve(strict=True)
+    fake_git = tmp_path / "bounded-name-git"
+    fake_git.write_text(
+        f"""#!{sys.executable}
+import os
+import sys
+
+args = sys.argv[1:]
+if "diff" in args and "--name-only" in args:
+    sys.stdout.buffer.write(b"x" * 2048)
+    raise SystemExit(0)
+os.execv({str(real_git)!r}, ({str(real_git)!r}, *args))
+""",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o700)
+    monkeypatch.setattr(review_workflow_module, "_MAX_CHANGED_PATH_BYTES", 1024)
+
+    with pytest.raises(ValueError, match="changed-file list exceeds"):
         build_manifest(
             repo=repo,
             repository="Open-Computer-AI/OpenComputerV2",
