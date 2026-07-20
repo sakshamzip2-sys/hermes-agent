@@ -2120,6 +2120,28 @@ class TestApprovalTimeoutIsNotConsent:
         # The notify_cb DID fire — we did try to ask the user.
         assert len(notified) == 1
 
+    def test_elicitation_timeout_overrides_gateway_default_and_cleans_queue(
+        self, monkeypatch
+    ):
+        from tools import approval as mod
+
+        self._force_short_timeout(monkeypatch, seconds=300)
+        notified = []
+        mod.register_gateway_notify(self.SESSION_KEY, lambda data: notified.append(data))
+
+        started = time.monotonic()
+        result = mod.request_elicitation_consent(
+            "Share protected data?",
+            "The MCP server requested protected data.",
+            timeout_seconds=0,
+        )
+        elapsed = time.monotonic() - started
+
+        assert result == "cancel"
+        assert elapsed < 0.5
+        assert len(notified) == 1
+        assert self.SESSION_KEY not in mod._gateway_queues
+
     def test_timeout_message_is_emphatic_against_retry_and_rephrase(self, monkeypatch):
         """The BLOCKED message must explicitly tell the agent not to rephrase.
 
