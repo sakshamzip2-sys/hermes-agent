@@ -439,6 +439,10 @@ else
       if (!explicit && !emitted) print "engineering:"
     }
   ' "$base_cfg" 2>/dev/null || true)"
+  if [ -z "$mapped_profiles" ]; then
+    echo "  isolation: no non-empty stage profile was declared for worker uid validation" >&2
+    isolation_ok=0
+  fi
   while IFS=: read -r stage_profile mapped_user; do
     [ -n "$stage_profile" ] || continue
     mapped_uid="$(id -u "$mapped_user" 2>/dev/null || echo ERR)"

@@ -1989,6 +1989,61 @@ def test_prod_install_requires_every_stage_profile_to_use_restricted_uid(
     assert not (home / "profiles" / "mixeduids").exists()
 
 
+def test_prod_install_rejects_empty_explicit_stage_profile_list(
+    tmp_path, monkeypatch
+):
+    """An explicit list that normalizes to no profiles must fail closed."""
+    fake_home = tmp_path / "fh"
+    (fake_home / ".hermes").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    home = fake_home / ".hermes"
+    d = _emit(tmp_path, slug="emptyprofiles")
+    h = _hash(d)
+    appr = _mk_approval_board(home, "emptyprofiles", h)
+
+    ops = home / "profiles" / "engineering-ops"
+    ops.mkdir(parents=True)
+    (ops / ".ops-sentinel").write_text("ops uid isolated\n", encoding="utf-8")
+    ops_env = ops / ".env"
+    ops_env.write_text("FACTORY_TOKEN=placeholder\n", encoding="utf-8")
+    ops_env.chmod(0o600)
+    daemon_uid = str(pwd.getpwnam("daemon").pw_uid)
+    (home / "config.yaml").write_text(
+        "kanban:\n  worker_uid_map:\n    engineering: daemon\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "HERMES_HOME": str(home),
+        "HOME": str(fake_home),
+        "HERMES_GATEWAY_UID": daemon_uid,
+        "HERMES_ENGINEERING_STAGE_PROFILES": " , ",
+    }
+    installer = _factory_control(home / ".test-factory-control")
+
+    r = subprocess.run(
+        [
+            "bash",
+            str(installer),
+            "--profile-dir",
+            str(d),
+            "--approval-task",
+            appr,
+            "--home",
+            str(home),
+            "--repo",
+            str(REPO),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert r.returncode == 79
+    assert "no non-empty stage profile" in r.stderr
+    assert not (home / "profiles" / "emptyprofiles").exists()
+
+
 def test_revoke_preserves_other_agents_manifest(tmp_path):
     """S1: revoking one agent must not drop another agent's manifest entry, and a corrupt
     manifest must be backed up, not silently wiped."""
