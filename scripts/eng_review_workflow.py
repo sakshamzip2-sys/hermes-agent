@@ -190,21 +190,30 @@ def _trusted_python(value: Any) -> Path:
     metadata = path.lstat()
     current_euid = _current_euid()
     if stat.S_ISLNK(metadata.st_mode):
-        if metadata.st_uid not in {0, current_euid}:
-            raise ValueError("Python executable symlink ownership is unsafe")
-        raw_target = Path(os.readlink(path))
-        direct_target = (
-            raw_target
-            if raw_target.is_absolute()
-            else path.parent / raw_target
-        )
-        if (
-            direct_target.is_symlink()
-            or direct_target.absolute() != direct_target.resolve(strict=True)
-        ):
-            raise ValueError(
-                "Python executable symlink must point directly to its canonical target"
+        current = path
+        seen: set[Path] = set()
+        for _hop in range(8):
+            current_absolute = current.absolute()
+            if current_absolute in seen:
+                raise ValueError("Python executable symlink chain is cyclic")
+            seen.add(current_absolute)
+            current_metadata = current.lstat()
+            if not stat.S_ISLNK(current_metadata.st_mode):
+                break
+            if current_metadata.st_uid not in {0, current_euid}:
+                raise ValueError("Python executable symlink ownership is unsafe")
+            raw_target = Path(os.readlink(current))
+            current = (
+                raw_target
+                if raw_target.is_absolute()
+                else current.parent / raw_target
             )
+            if current.parent.absolute() != current.parent.resolve(strict=True):
+                raise ValueError("Python executable symlink target path is unsafe")
+        else:
+            raise ValueError("Python executable symlink chain is too deep")
+        if stat.S_ISLNK(current.lstat().st_mode):
+            raise ValueError("Python executable symlink chain is too deep")
     elif not stat.S_ISREG(metadata.st_mode):
         raise ValueError("Python executable is not a regular file")
     for ancestor in (path.parent, *path.parent.parents):
