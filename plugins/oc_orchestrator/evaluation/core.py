@@ -21,8 +21,15 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,79}$")
 _SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{2,79}$")
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_SECRET_KEY_PATTERN = r"api[_-]?key|authorization|cookie|password|secret|token"
+_SECRET_KEY_PATTERN = (
+    r"(?:[a-z0-9]+[_-])*"
+    r"(?:api[_-]?key|authorization|cookie|password|secret|token)"
+    r"(?:[_-][a-z0-9]+)*"
+)
 _SECRET_KEY_RE = re.compile(rf"(?i)^(?:{_SECRET_KEY_PATTERN})$")
+_COOKIE_HEADER_RE = re.compile(
+    r"(?im)^(?P<label>(?:set-)?cookie\s*:\s*)(?P<value>[^\r\n]*)$"
+)
 _SECRET_RE = re.compile(
     rf"(?i)(?P<label>[\"']?(?:{_SECRET_KEY_PATTERN})[\"']?)"
     r"(?P<sep>\s*[:=]\s*|\s+bearer\s+)"
@@ -44,6 +51,10 @@ def _sha256(value: Any) -> str:
 
 
 def redact_evaluation_text(value: str) -> str:
+    value = _COOKIE_HEADER_RE.sub(
+        lambda match: f"{match.group('label')}[REDACTED]",
+        value,
+    )
     return _SECRET_RE.sub(
         lambda match: f"{match.group('label')}{match.group('sep')}[REDACTED]",
         value,

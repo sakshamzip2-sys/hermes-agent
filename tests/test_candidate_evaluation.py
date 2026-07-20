@@ -436,14 +436,20 @@ def test_review_receipt_redacts_secret_shaped_evidence():
                 "evidence": (
                     'token=top-secret {"authorization":"Bearer json-secret"} '
                     "Authorization: Basic basic-secret "
-                    "Authorization: Token token-scheme-secret"
+                    "Authorization: Token token-scheme-secret\n"
+                    "Cookie: session=cookie-secret; refresh=cookie-refresh-secret"
                 ),
             }
         ],
         details={
             "log": "authorization: bearer-value",
             "authorization": "Bearer structured-secret",
-            "nested": {"api_key": "nested-secret"},
+            "access_token": "access-token-secret",
+            "nested": {
+                "api_key": "nested-secret",
+                "refresh_token": "refresh-token-secret",
+                "client_secret": "client-secret-value",
+            },
         },
         attestation_key=ATTESTATION_KEY,
     )
@@ -453,9 +459,14 @@ def test_review_receipt_redacts_secret_shaped_evidence():
         "json-secret",
         "basic-secret",
         "token-scheme-secret",
+        "cookie-secret",
+        "cookie-refresh-secret",
         "bearer-value",
         "structured-secret",
+        "access-token-secret",
         "nested-secret",
+        "refresh-token-secret",
+        "client-secret-value",
     ):
         assert secret not in receipt.evidence
     assert "[REDACTED]" in receipt.evidence
