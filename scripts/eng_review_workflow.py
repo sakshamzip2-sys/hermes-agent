@@ -853,7 +853,27 @@ def _write_reviewer_git_wrapper(
     """Create the only Git entry point exposed to the untrusted reviewer."""
     repo = repo.resolve(strict=True)
     git_executable = git_executable.resolve(strict=True)
-    spec_file = (spec_file or (repo / spec_path)).resolve(strict=True)
+    if spec_file is None:
+        source = (repo / spec_path).resolve(strict=True)
+        payload = source.read_bytes()
+        private_spec = destination.with_name(f".{destination.name}.bound-spec")
+        descriptor = os.open(
+            private_spec,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o400,
+        )
+        try:
+            remaining = memoryview(payload)
+            while remaining:
+                written = os.write(descriptor, remaining)
+                if written <= 0:
+                    raise OSError("short bound specification write")
+                remaining = remaining[written:]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        spec_file = private_spec
+    spec_file = spec_file.resolve(strict=True)
     spec_sha256 = spec_sha256 or hashlib.sha256(spec_file.read_bytes()).hexdigest()
     wrapper = f"""#!{Path(sys.executable).resolve()}
 from __future__ import annotations
