@@ -10,11 +10,13 @@ import math
 import os
 import re
 import secrets
+import selectors
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -59,6 +61,7 @@ _SYSTEMCTL = Path("/usr/bin/systemctl")
 _CGROUP_SYSTEM_SLICE = Path("/sys/fs/cgroup/system.slice")
 _REVIEW_UNIT_RE = re.compile(r"^opencomputer-review-[0-9]+-[0-9a-f]{16}$")
 _MAX_SPEC_BYTES = 1048576
+_MAX_DIFF_BYTES = 64 * 1024 * 1024
 _CONTROL_PLANE_PATHS = (
     "plugins/__init__.py",
     "plugins/oc_orchestrator/__init__.py",
@@ -518,6 +521,107 @@ def _git(
     return result
 
 
+def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        process.kill()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def _git_stdout_bounded(
+    repo: Path,
+    *args: str,
+    executable: str | Path,
+    max_bytes: int,
+    retain: bool,
+    limit_label: str,
+) -> tuple[bytes, str]:
+    """Stream Git stdout through a hard memory bound and incremental digest."""
+    with tempfile.TemporaryFile() as stderr_file:
+        process = subprocess.Popen(
+            (os.fspath(executable), *_TRUSTED_GIT_OPTIONS, *args),
+            cwd=repo,
+            env=_git_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+        )
+        if process.stdout is None:
+            _kill_and_reap(process)
+            raise ValueError("Git output pipe is unavailable")
+        digest = hashlib.sha256()
+        payload = bytearray()
+        total = 0
+        deadline = time.monotonic() + 120
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        try:
+            while True:
+                remaining_time = deadline - time.monotonic()
+                if remaining_time <= 0:
+                    _kill_and_reap(process)
+                    raise ValueError(f"git {' '.join(args)} timed out")
+                if not selector.select(remaining_time):
+                    _kill_and_reap(process)
+                    raise ValueError(f"git {' '.join(args)} timed out")
+                chunk = os.read(
+                    process.stdout.fileno(),
+                    min(65536, max_bytes + 1 - total),
+                )
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    _kill_and_reap(process)
+                    raise ValueError(f"{limit_label} exceeds the bounded size limit")
+                digest.update(chunk)
+                if retain:
+                    payload.extend(chunk)
+        finally:
+            selector.close()
+            process.stdout.close()
+        remaining_time = deadline - time.monotonic()
+        try:
+            returncode = process.wait(timeout=max(0.001, remaining_time))
+        except subprocess.TimeoutExpired as exc:
+            _kill_and_reap(process)
+            raise ValueError(f"git {' '.join(args)} timed out") from exc
+        if returncode != 0:
+            stderr_file.seek(0)
+            detail = stderr_file.read(65537).decode("utf-8", errors="replace").strip()
+            raise ValueError(f"git {' '.join(args)} failed: {detail}")
+        return bytes(payload), digest.hexdigest()
+
+
+def _read_owner_file_bounded(path: Path, *, max_bytes: int, label: str) -> bytes:
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    descriptor = os.open(path, flags)
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != _current_euid()
+            or metadata.st_mode & 0o022
+        ):
+            raise ValueError(f"{label} ownership or mode is unsafe")
+        if metadata.st_size > max_bytes:
+            raise ValueError(f"{label} exceeds the bounded size limit")
+        payload = bytearray()
+        while len(payload) <= max_bytes:
+            chunk = os.read(descriptor, min(65536, max_bytes + 1 - len(payload)))
+            if not chunk:
+                break
+            payload.extend(chunk)
+        if len(payload) > max_bytes:
+            raise ValueError(f"{label} exceeds the bounded size limit")
+        return bytes(payload)
+    finally:
+        os.close(descriptor)
+
+
 def _resolve_commit(repo: Path, revision: str, *, git_executable: str | Path) -> str:
     value = _git(
         repo,
@@ -619,13 +723,16 @@ def build_manifest(
             raise ValueError("review spec must be a regular Git blob at the exact review head")
         spec_blob_sha: str | None = metadata_parts[2]
         spec_origin = "head-blob"
-        spec_bytes = _git(
+        spec_bytes, _ = _git_stdout_bounded(
             repo,
             "cat-file",
             "blob",
             spec_blob_sha,
             executable=git_executable,
-        ).stdout
+            max_bytes=_MAX_SPEC_BYTES,
+            retain=True,
+            limit_label="review spec",
+        )
     else:
         expected_status = b"?? " + spec_relative.encode("utf-8") + b"\0"
         if status != expected_status:
@@ -634,9 +741,11 @@ def build_manifest(
             )
         spec_blob_sha = None
         spec_origin = "operator-bound"
-        spec_bytes = spec_path.read_bytes()
-    if len(spec_bytes) > _MAX_SPEC_BYTES:
-        raise ValueError("review spec exceeds the bounded size limit")
+        spec_bytes = _read_owner_file_bounded(
+            spec_path,
+            max_bytes=_MAX_SPEC_BYTES,
+            label="review spec",
+        )
     try:
         spec_bytes.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
@@ -661,7 +770,7 @@ def build_manifest(
             f"candidate changes {len(changed_files)} files; split it into reviews of at most "
             f"{_MAX_CHANGED_FILES} files"
         )
-    diff = _git(
+    _, diff_sha256 = _git_stdout_bounded(
         repo,
         "diff",
         "--binary",
@@ -670,7 +779,10 @@ def build_manifest(
         "--ignore-submodules=none",
         f"{base_sha}...{head_sha}",
         executable=git_executable,
-    ).stdout
+        max_bytes=_MAX_DIFF_BYTES,
+        retain=False,
+        limit_label="candidate diff",
+    )
     tree_sha = _git(
         repo,
         "rev-parse",
@@ -696,7 +808,7 @@ def build_manifest(
         "specBlobSha": spec_blob_sha,
         "specOrigin": spec_origin,
         "specSha256": hashlib.sha256(spec_bytes).hexdigest(),
-        "diffSha256": hashlib.sha256(diff).hexdigest(),
+        "diffSha256": diff_sha256,
         "materialFiles": changed_files,
         "totalChangedFiles": len(changed_files),
     }
@@ -721,13 +833,16 @@ def _load_bound_spec(
     """Reload the exact spec bytes bound by the manifest."""
     blob = manifest["specBlobSha"]
     if blob is not None:
-        payload = _git(
+        payload, _ = _git_stdout_bounded(
             repo,
             "cat-file",
             "blob",
             blob,
             executable=git_executable,
-        ).stdout
+            max_bytes=_MAX_SPEC_BYTES,
+            retain=True,
+            limit_label="review spec",
+        )
     else:
         spec_path = repo / manifest["spec"]
         if spec_path.is_symlink():
@@ -739,11 +854,12 @@ def _load_bound_spec(
             or metadata.st_mode & 0o022
         ):
             raise ValueError("review spec ownership or mode is unsafe")
-        payload = spec_path.read_bytes()
-    if (
-        len(payload) > _MAX_SPEC_BYTES
-        or hashlib.sha256(payload).hexdigest() != manifest["specSha256"]
-    ):
+        payload = _read_owner_file_bounded(
+            spec_path,
+            max_bytes=_MAX_SPEC_BYTES,
+            label="review spec",
+        )
+    if hashlib.sha256(payload).hexdigest() != manifest["specSha256"]:
         raise ValueError("review spec changed after the candidate was bound")
     return payload
 
@@ -1194,9 +1310,11 @@ import json
 import logging
 import os
 import secrets
+import selectors
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1258,20 +1376,52 @@ def run_git(command: str, *arguments: str) -> bytes:
         "PATH": os.pathsep.join((os.fspath(WRAPPER.parent), "/usr/bin", "/bin")),
         "TZ": os.environ.get("TZ", "UTC"),
     }}
-    completed = subprocess.run(
+    process = subprocess.Popen(
         (os.fspath(WRAPPER), "-C", os.fspath(REPO), command, *arguments),
         cwd=REPO,
         env=environment,
         stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=120,
-        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
     )
-    if completed.returncode != 0:
+    if process.stdout is None:
+        process.kill()
+        process.wait()
+        raise fail("review Git output pipe is unavailable")
+    deadline = time.monotonic() + 120
+    output = bytearray()
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+    try:
+        while True:
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0 or not selector.select(remaining_time):
+                process.kill()
+                process.wait()
+                raise fail("review Git command timed out")
+            chunk = os.read(
+                process.stdout.fileno(),
+                min(65536, MAX_OUTPUT_BYTES + 1 - len(output)),
+            )
+            if not chunk:
+                break
+            output.extend(chunk)
+            if len(output) > MAX_OUTPUT_BYTES:
+                process.kill()
+                process.wait()
+                raise fail("review Git output is too large; narrow the requested paths")
+    finally:
+        selector.close()
+        process.stdout.close()
+    try:
+        returncode = process.wait(timeout=max(0.001, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        raise fail("review Git command timed out")
+    if returncode != 0:
         raise fail("review Git command was rejected or failed")
-    if len(completed.stdout) > MAX_OUTPUT_BYTES:
-        raise fail("review Git output is too large; narrow the requested paths")
-    return completed.stdout
+    return bytes(output)
 
 
 def append_audit(path: Path, record: dict[str, Any]) -> None:
