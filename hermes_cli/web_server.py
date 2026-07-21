@@ -44,7 +44,7 @@ import zipfile
 from hermes_cli._subprocess_compat import windows_detach_flags, windows_hide_flags
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import yaml
 
@@ -12179,6 +12179,9 @@ async def test_mcp_server(name: str, profile: Optional[str] = None):
         "resources": details.get("resources", 0),
     }
 
+
+if TYPE_CHECKING:  # pragma: no cover — annotation-only forward reference
+    from tools.mcp_dashboard_oauth import DashboardOAuthFlow
 
 _MCP_DASHBOARD_OAUTH_TTL = 15 * 60
 _MAX_PENDING_MCP_OAUTH_FLOWS = 8
