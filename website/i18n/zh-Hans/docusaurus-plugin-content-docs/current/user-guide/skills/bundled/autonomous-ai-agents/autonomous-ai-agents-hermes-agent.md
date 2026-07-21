@@ -15,7 +15,7 @@ description: "配置、扩展或贡献 OpenComputer"
 | | |
 |---|---|
 | 来源 | 内置（默认安装） |
-| 路径 | `skills/autonomous-ai-agents/hermes-agent` |
+| 路径 | `skills/autonomous-ai-agents/opencomputer-agent` |
 | 版本 | `2.1.0` |
 | 作者 | OpenComputer + Teknium |
 | 许可证 | MIT |
@@ -275,7 +275,7 @@ opencomputer uninstall            Uninstall OpenComputer
 /config              Show config (CLI)
 /model [name]        Show or change model
 /personality [name]  Set personality
-/reasoning [level]   Set reasoning (none|minimal|low|medium|high|xhigh|show|hide)
+/reasoning [level]   Set reasoning (none|minimal|low|medium|high|xhigh|max|ultra|show|hide)
 /verbose             Cycle: off → new → all → verbose
 /voice [on|off|tts]  Voice mode
 /yolo                Toggle approval bypass
@@ -353,7 +353,7 @@ $HERMES_HOME/skills/        Installed skills
 ~/.hermes/sessions/         Session transcripts
 ~/.hermes/logs/             Gateway and error logs
 ~/.hermes/auth.json         OAuth tokens and credential pools
-~/.hermes/hermes-agent/     Source code (if git-installed)
+~/.hermes/opencomputer-agent/     Source code (if git-installed)
 ```
 
 Profiles 使用 `~/.hermes/profiles/<name>/`，布局相同。
@@ -481,10 +481,10 @@ opencomputer config set privacy.redact_pii false   # 禁用（默认）
 
 ### 命令审批提示
 
-默认情况下（`approvals.mode: manual`），OpenComputer 在运行被标记为破坏性的 shell 命令（`rm -rf`、`git reset --hard` 等）之前会提示用户。模式如下：
+默认情况下（`approvals.mode: smart`），OpenComputer 会让辅助 LLM 评估被标记为破坏性的 shell 命令（`rm -rf`、`git reset --hard` 等）。模式如下：
 
-- `manual` — 始终提示（默认）
-- `smart` — 使用辅助 LLM 自动批准低风险命令，对高风险命令提示
+- `smart` — 低风险命令仅批准一次，高风险命令拒绝，不确定时提示（默认）
+- `manual` — 始终提示
 - `off` — 跳过所有审批提示（等同于 `--yolo`）
 
 ```bash
@@ -794,7 +794,7 @@ opencomputer config set auxiliary.vision.model <model_name>
 | CLI 命令 | `opencomputer --help` 或[CLI 参考](https://hermes-agent.nousresearch.com/docs/reference/cli-commands) |
 | Gateway 日志 | `~/.hermes/logs/gateway.log` |
 | 会话文件 | `~/.hermes/sessions/` 或 `opencomputer sessions browse` |
-| 源代码 | `~/.hermes/hermes-agent/` |
+| 源代码 | `~/.hermes/opencomputer-agent/` |
 
 ---
 
@@ -806,7 +806,7 @@ opencomputer config set auxiliary.vision.model <model_name>
 
 <!-- ascii-guard-ignore -->
 ```
-hermes-agent/
+opencomputer-agent/
 ├── run_agent.py          # AIAgent — core conversation loop
 ├── model_tools.py        # Tool discovery and dispatch
 ├── toolsets.py           # Toolset definitions

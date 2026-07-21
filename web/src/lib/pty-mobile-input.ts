@@ -15,7 +15,12 @@ function removeLastChar(text: string): string {
   return c.join("");
 }
 
+ 
 function isPlainText(data: string): boolean {
+  // NOTE(merge): upstream keeps the control-char regex and silences
+  // `no-control-regex` with an eslint-disable. The fork's code-point scan is
+  // equivalent, needs no lint suppression, and is code-point (not code-unit)
+  // safe, so it is kept.
   return chars(data).every((char) => {
     const codePoint = char.codePointAt(0) ?? 0;
     return codePoint > 0x1f && codePoint !== 0x7f;

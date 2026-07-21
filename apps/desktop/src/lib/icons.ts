@@ -1,6 +1,7 @@
 import Activity from '@tabler/icons-react/dist/esm/icons/IconActivity.mjs'
 import AlertCircle from '@tabler/icons-react/dist/esm/icons/IconAlertCircle.mjs'
 import AlertTriangle from '@tabler/icons-react/dist/esm/icons/IconAlertTriangle.mjs'
+import AppWindow from '@tabler/icons-react/dist/esm/icons/IconAppWindow.mjs'
 import Archive from '@tabler/icons-react/dist/esm/icons/IconArchive.mjs'
 import ArchiveOff from '@tabler/icons-react/dist/esm/icons/IconArchiveOff.mjs'
 import ArrowUp from '@tabler/icons-react/dist/esm/icons/IconArrowUp.mjs'
@@ -24,6 +25,7 @@ import ChevronLeftIcon from '@tabler/icons-react/dist/esm/icons/IconChevronLeft.
 import ChevronRight from '@tabler/icons-react/dist/esm/icons/IconChevronRight.mjs'
 import ChevronRightIcon from '@tabler/icons-react/dist/esm/icons/IconChevronRight.mjs'
 import CircleIcon from '@tabler/icons-react/dist/esm/icons/IconCircle.mjs'
+import CircleLetterA from '@tabler/icons-react/dist/esm/icons/IconCircleLetterA.mjs'
 import Clipboard from '@tabler/icons-react/dist/esm/icons/IconClipboard.mjs'
 import Clock from '@tabler/icons-react/dist/esm/icons/IconClock.mjs'
 import Cloud from '@tabler/icons-react/dist/esm/icons/IconCloud.mjs'
@@ -46,6 +48,7 @@ import Hash from '@tabler/icons-react/dist/esm/icons/IconHash.mjs'
 import HelpCircle from '@tabler/icons-react/dist/esm/icons/IconHelpCircle.mjs'
 import ImageIcon from '@tabler/icons-react/dist/esm/icons/IconPhoto.mjs'
 import Info from '@tabler/icons-react/dist/esm/icons/IconInfoCircle.mjs'
+import Keyboard from '@tabler/icons-react/dist/esm/icons/IconKeyboard.mjs'
 import KeyRound from '@tabler/icons-react/dist/esm/icons/IconKey.mjs'
 import Layers3 from '@tabler/icons-react/dist/esm/icons/IconLayersIntersect2.mjs'
 import LayoutDashboard from '@tabler/icons-react/dist/esm/icons/IconLayoutDashboard.mjs'
@@ -116,6 +119,7 @@ export {
   Activity,
   AlertCircle,
   AlertTriangle,
+  AppWindow,
   Archive,
   ArchiveOff,
   ArrowUp,
@@ -139,6 +143,7 @@ export {
   ChevronRight,
   ChevronRightIcon,
   CircleIcon,
+  CircleLetterA,
   Clipboard,
   Clock,
   Cloud,
@@ -161,6 +166,7 @@ export {
   HelpCircle,
   ImageIcon,
   Info,
+  Keyboard,
   KeyRound,
   Layers3,
   LayoutDashboard,
