@@ -492,6 +492,19 @@ class WebhookAdapter(BasePlatformAdapter):
         values = declared if isinstance(declared, (list, tuple, set)) else [declared]
         return any(canonical(entry) == requested for entry in values)
 
+    @staticmethod
+    def _session_chat_id(
+        route_name: str, delivery_id: str, profile: str | None
+    ) -> str:
+        if profile is None:
+            return f"webhook:{route_name}:{delivery_id}"
+        identity = json.dumps(
+            [route_name, profile, delivery_id],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return f"webhook-profile:{hashlib.sha256(identity).hexdigest()}"
+
     async def _handle_webhook(self, request: "web.Request") -> "web.Response":
         """POST /webhooks/{route_name} — receive and process a webhook event."""
         # Hot-reload dynamic subscriptions on each request (mtime-gated, cheap)
@@ -786,9 +799,7 @@ class WebhookAdapter(BasePlatformAdapter):
 
         # Use delivery_id in session key so concurrent webhooks on the
         # same route get independent agent runs (not queued/interrupted).
-        session_chat_id = f"webhook:{route_name}:{delivery_id}"
-        if profile is not None:
-            session_chat_id = f"webhook:{route_name}:profile:{profile}:{delivery_id}"
+        session_chat_id = self._session_chat_id(route_name, delivery_id, profile)
 
         # Store delivery info for send().  Read by every send() invocation
         # for this chat_id (interim status messages and the final response),

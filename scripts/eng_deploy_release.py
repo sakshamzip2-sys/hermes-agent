@@ -114,6 +114,7 @@ MAX_REVIEW_CONTROL_COMMITS = 1024
 MAX_REVIEW_CONTROL_OBJECTS = 250000
 MAX_REVIEW_CONTROL_OBJECT_LIST_BYTES = 64 * 1024 * 1024
 MAX_REVIEW_CONTROL_BLOB_BYTES = 8 * 1024 * 1024
+MAX_REVIEW_CONTROL_PACK_BYTES = 512 * 1024 * 1024
 REVIEW_CONTROL_PLANE_PATHS = (
     "plugins/__init__.py",
     "plugins/oc_orchestrator/__init__.py",
@@ -214,6 +215,70 @@ def _run_git_stdout_bounded(
             detail = stderr_file.read(65537).decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
         return bytes(payload)
+
+
+def _limit_review_control_pack_file() -> None:
+    import resource
+
+    soft_cap, hard_cap = resource.getrlimit(resource.RLIMIT_FSIZE)
+    bounded = MAX_REVIEW_CONTROL_PACK_BYTES
+    if soft_cap != resource.RLIM_INFINITY:
+        bounded = min(bounded, soft_cap)
+    if hard_cap != resource.RLIM_INFINITY:
+        bounded = min(bounded, hard_cap)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (bounded, hard_cap))
+
+
+def _clear_review_pack_directory(pack_directory: Path) -> None:
+    for path in pack_directory.iterdir():
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+
+
+def _pack_review_control_objects(
+    repo: Path, pack_root: Path, object_ids: set[str]
+) -> str:
+    pack_directory = pack_root.parent
+    try:
+        result = subprocess.run(
+            [
+                os.fspath(GIT_BIN),
+                *_TRUSTED_GIT_OPTIONS,
+                "-C",
+                os.fspath(repo),
+                "pack-objects",
+                "--quiet",
+                os.fspath(pack_root),
+            ],
+            input=("\n".join(sorted(object_ids)) + "\n").encode("ascii"),
+            capture_output=True,
+            env=_git_env(),
+            timeout=120,
+            preexec_fn=_limit_review_control_pack_file,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "review control object pack exceeds the bounded size limit"
+            )
+        total_bytes = sum(
+            path.stat().st_size
+            for path in pack_directory.iterdir()
+            if path.is_file() and not path.is_symlink()
+        )
+        if total_bytes > MAX_REVIEW_CONTROL_PACK_BYTES:
+            raise RuntimeError(
+                "review control object pack exceeds the bounded size limit"
+            )
+        packed = result.stdout.decode("ascii", errors="strict").strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", packed):
+            raise RuntimeError("review control object pack is invalid")
+        return packed
+    except BaseException:
+        _clear_review_pack_directory(pack_directory)
+        raise
 
 
 def _sha256(path: Path) -> str:
@@ -947,22 +1012,23 @@ def _validate_review_control_commit(
         entries[path] = (mode, object_sha)
     if set(entries) != set(REVIEW_CONTROL_PLANE_PATHS):
         raise SystemExit("release: review control commit is missing required runtime paths")
+    for _path, (_mode, object_sha) in entries.items():
+        size_raw = _run_git(
+            [
+                "-C",
+                os.fspath(repo),
+                "cat-file",
+                "-s",
+                object_sha,
+            ],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if not size_raw.isascii() or not size_raw.isdecimal():
+            raise SystemExit("release: review control blob size is invalid")
+        if int(size_raw) > MAX_REVIEW_CONTROL_BLOB_BYTES:
+            raise SystemExit("release: review control blob exceeds the bounded size limit")
     workflow_blob = entries["scripts/eng_review_workflow.py"][1]
-    workflow_size_raw = _run_git(
-        [
-            "-C",
-            os.fspath(repo),
-            "cat-file",
-            "-s",
-            workflow_blob,
-        ],
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    if not workflow_size_raw.isascii() or not workflow_size_raw.isdecimal():
-        raise SystemExit("release: review control workflow size is invalid")
-    if int(workflow_size_raw) > MAX_REVIEW_CONTROL_BLOB_BYTES:
-        raise SystemExit("release: review control workflow exceeds the bounded size limit")
     try:
         workflow_bytes = _run_git_stdout_bounded(
             ["-C", os.fspath(repo), "cat-file", "blob", workflow_blob],
@@ -1157,24 +1223,7 @@ def _materialize_operator_source(
     if len(object_ids) > MAX_REVIEW_CONTROL_OBJECTS:
         raise RuntimeError("review control object range exceeds the release bound")
     pack_root = destination / ".git" / "objects" / "pack" / "review"
-    packed = subprocess.run(
-        [
-            os.fspath(GIT_BIN),
-            *_TRUSTED_GIT_OPTIONS,
-            "-C",
-            os.fspath(repo),
-            "pack-objects",
-            "--quiet",
-            os.fspath(pack_root),
-        ],
-        input=("\n".join(sorted(object_ids)) + "\n").encode("ascii"),
-        capture_output=True,
-        env=_git_env(),
-        timeout=120,
-        check=True,
-    ).stdout.decode("ascii", errors="strict").strip()
-    if not re.fullmatch(r"[0-9a-f]{40}", packed):
-        raise RuntimeError("review control object pack is invalid")
+    _pack_review_control_objects(repo, pack_root, object_ids)
     if boundary_parents:
         shallow = destination / ".git" / "shallow"
         shallow.write_text("\n".join(sorted(boundary_parents)) + "\n", encoding="ascii")
