@@ -1172,6 +1172,29 @@ def test_remove_candidate_fails_closed_when_removal_fails(
     _remove_candidate(repo, destination)
 
 
+@pytest.mark.parametrize("dangling", [False, True])
+def test_remove_candidate_rejects_and_unlinks_replacement_symlink(
+    tmp_path: Path,
+    dangling: bool,
+):
+    repo, _base, head = _repo(tmp_path)
+    destination = tmp_path / "candidate"
+    _materialize_candidate(repo, head, destination)
+    shutil.rmtree(destination)
+    target = tmp_path / "replacement-target"
+    if not dangling:
+        target.mkdir()
+    destination.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="path was replaced"):
+        _remove_candidate(repo, destination)
+
+    assert not destination.is_symlink()
+    assert not destination.exists()
+    if not dangling:
+        assert target.is_dir()
+
+
 def test_result_binding_and_fail_open_accounting_are_enforced(tmp_path: Path):
     repo, base, head = _repo(tmp_path)
     manifest = build_manifest(

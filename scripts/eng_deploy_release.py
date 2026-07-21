@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import fcntl
 import hashlib
@@ -882,7 +883,7 @@ def _validate_review_control_commit(
         entries[path] = (mode, object_sha)
     if set(entries) != set(REVIEW_CONTROL_PLANE_PATHS):
         raise SystemExit("release: review control commit is missing required runtime paths")
-    workflow_source = _run_git(
+    workflow_bytes = _run_git(
         [
             "-C",
             os.fspath(repo),
@@ -890,11 +891,35 @@ def _validate_review_control_commit(
             f"{review_control_commit}:scripts/eng_review_workflow.py",
         ],
         capture_output=True,
-    ).stdout.decode("utf-8", errors="strict")
-    schema_declaration = (
-        rf"^REVIEW_RUNTIME_SCHEMA_VERSION = {REVIEW_RUNTIME_SCHEMA_VERSION}$"
-    )
-    if re.search(schema_declaration, workflow_source, flags=re.MULTILINE) is None:
+    ).stdout
+    try:
+        workflow_source = workflow_bytes.decode("utf-8", errors="strict")
+        workflow_tree = ast.parse(workflow_source)
+    except (UnicodeDecodeError, SyntaxError) as error:
+        raise SystemExit("release: review control runtime schema is incompatible") from error
+    declaration_nodes = [
+        node
+        for node in workflow_tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "REVIEW_RUNTIME_SCHEMA_VERSION"
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, int)
+        and not isinstance(node.value.value, bool)
+    ]
+    schema_stores = [
+        node
+        for node in ast.walk(workflow_tree)
+        if isinstance(node, ast.Name)
+        and node.id == "REVIEW_RUNTIME_SCHEMA_VERSION"
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+    ]
+    if (
+        len(declaration_nodes) != 1
+        or declaration_nodes[0].value.value != REVIEW_RUNTIME_SCHEMA_VERSION
+        or schema_stores != [declaration_nodes[0].targets[0]]
+    ):
         raise SystemExit("release: review control runtime schema is incompatible")
 
 
