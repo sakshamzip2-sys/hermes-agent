@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
@@ -52,6 +53,7 @@ _REVIEW_GIT_MCP_TOOLS = {
     "mcp__review_git__git_show",
     "mcp__review_git__git_spec",
 }
+REVIEW_RUNTIME_SCHEMA_VERSION = 1
 _CLAUDE_TOOLS = {"Workflow", *_REVIEW_GIT_MCP_TOOLS}
 _MANIFEST_JSON_TOKEN = "__OC_REVIEW_MANIFEST_JSON__"
 _MANIFEST_SHA_TOKEN = "__OC_REVIEW_MANIFEST_SHA256__"
@@ -272,7 +274,7 @@ def _load_operator_runtime() -> ReviewRuntime:
     if (
         not isinstance(payload, dict)
         or set(payload) != _RUNTIME_METADATA_KEYS
-        or payload.get("schema_version") != 1
+        or payload.get("schema_version") != REVIEW_RUNTIME_SCHEMA_VERSION
     ):
         raise ValueError("review runtime metadata has an invalid schema")
 
@@ -948,24 +950,38 @@ def _materialize_candidate(
     *,
     git_executable: str | Path = "git",
 ) -> Path:
-    """Bind an owner-only worktree to the exact head without checking out files.
+    """Bind an owner-only object repository to the exact head without a checkout.
 
     A real checkout can execute repository-local clean/smudge/process filters.
-    The reviewer has no filesystem tools, so only the worktree's Git object
-    binding is needed. ``--no-checkout`` leaves every candidate-controlled byte
-    out of the filesystem while the narrow Git facade reads fixed objects.
+    A registered worktree also mutates ``operator_repo/.git/worktrees``, which
+    invalidates a signed release while a review is running. Fetching fixed
+    objects into an independent repository avoids both hazards; the reviewer
+    has no filesystem tools and the narrow Git facade only needs object access.
     """
+    destination.mkdir(mode=0o700)
     _git(
-        operator_repo,
-        "worktree",
-        "add",
-        "--detach",
-        "--no-checkout",
-        os.fspath(destination),
+        destination,
+        "init",
+        "--quiet",
+        executable=git_executable,
+    )
+    _git(
+        destination,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        os.fspath(operator_repo),
         head_sha,
         executable=git_executable,
     )
-    os.chmod(destination, 0o700)
+    _git(
+        destination,
+        "update-ref",
+        "--no-deref",
+        "HEAD",
+        head_sha,
+        executable=git_executable,
+    )
     checked_out = _resolve_commit(destination, "HEAD", git_executable=git_executable)
     if checked_out != head_sha:
         raise ValueError("candidate checkout HEAD does not match the bound head")
@@ -980,35 +996,16 @@ def _remove_candidate(
     *,
     git_executable: str | Path = "git",
 ) -> None:
-    """Teardown the ephemeral candidate worktree or fail closed.
-
-    Cleanup runs on both success and failure. The enclosing
-    ``TemporaryDirectory`` deletes the files regardless; this additionally drops
-    the worktree administrative entry from the operator repository. A failed
-    administrative removal must prevent receipt creation because stale
-    review worktrees accumulate trusted Git metadata outside the temporary
-    directory.
-    """
-    result = _git(
-        operator_repo,
-        "worktree",
-        "remove",
-        "--force",
-        os.fspath(destination),
-        check=False,
-        executable=git_executable,
-    )
-    if result.returncode == 0:
+    """Remove the independent candidate repository or fail closed."""
+    del operator_repo, git_executable
+    if not destination.exists():
         return
-    listed = _git(
-        operator_repo,
-        "worktree",
-        "list",
-        "--porcelain",
-        executable=git_executable,
-    ).stdout.decode("utf-8", errors="replace")
-    if f"worktree {destination}\n" in listed:
-        raise ValueError("failed to remove the ephemeral candidate worktree")
+    try:
+        shutil.rmtree(destination)
+    except OSError as exc:
+        raise ValueError("failed to remove the ephemeral candidate repository") from exc
+    if destination.exists():
+        raise ValueError("failed to remove the ephemeral candidate repository")
 
 
 def _remove_candidate_preserving_termination(

@@ -579,7 +579,21 @@ def test_review_control_commit_must_be_a_strict_ancestor(tmp_path: Path) -> None
     commits = []
     for value in ("base", "candidate"):
         (repo / "value").write_text(value, encoding="ascii")
+        for relative in release.REVIEW_CONTROL_PLANE_PATHS:
+            path = repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = "control\n"
+            if relative == "scripts/eng_review_workflow.py":
+                content = (
+                    f"REVIEW_RUNTIME_SCHEMA_VERSION = "
+                    f"{release.REVIEW_RUNTIME_SCHEMA_VERSION}\n"
+                )
+            path.write_text(content, encoding="ascii")
         subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "add", *release.REVIEW_CONTROL_PLANE_PATHS],
+            check=True,
+        )
         subprocess.run(["git", "-C", str(repo), "commit", "-qm", value], check=True)
         commits.append(
             subprocess.run(
@@ -599,6 +613,58 @@ def test_review_control_commit_must_be_a_strict_ancestor(tmp_path: Path) -> None
         release._validate_review_control_commit(repo, "main", commits[1])
     with pytest.raises(SystemExit, match="unavailable"):
         release._validate_review_control_commit(repo, "f" * 40, commits[1])
+
+
+def test_review_control_commit_requires_complete_compatible_runtime(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    (repo / "placeholder").write_text("old\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "placeholder"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "old"], check=True)
+    incomplete = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    for relative in release.REVIEW_CONTROL_PLANE_PATHS:
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = "control\n"
+        if relative == "scripts/eng_review_workflow.py":
+            content = "REVIEW_RUNTIME_SCHEMA_VERSION = 999\n"
+        path.write_text(content, encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "incompatible"], check=True)
+    incompatible = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "scripts/eng_review_workflow.py").write_text(
+        f"REVIEW_RUNTIME_SCHEMA_VERSION = {release.REVIEW_RUNTIME_SCHEMA_VERSION}\n",
+        encoding="ascii",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "compatible"], check=True)
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    with pytest.raises(SystemExit, match="missing required runtime paths"):
+        release._validate_review_control_commit(repo, incomplete, candidate)
+    with pytest.raises(SystemExit, match="schema is incompatible"):
+        release._validate_review_control_commit(repo, incompatible, candidate)
 
 
 def test_operator_source_preserves_candidate_ancestry(tmp_path: Path) -> None:
