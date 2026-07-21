@@ -398,6 +398,29 @@ async def test_session_chat_stream_emits_terminal_error_for_failed_agent_result(
 
 
 @pytest.mark.asyncio
+async def test_session_chat_stream_emits_run_failed_when_agent_raises(adapter, session_db):
+    session_id = session_db.create_session("raised-stream-session", "api_server")
+
+    async def raised_run(**_kwargs):
+        raise RuntimeError("router.internal private diagnostic")
+
+    app = _create_session_app(adapter)
+    with patch.object(adapter, "_run_agent", side_effect=raised_run):
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/api/sessions/{session_id}/chat/stream",
+                json={"message": "hello"},
+            )
+            assert resp.status == 200
+            body = await resp.text()
+
+    assert "event: run.failed" in body
+    assert "event: run.completed" not in body
+    assert "router.internal" not in body
+    assert "event: done" in body
+
+
+@pytest.mark.asyncio
 async def test_session_chat_stream_preserves_partial_agent_result(adapter, session_db):
     """A valid partial reply is not a failed run and must remain visible."""
     import json as _json

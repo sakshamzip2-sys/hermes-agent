@@ -3965,6 +3965,12 @@ class APIServerAdapter(BasePlatformAdapter):
                 }))
             except Exception as exc:
                 logger.exception("[api_server] session chat stream failed")
+                await queue.put(_event_payload("run.failed", {
+                    "session_id": session_id,
+                    "message_id": message_id,
+                    "completed": False,
+                    "failure_reason": "internal_error",
+                }))
                 await queue.put(_event_payload("error", {
                     "message": _humanize_agent_error(str(exc)),
                 }))
@@ -4576,7 +4582,10 @@ class APIServerAdapter(BasePlatformAdapter):
                     "index": 0,
                     "message": {
                         "role": "assistant",
-                        "content": final_response,
+                        # A failed result may have put a provider diagnostic in
+                        # final_response. Valid partial output stays visible;
+                        # failed output is always replaced with the safe error.
+                        "content": public_error if is_failed else final_response,
                     },
                     "finish_reason": finish_reason,
                 }
