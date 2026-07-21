@@ -1807,6 +1807,11 @@ def _kill_review_scope(unit_name: str) -> None:
         check=False,
     )
     if killed.returncode != 0:
+        # systemd may reap the transient scope between the initial status
+        # check and the kill request. Treat that race as successful cleanup,
+        # but retain fail-closed behavior while the scope is still active.
+        if not _review_scope_active(unit_name):
+            return
         raise RuntimeError("failed to kill the Claude review cgroup")
 
 
