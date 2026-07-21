@@ -28,8 +28,15 @@ EXCLUDED_TREE_PATHS = frozenset({MANIFEST_NAME, SIGNATURE_NAME})
 # that embeds an operator checkout drifts without its content ever changing.
 # Only regenerable caches are listed: refs, objects and hooks stay digested, so
 # planting a hook or rewriting history is still detected.
-EXCLUDED_GIT_CACHE_NAMES = frozenset(
-    {"index", "FETCH_HEAD", "ORIG_HEAD", "COMMIT_EDITMSG", "gc.log"}
+EXCLUDED_GIT_CACHE_PATHS = frozenset(
+    {
+        ("index",),
+        ("FETCH_HEAD",),
+        ("ORIG_HEAD",),
+        ("COMMIT_EDITMSG",),
+        ("gc.log",),
+        ("config.lock",),
+    }
 )
 OPENSSL = Path("/usr/bin/openssl")
 PROFILE_SKILL_TREE_KEYS = frozenset(
@@ -107,7 +114,7 @@ def _is_volatile_git_cache(relative: Path) -> bool:
     tail = parts[parts.index(".git") + 1:]
     if tail[:1] == ("logs",):
         return True
-    return relative.name in EXCLUDED_GIT_CACHE_NAMES or relative.name.endswith(".lock")
+    return tail in EXCLUDED_GIT_CACHE_PATHS
 
 
 def _tree_records(root: Path) -> list[bytes]:

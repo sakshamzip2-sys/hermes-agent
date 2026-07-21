@@ -189,7 +189,7 @@ class WebhookAdapter(BasePlatformAdapter):
 
         # Idempotency: TTL cache of recently processed delivery IDs.
         # Prevents duplicate agent runs when webhook providers retry.
-        self._seen_deliveries: Dict[str, float] = {}
+        self._seen_deliveries: Dict[tuple[str, str, str], float] = {}
         self._idempotency_ttl: int = 3600  # 1 hour
         self._seen_deliveries_next_prune_at: float = 0.0
 
@@ -412,14 +412,16 @@ class WebhookAdapter(BasePlatformAdapter):
         window.append(now)
         return True
 
-    def _record_delivery_id(self, delivery_id: str, now: float) -> bool:
+    def _record_delivery_id(
+        self, delivery_key: tuple[str, str, str], now: float
+    ) -> bool:
         """Return True when this delivery should be processed."""
-        seen_at = self._seen_deliveries.get(delivery_id)
+        seen_at = self._seen_deliveries.get(delivery_key)
         if seen_at is not None and now - seen_at < self._idempotency_ttl:
             return False
         if seen_at is not None:
-            self._seen_deliveries.pop(delivery_id, None)
-        self._seen_deliveries[delivery_id] = now
+            self._seen_deliveries.pop(delivery_key, None)
+        self._seen_deliveries[delivery_key] = now
         if len(self._seen_deliveries) > max(self._rate_limit * 2, 128):
             self._prune_seen_deliveries(now)
         return True
@@ -524,14 +526,12 @@ class WebhookAdapter(BasePlatformAdapter):
         return profile
 
     @staticmethod
-    def _route_allows_profile(route_config: dict, profile: str) -> bool:
-        """True when ``route_config`` explicitly claims ``profile``.
+    def _route_allows_profile(route_config: dict, profile: str | None) -> bool:
+        """True when the route is entitled to the requested profile.
 
         Accepts a single ``profile`` string or a ``profiles`` list. A route that
-        declares neither is usable only without a ``/p/<profile>/`` prefix, so
-        existing single-profile deployments keep working unchanged while a
-        stolen route secret can no longer reach a profile that route was never
-        granted. Any unexpected type fails closed.
+        declares neither retains legacy unprefixed default-profile behavior.
+        Any unexpected type fails closed.
         """
         from hermes_cli.profiles import normalize_profile_name, validate_profile_name
 
@@ -545,9 +545,11 @@ class WebhookAdapter(BasePlatformAdapter):
                 return None
             return normalized
 
-        requested = canonical(profile)
+        requested = canonical(profile or "default")
         if requested is None:
             return False
+        if "profiles" not in route_config and "profile" not in route_config:
+            return profile is None
         declared = route_config.get("profiles", route_config.get("profile"))
         values = declared if isinstance(declared, (list, tuple, set)) else [declared]
         return any(canonical(entry) == requested for entry in values)
@@ -586,14 +588,12 @@ class WebhookAdapter(BasePlatformAdapter):
         # (loaded once from the default profile's home). Without this check any
         # caller holding one route's secret could steer its event into any other
         # served profile's isolated DB, credentials and config. Routes must opt
-        # in to a profile explicitly; unprefixed traffic is unaffected.
-        if profile is not None and not self._route_allows_profile(
-            route_config, profile
-        ):
+        # in to a profile explicitly.
+        if not self._route_allows_profile(route_config, profile):
             logger.warning(
                 "[webhook] Route %s is not entitled to profile %s",
                 route_name,
-                profile,
+                profile or "default",
             )
             return web.json_response(
                 {"error": "Route is not entitled to this profile"}, status=403
@@ -778,7 +778,8 @@ class WebhookAdapter(BasePlatformAdapter):
         # ── Idempotency ─────────────────────────────────────────
         # Skip duplicate deliveries (webhook retries).
         now = time.time()
-        if not self._record_delivery_id(delivery_id, now):
+        delivery_key = (route_name, profile or "default", delivery_id)
+        if not self._record_delivery_id(delivery_key, now):
             logger.info(
                 "[webhook] Skipping duplicate delivery %s", delivery_id
             )
@@ -848,6 +849,8 @@ class WebhookAdapter(BasePlatformAdapter):
         # Use delivery_id in session key so concurrent webhooks on the
         # same route get independent agent runs (not queued/interrupted).
         session_chat_id = f"webhook:{route_name}:{delivery_id}"
+        if profile is not None:
+            session_chat_id = f"webhook:{route_name}:profile:{profile}:{delivery_id}"
 
         # Store delivery info for send().  Read by every send() invocation
         # for this chat_id (interim status messages and the final response),
