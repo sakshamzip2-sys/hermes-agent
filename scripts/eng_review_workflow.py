@@ -1014,23 +1014,11 @@ def _materialize_candidate(
         if parent not in graph
     }
     object_ids: set[str] = {*graph, *boundary_parents}
-    range_bytes, _ = _git_stdout_bounded(
-        operator_repo,
-        "rev-list",
-        "--objects",
-        head_sha,
-        *exclusions,
-        executable=git_executable,
-        max_bytes=_MAX_REVIEW_OBJECT_LIST_BYTES,
-        retain=True,
-        limit_label="review object range",
-    )
-    range_objects = range_bytes.decode("utf-8", errors="strict")
-    for line in range_objects.splitlines():
-        object_id = line.split(" ", 1)[0]
-        if not _SHA_RE.fullmatch(object_id):
-            raise ValueError("review object range is malformed")
-        object_ids.add(object_id)
+    # Commit objects preserve ancestry. Only the exact base/head snapshots are
+    # inspectable by the reviewer, so do not copy tree/blob objects reachable
+    # solely from intermediate commits. Otherwise a candidate can add and
+    # delete a huge blob while keeping the final diff small, exhausting disk
+    # during pack creation.
     for revision in (base_sha, head_sha):
         root_tree = _git(
             operator_repo,
