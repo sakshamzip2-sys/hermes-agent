@@ -12312,7 +12312,12 @@ def _run_dashboard_mcp_oauth(flow, cfg: dict) -> None:
 @app.post("/api/mcp/servers/{name}/auth")
 async def auth_mcp_server(name: str, request: Request, profile: Optional[str] = None):
     """Start MCP OAuth and hand the authorization URL to the dashboard browser."""
-    from hermes_cli.mcp_config import _get_mcp_servers
+    from hermes_cli.mcp_config import (
+        _get_mcp_servers,
+        _oauth_tokens_present,
+        _probe_single_server,
+        _save_mcp_server,
+    )
     from tools.mcp_dashboard_oauth import DashboardOAuthFlow
 
     _require_token(request)

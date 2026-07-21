@@ -45,6 +45,15 @@ def test_write_loop_heartbeat_atomic_json(tmp_path, monkeypatch):
     assert get_loop_heartbeat_path(tmp_path) == path
 
 
+class _ExitCalled(BaseException):
+    """Raised by the fake os._exit so a firing watchdog fails loudly.
+
+    NOTE(merge): upstream referenced this without defining it — the raise
+    only runs when the watchdog fires unexpectedly, which would have been a
+    confusing NameError instead of a clean failure.
+    """
+
+
 def test_arm_shutdown_watchdog_disarm_before_fire(tmp_path):
     done = threading.Event()
     exited = []
