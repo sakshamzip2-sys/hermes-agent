@@ -28,7 +28,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from gateway.config import Platform, PlatformConfig
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platforms.webhook import (
     WebhookAdapter,
@@ -1039,6 +1039,99 @@ class TestHTTPHandling:
 class TestIdempotency:
 
     @pytest.mark.asyncio
+    async def test_profile_session_identity_cannot_collide_with_legacy_default(
+        self, monkeypatch
+    ):
+        routes = {
+            "idem": {
+                "secret": _INSECURE_NO_AUTH,
+                "prompt": "test",
+                "profiles": ["default", "coder"],
+            }
+        }
+        adapter = _make_adapter(routes=routes)
+        adapter.handle_message = AsyncMock()
+        adapter.gateway_runner = MagicMock(
+            config=GatewayConfig(multiplex_profiles=True)
+        )
+        monkeypatch.setattr(
+            "hermes_cli.profiles.profiles_to_serve",
+            lambda multiplex: [("default", None), ("coder", None)],
+        )
+
+        app = _create_app(adapter)
+        app.router.add_post(
+            "/p/{profile}/webhooks/{route_name}", adapter._handle_webhook
+        )
+        async with TestClient(TestServer(app)) as cli:
+            default = await cli.post(
+                "/webhooks/idem",
+                json={},
+                headers={"X-GitHub-Delivery": "profile:coder:123"},
+            )
+            coder = await cli.post(
+                "/p/coder/webhooks/idem",
+                json={},
+                headers={"X-GitHub-Delivery": "123"},
+            )
+
+        assert default.status == 202
+        assert coder.status == 202
+        events = [call.args[0] for call in adapter.handle_message.await_args_list]
+        assert len(events) == 2
+        assert events[0].source.chat_id == "webhook:idem:profile:coder:123"
+        assert events[1].source.chat_id.startswith("webhook-profile:")
+        assert events[0].source.chat_id != events[1].source.chat_id
+        assert len(adapter._delivery_info) == 2
+
+    @pytest.mark.asyncio
+    async def test_delivery_identity_is_scoped_by_profile(self, monkeypatch):
+        routes = {
+            "idem": {
+                "secret": _INSECURE_NO_AUTH,
+                "prompt": "test",
+                "profiles": ["coder", "research"],
+            }
+        }
+        adapter = _make_adapter(routes=routes)
+        adapter.handle_message = AsyncMock()
+        adapter.gateway_runner = MagicMock(
+            config=GatewayConfig(multiplex_profiles=True)
+        )
+        monkeypatch.setattr(
+            "hermes_cli.profiles.profiles_to_serve",
+            lambda multiplex: [("default", None), ("coder", None), ("research", None)],
+        )
+
+        app = _create_app(adapter)
+        app.router.add_post(
+            "/p/{profile}/webhooks/{route_name}", adapter._handle_webhook
+        )
+        headers = {"X-GitHub-Delivery": "shared-delivery"}
+        async with TestClient(TestServer(app)) as cli:
+            unprefixed = await cli.post("/webhooks/idem", json={}, headers=headers)
+            coder = await cli.post(
+                "/p/coder/webhooks/idem", json={}, headers=headers
+            )
+            research = await cli.post(
+                "/p/research/webhooks/idem", json={}, headers=headers
+            )
+            duplicate = await cli.post(
+                "/p/coder/webhooks/idem", json={}, headers=headers
+            )
+            duplicate_body = await duplicate.json()
+
+        assert unprefixed.status == 403
+        assert coder.status == 202
+        assert research.status == 202
+        assert duplicate.status == 200
+        assert duplicate_body["status"] == "duplicate"
+        assert adapter.handle_message.await_count == 2
+        events = [call.args[0] for call in adapter.handle_message.await_args_list]
+        assert {event.source.profile for event in events} == {"coder", "research"}
+        assert len({event.source.chat_id for event in events}) == 2
+
+    @pytest.mark.asyncio
     async def test_duplicate_delivery_id_returns_200(self):
         """Second request with same delivery ID returns 200 duplicate."""
         routes = {"idem": {"secret": _INSECURE_NO_AUTH, "prompt": "test"}}
@@ -1072,7 +1165,7 @@ class TestIdempotency:
             assert resp1.status == 202
 
             # Backdate the cache entry so it appears expired
-            adapter._seen_deliveries["delivery-456"] = time.time() - 3700
+            adapter._seen_deliveries[("idem", "default", "delivery-456")] = time.time() - 3700
 
             resp2 = await cli.post("/webhooks/idem", json={"x": 1}, headers=headers)
             assert resp2.status == 202  # re-accepted
@@ -1171,17 +1264,18 @@ class TestRateLimiting:
         adapter = _make_adapter(rate_limit=1)
         adapter._idempotency_ttl = 60
         adapter._seen_deliveries = {
-            "expired-target": 100.0,
-            "expired-sibling": 101.0,
-            "fresh-sibling": 155.0,
+            ("route", "default", "expired-target"): 100.0,
+            ("route", "default", "expired-sibling"): 101.0,
+            ("route", "default", "fresh-sibling"): 155.0,
         }
 
         now = 200.0
-        assert adapter._record_delivery_id("expired-target", now) is True
+        key = ("route", "default", "expired-target")
+        assert adapter._record_delivery_id(key, now) is True
 
-        assert adapter._seen_deliveries["expired-target"] == now
-        assert "expired-sibling" in adapter._seen_deliveries
-        assert "fresh-sibling" in adapter._seen_deliveries
+        assert adapter._seen_deliveries[key] == now
+        assert ("route", "default", "expired-sibling") in adapter._seen_deliveries
+        assert ("route", "default", "fresh-sibling") in adapter._seen_deliveries
 
 
 # ===================================================================

@@ -1448,8 +1448,14 @@ def _ensure_terminal_env_bridged() -> None:
         # any already-set TERMINAL_* values (e.g. from .env) authoritative.
         apply_terminal_config_to_env(env=None, override=False)
     except Exception:
-        # Never let a config problem take the terminal tool down — the
-        # historical local default still applies.
+        # Never let a config problem take the terminal tool down. Force the
+        # historical local default deterministically: leaving TERMINAL_ENV unset
+        # would let the downstream "auto" resolution detect and pick the Docker
+        # sandbox on any docker-having host, so a broken config layer would
+        # silently sandbox based on host capabilities. Pin "local" instead (we
+        # only reach here with TERMINAL_ENV unset — an explicit choice already
+        # returned above), matching the documented failed-bridge behavior.
+        os.environ["TERMINAL_ENV"] = "local"
         logger.debug("terminal config → env fallback bridge failed", exc_info=True)
 
 

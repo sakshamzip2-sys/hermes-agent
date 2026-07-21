@@ -526,8 +526,16 @@ def test_profile_payload_staging_is_hermetic_and_release_bound(tmp_path: Path) -
         ],
         check=True,
     )
-    (operator_root / "README").write_text("approved control\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(operator_root), "add", "README"], check=True)
+    control_launcher = (
+        operator_root
+        / "profile_templates"
+        / "engineering"
+        / "runtime"
+        / "eng_review_workflow"
+    )
+    control_launcher.parent.mkdir(parents=True)
+    control_launcher.write_text("approved control launcher\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(operator_root), "add", "."], check=True)
     subprocess.run(
         ["git", "-C", str(operator_root), "commit", "-qm", "approved control"],
         check=True,
@@ -562,6 +570,556 @@ def test_profile_payload_staging_is_hermetic_and_release_bound(tmp_path: Path) -
     assert metadata["operator_root"] == str(operator_root)
     assert metadata["python_executable"] == str(release_python)
     assert "profile_roots" not in metadata
+    assert (runtime / "eng_review_workflow").read_bytes() == control_launcher.read_bytes()
+    assert (runtime / "eng_review_workflow").read_bytes() != (
+        ROOT
+        / "profile_templates"
+        / "engineering"
+        / "runtime"
+        / "eng_review_workflow"
+    ).read_bytes()
+
+
+def test_review_control_commit_must_be_a_strict_ancestor(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    commits = []
+    for value in ("base", "candidate"):
+        (repo / "value").write_text(value, encoding="ascii")
+        for relative in release.REVIEW_CONTROL_PLANE_PATHS:
+            path = repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = "control\n"
+            if relative == "scripts/eng_review_workflow.py":
+                content = (
+                    f"REVIEW_RUNTIME_SCHEMA_VERSION = "
+                    f"{release.REVIEW_RUNTIME_SCHEMA_VERSION}\n"
+                )
+            path.write_text(content, encoding="ascii")
+        subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "add", *release.REVIEW_CONTROL_PLANE_PATHS],
+            check=True,
+        )
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", value], check=True)
+        commits.append(
+            subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
+
+    release._validate_review_control_commit(repo, commits[0], commits[1])
+    with pytest.raises(SystemExit, match="strict ancestor"):
+        release._validate_review_control_commit(repo, commits[1], commits[1])
+    with pytest.raises(SystemExit, match="must be an ancestor"):
+        release._validate_review_control_commit(repo, commits[1], commits[0])
+    with pytest.raises(SystemExit, match="full lowercase Git SHA"):
+        release._validate_review_control_commit(repo, "main", commits[1])
+    with pytest.raises(SystemExit, match="unavailable"):
+        release._validate_review_control_commit(repo, "f" * 40, commits[1])
+
+
+def test_review_control_commit_requires_complete_compatible_runtime(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    (repo / "placeholder").write_text("old\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "placeholder"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "old"], check=True)
+    incomplete = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    for relative in release.REVIEW_CONTROL_PLANE_PATHS:
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = "control\n"
+        if relative == "scripts/eng_review_workflow.py":
+            content = "REVIEW_RUNTIME_SCHEMA_VERSION = 999\n"
+        path.write_text(content, encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "incompatible"], check=True)
+    incompatible = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "scripts/eng_review_workflow.py").write_text(
+        f"REVIEW_RUNTIME_SCHEMA_VERSION = {release.REVIEW_RUNTIME_SCHEMA_VERSION}\n",
+        encoding="ascii",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "compatible"], check=True)
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    with pytest.raises(SystemExit, match="missing required runtime paths"):
+        release._validate_review_control_commit(repo, incomplete, candidate)
+    with pytest.raises(SystemExit, match="schema is incompatible"):
+        release._validate_review_control_commit(repo, incompatible, candidate)
+
+
+@pytest.mark.parametrize(
+    "workflow_bytes",
+    [
+        b'"""REVIEW_RUNTIME_SCHEMA_VERSION = 1"""\n',
+        b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\nREVIEW_RUNTIME_SCHEMA_VERSION = 1\n",
+        b"REVIEW_RUNTIME_SCHEMA_VERSION = True\n",
+        (
+            b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\n"
+            b"if True:\n    REVIEW_RUNTIME_SCHEMA_VERSION = 999\n"
+        ),
+        (
+            b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\n"
+            b"REVIEW_RUNTIME_SCHEMA_VERSION += 998\n"
+        ),
+        (
+            b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\n"
+            b"REVIEW_RUNTIME_SCHEMA_VERSION, other = (999, 0)\n"
+        ),
+        b"\xff\xfe\n",
+    ],
+    ids=(
+        "docstring",
+        "duplicate",
+        "boolean",
+        "conditional-reassignment",
+        "augmented-reassignment",
+        "tuple-reassignment",
+        "invalid-utf8",
+    ),
+)
+def test_review_control_commit_rejects_false_schema_declarations(
+    tmp_path: Path,
+    workflow_bytes: bytes,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    for relative in release.REVIEW_CONTROL_PLANE_PATHS:
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(
+            workflow_bytes
+            if relative == "scripts/eng_review_workflow.py"
+            else b"control\n"
+        )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "control"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "candidate").write_text("candidate\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "candidate"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "candidate"], check=True)
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    with pytest.raises(SystemExit, match="schema is incompatible"):
+        release._validate_review_control_commit(repo, control, candidate)
+
+
+@pytest.mark.parametrize(
+    "oversized_path",
+    [
+        "scripts/eng_review_workflow.py",
+        "plugins/oc_orchestrator/evaluation/core.py",
+    ],
+)
+def test_review_control_commit_rejects_oversized_control_blob(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oversized_path: str,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    monkeypatch.setattr(release, "MAX_REVIEW_CONTROL_BLOB_BYTES", 32)
+    for relative in release.REVIEW_CONTROL_PLANE_PATHS:
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = b"control\n"
+        if relative == "scripts/eng_review_workflow.py":
+            content = b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\n"
+        if relative == oversized_path:
+            content = b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\n#" + b"x" * 64 + b"\n"
+        path.write_bytes(content)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "control"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "--allow-empty", "-qm", "candidate"],
+        check=True,
+    )
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    with pytest.raises(SystemExit, match="blob exceeds the bounded size limit"):
+        release._validate_review_control_commit(repo, control, candidate)
+
+
+def test_operator_source_preserves_candidate_ancestry(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    commits = []
+    for value in ("pre-control", "control", "middle", "candidate"):
+        (repo / "value").write_text(value, encoding="ascii")
+        subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", value], check=True)
+        commits.append(
+            subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
+
+    operator_source = tmp_path / "operator-source"
+    release._materialize_operator_source(
+        repo, commits[1], commits[3], operator_source
+    )
+
+    assert subprocess.run(
+        ["git", "-C", str(operator_source), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip() == commits[1]
+    assert subprocess.run(
+        [
+            "git",
+            "-C",
+            str(operator_source),
+            "merge-base",
+            "--is-ancestor",
+            commits[1],
+            commits[3],
+        ],
+        check=False,
+    ).returncode == 0
+    assert (operator_source / ".git" / "shallow").read_text(encoding="ascii").strip() == commits[0]
+    assert subprocess.run(
+        ["git", "-C", str(operator_source), "cat-file", "-e", f"{commits[0]}^{{tree}}"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode != 0
+
+
+def test_operator_source_omits_deleted_intermediate_blob(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    (repo / "value").write_text("control\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "control"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "transient.bin").write_bytes(b"x" * (5 * 1024 * 1024))
+    subprocess.run(["git", "-C", str(repo), "add", "transient.bin"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "add transient"], check=True)
+    blob = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD:transient.bin"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "transient.bin").unlink()
+    subprocess.run(["git", "-C", str(repo), "add", "-u"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "candidate"], check=True)
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    operator_source = tmp_path / "operator-source"
+
+    release._materialize_operator_source(repo, control, candidate, operator_source)
+
+    assert subprocess.run(
+        ["git", "-C", str(operator_source), "cat-file", "-e", blob],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode != 0
+    pack_bytes = sum(
+        path.stat().st_size
+        for path in (operator_source / ".git" / "objects" / "pack").glob("*")
+    )
+    assert pack_bytes < 1024 * 1024
+
+
+def test_operator_source_rejects_oversized_pack_and_cleans_partial_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(release, "MAX_REVIEW_CONTROL_PACK_BYTES", 1024)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    (repo / "value").write_text("control\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "control"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "payload.bin").write_bytes(os.urandom(16 * 1024))
+    subprocess.run(["git", "-C", str(repo), "add", "payload.bin"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "candidate"], check=True)
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    operator_source = tmp_path / "operator-source"
+
+    with pytest.raises(RuntimeError, match="pack exceeds the bounded size limit"):
+        release._materialize_operator_source(
+            repo, control, candidate, operator_source
+        )
+
+    assert not any((operator_source / ".git" / "objects" / "pack").iterdir())
+
+
+def test_operator_source_rejects_unbounded_control_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(release, "MAX_REVIEW_CONTROL_COMMITS", 1)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    commits = []
+    for value in ("control", "middle", "candidate"):
+        (repo / "value").write_text(value, encoding="ascii")
+        subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", value], check=True)
+        commits.append(
+            subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
+
+    with pytest.raises(RuntimeError, match="ancestry exceeds"):
+        release._materialize_operator_source(
+            repo, commits[0], commits[2], tmp_path / "operator-source"
+        )
+
+
+def test_operator_source_excludes_pre_control_history_across_merge(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    branch = subprocess.run(
+        ["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "base").write_text("pre-control\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "base"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "pre-control"], check=True)
+    pre_control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "control").write_text("control\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "control"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "control"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "-C", str(repo), "checkout", "-qb", "side", pre_control], check=True
+    )
+    (repo / "side").write_text("side\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "side"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "side"], check=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", branch], check=True)
+    (repo / "main").write_text("main\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "main"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "merge", "--no-ff", "-qm", "candidate", "side"],
+        check=True,
+    )
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    operator_source = tmp_path / "operator-source"
+    release._materialize_operator_source(repo, control, candidate, operator_source)
+
+    assert subprocess.run(
+        ["git", "-C", str(operator_source), "merge-base", "--is-ancestor", control, candidate],
+        check=False,
+    ).returncode == 0
+    assert pre_control in (operator_source / ".git" / "shallow").read_text(
+        encoding="ascii"
+    ).splitlines()
+    assert subprocess.run(
+        ["git", "-C", str(operator_source), "cat-file", "-e", f"{pre_control}^{{tree}}"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode != 0
+
+
+def test_operator_source_supports_gitlink_without_submodule_object(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    (repo / "base").write_text("base\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "base"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    gitlink = "1" * 40
+    subprocess.run(
+        [
+            "git", "-C", str(repo), "update-index", "--add", "--cacheinfo",
+            f"160000,{gitlink},vendor/sub",
+        ],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "gitlink"], check=True)
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    operator_source = tmp_path / "operator-source"
+
+    release._materialize_operator_source(repo, control, candidate, operator_source)
+
+    listed = subprocess.run(
+        ["git", "-C", str(operator_source), "ls-tree", candidate, "vendor/sub"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert gitlink in listed
 
 
 def test_deployment_lock_is_exclusive_and_rejects_symlink(tmp_path: Path) -> None:
@@ -2422,6 +2980,14 @@ def test_prepare_builds_lock_bound_runtime_at_its_final_path(
             commit,
             "--repo",
             str(ROOT),
+            "--review-control-commit",
+            subprocess.run(
+                ["git", "rev-parse", f"{commit}^"],
+                cwd=ROOT,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip(),
             "--source-python",
             str(ROOT / ".venv" / "bin" / "python"),
             "--release-root",
@@ -2471,16 +3037,31 @@ def test_prepare_builds_lock_bound_runtime_at_its_final_path(
     ).stdout.strip()
     assert observed_prefix == str(final_release)
     operator_source = final_release / "operator-source"
+    expected_control_commit = subprocess.run(
+        ["git", "rev-parse", f"{commit}^"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     assert subprocess.run(
         ["git", "-C", str(operator_source), "rev-parse", "HEAD"],
         check=True,
         capture_output=True,
         text=True,
-    ).stdout.strip() == commit
+    ).stdout.strip() == expected_control_commit
     runtime = final_release / "profile-control" / "engineering" / "runtime"
     metadata = json.loads((runtime / "review-runtime.json").read_text(encoding="utf-8"))
     assert metadata["operator_root"] == str(operator_source)
+    assert metadata["approved_control_plane_commit"] == expected_control_commit
     assert metadata["python_executable"] == str(python)
+    assert (runtime / "eng_review_workflow").read_bytes() == (
+        operator_source
+        / "profile_templates"
+        / "engineering"
+        / "runtime"
+        / "eng_review_workflow"
+    ).read_bytes()
     manifest_path = final_release / release.release_manifest.MANIFEST_NAME
     assert manifest_path.is_file()
     assert all(

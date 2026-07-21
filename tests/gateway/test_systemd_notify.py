@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
 import socket
 import sys
+import tempfile
 
 import pytest
 from pathlib import Path
@@ -27,23 +30,25 @@ def test_notify_without_notify_socket_is_a_noop(monkeypatch):
 
 
 @_linux_only
-def test_notify_sends_real_unix_datagram(tmp_path, monkeypatch):
-    # NOTE(merge): sun_path caps at ~108 chars on Linux; the parallel runner's
-    # deep basetemp exceeds it, so bind in a short private dir instead.
-    import tempfile
-
-    short_dir = tempfile.mkdtemp(prefix="hn-", dir="/tmp")
-    address = str(Path(short_dir) / "notify.sock")
+def test_notify_sends_real_unix_datagram(monkeypatch):
+    # AF_UNIX sun_path is capped at ~108 bytes. pytest's tmp_path is rooted at
+    # the checkout / CI workspace, whose long paths overflow that limit and make
+    # bind() raise. Bind under a guaranteed-short /tmp dir instead of tmp_path.
+    sock_dir = tempfile.mkdtemp(dir="/tmp")
+    address = os.path.join(sock_dir, "notify.sock")
     receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    receiver.bind(address)
-    receiver.settimeout(1.0)
-    monkeypatch.setenv("NOTIFY_SOCKET", address)
+    try:
+        receiver.bind(address)
+        receiver.settimeout(1.0)
+        monkeypatch.setenv("NOTIFY_SOCKET", address)
 
-    from gateway.systemd_notify import notify
+        from gateway.systemd_notify import notify
 
-    assert notify("READY=1") is True
-    assert receiver.recv(4096) == b"READY=1"
-    receiver.close()
+        assert notify("READY=1") is True
+        assert receiver.recv(4096) == b"READY=1"
+    finally:
+        receiver.close()
+        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 @_linux_only

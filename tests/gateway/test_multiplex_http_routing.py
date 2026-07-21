@@ -93,6 +93,15 @@ class TestWebhookRouteProfileEntitlement:
         # The cross-tenant vector: a plain route + /p/<other>/ prefix.
         assert self._allows({"secret": "s"}, "coder") is False
 
+    def test_declared_profile_cannot_fall_back_to_default(self):
+        assert self._allows({"profiles": ["coder"]}, None) is False
+
+    def test_default_declaration_allows_unprefixed_route(self):
+        assert self._allows({"profiles": ["default", "coder"]}, None) is True
+
+    def test_undeclared_route_keeps_legacy_default_behavior(self):
+        assert self._allows({"secret": "s"}, None) is True
+
     def test_route_reaches_only_its_declared_profile(self):
         route = {"secret": "s", "profile": "coder"}
         assert self._allows(route, "coder") is True
@@ -106,6 +115,14 @@ class TestWebhookRouteProfileEntitlement:
 
     def test_surrounding_whitespace_is_tolerated(self):
         assert self._allows({"profile": " coder "}, "coder") is True
+
+    def test_legacy_mixed_case_profile_is_canonicalized(self):
+        assert self._allows({"profile": "Coder"}, "coder") is True
+        assert self._allows({"profiles": ["Research", "Coder"]}, "coder") is True
+
+    def test_invalid_or_reserved_profile_declarations_fail_closed(self):
+        for declared in ("Bad Name!", "hermes", ["Bad Name!"], ["hermes"]):
+            assert self._allows({"profiles": declared}, "coder") is False
 
     def test_unexpected_declaration_types_fail_closed(self):
         for declared in (7, {"coder": True}, None, [7], [None]):

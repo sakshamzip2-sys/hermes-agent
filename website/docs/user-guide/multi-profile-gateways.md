@@ -163,6 +163,10 @@ configuration errors remain fatal: for example, an `open` own-policy platform
 without `GATEWAY_ALLOW_ALL_USERS` or its platform-specific allow-all opt-in
 still aborts gateway startup rather than silently dropping the unsafe profile.
 
+For webhook routes, the prefix alone does not grant access: the route must also
+name the target in its `profiles` list (or legacy `profile` string), otherwise
+the request returns `403`. See [Webhooks: Configuring Routes](./messaging/webhooks.md#configuring-routes).
+
 #### 3. Per-credential platforms still need their own token per profile
 
 Polling/connection platforms (Telegram, Discord, Slack, Matrix, Signal, …) work

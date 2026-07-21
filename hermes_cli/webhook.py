@@ -27,6 +27,12 @@ from hermes_cli.config import cfg_get
 _SUBSCRIPTIONS_FILENAME = "webhook_subscriptions.json"
 _SUBSCRIPTIONS_FILE_MODE = 0o600
 
+# Shown in place of a stored profile value that fails validation. Constant and
+# non-secret by design: raw malformed values are never echoed (they could carry
+# terminal escapes or secret-looking content), and "<" can never appear in a
+# valid profile id, so the marker cannot collide with a real profile.
+_INVALID_PROFILE_MARKER = "<invalid>"
+
 
 def _hermes_home() -> Path:
     from hermes_constants import get_hermes_home
@@ -104,6 +110,70 @@ def _get_webhook_base_url() -> str:
     return f"http://{display_host}:{port}"
 
 
+def _normalize_route_profiles(values) -> list[str]:
+    from hermes_cli.profiles import normalize_profile_name, validate_profile_name
+
+    if values is None:
+        return []
+    raw_values = values.split(",") if isinstance(values, str) else values
+    profiles: list[str] = []
+    for value in raw_values:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        profile = normalize_profile_name(value)
+        validate_profile_name(profile)
+        if profile not in profiles:
+            profiles.append(profile)
+    return profiles
+
+
+def _route_profiles_for_display(values) -> list[str]:
+    """Normalize *stored* route profiles for read/list paths without raising.
+
+    ``_normalize_route_profiles`` is the ingress validator: it raises so bad
+    user input is rejected before it is persisted. Stored values, however, may
+    predate that validation (legacy singular ``profile``, hand-edited files),
+    and one malformed route must not take down ``oc webhook list`` or
+    ``GET /api/webhooks``. Entries that fail validation collapse into a single
+    trailing ``_INVALID_PROFILE_MARKER``; the raw value is never returned.
+    Valid entries come back exactly as the strict path would produce them.
+    """
+    from hermes_cli.profiles import normalize_profile_name, validate_profile_name
+
+    if values is None:
+        return []
+    if isinstance(values, str):
+        raw_values = values.split(",")
+    elif isinstance(values, (list, tuple)):
+        raw_values = values
+    else:
+        return [_INVALID_PROFILE_MARKER]
+
+    profiles: list[str] = []
+    saw_invalid = False
+    for value in raw_values:
+        if isinstance(value, str) and not value.strip():
+            continue  # blank entries are ignored, matching the strict path
+        if not isinstance(value, str):
+            saw_invalid = True
+            continue
+        try:
+            profile = normalize_profile_name(value)
+            validate_profile_name(profile)
+        except ValueError:
+            saw_invalid = True
+            continue
+        if profile not in profiles:
+            profiles.append(profile)
+    if saw_invalid:
+        profiles.append(_INVALID_PROFILE_MARKER)
+    return profiles
+
+
+def _route_urls(base_url: str, name: str, profiles: list[str]) -> list[str]:
+    return [f"{base_url}/p/{profile}/webhooks/{name}" for profile in profiles]
+
+
 def _setup_hint() -> str:
     _dhh = display_hermes_home()
     return f"""
@@ -171,6 +241,12 @@ def _cmd_subscribe(args):
     secret = args.secret or secrets.token_urlsafe(32)
     events = [e.strip() for e in args.events.split(",")] if args.events else []
 
+    try:
+        profiles = _normalize_route_profiles(getattr(args, "profiles", ""))
+    except ValueError as error:
+        print(f"Error: {error}")
+        return
+
     route = {
         "description": args.description or f"Agent-created subscription: {name}",
         "events": events,
@@ -180,6 +256,8 @@ def _cmd_subscribe(args):
         "deliver": args.deliver or "log",
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if profiles:
+        route["profiles"] = profiles
 
     if getattr(args, "deliver_only", False):
         if route["deliver"] == "log":
@@ -205,6 +283,10 @@ def _cmd_subscribe(args):
 
     print(f"\n  {status} webhook subscription: {name}")
     print(f"  URL:    {base_url}/webhooks/{name}")
+    for profile, url in zip(
+        profiles, _route_urls(base_url, name, profiles), strict=True
+    ):
+        print(f"  Profile URL ({profile}): {url}")
     print(f"  Secret: {secret}")
     if events:
         print(f"  Events: {', '.join(events)}")
@@ -243,6 +325,18 @@ def _cmd_list(args):
         if desc:
             print(f"    {desc}")
         print(f"    URL:     {base_url}/webhooks/{name}")
+        profiles = _route_profiles_for_display(
+            route.get("profiles", route.get("profile"))
+        )
+        for profile in profiles:
+            if profile == _INVALID_PROFILE_MARKER:
+                print(
+                    f"    Profile URL ({_INVALID_PROFILE_MARKER}): "
+                    "(stored profile is invalid — not routable)"
+                )
+            else:
+                url = _route_urls(base_url, name, [profile])[0]
+                print(f"    Profile URL ({profile}): {url}")
         print(f"    Events:  {events}")
         print(f"    Deliver: {deliver}")
         if route.get("script"):

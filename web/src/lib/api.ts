@@ -1559,6 +1559,8 @@ export interface WebhookRoute {
   url: string;
   secret_set: boolean;
   enabled: boolean;
+  profiles: string[];
+  profile_urls: string[];
 }
 
 export interface WebhooksResponse {
@@ -1587,6 +1589,7 @@ export interface WebhookCreate {
   deliver?: string;
   deliver_only?: boolean;
   deliver_chat_id?: string;
+  profiles?: string[];
 }
 
 export interface CredentialPoolEntry {

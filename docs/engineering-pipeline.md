@@ -57,8 +57,10 @@ The release path has four distinct operator-controlled phases:
 
 1. **Prepare.** After human approval, the installed commit-bound
    `/opt/opencomputer/deploy-control/eng_deploy_release.py prepare` validates the
-   pinned commit and staged wheel, rebuilds the exact wheel for comparison, creates a fresh
-   lock-bound environment directly at its final path, copies the commit-pinned launcher,
+   pinned commit and staged wheel, requires a separately pinned review-control commit that is
+   a strict ancestor of the release, rebuilds the exact wheel for comparison, creates a fresh
+   lock-bound environment with the reviewer's locked MCP runtime directly at its final path,
+   copies the commit-pinned launcher,
    verifier, and systemd drop-in, seals the release tree, and writes an unsigned canonical
    `manifest.json`. Preparation does not switch or restart the service.
    Before preparation, the operator extracts `scripts/eng_deploy_control_install.py` directly
@@ -93,9 +95,11 @@ The release path has four distinct operator-controlled phases:
    incomplete binding; a clean failure consumes it. An exact retry may resume the same incomplete
    binding; after success, the durable completion record makes that token a refused replay.
 
-The root launcher verifies the manifest signature, complete release-tree digest, runtime config
+The root launcher verifies the manifest signature, the release-tree digest, runtime config
 digests, and installed control-file digests on every service start before executing the release's
-own Python. Caller-selected trust anchors and systemctl paths are refused.
+own Python. The tree digest excludes only regenerable Git checkout caches (such as the index,
+reflogs, and lock files); Git objects, refs, hooks, importable content, and all other release files
+remain covered. Caller-selected trust anchors and systemctl paths are refused.
 
 The pre-Bash launcher can clear inherited startup variables before Bash begins, but no script can
 sanitize the environment used by the dynamic loader that starts its own interpreter. This boundary

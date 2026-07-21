@@ -205,6 +205,46 @@ def test_trusted_python_allows_owner_trusted_venv_symlink(tmp_path: Path):
     assert review_workflow_module._trusted_python(str(python)) == python
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Symlinks require elevated privileges on Windows",
+)
+def test_trusted_python_allows_owner_trusted_venv_symlink_chain(tmp_path: Path):
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    target = tmp_path / "python-real"
+    target.write_text("#!/bin/sh\n", encoding="ascii")
+    target.chmod(0o500)
+    python3 = venv_bin / "python3"
+    python3.symlink_to(target)
+    python = venv_bin / "python"
+    python.symlink_to("python3")
+
+    assert review_workflow_module._trusted_python(str(python)) == python
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Symlinks require elevated privileges on Windows",
+)
+def test_trusted_python_rejects_group_writable_symlink_hop_parent(tmp_path: Path):
+    target = tmp_path / "python-real"
+    target.write_text("#!/bin/sh\n", encoding="ascii")
+    target.chmod(0o500)
+    writable_bin = tmp_path / "runtime" / "bin"
+    writable_bin.mkdir(parents=True)
+    python3 = writable_bin / "python3"
+    python3.symlink_to(target)
+    writable_bin.chmod(0o770)
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    python = venv_bin / "python"
+    python.symlink_to(python3)
+
+    with pytest.raises(ValueError, match="ancestor ownership or mode"):
+        review_workflow_module._trusted_python(str(python))
+
+
 def test_trusted_python_rejects_group_writable_ancestor(tmp_path: Path):
     target_dir = tmp_path / "runtime"
     target_dir.mkdir()
@@ -235,7 +275,7 @@ def test_trusted_python_rejects_symlinked_target_ancestor(tmp_path: Path):
     python = venv_dir / "python"
     python.symlink_to(alias / "python-real")
 
-    with pytest.raises(ValueError, match="directly to its canonical target"):
+    with pytest.raises(ValueError, match="symlink target path is unsafe"):
         review_workflow_module._trusted_python(str(python))
 
 
@@ -803,7 +843,7 @@ def test_materialized_candidate_excludes_malicious_ignored_operator_file(
     )
 
     destination = tmp_path / "candidate"
-    _materialize_candidate(repo, manifest["head"], destination)
+    _materialize_candidate(repo, manifest["base"], manifest["head"], destination)
     try:
         assert {entry.name for entry in destination.iterdir()} == {".git"}
         assert not (destination / "SPEC.md").exists()
@@ -815,10 +855,10 @@ def test_materialized_candidate_excludes_malicious_ignored_operator_file(
 
 
 def test_materialized_candidate_has_only_git_binding_and_matches_bound_head(tmp_path: Path):
-    repo, _base, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     destination = tmp_path / "candidate"
 
-    _materialize_candidate(repo, head, destination)
+    _materialize_candidate(repo, base, head, destination)
     try:
         assert _git(destination, "rev-parse", "HEAD") == head
         assert {entry.name for entry in destination.iterdir()} == {".git"}
@@ -826,11 +866,178 @@ def test_materialized_candidate_has_only_git_binding_and_matches_bound_head(tmp_
         _remove_candidate(repo, destination)
 
 
+def test_materialized_candidate_reuses_operator_objects_without_copying_history(
+    tmp_path: Path,
+):
+    repo, base, head = _repo(tmp_path)
+    destination = tmp_path / "candidate"
+
+    _materialize_candidate(repo, base, head, destination)
+    try:
+        assert not (destination / ".git" / "objects" / "info" / "alternates").exists()
+        assert list((destination / ".git" / "objects" / "pack").glob("*.pack"))
+        assert _git(destination, "rev-parse", "HEAD") == head
+        _git(repo, "reset", "--hard", base)
+        _git(repo, "reflog", "expire", "--expire=now", "--all")
+        _git(repo, "gc", "--prune=now")
+        assert _git(destination, "cat-file", "-e", f"{head}^{{commit}}") == ""
+    finally:
+        _remove_candidate(repo, destination)
+
+
+def test_materialized_candidate_omits_deleted_intermediate_blob(tmp_path: Path):
+    repo, base, _head = _repo(tmp_path)
+    payload = repo / "transient.bin"
+    payload.write_bytes(b"x" * (5 * 1024 * 1024))
+    _git(repo, "add", payload.name)
+    _git(repo, "commit", "-qm", "add transient payload")
+    blob = _git(repo, "rev-parse", "HEAD:transient.bin")
+    payload.unlink()
+    _git(repo, "add", "-u")
+    _git(repo, "commit", "-qm", "remove transient payload")
+    head = _git(repo, "rev-parse", "HEAD")
+    destination = tmp_path / "candidate"
+
+    _materialize_candidate(repo, base, head, destination)
+    try:
+        assert subprocess.run(
+            ("git", "cat-file", "-e", blob),
+            cwd=destination,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode != 0
+        pack_bytes = sum(
+            path.stat().st_size
+            for path in (destination / ".git" / "objects" / "pack").glob("*")
+        )
+        assert pack_bytes < 1024 * 1024
+        changed = _git(destination, "diff", "--name-only", f"{base}...{head}")
+        assert "SPEC.md" in changed.splitlines()
+        assert "transient.bin" not in changed.splitlines()
+    finally:
+        _remove_candidate(repo, destination)
+
+
+def test_materialized_candidate_rejects_oversized_pack_and_cleans_partial_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, base, _head = _repo(tmp_path)
+    monkeypatch.setattr(review_workflow_module, "_MAX_REVIEW_PACK_BYTES", 1024)
+    (repo / "payload.bin").write_bytes(os.urandom(16 * 1024))
+    _git(repo, "add", "payload.bin")
+    _git(repo, "commit", "-qm", "large candidate snapshot")
+    head = _git(repo, "rev-parse", "HEAD")
+    destination = tmp_path / "candidate"
+
+    with pytest.raises(ValueError, match="pack exceeds the bounded size limit"):
+        _materialize_candidate(repo, base, head, destination)
+
+    assert not any((destination / ".git" / "objects" / "pack").iterdir())
+
+
+def test_materialized_candidate_supports_gitlink_without_submodule_object(tmp_path: Path):
+    repo, base, _head = _repo(tmp_path)
+    gitlink = "1" * 40
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{gitlink},vendor/sub")
+    _git(repo, "commit", "-qm", "add gitlink")
+    head = _git(repo, "rev-parse", "HEAD")
+    destination = tmp_path / "candidate"
+
+    _materialize_candidate(repo, base, head, destination)
+    try:
+        assert _git(destination, "rev-parse", "HEAD") == head
+        assert gitlink in _git(destination, "ls-tree", "HEAD", "vendor/sub")
+    finally:
+        _remove_candidate(repo, destination)
+
+
+def test_materialized_candidate_preserves_base_ancestry_across_boundary_merge(
+    tmp_path: Path,
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Review Test")
+    _git(repo, "config", "user.email", "review@example.invalid")
+    for value in ("pre", "base", "main"):
+        (repo / "value").write_text(value, encoding="ascii")
+        _git(repo, "add", "value")
+        _git(repo, "commit", "-qm", value)
+        if value == "pre":
+            pre = _git(repo, "rev-parse", "HEAD")
+        elif value == "base":
+            base = _git(repo, "rev-parse", "HEAD")
+    main = _git(repo, "rev-parse", "HEAD")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    merge_result = subprocess.run(
+        ("git", "commit-tree", tree, "-p", main, "-p", pre),
+        cwd=repo,
+        input="merge\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    merge = merge_result.stdout.strip()
+    _git(repo, "reset", "--hard", merge)
+    destination = tmp_path / "candidate"
+
+    _materialize_candidate(repo, base, merge, destination)
+    try:
+        assert _git(destination, "merge-base", "--is-ancestor", base, merge) == ""
+        assert _git(destination, "cat-file", "-e", f"{pre}^{{commit}}") == ""
+        assert subprocess.run(
+            ("git", "cat-file", "-e", f"{pre}^{{tree}}"),
+            cwd=destination,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode != 0
+    finally:
+        _remove_candidate(repo, destination)
+
+
+def test_materialized_candidate_supports_trusted_linked_worktree(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", "--detach", str(linked), head)
+    destination = tmp_path / "candidate"
+
+    _materialize_candidate(linked, base, head, destination)
+    try:
+        assert not (destination / ".git" / "objects" / "info" / "alternates").exists()
+        assert _git(destination, "rev-parse", "HEAD") == head
+    finally:
+        _remove_candidate(linked, destination)
+
+
+def test_materialized_candidate_never_mutates_operator_git_metadata(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
+
+    def git_metadata() -> dict[str, bytes]:
+        return {
+            path.relative_to(repo / ".git").as_posix(): path.read_bytes()
+            for path in (repo / ".git").rglob("*")
+            if path.is_file()
+        }
+
+    before = git_metadata()
+    destination = tmp_path / "candidate"
+    _materialize_candidate(repo, base, head, destination)
+    try:
+        assert git_metadata() == before
+        assert not (repo / ".git" / "worktrees").exists()
+    finally:
+        _remove_candidate(repo, destination)
+    assert git_metadata() == before
+
+
 def test_materialized_candidate_does_not_run_repository_checkout_filter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    repo, _base, _head = _repo(tmp_path)
+    repo, base, _head = _repo(tmp_path)
     marker = tmp_path / "smudge-ran"
     helper = tmp_path / "hostile-smudge"
     helper.write_text(
@@ -847,7 +1054,7 @@ def test_materialized_candidate_does_not_run_repository_checkout_filter(
     monkeypatch.setenv("OC_REVIEW_ATTESTATION_KEY", "must-not-reach-filter")
 
     destination = tmp_path / "candidate"
-    _materialize_candidate(repo, head, destination)
+    _materialize_candidate(repo, base, head, destination)
     try:
         assert {entry.name for entry in destination.iterdir()} == {".git"}
         assert not marker.exists()
@@ -930,7 +1137,7 @@ def test_candidate_cannot_execute_its_own_review_control_plane(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    repo, _base, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("base.txt",))
     executable = Path(sys.executable).resolve()
     runtime = ReviewRuntime(
@@ -949,6 +1156,7 @@ def test_candidate_cannot_execute_its_own_review_control_plane(
     with pytest.raises(ValueError, match="strict ancestor"):
         review_workflow_module._independent_control_plane_commit(
             runtime,
+            candidate_repo=repo,
             candidate_head=head,
         )
 
@@ -976,6 +1184,50 @@ def test_distinct_control_plane_commit_is_bound(
 
     assert review_workflow_module._independent_control_plane_commit(
         runtime,
+        candidate_repo=repo,
+        candidate_head=head,
+    ) == base
+
+
+def test_control_plane_ancestry_uses_candidate_repository(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, base, head = _repo(tmp_path)
+    operator_repo = tmp_path / "operator"
+    operator_repo.mkdir()
+    _git(operator_repo, "init", "-q")
+    subprocess.run(
+        ["git", "fetch", "-q", "--depth=1", repo.as_uri(), base],
+        cwd=operator_repo,
+        check=True,
+    )
+    _git(operator_repo, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("base.txt",))
+    executable = Path(sys.executable).resolve()
+    runtime = ReviewRuntime(
+        profile_home=tmp_path,
+        operator_root=operator_repo,
+        workflow=operator_repo / "workflow.js",
+        python_executable=executable,
+        git_executable=Path("/usr/bin/git"),
+        claude_executable=executable,
+        bwrap_executable=executable,
+        ssh_executable=executable,
+        scp_executable=executable,
+        approved_control_plane_commit=base,
+    )
+
+    absent = subprocess.run(
+        ["git", "cat-file", "-e", head],
+        cwd=operator_repo,
+        capture_output=True,
+        check=False,
+    )
+    assert absent.returncode != 0
+    assert review_workflow_module._independent_control_plane_commit(
+        runtime,
+        candidate_repo=repo,
         candidate_head=head,
     ) == base
 
@@ -1003,6 +1255,7 @@ def test_control_plane_rejects_unapproved_or_candidate_descendant_commit(
     with pytest.raises(ValueError, match="operator-approved"):
         review_workflow_module._independent_control_plane_commit(
             unapproved_runtime,
+            candidate_repo=repo,
             candidate_head=head,
         )
 
@@ -1023,6 +1276,7 @@ def test_control_plane_rejects_unapproved_or_candidate_descendant_commit(
     with pytest.raises(ValueError, match="strict ancestor"):
         review_workflow_module._independent_control_plane_commit(
             descendant_runtime,
+            candidate_repo=repo,
             candidate_head=head,
         )
 
@@ -1052,6 +1306,7 @@ def test_control_plane_rejects_dirty_or_non_blob_exact_bytes(
     with pytest.raises(ValueError, match="worktree is not exact"):
         review_workflow_module._independent_control_plane_commit(
             runtime,
+            candidate_repo=repo,
             candidate_head=head,
         )
     (repo / "untracked.txt").unlink()
@@ -1059,6 +1314,7 @@ def test_control_plane_rejects_dirty_or_non_blob_exact_bytes(
     with pytest.raises(ValueError, match="worktree is not exact"):
         review_workflow_module._independent_control_plane_commit(
             runtime,
+            candidate_repo=repo,
             candidate_head=head,
         )
 
@@ -1067,12 +1323,12 @@ def test_materialized_candidate_ignores_operator_worktree_modifications(
     tmp_path: Path,
 ):
     """Uncommitted operator edits never reach the reviewer-visible candidate."""
-    repo, _base, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     # Operator worktree gets a local, uncommitted modification to a tracked file.
     (repo / "change-0.txt").write_text("TAMPERED BY OPERATOR\n", encoding="utf-8")
 
     destination = tmp_path / "candidate"
-    _materialize_candidate(repo, head, destination)
+    _materialize_candidate(repo, base, head, destination)
     try:
         assert {entry.name for entry in destination.iterdir()} == {".git"}
         assert not (destination / "change-0.txt").exists()
@@ -1080,47 +1336,58 @@ def test_materialized_candidate_ignores_operator_worktree_modifications(
         _remove_candidate(repo, destination)
 
 
-def test_remove_candidate_drops_worktree_admin_and_is_idempotent(tmp_path: Path):
-    repo, _base, head = _repo(tmp_path)
+def test_remove_candidate_drops_independent_repo_and_is_idempotent(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
     destination = tmp_path / "candidate"
 
-    _materialize_candidate(repo, head, destination)
-    listed = _git(repo, "worktree", "list", "--porcelain")
-    assert str(destination) in listed
-
+    _materialize_candidate(repo, base, head, destination)
     _remove_candidate(repo, destination)
     assert not destination.exists()
-    listed_after = _git(repo, "worktree", "list", "--porcelain")
-    assert str(destination) not in listed_after
 
     # Idempotent: removing an already-gone candidate must not raise.
     _remove_candidate(repo, destination)
 
 
-def test_remove_candidate_fails_closed_when_git_keeps_admin_entry(
+def test_remove_candidate_fails_closed_when_removal_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    repo, _base, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     destination = tmp_path / "candidate"
-    _materialize_candidate(repo, head, destination)
-    real_git = review_workflow_module._git
-
-    def _failed_remove(repo_path, *args, **kwargs):
-        if args[:2] == ("worktree", "remove"):
-            return subprocess.CompletedProcess(
-                args=args,
-                returncode=1,
-                stdout=b"",
-                stderr=b"locked",
-            )
-        return real_git(repo_path, *args, **kwargs)
-
-    monkeypatch.setattr(review_workflow_module, "_git", _failed_remove)
+    _materialize_candidate(repo, base, head, destination)
+    real_rmtree = review_workflow_module.shutil.rmtree
+    monkeypatch.setattr(
+        review_workflow_module.shutil,
+        "rmtree",
+        lambda _path: (_ for _ in ()).throw(OSError("locked")),
+    )
     with pytest.raises(ValueError, match="failed to remove"):
         _remove_candidate(repo, destination)
-    monkeypatch.setattr(review_workflow_module, "_git", real_git)
+    monkeypatch.setattr(review_workflow_module.shutil, "rmtree", real_rmtree)
     _remove_candidate(repo, destination)
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_remove_candidate_rejects_and_unlinks_replacement_symlink(
+    tmp_path: Path,
+    dangling: bool,
+):
+    repo, base, head = _repo(tmp_path)
+    destination = tmp_path / "candidate"
+    _materialize_candidate(repo, base, head, destination)
+    shutil.rmtree(destination)
+    target = tmp_path / "replacement-target"
+    if not dangling:
+        target.mkdir()
+    destination.symlink_to(target, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="path was replaced"):
+        _remove_candidate(repo, destination)
+
+    assert not destination.is_symlink()
+    assert not destination.exists()
+    if not dangling:
+        assert target.is_dir()
 
 
 def test_result_binding_and_fail_open_accounting_are_enforced(tmp_path: Path):
@@ -1417,6 +1684,23 @@ def test_claude_interruption_still_cleans_review_scope(
         )
 
     assert len(cleaned) == 1
+
+
+def test_review_scope_cleanup_accepts_systemd_reap_race(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    return_codes = iter((0, 1, 3))
+    commands: list[tuple[str, ...]] = []
+
+    def run(command, **_kwargs):
+        commands.append(tuple(command))
+        return subprocess.CompletedProcess(command, next(return_codes))
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    review_workflow_module._kill_review_scope("opencomputer-review-123-deadbeef")
+
+    assert [command[1] for command in commands] == ["is-active", "kill", "is-active"]
 
 
 @pytest.mark.skipif(

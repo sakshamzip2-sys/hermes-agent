@@ -58,9 +58,11 @@ environment. The Claude child uses an empty temporary home and receives only the
 tool plus a narrow stdio MCP service for candidate-bound Git diff/show/status inspection.
 No shell or general filesystem tool is available, so authentication values required to
 start the child cannot be retrieved through candidate instructions. The MCP service invokes
-the hardened Git wrapper with a separately scrubbed subprocess environment. The reviewer-visible
-checkout is materialized from the exact Git head and contains no ignored or untracked
-operator bytes. The invocation is separately bounded by a maximum of 128 changed files,
+the hardened Git wrapper with a separately scrubbed subprocess environment. The reviewer reads
+the exact base-to-head object range from an independent, owner-only repository with no candidate
+checkout and no dependency on mutable source objects. The packed range, complete base and head
+snapshots, ancestry, object count, and output size are bounded and validated before the MCP
+service starts. The invocation is separately bounded by a maximum of 128 changed files,
 eight-file review batches, model budget, process timeout, and the parent kanban card runtime.
 Every batch retains the same whole-candidate manifest, so the resulting receipt attests the
 complete candidate and cannot be assembled from unrelated partial-review receipts.

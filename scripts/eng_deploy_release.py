@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import fcntl
 import hashlib
@@ -11,6 +12,7 @@ import importlib.util
 import json
 import os
 import re
+import selectors
 import shutil
 import stat
 import subprocess
@@ -107,6 +109,21 @@ PROFILE_SKILLS = {
     ),
     "engineering-ops": ("eng-deploy", "eng-monitor", "eng-incident"),
 }
+REVIEW_RUNTIME_SCHEMA_VERSION = 1
+MAX_REVIEW_CONTROL_COMMITS = 1024
+MAX_REVIEW_CONTROL_OBJECTS = 250000
+MAX_REVIEW_CONTROL_OBJECT_LIST_BYTES = 64 * 1024 * 1024
+MAX_REVIEW_CONTROL_BLOB_BYTES = 8 * 1024 * 1024
+MAX_REVIEW_CONTROL_PACK_BYTES = 512 * 1024 * 1024
+REVIEW_CONTROL_PLANE_PATHS = (
+    "plugins/__init__.py",
+    "plugins/oc_orchestrator/__init__.py",
+    "plugins/oc_orchestrator/evaluation/__init__.py",
+    "plugins/oc_orchestrator/evaluation/core.py",
+    "profile_templates/engineering/runtime/eng_review_workflow",
+    "profile_templates/engineering/skills/eng-review/workflows/engineering-review.js",
+    "scripts/eng_review_workflow.py",
+)
 
 
 def _effective_uid() -> int:
@@ -139,6 +156,129 @@ def _run_git(args: list[str], **kwargs) -> subprocess.CompletedProcess:
     return _run(
         [os.fspath(GIT_BIN), *_TRUSTED_GIT_OPTIONS, *args], env=_git_env(), **kwargs
     )
+
+
+def _run_git_stdout_bounded(
+    args: list[str], *, max_bytes: int, limit_label: str
+) -> bytes:
+    """Capture Git stdout without allowing an attacker-controlled memory spike."""
+    with tempfile.TemporaryFile() as stderr_file:
+        process = subprocess.Popen(
+            [os.fspath(GIT_BIN), *_TRUSTED_GIT_OPTIONS, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            env=_git_env(),
+        )
+        if process.stdout is None:
+            process.kill()
+            process.wait()
+            raise RuntimeError("Git output pipe is unavailable")
+        payload = bytearray()
+        deadline = time.monotonic() + 120
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    process.kill()
+                    process.wait()
+                    raise RuntimeError(f"git {' '.join(args)} timed out")
+                chunk = os.read(
+                    process.stdout.fileno(),
+                    min(65536, max_bytes + 1 - len(payload)),
+                )
+                if not chunk:
+                    break
+                payload.extend(chunk)
+                if len(payload) > max_bytes:
+                    process.kill()
+                    process.wait()
+                    raise RuntimeError(f"{limit_label} exceeds the bounded size limit")
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            raise
+        finally:
+            selector.close()
+            process.stdout.close()
+        try:
+            returncode = process.wait(timeout=max(0.001, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired as error:
+            process.kill()
+            process.wait()
+            raise RuntimeError(f"git {' '.join(args)} timed out") from error
+        if returncode != 0:
+            stderr_file.seek(0)
+            detail = stderr_file.read(65537).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
+        return bytes(payload)
+
+
+def _limit_review_control_pack_file() -> None:
+    import resource
+
+    soft_cap, hard_cap = resource.getrlimit(resource.RLIMIT_FSIZE)
+    bounded = MAX_REVIEW_CONTROL_PACK_BYTES
+    if soft_cap != resource.RLIM_INFINITY:
+        bounded = min(bounded, soft_cap)
+    if hard_cap != resource.RLIM_INFINITY:
+        bounded = min(bounded, hard_cap)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (bounded, hard_cap))
+
+
+def _clear_review_pack_directory(pack_directory: Path) -> None:
+    for path in pack_directory.iterdir():
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+
+
+def _pack_review_control_objects(
+    repo: Path, pack_root: Path, object_ids: set[str]
+) -> str:
+    pack_directory = pack_root.parent
+    try:
+        result = subprocess.run(
+            [
+                os.fspath(GIT_BIN),
+                *_TRUSTED_GIT_OPTIONS,
+                "-C",
+                os.fspath(repo),
+                "pack-objects",
+                "--quiet",
+                os.fspath(pack_root),
+            ],
+            input=("\n".join(sorted(object_ids)) + "\n").encode("ascii"),
+            capture_output=True,
+            env=_git_env(),
+            timeout=120,
+            preexec_fn=_limit_review_control_pack_file,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "review control object pack exceeds the bounded size limit"
+            )
+        total_bytes = sum(
+            path.stat().st_size
+            for path in pack_directory.iterdir()
+            if path.is_file() and not path.is_symlink()
+        )
+        if total_bytes > MAX_REVIEW_CONTROL_PACK_BYTES:
+            raise RuntimeError(
+                "review control object pack exceeds the bounded size limit"
+            )
+        packed = result.stdout.decode("ascii", errors="strict").strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", packed):
+            raise RuntimeError("review control object pack is invalid")
+        return packed
+    except BaseException:
+        _clear_review_pack_directory(pack_directory)
+        raise
 
 
 def _sha256(path: Path) -> str:
@@ -805,15 +945,141 @@ def _validate_artifact(args: argparse.Namespace) -> None:
     _assert_secure_owned_path(args.artifact.parent, directory=True)
 
 
+def _validate_review_control_commit(
+    repo: Path, review_control_commit: str, release_commit: str
+) -> None:
+    if not re.fullmatch(r"[0-9a-f]{40}", review_control_commit):
+        raise SystemExit("release: review control commit must be a full lowercase Git SHA")
+    try:
+        observed_control = _run_git(
+            [
+                "-C",
+                os.fspath(repo),
+                "rev-parse",
+                "--verify",
+                f"{review_control_commit}^{{commit}}",
+            ],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except subprocess.CalledProcessError as error:
+        raise SystemExit("release: review control commit is unavailable") from error
+    if observed_control != review_control_commit:
+        raise SystemExit("release: review control commit did not resolve exactly")
+    try:
+        _run_git(
+            [
+                "-C",
+                os.fspath(repo),
+                "merge-base",
+                "--is-ancestor",
+                review_control_commit,
+                release_commit,
+            ]
+        )
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(
+            "release: review control commit must be an ancestor of the release commit"
+        ) from error
+    if review_control_commit == release_commit:
+        raise SystemExit(
+            "release: review control commit must be a strict ancestor of the release commit"
+        )
+    tree = _run_git(
+        [
+            "-C",
+            os.fspath(repo),
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            review_control_commit,
+            "--",
+            *REVIEW_CONTROL_PLANE_PATHS,
+        ],
+        capture_output=True,
+    ).stdout
+    entries: dict[str, tuple[str, str]] = {}
+    for raw_entry in (entry for entry in tree.split(b"\0") if entry):
+        try:
+            raw_metadata, raw_path = raw_entry.split(b"\t", 1)
+            mode, kind, object_sha = raw_metadata.decode("ascii").split()
+            path = raw_path.decode("utf-8")
+        except (UnicodeDecodeError, ValueError) as error:
+            raise SystemExit("release: review control plane tree is malformed") from error
+        if mode not in {"100644", "100755"} or kind != "blob":
+            raise SystemExit("release: review control plane path is not a regular blob")
+        entries[path] = (mode, object_sha)
+    if set(entries) != set(REVIEW_CONTROL_PLANE_PATHS):
+        raise SystemExit("release: review control commit is missing required runtime paths")
+    for _path, (_mode, object_sha) in entries.items():
+        size_raw = _run_git(
+            [
+                "-C",
+                os.fspath(repo),
+                "cat-file",
+                "-s",
+                object_sha,
+            ],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if not size_raw.isascii() or not size_raw.isdecimal():
+            raise SystemExit("release: review control blob size is invalid")
+        if int(size_raw) > MAX_REVIEW_CONTROL_BLOB_BYTES:
+            raise SystemExit("release: review control blob exceeds the bounded size limit")
+    workflow_blob = entries["scripts/eng_review_workflow.py"][1]
+    try:
+        workflow_bytes = _run_git_stdout_bounded(
+            ["-C", os.fspath(repo), "cat-file", "blob", workflow_blob],
+            max_bytes=MAX_REVIEW_CONTROL_BLOB_BYTES,
+            limit_label="review control workflow",
+        )
+    except RuntimeError as error:
+        raise SystemExit("release: review control workflow is unavailable") from error
+    try:
+        workflow_source = workflow_bytes.decode("utf-8", errors="strict")
+        workflow_tree = ast.parse(workflow_source)
+    except (UnicodeDecodeError, SyntaxError) as error:
+        raise SystemExit("release: review control runtime schema is incompatible") from error
+    declaration_nodes = [
+        node
+        for node in workflow_tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "REVIEW_RUNTIME_SCHEMA_VERSION"
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, int)
+        and not isinstance(node.value.value, bool)
+    ]
+    schema_stores = [
+        node
+        for node in ast.walk(workflow_tree)
+        if isinstance(node, ast.Name)
+        and node.id == "REVIEW_RUNTIME_SCHEMA_VERSION"
+        and isinstance(node.ctx, (ast.Store, ast.Del))
+    ]
+    if (
+        len(declaration_nodes) != 1
+        or declaration_nodes[0].value.value != REVIEW_RUNTIME_SCHEMA_VERSION
+        or schema_stores != [declaration_nodes[0].targets[0]]
+    ):
+        raise SystemExit("release: review control runtime schema is incompatible")
+
+
 def _validate_prepare(args: argparse.Namespace) -> tuple[Path, Path]:
     _validate_artifact(args)
+    _assert_secure_owned_path(args.repo, directory=True)
+    _validate_review_control_commit(
+        args.repo, args.review_control_commit, args.commit
+    )
     source_python = Path(os.path.abspath(args.source_python))
     source_venv = source_python.parent.parent
     if source_python != source_venv / "bin" / "python" or not (
         source_venv / "pyvenv.cfg"
     ).is_file():
         raise SystemExit("release: source Python must be the canonical venv bin/python path")
-    _assert_secure_owned_path(args.repo, directory=True)
     _assert_secure_owned_path(source_venv, directory=True)
     _assert_secure_owned_path(args.uv_bin, directory=False)
     if not args.uv_bin.is_absolute() or not os.access(args.uv_bin, os.X_OK):
@@ -862,21 +1128,106 @@ def _copy_profile_tree(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination, copy_function=shutil.copy2)
 
 
-def _materialize_operator_source(repo: Path, commit: str, destination: Path) -> None:
-    destination.mkdir(mode=0o755)
-    _run_git(["init", "--quiet", os.fspath(destination)])
-    _run_git(
+def _materialize_operator_source(
+    repo: Path, control_commit: str, candidate_commit: str, destination: Path
+) -> None:
+    parent_output = _run_git(
         [
             "-C",
-            os.fspath(destination),
-            "fetch",
-            "--quiet",
-            "--depth=1",
-            "--no-tags",
             os.fspath(repo),
-            commit,
-        ]
-    )
+            "show",
+            "-s",
+            "--format=%P",
+            control_commit,
+        ],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    control_parents = parent_output.split() if parent_output else []
+    if any(not re.fullmatch(r"[0-9a-f]{40}", parent) for parent in control_parents):
+        raise RuntimeError("review control parent set is invalid")
+    exclusions = [f"^{parent}" for parent in control_parents]
+    graph_output = _run_git_stdout_bounded(
+        [
+            "-C",
+            os.fspath(repo),
+            "rev-list",
+            "--parents",
+            candidate_commit,
+            *exclusions,
+        ],
+        max_bytes=MAX_REVIEW_CONTROL_OBJECT_LIST_BYTES,
+        limit_label="review control commit range",
+    ).decode("ascii", errors="strict")
+    graph: dict[str, tuple[str, ...]] = {}
+    for line in graph_output.splitlines():
+        parts = line.split()
+        if not parts or any(not re.fullmatch(r"[0-9a-f]{40}", value) for value in parts):
+            raise RuntimeError("review control commit range is invalid")
+        graph[parts[0]] = tuple(parts[1:])
+    if (
+        control_commit not in graph
+        or candidate_commit not in graph
+        or not 0 < len(graph) <= MAX_REVIEW_CONTROL_COMMITS
+    ):
+        raise RuntimeError("review control ancestry exceeds the release bound")
+
+    boundary_parents = {
+        parent
+        for parents in graph.values()
+        for parent in parents
+        if parent not in graph
+    }
+    destination.mkdir(mode=0o755)
+    _run_git(["init", "--quiet", os.fspath(destination)])
+    object_ids: set[str] = {*graph, *boundary_parents}
+    # Keep the complete bounded commit graph, but include file data only for
+    # the exact control/candidate snapshots. Intermediate-only blobs are not a
+    # review surface and can otherwise bypass the final-diff size bound.
+    for revision in (control_commit, candidate_commit):
+        root_tree = _run_git(
+            ["-C", os.fspath(repo), "rev-parse", f"{revision}^{{tree}}"],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", root_tree):
+            raise RuntimeError("review control snapshot tree is invalid")
+        object_ids.add(root_tree)
+        snapshot = _run_git_stdout_bounded(
+            [
+                "-C",
+                os.fspath(repo),
+                "ls-tree",
+                "-r",
+                "-t",
+                "-z",
+                "--full-tree",
+                revision,
+            ],
+            max_bytes=MAX_REVIEW_CONTROL_OBJECT_LIST_BYTES,
+            limit_label="review control snapshot",
+        )
+        for entry in (item for item in snapshot.split(b"\0") if item):
+            try:
+                metadata, _path = entry.split(b"\t", 1)
+                _mode, kind, raw_object_id = metadata.split()
+                object_id = raw_object_id.decode("ascii", errors="strict")
+            except (UnicodeDecodeError, ValueError) as error:
+                raise RuntimeError("review control snapshot is invalid") from error
+            if kind not in {b"blob", b"tree", b"commit"} or not re.fullmatch(
+                r"[0-9a-f]{40}", object_id
+            ):
+                raise RuntimeError("review control snapshot is invalid")
+            if kind != b"commit":
+                object_ids.add(object_id)
+    if len(object_ids) > MAX_REVIEW_CONTROL_OBJECTS:
+        raise RuntimeError("review control object range exceeds the release bound")
+    pack_root = destination / ".git" / "objects" / "pack" / "review"
+    _pack_review_control_objects(repo, pack_root, object_ids)
+    if boundary_parents:
+        shallow = destination / ".git" / "shallow"
+        shallow.write_text("\n".join(sorted(boundary_parents)) + "\n", encoding="ascii")
+        os.chmod(shallow, 0o400)
     _run_git(
         [
             "-C",
@@ -884,7 +1235,7 @@ def _materialize_operator_source(repo: Path, commit: str, destination: Path) -> 
             "checkout",
             "--quiet",
             "--detach",
-            commit,
+            control_commit,
         ]
     )
     observed = _run_git(
@@ -897,7 +1248,22 @@ def _materialize_operator_source(repo: Path, commit: str, destination: Path) -> 
         capture_output=True,
         text=True,
     ).stdout
-    if observed != commit or status:
+    try:
+        _run_git(
+            [
+                "-C",
+                os.fspath(destination),
+                "merge-base",
+                "--is-ancestor",
+                control_commit,
+                candidate_commit,
+            ]
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            "immutable operator source lacks the candidate ancestry"
+        ) from error
+    if observed != control_commit or status:
         raise RuntimeError("immutable operator source did not resolve the requested commit")
 
 
@@ -923,7 +1289,7 @@ def _review_runtime_metadata(
     if not re.fullmatch(r"[0-9a-f]{40}", control_commit):
         raise RuntimeError("engineering review control commit is invalid")
     payload: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": REVIEW_RUNTIME_SCHEMA_VERSION,
         "operator_root": os.fspath(operator_root.resolve(strict=True)),
         "approved_control_plane_commit": control_commit,
         "python_executable": os.fspath(release_python.absolute()),
@@ -952,8 +1318,19 @@ def _stage_profile_payload(
         _copy_profile_tree(source, destination)
     runtime = payload_root / "engineering" / "runtime"
     runtime.mkdir(parents=True)
-    for name in ("eng_review_workflow", "eng_eval"):
-        source = worktree / "profile_templates" / "engineering" / "runtime" / name
+    runtime_sources = {
+        "eng_review_workflow": operator_root
+        / "profile_templates"
+        / "engineering"
+        / "runtime"
+        / "eng_review_workflow",
+        "eng_eval": worktree
+        / "profile_templates"
+        / "engineering"
+        / "runtime"
+        / "eng_eval",
+    }
+    for name, source in runtime_sources.items():
         destination = runtime / name
         _copy_approved_artifact(source, destination, _sha256(source))
         os.chmod(destination, 0o555)
@@ -1261,6 +1638,8 @@ def _prepare(args: argparse.Namespace) -> int:
                             "--frozen",
                             "--offline",
                             "--no-dev",
+                            "--extra",
+                            "mcp",
                             "--no-install-project",
                             "--link-mode",
                             "copy",
@@ -1293,7 +1672,9 @@ def _prepare(args: argparse.Namespace) -> int:
                                 "import pathlib, sys\n"
                                 "import gateway.platforms.api_server as gateway_module\n"
                                 "import hermes_cli.main as cli_module\n"
+                                "from mcp.server.fastmcp import FastMCP\n"
                                 "root = pathlib.Path(sys.argv[1]).resolve()\n"
+                                "assert FastMCP is not None\n"
                                 "for module in (gateway_module, cli_module):\n"
                                 "    source = pathlib.Path(module.__file__).resolve()\n"
                                 "    if not source.is_relative_to(root):\n"
@@ -1339,7 +1720,12 @@ def _prepare(args: argparse.Namespace) -> int:
                     os.chmod(unit, 0o444)
                     os.chmod(release_uv, 0o555)
                     operator_source = final_release / "operator-source"
-                    _materialize_operator_source(args.repo, args.commit, operator_source)
+                    _materialize_operator_source(
+                        args.repo,
+                        args.review_control_commit,
+                        args.commit,
+                        operator_source,
+                    )
                     for bytecode in final_release.rglob("*.py[co]"):
                         bytecode.unlink()
                     for cache in sorted(
@@ -3166,6 +3552,7 @@ def _parser() -> argparse.ArgumentParser:
     prepare = subparsers.add_parser("prepare", help="build an unsigned immutable release")
     _add_artifact(prepare)
     prepare.add_argument("--repo", required=True, type=Path)
+    prepare.add_argument("--review-control-commit", required=True)
     prepare.add_argument("--source-python", required=True, type=Path)
     prepare.add_argument("--uv-bin", default=DEFAULT_UV_BIN, type=Path)
     prepare.add_argument("--runtime-config", required=True, action="append", type=Path)

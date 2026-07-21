@@ -191,15 +191,7 @@ def test_signed_manifest_verifies_and_tree_tampering_fails_closed(tmp_path: Path
         )
 
 
-def test_runtime_bytecode_does_not_invalidate_signed_release(tmp_path: Path) -> None:
-    """Regenerable bytecode must not break the signed tree digest.
-
-    A live gateway imports modules out of its own release tree, so CPython drops
-    ``__pycache__`` entries into it after activation. When those were digested,
-    the launcher's pre-exec verify started refusing the very release it had just
-    deployed ("release tree digest mismatch", exit 77) and the service could not
-    restart. Real source edits must still be detected.
-    """
+def test_runtime_cache_exclusions_cannot_hide_executable_content(tmp_path: Path) -> None:
     release, wheel, config = _prepared_release(tmp_path)
     package = release / "lib" / "hermes_pkg"
     package.mkdir(parents=True)
@@ -209,8 +201,11 @@ def test_runtime_bytecode_does_not_invalidate_signed_release(tmp_path: Path) -> 
     # ordinary read-only commands, while hooks/refs must stay covered.
     git_dir = release / "operator-source" / ".git"
     (git_dir / "hooks").mkdir(parents=True)
+    (git_dir / "refs" / "heads").mkdir(parents=True)
     (git_dir / "index").write_bytes(b"git-index-v1")
     (git_dir / "hooks" / "pre-commit").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (git_dir / "hooks" / "index").write_text("hook-index\n", encoding="utf-8")
+    (git_dir / "refs" / "heads" / "index").write_text("a" * 40 + "\n", encoding="ascii")
     launcher = tmp_path / "launcher.sh"
     verifier = tmp_path / "verifier.py"
     unit = tmp_path / "release.conf"
@@ -253,11 +248,6 @@ def test_runtime_bytecode_does_not_invalidate_signed_release(tmp_path: Path) -> 
 
     _verify()
 
-    # The interpreter writes bytecode into the activated release tree.
-    cache = package / "__pycache__"
-    cache.mkdir()
-    (cache / "module.cpython-311.pyc").write_bytes(b"\x00bytecode-after-activation")
-    (package / "stray.pyo").write_bytes(b"\x00legacy-optimized-bytecode")
     # `git status` against the embedded checkout refreshes these caches.
     (git_dir / "index").write_bytes(b"git-index-v2-refreshed")
     (git_dir / "logs").mkdir()
@@ -267,11 +257,29 @@ def test_runtime_bytecode_does_not_invalidate_signed_release(tmp_path: Path) -> 
     verified = _verify()
     assert verified["tree_sha256"] == manifest.tree_sha256(release)
 
-    # Digesting must stay stable while that drift continues.
+    # Digesting stays stable while non-executable Git cache drift continues.
     stable = manifest.tree_sha256(release)
     (git_dir / "index").write_bytes(b"git-index-v3-refreshed-again")
-    (cache / "module.cpython-311.pyc").write_bytes(b"\x00recompiled")
     assert manifest.tree_sha256(release) == stable
+
+    cache = package / "__pycache__"
+    cache.mkdir()
+    (cache / "payload.py").write_text("VALUE = 'planted'\n", encoding="utf-8")
+    with pytest.raises(
+        manifest.ReleaseIntegrityMismatch, match="release tree digest mismatch"
+    ):
+        _verify()
+    (cache / "payload.py").unlink()
+    cache.rmdir()
+
+    cache.mkdir()
+    (cache / "module.cpython-311.pyc").write_bytes(b"\x00modified-bytecode")
+    with pytest.raises(
+        manifest.ReleaseIntegrityMismatch, match="release tree digest mismatch"
+    ):
+        _verify()
+    (cache / "module.cpython-311.pyc").unlink()
+    cache.rmdir()
 
     # A planted git hook is NOT a regenerable cache and must still be caught.
     (git_dir / "hooks" / "pre-commit").write_text(
@@ -282,6 +290,20 @@ def test_runtime_bytecode_does_not_invalidate_signed_release(tmp_path: Path) -> 
     ):
         _verify()
     (git_dir / "hooks" / "pre-commit").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    (git_dir / "hooks" / "index").write_text("tampered-hook-index\n", encoding="utf-8")
+    with pytest.raises(
+        manifest.ReleaseIntegrityMismatch, match="release tree digest mismatch"
+    ):
+        _verify()
+    (git_dir / "hooks" / "index").write_text("hook-index\n", encoding="utf-8")
+
+    (git_dir / "refs" / "heads" / "index").write_text("b" * 40 + "\n", encoding="ascii")
+    with pytest.raises(
+        manifest.ReleaseIntegrityMismatch, match="release tree digest mismatch"
+    ):
+        _verify()
+    (git_dir / "refs" / "heads" / "index").write_text("a" * 40 + "\n", encoding="ascii")
 
     # The source CPython actually validates against is still covered.
     source.write_text("VALUE = 2\n", encoding="utf-8")

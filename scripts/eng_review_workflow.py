@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
@@ -52,6 +53,7 @@ _REVIEW_GIT_MCP_TOOLS = {
     "mcp__review_git__git_show",
     "mcp__review_git__git_spec",
 }
+REVIEW_RUNTIME_SCHEMA_VERSION = 1
 _CLAUDE_TOOLS = {"Workflow", *_REVIEW_GIT_MCP_TOOLS}
 _MANIFEST_JSON_TOKEN = "__OC_REVIEW_MANIFEST_JSON__"
 _MANIFEST_SHA_TOKEN = "__OC_REVIEW_MANIFEST_SHA256__"
@@ -70,6 +72,10 @@ _MAX_DIFF_BYTES = 64 * 1024 * 1024
 _MAX_CLAUDE_STREAM_BYTES = 16 * 1024 * 1024
 _MAX_WORKFLOW_ARTIFACT_BYTES = 8 * 1024 * 1024
 _MAX_AUDIT_BYTES = 4 * 1024 * 1024
+_MAX_REVIEW_RANGE_COMMITS = 1024
+_MAX_REVIEW_RANGE_OBJECTS = 250000
+_MAX_REVIEW_OBJECT_LIST_BYTES = 64 * 1024 * 1024
+_MAX_REVIEW_PACK_BYTES = 512 * 1024 * 1024
 _REVIEW_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
 _REVIEW_TASKS_MAX = 64
 _CONTROL_PLANE_PATHS = (
@@ -180,33 +186,8 @@ def _trusted_executable(value: Any, *, label: str) -> Path:
     return path
 
 
-def _trusted_python(value: Any) -> Path:
-    """Validate a venv Python while preserving its environment-selecting symlink."""
-    if not isinstance(value, str) or not _SAFE_EXECUTABLE_RE.fullmatch(value):
-        raise ValueError("Python executable path is not an absolute safe path")
-    path = Path(value)
-    if not path.is_absolute() or path.parent.is_symlink():
-        raise ValueError("Python executable path is unsafe")
-    metadata = path.lstat()
+def _trusted_python_ancestors(path: Path) -> None:
     current_euid = _current_euid()
-    if stat.S_ISLNK(metadata.st_mode):
-        if metadata.st_uid not in {0, current_euid}:
-            raise ValueError("Python executable symlink ownership is unsafe")
-        raw_target = Path(os.readlink(path))
-        direct_target = (
-            raw_target
-            if raw_target.is_absolute()
-            else path.parent / raw_target
-        )
-        if (
-            direct_target.is_symlink()
-            or direct_target.absolute() != direct_target.resolve(strict=True)
-        ):
-            raise ValueError(
-                "Python executable symlink must point directly to its canonical target"
-            )
-    elif not stat.S_ISREG(metadata.st_mode):
-        raise ValueError("Python executable is not a regular file")
     for ancestor in (path.parent, *path.parent.parents):
         ancestor_metadata = ancestor.lstat()
         sticky_root = bool(
@@ -221,6 +202,46 @@ def _trusted_python(value: Any) -> Path:
             and not sticky_root
         ):
             raise ValueError("Python executable ancestor ownership or mode is unsafe")
+
+
+def _trusted_python(value: Any) -> Path:
+    """Validate a venv Python symlink chain without trusting symlinked ancestors."""
+    if not isinstance(value, str) or not _SAFE_EXECUTABLE_RE.fullmatch(value):
+        raise ValueError("Python executable path is not an absolute safe path")
+    path = Path(value)
+    if not path.is_absolute() or path.parent.is_symlink():
+        raise ValueError("Python executable path is unsafe")
+    metadata = path.lstat()
+    current_euid = _current_euid()
+    if stat.S_ISLNK(metadata.st_mode):
+        current = path
+        seen: set[Path] = set()
+        for _hop in range(8):
+            current_absolute = current.absolute()
+            if current_absolute in seen:
+                raise ValueError("Python executable symlink chain is cyclic")
+            seen.add(current_absolute)
+            current_metadata = current.lstat()
+            if not stat.S_ISLNK(current_metadata.st_mode):
+                break
+            if current_metadata.st_uid not in {0, current_euid}:
+                raise ValueError("Python executable symlink ownership is unsafe")
+            raw_target = Path(os.readlink(current))
+            current = (
+                raw_target
+                if raw_target.is_absolute()
+                else current.parent / raw_target
+            )
+            if current.parent.absolute() != current.parent.resolve(strict=True):
+                raise ValueError("Python executable symlink target path is unsafe")
+            _trusted_python_ancestors(current)
+        else:
+            raise ValueError("Python executable symlink chain is too deep")
+        if stat.S_ISLNK(current.lstat().st_mode):
+            raise ValueError("Python executable symlink chain is too deep")
+    elif not stat.S_ISREG(metadata.st_mode):
+        raise ValueError("Python executable is not a regular file")
+    _trusted_python_ancestors(path)
     _trusted_executable(
         os.fspath(path.resolve(strict=True)),
         label="Python executable target",
@@ -257,7 +278,7 @@ def _load_operator_runtime() -> ReviewRuntime:
     if (
         not isinstance(payload, dict)
         or set(payload) != _RUNTIME_METADATA_KEYS
-        or payload.get("schema_version") != 1
+        or payload.get("schema_version") != REVIEW_RUNTIME_SCHEMA_VERSION
     ):
         raise ValueError("review runtime metadata has an invalid schema")
 
@@ -553,6 +574,69 @@ def _git(
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"git {' '.join(args)} failed: {detail}")
     return result
+
+
+def _limit_review_pack_file() -> None:
+    import resource
+
+    soft_cap, hard_cap = resource.getrlimit(resource.RLIMIT_FSIZE)
+    bounded = _MAX_REVIEW_PACK_BYTES
+    if soft_cap != resource.RLIM_INFINITY:
+        bounded = min(bounded, soft_cap)
+    if hard_cap != resource.RLIM_INFINITY:
+        bounded = min(bounded, hard_cap)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (bounded, hard_cap))
+
+
+def _clear_review_pack_directory(pack_directory: Path) -> None:
+    for path in pack_directory.iterdir():
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+
+
+def _pack_review_objects(
+    operator_repo: Path,
+    pack_root: Path,
+    object_ids: set[str],
+    *,
+    git_executable: str | Path,
+) -> str:
+    pack_directory = pack_root.parent
+    try:
+        result = subprocess.run(
+            (
+                os.fspath(git_executable),
+                *_TRUSTED_GIT_OPTIONS,
+                "pack-objects",
+                "--quiet",
+                os.fspath(pack_root),
+            ),
+            cwd=operator_repo,
+            input=("\n".join(sorted(object_ids)) + "\n").encode("ascii"),
+            capture_output=True,
+            env=_git_env(),
+            timeout=120,
+            preexec_fn=_limit_review_pack_file,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise ValueError("review object pack exceeds the bounded size limit")
+        total_bytes = sum(
+            path.stat().st_size
+            for path in pack_directory.iterdir()
+            if path.is_file() and not path.is_symlink()
+        )
+        if total_bytes > _MAX_REVIEW_PACK_BYTES:
+            raise ValueError("review object pack exceeds the bounded size limit")
+        packed = result.stdout.decode("ascii", errors="strict").strip()
+        if not _SHA_RE.fullmatch(packed):
+            raise ValueError("review object pack is malformed")
+        return packed
+    except BaseException:
+        _clear_review_pack_directory(pack_directory)
+        raise
 
 
 def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
@@ -928,32 +1012,151 @@ def _validate_expected_spec_digest(manifest: dict[str, Any], expected: str) -> N
 
 def _materialize_candidate(
     operator_repo: Path,
+    base_sha: str,
     head_sha: str,
     destination: Path,
     *,
     git_executable: str | Path = "git",
 ) -> Path:
-    """Bind an owner-only worktree to the exact head without checking out files.
+    """Bind an owner-only object repository to the exact head without a checkout.
 
     A real checkout can execute repository-local clean/smudge/process filters.
-    The reviewer has no filesystem tools, so only the worktree's Git object
-    binding is needed. ``--no-checkout`` leaves every candidate-controlled byte
-    out of the filesystem while the narrow Git facade reads fixed objects.
+    A registered worktree also mutates ``operator_repo/.git/worktrees``, which
+    invalidates a signed release while a review is running. This independent
+    repository contains an exact pack for the validated base-to-head range and
+    the full base snapshot, so it neither depends on mutable source objects nor
+    copies history older than the review boundary.
     """
+    destination.mkdir(mode=0o700)
     _git(
+        destination,
+        "init",
+        "--quiet",
+        executable=git_executable,
+    )
+    parent_output = _git(
         operator_repo,
-        "worktree",
-        "add",
-        "--detach",
-        "--no-checkout",
-        os.fspath(destination),
+        "show",
+        "-s",
+        "--format=%P",
+        base_sha,
+        executable=git_executable,
+    ).stdout.decode("utf-8", errors="strict").strip()
+    base_parents = parent_output.split() if parent_output else []
+    if any(not _SHA_RE.fullmatch(parent) for parent in base_parents):
+        raise ValueError("review base parent set is malformed")
+    exclusions = tuple(f"^{parent}" for parent in base_parents)
+    graph_bytes, _ = _git_stdout_bounded(
+        operator_repo,
+        "rev-list",
+        "--parents",
+        head_sha,
+        *exclusions,
+        executable=git_executable,
+        max_bytes=_MAX_REVIEW_OBJECT_LIST_BYTES,
+        retain=True,
+        limit_label="review commit range",
+    )
+    graph_output = graph_bytes.decode("ascii", errors="strict")
+    graph: dict[str, tuple[str, ...]] = {}
+    for line in graph_output.splitlines():
+        parts = line.split()
+        if not parts or any(not _SHA_RE.fullmatch(value) for value in parts):
+            raise ValueError("review commit range is malformed")
+        graph[parts[0]] = tuple(parts[1:])
+    if (
+        base_sha not in graph
+        or head_sha not in graph
+        or not 0 < len(graph) <= _MAX_REVIEW_RANGE_COMMITS
+    ):
+        raise ValueError("review commit range exceeds the bounded limit")
+
+    boundary_parents = {
+        parent
+        for parents in graph.values()
+        for parent in parents
+        if parent not in graph
+    }
+    object_ids: set[str] = {*graph, *boundary_parents}
+    # Commit objects preserve ancestry. Only the exact base/head snapshots are
+    # inspectable by the reviewer, so do not copy tree/blob objects reachable
+    # solely from intermediate commits. Otherwise a candidate can add and
+    # delete a huge blob while keeping the final diff small, exhausting disk
+    # during pack creation.
+    for revision in (base_sha, head_sha):
+        root_tree = _git(
+            operator_repo,
+            "rev-parse",
+            f"{revision}^{{tree}}",
+            executable=git_executable,
+        ).stdout.decode("ascii", errors="strict").strip()
+        if not _SHA_RE.fullmatch(root_tree):
+            raise ValueError("review snapshot tree is malformed")
+        object_ids.add(root_tree)
+        snapshot, _ = _git_stdout_bounded(
+            operator_repo,
+            "ls-tree",
+            "-r",
+            "-t",
+            "-z",
+            "--full-tree",
+            revision,
+            executable=git_executable,
+            max_bytes=_MAX_REVIEW_OBJECT_LIST_BYTES,
+            retain=True,
+            limit_label="review snapshot",
+        )
+        for entry in (item for item in snapshot.split(b"\0") if item):
+            try:
+                metadata, _path = entry.split(b"\t", 1)
+                _mode, kind, raw_object_id = metadata.split()
+                object_id = raw_object_id.decode("ascii", errors="strict")
+            except (UnicodeDecodeError, ValueError) as error:
+                raise ValueError("review snapshot is malformed") from error
+            if kind not in {b"blob", b"tree", b"commit"} or not _SHA_RE.fullmatch(
+                object_id
+            ):
+                raise ValueError("review snapshot is malformed")
+            if kind != b"commit":
+                object_ids.add(object_id)
+    if len(object_ids) > _MAX_REVIEW_RANGE_OBJECTS:
+        raise ValueError("review object range exceeds the bounded limit")
+
+    pack_root = destination / ".git" / "objects" / "pack" / "review"
+    _pack_review_objects(
+        operator_repo,
+        pack_root,
+        object_ids,
+        git_executable=git_executable,
+    )
+    if boundary_parents:
+        shallow = destination / ".git" / "shallow"
+        shallow.write_text("\n".join(sorted(boundary_parents)) + "\n", encoding="ascii")
+        os.chmod(shallow, 0o400)
+    _git(
+        destination,
+        "update-ref",
+        "--no-deref",
+        "HEAD",
         head_sha,
         executable=git_executable,
     )
-    os.chmod(destination, 0o700)
     checked_out = _resolve_commit(destination, "HEAD", git_executable=git_executable)
     if checked_out != head_sha:
         raise ValueError("candidate checkout HEAD does not match the bound head")
+    if (
+        _git(
+            destination,
+            "merge-base",
+            "--is-ancestor",
+            base_sha,
+            head_sha,
+            check=False,
+            executable=git_executable,
+        ).returncode
+        != 0
+    ):
+        raise ValueError("candidate object repository lost the reviewed ancestry")
     if {entry.name for entry in destination.iterdir()} != {".git"}:
         raise ValueError("candidate object worktree unexpectedly contains checked-out files")
     return destination
@@ -965,35 +1168,21 @@ def _remove_candidate(
     *,
     git_executable: str | Path = "git",
 ) -> None:
-    """Teardown the ephemeral candidate worktree or fail closed.
-
-    Cleanup runs on both success and failure. The enclosing
-    ``TemporaryDirectory`` deletes the files regardless; this additionally drops
-    the worktree administrative entry from the operator repository. A failed
-    administrative removal must prevent receipt creation because stale
-    review worktrees accumulate trusted Git metadata outside the temporary
-    directory.
-    """
-    result = _git(
-        operator_repo,
-        "worktree",
-        "remove",
-        "--force",
-        os.fspath(destination),
-        check=False,
-        executable=git_executable,
-    )
-    if result.returncode == 0:
+    """Remove the independent candidate repository or fail closed."""
+    del operator_repo, git_executable
+    try:
+        metadata = destination.lstat()
+    except FileNotFoundError:
         return
-    listed = _git(
-        operator_repo,
-        "worktree",
-        "list",
-        "--porcelain",
-        executable=git_executable,
-    ).stdout.decode("utf-8", errors="replace")
-    if f"worktree {destination}\n" in listed:
-        raise ValueError("failed to remove the ephemeral candidate worktree")
+    if stat.S_ISLNK(metadata.st_mode):
+        destination.unlink()
+        raise ValueError("ephemeral candidate repository path was replaced")
+    try:
+        shutil.rmtree(destination)
+    except OSError as exc:
+        raise ValueError("failed to remove the ephemeral candidate repository") from exc
+    if destination.exists():
+        raise ValueError("failed to remove the ephemeral candidate repository")
 
 
 def _remove_candidate_preserving_termination(
@@ -1792,6 +1981,11 @@ def _kill_review_scope(unit_name: str) -> None:
         check=False,
     )
     if killed.returncode != 0:
+        # systemd may reap the transient scope between the initial status
+        # check and the kill request. Treat that race as successful cleanup,
+        # but retain fail-closed behavior while the scope is still active.
+        if not _review_scope_active(unit_name):
+            return
         raise RuntimeError("failed to kill the Claude review cgroup")
 
 
@@ -1873,7 +2067,7 @@ def _run_claude_process(
                 cleanup_error = direct_exc
         if process.poll() is None:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                os.killpg(process.pid, signal.SIGKILL)  # windows-footgun: ok -- Linux-only systemd fallback
             except ProcessLookupError:
                 pass
             except BaseException as exc:
@@ -1884,7 +2078,7 @@ def _run_claude_process(
                 try:
                     captured_stdout, captured_stderr = process.communicate(timeout=10)
                 except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    os.killpg(process.pid, signal.SIGKILL)  # windows-footgun: ok -- Linux-only systemd fallback
                     captured_stdout, captured_stderr = process.communicate(timeout=10)
         except BaseException as exc:
             if cleanup_error is None:
@@ -2199,6 +2393,7 @@ def _validated_workflow_limits(
 def _independent_control_plane_commit(
     runtime: ReviewRuntime,
     *,
+    candidate_repo: Path,
     candidate_head: str,
 ) -> str:
     """Bind receipts to an operator-approved strict ancestor of the candidate."""
@@ -2217,7 +2412,7 @@ def _independent_control_plane_commit(
     if control_plane_commit != runtime.approved_control_plane_commit:
         raise ValueError("review control plane is not the operator-approved commit")
     ancestry = _git(
-        runtime.operator_root,
+        candidate_repo,
         "merge-base",
         "--is-ancestor",
         control_plane_commit,
@@ -2368,6 +2563,7 @@ def main() -> int:
         _validate_expected_spec_digest(manifest, args.expected_spec_sha256)
         control_plane_commit = _independent_control_plane_commit(
             runtime,
+            candidate_repo=repo,
             candidate_head=manifest["head"],
         )
         budget, workflow_timeout = _validated_workflow_limits(
@@ -2409,6 +2605,7 @@ def main() -> int:
                 # review-influence hole.
                 _materialize_candidate(
                     repo,
+                    manifest["base"],
                     manifest["head"],
                     candidate_repo,
                     git_executable=runtime.git_executable,

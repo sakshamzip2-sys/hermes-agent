@@ -93,7 +93,11 @@ async def test_detach_keeps_draining_into_buffer():
     s.detach(ws)
     assert s.attached is False
     assert s.last_detached_at is not None
-    await asyncio.sleep(0.05)                      # "two" drains while detached
+    async def detached_output_drained():
+        while s.buffer.snapshot() != b"onetwo":
+            await asyncio.sleep(0.001)
+
+    await asyncio.wait_for(detached_output_drained(), timeout=1.0)
     ws2 = FakeWS()
     await s.attach(ws2)
     replay = b"".join(p for kind, p in ws2.sent if kind == "bytes")
