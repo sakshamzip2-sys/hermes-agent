@@ -10,6 +10,17 @@ from hermes_cli.model_switch import list_authenticated_providers, switch_model
 from hermes_cli import runtime_provider as rp
 
 
+@pytest.fixture(autouse=True)
+def _isolate_provider_discovery(monkeypatch):
+    """Keep picker fixtures independent of local credentials."""
+    monkeypatch.setattr("hermes_cli.models.get_curated_nous_model_ids", lambda: [])
+    monkeypatch.setattr("hermes_cli.auth._load_auth_store", lambda: {})
+    monkeypatch.setattr(
+        "hermes_cli.model_switch._credential_pool_is_usable",
+        lambda *_a, **_kw: False,
+    )
+
+
 # =============================================================================
 # Tests for list_authenticated_providers including full models list
 # =============================================================================
@@ -1214,7 +1225,10 @@ def test_current_custom_model_is_surfaced_in_builtin_provider_row(monkeypatch):
     curated catalog. The current model is now injected at the front of the
     current provider's list.
     """
-    monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda: {})
+    monkeypatch.setattr(
+        "agent.models_dev.fetch_models_dev",
+        lambda: {"openrouter": {"env": ["OPENROUTER_API_KEY"]}},
+    )
     monkeypatch.setattr("hermes_cli.providers.HERMES_OVERLAYS", {})
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
     # Pin a small curated catalog so the assertion is deterministic.

@@ -20,9 +20,15 @@ _MOCK_VALIDATION = {
 
 
 @pytest.fixture(autouse=True)
-def _disable_live_custom_provider_model_probe(monkeypatch):
-    """Keep custom-provider picker fixtures independent of local model servers."""
+def _isolate_provider_discovery(monkeypatch):
+    """Keep picker fixtures independent of local credentials and model servers."""
     monkeypatch.setattr("hermes_cli.models.fetch_api_models", lambda *_a, **_kw: None)
+    monkeypatch.setattr("hermes_cli.models.get_curated_nous_model_ids", lambda: [])
+    monkeypatch.setattr("hermes_cli.auth._load_auth_store", lambda: {})
+    monkeypatch.setattr(
+        "hermes_cli.model_switch._credential_pool_is_usable",
+        lambda *_a, **_kw: False,
+    )
 
 
 def test_list_authenticated_providers_includes_custom_providers(monkeypatch):
@@ -1643,8 +1649,15 @@ def test_shared_url_per_model_suffix_still_collapses(monkeypatch):
 def test_excluded_providers_hides_builtin_row(monkeypatch):
     """``excluded_providers`` must hide a built-in provider row that would
     otherwise surface when its credentials are present."""
-    monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda: {})
+    monkeypatch.setattr(
+        "agent.models_dev.fetch_models_dev",
+        lambda: {"openrouter": {"env": ["OPENROUTER_API_KEY"]}},
+    )
     monkeypatch.setattr(providers_mod, "HERMES_OVERLAYS", {})
+    monkeypatch.setattr(
+        "hermes_cli.models.cached_provider_model_ids",
+        lambda slug, **_kw: ["openai/gpt-5.5"] if slug == "openrouter" else [],
+    )
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
 
     baseline = list_authenticated_providers(
