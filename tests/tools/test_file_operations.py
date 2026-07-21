@@ -591,7 +591,10 @@ class TestShellFileOpsHelpers:
         assert commands[0] == "wc -c < '/c/Users/alice/notes.txt' 2>/dev/null"
         assert commands[1] == "head -c 1000 '/c/Users/alice/notes.txt' 2>/dev/null"
         assert commands[2] == "sed -n '1,500p' '/c/Users/alice/notes.txt'"
-        assert commands[3] == "wc -l < '/c/Users/alice/notes.txt'"
+        # NOTE(merge): the fork counts lines with awk NR, not `wc -l`:
+        # wc counts NEWLINES, so a file whose last line lacks a trailing
+        # newline was undercounted and read_file silently dropped it.
+        assert commands[3] == "awk 'END{print NR}' '/c/Users/alice/notes.txt'"
 
     def test_is_likely_binary_by_extension(self, file_ops):
         assert file_ops._is_likely_binary("photo.png") is True

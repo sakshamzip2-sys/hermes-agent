@@ -936,7 +936,11 @@ class TestShippedCatalog:
         for m in root.glob("*/manifest.yaml"):
             entry = _parse_manifest(m)
 
-            if entry.install is not None:
+            # NOTE(merge): only ``type: git`` installs have a ref to pin.
+            # ``type: local`` copies a directory bundled next to the manifest
+            # in-repo (InstallSpec: ``ref`` is documented git-only), so it is
+            # already pinned by the commit shipping it.
+            if entry.install is not None and entry.install.type == "git":
                 if not re.fullmatch(r"[0-9a-f]{40}", entry.install.ref):
                     problems.append(
                         f"{entry.name}: install.ref {entry.install.ref!r} is not "
