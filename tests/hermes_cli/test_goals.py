@@ -361,7 +361,7 @@ class TestGoalManager:
                           require_approval=True)
         mgr.set("a gated goal")
 
-        with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None)):
+        with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None, False)):
             decision = mgr.evaluate_after_turn("did a step")
 
         assert decision["verdict"] == "continue"          # judge still ran
@@ -385,7 +385,7 @@ class TestGoalManager:
                           require_approval=False)
         mgr.set("an ungated goal")
 
-        with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None)):
+        with patch.object(goals, "judge_goal", return_value=("continue", "more", False, None, False)):
             decision = mgr.evaluate_after_turn("did a step")
 
         assert decision["should_continue"] is True
