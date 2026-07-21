@@ -3545,8 +3545,7 @@ class TestChatCompletionsAgentIncomplete:
             # NOTE(merge): ebbfcfacc sanitizes terminal provider errors — the
             # message is now a generic retry hint, never provider diagnostics
             # (so "truncated" and transport details must NOT leak through).
-            assert "retry" in data["error"]["message"].lower()
-            assert "truncated" not in data["error"]["message"].lower()
+            assert data["error"]["message"] == "The model request failed. Please retry shortly."
             assert data["error"]["hermes"]["partial"] is True
             assert data["error"]["hermes"]["failed"] is True
             assert resp.headers.get("X-OpenComputer-Completed") == "false"
