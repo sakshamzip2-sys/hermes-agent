@@ -635,7 +635,10 @@ def test_review_control_commit_requires_complete_compatible_runtime(tmp_path: Pa
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        check=True,
+    )
     subprocess.run(
         ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
         check=True,
@@ -755,6 +758,49 @@ def test_review_control_commit_rejects_false_schema_declarations(
         release._validate_review_control_commit(repo, control, candidate)
 
 
+def test_review_control_commit_rejects_oversized_workflow_blob(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    monkeypatch.setattr(release, "MAX_REVIEW_CONTROL_BLOB_BYTES", 32)
+    for relative in release.REVIEW_CONTROL_PLANE_PATHS:
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = b"control\n"
+        if relative == "scripts/eng_review_workflow.py":
+            content = b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\n#" + b"x" * 64 + b"\n"
+        path.write_bytes(content)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "control"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "--allow-empty", "-qm", "candidate"],
+        check=True,
+    )
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    with pytest.raises(SystemExit, match="workflow exceeds the bounded size limit"):
+        release._validate_review_control_commit(repo, control, candidate)
+
+
 def test_operator_source_preserves_candidate_ancestry(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -811,6 +857,62 @@ def test_operator_source_preserves_candidate_ancestry(tmp_path: Path) -> None:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     ).returncode != 0
+
+
+def test_operator_source_omits_deleted_intermediate_blob(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    (repo / "value").write_text("control\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "control"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "transient.bin").write_bytes(b"x" * (5 * 1024 * 1024))
+    subprocess.run(["git", "-C", str(repo), "add", "transient.bin"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "add transient"], check=True)
+    blob = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD:transient.bin"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "transient.bin").unlink()
+    subprocess.run(["git", "-C", str(repo), "add", "-u"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "candidate"], check=True)
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    operator_source = tmp_path / "operator-source"
+
+    release._materialize_operator_source(repo, control, candidate, operator_source)
+
+    assert subprocess.run(
+        ["git", "-C", str(operator_source), "cat-file", "-e", blob],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode != 0
+    pack_bytes = sum(
+        path.stat().st_size
+        for path in (operator_source / ".git" / "objects" / "pack").glob("*")
+    )
+    assert pack_bytes < 1024 * 1024
 
 
 def test_operator_source_rejects_unbounded_control_history(

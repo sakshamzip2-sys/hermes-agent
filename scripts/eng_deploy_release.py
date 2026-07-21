@@ -113,6 +113,7 @@ REVIEW_RUNTIME_SCHEMA_VERSION = 1
 MAX_REVIEW_CONTROL_COMMITS = 1024
 MAX_REVIEW_CONTROL_OBJECTS = 250000
 MAX_REVIEW_CONTROL_OBJECT_LIST_BYTES = 64 * 1024 * 1024
+MAX_REVIEW_CONTROL_BLOB_BYTES = 8 * 1024 * 1024
 REVIEW_CONTROL_PLANE_PATHS = (
     "plugins/__init__.py",
     "plugins/oc_orchestrator/__init__.py",
@@ -946,15 +947,30 @@ def _validate_review_control_commit(
         entries[path] = (mode, object_sha)
     if set(entries) != set(REVIEW_CONTROL_PLANE_PATHS):
         raise SystemExit("release: review control commit is missing required runtime paths")
-    workflow_bytes = _run_git(
+    workflow_blob = entries["scripts/eng_review_workflow.py"][1]
+    workflow_size_raw = _run_git(
         [
             "-C",
             os.fspath(repo),
-            "show",
-            f"{review_control_commit}:scripts/eng_review_workflow.py",
+            "cat-file",
+            "-s",
+            workflow_blob,
         ],
         capture_output=True,
-    ).stdout
+        text=True,
+    ).stdout.strip()
+    if not workflow_size_raw.isascii() or not workflow_size_raw.isdecimal():
+        raise SystemExit("release: review control workflow size is invalid")
+    if int(workflow_size_raw) > MAX_REVIEW_CONTROL_BLOB_BYTES:
+        raise SystemExit("release: review control workflow exceeds the bounded size limit")
+    try:
+        workflow_bytes = _run_git_stdout_bounded(
+            ["-C", os.fspath(repo), "cat-file", "blob", workflow_blob],
+            max_bytes=MAX_REVIEW_CONTROL_BLOB_BYTES,
+            limit_label="review control workflow",
+        )
+    except RuntimeError as error:
+        raise SystemExit("release: review control workflow is unavailable") from error
     try:
         workflow_source = workflow_bytes.decode("utf-8", errors="strict")
         workflow_tree = ast.parse(workflow_source)
@@ -1099,23 +1115,9 @@ def _materialize_operator_source(
     destination.mkdir(mode=0o755)
     _run_git(["init", "--quiet", os.fspath(destination)])
     object_ids: set[str] = {*graph, *boundary_parents}
-    range_objects = _run_git_stdout_bounded(
-        [
-            "-C",
-            os.fspath(repo),
-            "rev-list",
-            "--objects",
-            candidate_commit,
-            *exclusions,
-        ],
-        max_bytes=MAX_REVIEW_CONTROL_OBJECT_LIST_BYTES,
-        limit_label="review control object range",
-    ).decode("utf-8", errors="strict")
-    for line in range_objects.splitlines():
-        object_id = line.split(" ", 1)[0]
-        if not re.fullmatch(r"[0-9a-f]{40}", object_id):
-            raise RuntimeError("review control object range is invalid")
-        object_ids.add(object_id)
+    # Keep the complete bounded commit graph, but include file data only for
+    # the exact control/candidate snapshots. Intermediate-only blobs are not a
+    # review surface and can otherwise bypass the final-diff size bound.
     for revision in (control_commit, candidate_commit):
         root_tree = _run_git(
             ["-C", os.fspath(repo), "rev-parse", f"{revision}^{{tree}}"],

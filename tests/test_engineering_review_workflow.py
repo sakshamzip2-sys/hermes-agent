@@ -885,6 +885,40 @@ def test_materialized_candidate_reuses_operator_objects_without_copying_history(
         _remove_candidate(repo, destination)
 
 
+def test_materialized_candidate_omits_deleted_intermediate_blob(tmp_path: Path):
+    repo, base, _head = _repo(tmp_path)
+    payload = repo / "transient.bin"
+    payload.write_bytes(b"x" * (5 * 1024 * 1024))
+    _git(repo, "add", payload.name)
+    _git(repo, "commit", "-qm", "add transient payload")
+    blob = _git(repo, "rev-parse", "HEAD:transient.bin")
+    payload.unlink()
+    _git(repo, "add", "-u")
+    _git(repo, "commit", "-qm", "remove transient payload")
+    head = _git(repo, "rev-parse", "HEAD")
+    destination = tmp_path / "candidate"
+
+    _materialize_candidate(repo, base, head, destination)
+    try:
+        assert subprocess.run(
+            ("git", "cat-file", "-e", blob),
+            cwd=destination,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode != 0
+        pack_bytes = sum(
+            path.stat().st_size
+            for path in (destination / ".git" / "objects" / "pack").glob("*")
+        )
+        assert pack_bytes < 1024 * 1024
+        changed = _git(destination, "diff", "--name-only", f"{base}...{head}")
+        assert "SPEC.md" in changed.splitlines()
+        assert "transient.bin" not in changed.splitlines()
+    finally:
+        _remove_candidate(repo, destination)
+
+
 def test_materialized_candidate_supports_gitlink_without_submodule_object(tmp_path: Path):
     repo, base, _head = _repo(tmp_path)
     gitlink = "1" * 40
