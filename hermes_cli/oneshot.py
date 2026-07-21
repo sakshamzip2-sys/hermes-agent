@@ -29,6 +29,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Optional
 
+from gateway.session_context import declare_stateless_channel
 from hermes_cli.fallback_config import get_fallback_chain
 
 
@@ -154,7 +155,7 @@ def run_oneshot(
         append_system_prompt: Optional text appended to the system prompt's
             context tier (``claude -p --append-system-prompt`` semantic).
 
-    Returns the exit code.  Caller should sys.exit() with the return.
+    Returns the exit code.  The caller owns process termination.
     """
     # --- stdin piping: ``oc -z -`` reads the prompt from stdin -------------
     # Done before the stdout/stderr redirect so any error reaches the real
@@ -210,6 +211,15 @@ def run_oneshot(
     # definition — a prompt would hang forever.
     os.environ["HERMES_YOLO_MODE"] = "1"
     os.environ["HERMES_ACCEPT_HOOKS"] = "1"
+
+    # One-shot prints a single final response and exits: there is no later turn
+    # for a detached subagent's completion to re-enter, and nothing here drains
+    # process_registry.completion_queue (only cli.py's interactive process_loop
+    # and the gateway watchers do). Left unbound, async_delivery_supported()
+    # defaults True, delegate_task is forced background, and every subagent
+    # result is discarded. Declaring the channel stateless routes delegate_task
+    # to its inline/synchronous path. See declare_stateless_channel().
+    declare_stateless_channel()
 
     # Redirect stderr AND stdout to devnull for the entire call tree.
     # We'll print the final response to the real stdout at the end.
@@ -395,6 +405,11 @@ def _write_usage_file(path: Optional[str], result: dict, failure: Optional[str] 
         "provider",
         "session_id",
         "completed",
+        # NOTE(merge): billing-audit field from upstream — the service tier
+        # this run REQUESTED via request_overrides.extra_body (e.g. OpenAI
+        # "flex"), so batch pipelines can verify the tier they think they are
+        # paying for actually went out on the wire. None when unset.
+        "service_tier",
     )
     failed = bool(result.get("failed")) or bool(failure)
     report = {key: result.get(key) for key in report_keys}
@@ -539,92 +554,124 @@ def _run_agent(
         toolsets_list = sorted(_get_platform_tools(cfg, "cli"))
 
     session_db = _create_session_db_for_oneshot()
-    # Read the effective fallback chain from profile config so oneshot workers
-    # honour the same merge semantics as interactive CLI and gateway sessions.
-    _fb = get_fallback_chain(cfg)
-
-    agent = AIAgent(
-        api_key=runtime.get("api_key"),
-        base_url=runtime.get("base_url"),
-        provider=runtime.get("provider"),
-        api_mode=runtime.get("api_mode"),
-        model=effective_model,
-        enabled_toolsets=toolsets_list,
-        quiet_mode=True,
-        platform="cli",
-        session_db=session_db,
-        credential_pool=runtime.get("credential_pool"),
-        fallback_model=_fb or None,
-        # Interactive callbacks are intentionally NOT wired beyond this
-        # one.  In oneshot mode there's no user sitting at a terminal:
-        #   - clarify  → returns a synthetic "pick a default" instruction
-        #                so the agent continues instead of stalling on
-        #                the tool's built-in "not available" error
-        #   - sudo password prompt → terminal_tool gates on
-        #                HERMES_INTERACTIVE which we never set
-        #   - shell-hook approval → auto-approved via HERMES_ACCEPT_HOOKS=1
-        #                (set above); also falls back to deny on non-tty
-        #   - dangerous-command approval → bypassed via HERMES_YOLO_MODE=1
-        #   - skill secret capture → returns gracefully when no callback set
-        clarify_callback=_oneshot_clarify_callback,
-    )
-
-    # Belt-and-braces: make sure AIAgent doesn't invoke any streaming
-    # display callbacks that would bypass our stdout capture.
-    agent.suppress_status_output = True
-    agent.stream_delta_callback = None
-    agent.tool_gen_callback = None
-
-    # --max-turns: cap the agent's tool-call iterations (claude -p parity).
-    if max_turns is not None:
-        try:
-            mt = int(max_turns)
-            if mt > 0:
-                agent.max_iterations = mt
-        except (TypeError, ValueError):
-            pass
-
-    # --allowedTools / --disallowedTools map onto the W1 permission engine as
-    # runtime allow/deny rules (model-agnostic, enforced at the central tool
-    # gate).  Entries are permission-rule strings, e.g. "Bash(npm run *)" or a
-    # bare tool name.  ``_runtime_rules`` is process-global, so we clear it in a
-    # finally — a oneshot embedded in a long-lived process (CI reusing the
-    # interpreter) must not leak its restrictions into the next call.
-    _allow = _split_tool_list(allowed_tools)
-    _deny = _split_tool_list(disallowed_tools)
-    _rules_set = False
-    if _allow is not None or _deny is not None:
-        try:
-            from tools.permission_rules import set_runtime_rules
-
-            set_runtime_rules(allow=_allow, deny=_deny)
-            _rules_set = True
-        except Exception:  # noqa: BLE001 — policy must never break the run
-            pass
-
+    # The try spans agent construction (not just ``chat``) so the SQLite store
+    # opened above is always closed — including when ``AIAgent(...)`` itself
+    # raises on a provider/config error. The one-shot exit path hard-exits via
+    # os._exit and skips finalizers, so an un-closed connection here would leak.
+    agent = None
     try:
-        result = agent.run_conversation(
-            prompt, system_message=(append_system_prompt or None)
-        )
-    finally:
-        if _rules_set:
-            try:
-                from tools.permission_rules import clear_runtime_rules
+        # Read the effective fallback chain from profile config so oneshot
+        # workers honour the same merge semantics as interactive CLI and
+        # gateway sessions.
+        _fb = get_fallback_chain(cfg)
 
-                clear_runtime_rules()
-            except Exception:  # noqa: BLE001
+        agent = AIAgent(
+            api_key=runtime.get("api_key"),
+            base_url=runtime.get("base_url"),
+            provider=runtime.get("provider"),
+            api_mode=runtime.get("api_mode"),
+            model=effective_model,
+            enabled_toolsets=toolsets_list,
+            quiet_mode=True,
+            platform="cli",
+            session_db=session_db,
+            credential_pool=runtime.get("credential_pool"),
+            fallback_model=_fb or None,
+            # Interactive callbacks are intentionally NOT wired beyond this
+            # one.  In oneshot mode there's no user sitting at a terminal:
+            #   - clarify  → returns a synthetic "pick a default" instruction
+            #                so the agent continues instead of stalling on
+            #                the tool's built-in "not available" error
+            #   - sudo password prompt → terminal_tool gates on
+            #                HERMES_INTERACTIVE which we never set
+            #   - shell-hook approval → auto-approved via HERMES_ACCEPT_HOOKS=1
+            #                (set above); also falls back to deny on non-tty
+            #   - dangerous-command approval → bypassed via HERMES_YOLO_MODE=1
+            #   - skill secret capture → returns gracefully when no callback set
+            clarify_callback=_oneshot_clarify_callback,
+        )
+
+        # Belt-and-braces: make sure AIAgent doesn't invoke any streaming
+        # display callbacks that would bypass our stdout capture.
+        agent.suppress_status_output = True
+        agent.stream_delta_callback = None
+        agent.tool_gen_callback = None
+
+        # --max-turns: cap the agent's tool-call iterations (claude -p parity).
+        if max_turns is not None:
+            try:
+                mt = int(max_turns)
+                if mt > 0:
+                    agent.max_iterations = mt
+            except (TypeError, ValueError):
                 pass
-    if not isinstance(result, dict):
-        result = {"final_response": str(result or ""), "failed": False}
-    # Surface the (possibly rotated) session id so JSON callers get the live
-    # session — run_conversation can start a continuation session on mid-run
-    # compression, mirroring the quiet -Q path's stderr session_id line.
-    live_session = getattr(agent, "session_id", None)
-    if live_session:
-        result["session_id"] = live_session
-    else:
-        result.setdefault("session_id", None)
-    return result
+
+        # --allowedTools / --disallowedTools map onto the W1 permission engine as
+        # runtime allow/deny rules (model-agnostic, enforced at the central tool
+        # gate).  Entries are permission-rule strings, e.g. "Bash(npm run *)" or a
+        # bare tool name.  ``_runtime_rules`` is process-global, so we clear it in a
+        # finally — a oneshot embedded in a long-lived process (CI reusing the
+        # interpreter) must not leak its restrictions into the next call.
+        _allow = _split_tool_list(allowed_tools)
+        _deny = _split_tool_list(disallowed_tools)
+        _rules_set = False
+        if _allow is not None or _deny is not None:
+            try:
+                from tools.permission_rules import set_runtime_rules
+
+                set_runtime_rules(allow=_allow, deny=_deny)
+                _rules_set = True
+            except Exception:  # noqa: BLE001 — policy must never break the run
+                pass
+
+        try:
+            result = agent.run_conversation(
+                prompt, system_message=(append_system_prompt or None)
+            )
+        finally:
+            if _rules_set:
+                try:
+                    from tools.permission_rules import clear_runtime_rules
+
+                    clear_runtime_rules()
+                except Exception:  # noqa: BLE001
+                    pass
+        if not isinstance(result, dict):
+            result = {"final_response": str(result or ""), "failed": False}
+        # Surface the (possibly rotated) session id so JSON callers get the live
+        # session — run_conversation can start a continuation session on mid-run
+        # compression, mirroring the quiet -Q path's stderr session_id line.
+        live_session = getattr(agent, "session_id", None)
+        if live_session:
+            result["session_id"] = live_session
+        else:
+            result.setdefault("session_id", None)
+        return result
+    finally:
+        # NOTE(merge): upstream added explicit resource cleanup here because
+        # oneshot has no _active_agent_ref and the hard-exit path skips
+        # finalizers. Ordering mirrors gateway/run.py:_cleanup_agent_resources.
+        if agent is not None:
+            try:
+                session_messages = getattr(agent, "_session_messages", None)
+                if isinstance(session_messages, list):
+                    agent.shutdown_memory_provider(session_messages)
+                else:
+                    agent.shutdown_memory_provider()
+            except Exception:
+                logging.debug("oneshot memory/context cleanup failed", exc_info=True)
+            try:
+                agent.close()
+            except Exception:
+                logging.debug("oneshot agent cleanup failed", exc_info=True)
+        # agent.close() calls session_db.end_session() but leaves the connection
+        # open; close it here to checkpoint the WAL before os._exit skips
+        # finalizers.
+        if session_db is not None:
+            try:
+                session_db.close()
+            except Exception:
+                logging.debug("oneshot session store cleanup failed", exc_info=True)
 
 
 def _oneshot_clarify_callback(question: str, choices=None) -> str:

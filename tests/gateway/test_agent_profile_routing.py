@@ -320,7 +320,8 @@ def test_locate_session_returns_home_and_is_deterministic(adapter, hermes_home):
     assert db is atlas
 
 
-def test_session_chat_history_reads_from_owning_profile_db(adapter, hermes_home):
+@pytest.mark.asyncio
+async def test_session_chat_history_reads_from_owning_profile_db(adapter, hermes_home):
     """Regression: the follow-up-turn history load must come from the db that
     OWNS the session (the profile db for a gallery/specialized agent), not the
     shared base db.
@@ -345,7 +346,7 @@ def test_session_chat_history_reads_from_owning_profile_db(adapter, hermes_home)
     assert shared.get_messages_as_conversation("chat_ctx") == []  # shared db is empty for this id
 
     # header-independent load (self-resolves the owner via _locate_session)
-    history = adapter._conversation_history_for_session("chat_ctx")
+    history = await adapter._conversation_history_for_session("chat_ctx")
     contents = " ".join(str(m.get("content")) for m in history)
     assert "Q3 numbers" in contents, (
         f"follow-up turn lost prior history (got {history!r}) — the "
@@ -354,12 +355,12 @@ def test_session_chat_history_reads_from_owning_profile_db(adapter, hermes_home)
 
     # and when the caller passes the already-located owner db, identical result
     _slug, owner_db = adapter._locate_session("chat_ctx")
-    assert adapter._conversation_history_for_session("chat_ctx", owner_db) == history
+    assert await adapter._conversation_history_for_session("chat_ctx", owner_db) == history
 
     # a main/shared session is unaffected (no profile owner -> shared db)
     shared.create_session("chat_shared", "api_server")
     shared.append_message("chat_shared", role="user", content="shared hello")
-    hist_shared = adapter._conversation_history_for_session("chat_shared")
+    hist_shared = await adapter._conversation_history_for_session("chat_shared")
     assert any("shared hello" in str(m.get("content")) for m in hist_shared)
 
 

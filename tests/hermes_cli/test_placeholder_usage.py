@@ -18,7 +18,15 @@ def test_config_set_usage_marks_placeholders(capsys):
 
     assert exc.value.code == 1
     out = capsys.readouterr().out
-    assert "Usage: oc config set <key> <value>" in out
+    # The usage line documents the optional --force flag added in #34067
+    # (schema validation for unknown keys). Placeholder convention is preserved:
+    # the literal ``<key>`` and ``<value>`` markers must still be present so
+    # downstream tooling can detect placeholder syntax.
+    assert "Usage: opencomputer config set" in out
+    assert "<key>" in out
+    assert "<value>" in out
+    # --force escape hatch must be documented in the usage line.
+    assert "--force" in out
 
 
 def test_config_unknown_command_help_marks_placeholders(capsys):
@@ -29,7 +37,7 @@ def test_config_unknown_command_help_marks_placeholders(capsys):
 
     assert exc.value.code == 1
     out = capsys.readouterr().out
-    assert "oc config set <key> <value>   Set a config value" in out
+    assert "opencomputer config set <key> <value>   Set a config value" in out
 
 
 def test_show_config_marks_placeholders(tmp_path, capsys):

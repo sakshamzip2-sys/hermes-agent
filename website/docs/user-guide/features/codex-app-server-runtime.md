@@ -132,6 +132,21 @@ The kanban tools are gated by `HERMES_KANBAN_TASK` env var the dispatcher sets �
 | All gateway platforms | yes | yes |
 | Non-OpenAI providers | yes | n/a — OpenAI/Codex-scoped |
 
+### Live display
+
+Even though the agent loop runs inside the Codex subprocess, the runtime
+bridges Codex's event stream into the same display path the default runtime
+uses:
+
+- Live assistant deltas, reasoning (including summary deltas), and stable-ID
+  tool start/completion events surface in the TUI, desktop, and messaging
+  gateways as the turn runs. The completion-only history projector remains
+  separate, so a resumed session hydrates the same tool cards shown during
+  the turn.
+- Gateway commentary stays visible when token streaming is disabled, and
+  live tool events are forwarded even for notifications drained ahead of an
+  approval request. Commentary honors `display.show_commentary`.
+
 ## Prerequisites
 
 1. **Codex CLI installed:**
@@ -143,7 +158,7 @@ The kanban tools are gated by `HERMES_KANBAN_TASK` env var the dispatcher sets �
    ```bash
    codex login                  # writes tokens to ~/.codex/auth.json
    ```
-   OpenComputer' own `opencomputer auth login codex` writes to `~/.hermes/auth.json` — that's a separate session. **Run `codex login` separately** if you haven't.
+   OpenComputer' own `opencomputer auth add openai-codex` writes to `~/.hermes/auth.json` — that's a separate session. **Run `codex login` separately** if you haven't.
 
 3. **(Optional) Install the Codex plugins you want.** When you enable the runtime, OpenComputer auto-migrates whichever curated plugins you've already installed via Codex CLI:
    ```bash
@@ -281,7 +296,7 @@ default_permissions = ":workspace"
 ...
 [plugins."github@openai-curated"]
 ...
-# end hermes-agent managed section
+# end opencomputer-agent managed section
 ```
 
 Anything **outside** that block is yours. Re-running migration (via `/codex-runtime codex_app_server` or whenever you toggle the runtime on) replaces the managed block in place but preserves user content above and below it verbatim. This means you can:
@@ -351,7 +366,7 @@ What's NOT migrated:
 Codex's built-in toolset covers shell/file ops/patches but doesn't have web search, browser automation, vision, image generation, etc. To keep those usable in a codex turn, OpenComputer registers itself as an MCP server in `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.hermes-tools]
+[mcp_servers.opencomputer-tools]
 command = "/path/to/python"
 args = ["-m", "agent.transports.hermes_tools_mcp_server"]
 env = { HERMES_HOME = "/your/.hermes", PYTHONPATH = "...", HERMES_QUIET = "1" }
@@ -390,7 +405,7 @@ This runtime is **opt-in beta**. Working as of OpenComputer 2026.5 + Codex CLI 0
 
 Known limitations:
 
-- **OpenComputer auth and codex auth are separate sessions.** You need both `codex login` AND `opencomputer auth login codex` for the cleanest UX (the runtime uses codex's session for the LLM call). This is a deliberate design choice in OpenComputer' `_import_codex_cli_tokens` — OpenComputer won't share OAuth state with codex CLI to avoid clobbering each other on token refresh.
+- **OpenComputer auth and codex auth are separate sessions.** You need both `codex login` AND `opencomputer auth add openai-codex` for the cleanest UX (the runtime uses codex's session for the LLM call). This is a deliberate design choice in OpenComputer' `_import_codex_cli_tokens` — OpenComputer won't share OAuth state with codex CLI to avoid clobbering each other on token refresh.
 - **`delegate_task`, `memory`, `session_search`, `todo` are unavailable on this runtime.** They need the running AIAgent context which a stateless MCP callback can't provide. Use `/codex-runtime auto` when you need these.
 - **No inline patch preview in approval prompts when codex doesn't track the changeset.** Codex's `fileChange` approval params don't always carry the changeset. OpenComputer caches the data from the corresponding `item/started` notification when possible, but if approval arrives before the item has streamed, the prompt falls back to whatever `reason` codex provides.
 - **Sub-second cancellation isn't guaranteed.** Mid-stream interrupts (Ctrl+C while codex is responding) are sent via `turn/interrupt`, but if codex has already flushed the final message, you get the response anyway.

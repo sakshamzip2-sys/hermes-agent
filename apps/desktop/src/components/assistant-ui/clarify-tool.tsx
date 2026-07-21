@@ -1,51 +1,85 @@
 'use client'
 
-import { type ToolCallMessagePartProps } from '@assistant-ui/react'
+import { type ToolCallMessagePartProps, useAuiState } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
 import { type ComponentProps, type FormEvent, type KeyboardEvent, useCallback, useMemo, useRef, useState } from 'react'
 
+import { useSessionView } from '@/app/chat/session-view'
 import { ToolFallback } from '@/components/assistant-ui/tool/fallback'
 import { Button } from '@/components/ui/button'
 import { KbdCombo } from '@/components/ui/kbd'
 import { Textarea } from '@/components/ui/textarea'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
-import { Check, HelpCircle, Loader2 } from '@/lib/icons'
+import { Check, CircleLetterA, HelpCircle, Loader2, MessageQuestion } from '@/lib/icons'
 import { cn } from '@/lib/utils'
-import { $clarifyRequest, clearClarifyRequest } from '@/store/clarify'
+import { clearClarifyRequest, sessionClarifyRequest } from '@/store/clarify'
 import { $gateway } from '@/store/gateway'
 import { notifyError } from '@/store/notifications'
+
+import { selectMessageRunning } from './tool/fallback-model'
+import { parseMaybeObject } from './tool/fallback-model/format'
 
 interface ClarifyArgs {
   question?: string
   choices?: string[] | null
 }
 
-function readClarifyArgs(args: unknown): ClarifyArgs {
-  if (!args || typeof args !== 'object') {
-    return {}
-  }
+interface ClarifyResult {
+  question?: string
+  answer?: string
+  error?: string
+}
 
-  const row = args as Record<string, unknown>
+function stringField(row: Record<string, unknown>, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = row[key]
+
+    if (typeof value === 'string') {
+      return value
+    }
+  }
+}
+
+function readClarifyArgs(args: unknown): ClarifyArgs {
+  const row = parseMaybeObject(args)
   const choices = Array.isArray(row.choices) ? row.choices.filter((c): c is string => typeof c === 'string') : null
 
   return {
-    question: typeof row.question === 'string' ? row.question : undefined,
+    question: stringField(row, 'question'),
     choices: choices && choices.length > 0 ? choices : null
   }
 }
 
+/** Parse clarify tool JSON (`question` + `user_response`). */
+export function readClarifyResult(result: unknown): ClarifyResult {
+  const row = parseMaybeObject(result)
+
+  if (Object.keys(row).length === 0) {
+    return typeof result === 'string' && result.trim() ? { answer: result.trim() } : {}
+  }
+
+  return {
+    question: stringField(row, 'question'),
+    answer: stringField(row, 'user_response', 'answer'),
+    error: stringField(row, 'error')
+  }
+}
+
 // Choice and "Other" rows share a layout; only color/hover differs.
+// NOTE(merge): upstream's pending panel keys every option A/B/C… with a `Kbd`
+// badge plus a window-level letter-shortcut effect. The fork keeps its own
+// radio-dot / "Other → typing view" panel (see ClarifyToolPending below), so
+// upstream's letterFor/KeyBadge/CLARIFY_TEXTAREA_CLASS helpers are dropped
+// rather than left unused. Upstream's *settled* view is adopted wholesale.
 const OPTION_ROW_CLASS = 'flex w-full items-start gap-2 rounded-md px-2.5 py-1.5 text-left text-sm transition-colors'
 
 const CLARIFY_SHELL_CLASS =
   'relative mb-3 mt-2 rounded-[0.5rem] border border-border/70 bg-card/40 text-sm shadow-[inset_0_1px_0_color-mix(in_srgb,var(--foreground)_3%,transparent)]'
 
-function ClarifyShell({
-  children,
-  className,
-  ...props
-}: ComponentProps<'div'>) {
+const CLARIFY_ICON_CLASS = 'mt-px size-4 shrink-0 text-(--ui-text-tertiary)'
+
+function ClarifyShell({ children, className, ...props }: ComponentProps<'div'>) {
   return (
     <div className={cn(CLARIFY_SHELL_CLASS, className)} data-slot="clarify-inline" {...props}>
       <span aria-hidden className="arc-border" />
@@ -54,6 +88,23 @@ function ClarifyShell({
   )
 }
 
+// Question/answer row of the settled (answered) view — upstream's design.
+function ClarifyLine({
+  children,
+  className,
+  icon: Icon,
+  ...props
+}: ComponentProps<'div'> & { icon: typeof MessageQuestion }) {
+  return (
+    <div className={cn('flex items-start gap-2', className)} {...props}>
+      <div className="min-w-0 flex-1">{children}</div>
+      <Icon aria-hidden className={CLARIFY_ICON_CLASS} />
+    </div>
+  )
+}
+
+// Selection marker for the fork's interactive panel (upstream uses a letter Kbd
+// badge instead — see the NOTE(merge) above OPTION_ROW_CLASS).
 function RadioDot({ selected }: { selected: boolean }) {
   return (
     <span
@@ -69,21 +120,73 @@ function RadioDot({ selected }: { selected: boolean }) {
 }
 
 export const ClarifyTool = (props: ToolCallMessagePartProps) => {
-  const isPending = props.result === undefined
+  // Answered → settled Q&A. NOTE(merge): the fork used to hand answered clarify
+  // calls to ToolFallback for consistency with other tool rows, but that
+  // collapsed the answer out of the transcript. Upstream's dedicated settled
+  // view is adopted (and is what clarify-tool.test.tsx asserts).
+  if (props.result !== undefined) {
+    return <ClarifyToolSettled {...props} />
+  }
 
-  // Once OpenComputer records an answer, fall back to the standard tool block so
-  // the past Q/A renders consistently with every other tool in the thread.
-  if (!isPending) {
+  return <ClarifyToolLive {...props} />
+}
+
+function ClarifyToolLive(props: ToolCallMessagePartProps) {
+  const messageRunning = useAuiState(selectMessageRunning)
+
+  // Stopped mid-prompt with no result — don't leave a dead interactive panel.
+  if (!messageRunning) {
     return <ToolFallback {...props} />
   }
 
   return <ClarifyToolPending {...props} />
 }
 
+function ClarifyToolSettled({ args, result }: ToolCallMessagePartProps) {
+  const { t } = useI18n()
+  const copy = t.assistant.clarify
+  const fromArgs = useMemo(() => readClarifyArgs(args), [args])
+  const fromResult = useMemo(() => readClarifyResult(result), [result])
+
+  const question = fromResult.question || fromArgs.question || ''
+  const answer = fromResult.answer
+  const error = fromResult.error
+  const skipped = !error && answer !== undefined && !answer.trim()
+  const answerText = error || (skipped ? copy.skipped : (answer ?? '').trim())
+
+  return (
+    <ClarifyShell className="grid gap-1.5 px-2.5 py-2" data-clarify-settled="">
+      {question ? (
+        <ClarifyLine icon={MessageQuestion}>
+          <span className="whitespace-pre-wrap font-medium leading-(--conversation-line-height)">{question}</span>
+        </ClarifyLine>
+      ) : null}
+      {answerText ? (
+        <ClarifyLine icon={CircleLetterA}>
+          <p
+            className={cn(
+              'whitespace-pre-wrap leading-(--conversation-line-height)',
+              error ? 'text-destructive' : 'text-(--ui-text-secondary)',
+              skipped && 'italic text-(--ui-text-tertiary)'
+            )}
+            data-clarify-answer=""
+          >
+            {answerText}
+          </p>
+        </ClarifyLine>
+      ) : null}
+    </ClarifyShell>
+  )
+}
+
 function ClarifyToolPending({ args }: ToolCallMessagePartProps) {
   const { t } = useI18n()
   const copy = t.assistant.clarify
-  const request = useStore($clarifyRequest)
+  // The tool row is in whichever session's transcript rendered it — read THAT
+  // session's clarify (primary or tile), not the globally-active one.
+  const sessionId = useStore(useSessionView().$runtimeId)
+  const $request = useMemo(() => sessionClarifyRequest(sessionId), [sessionId])
+  const request = useStore($request)
   const gateway = useStore($gateway)
   const fromArgs = useMemo(() => readClarifyArgs(args), [args])
 
@@ -144,8 +247,7 @@ function ClarifyToolPending({ args }: ToolCallMessagePartProps) {
         })
         triggerHaptic('submit')
         clearClarifyRequest(matchingRequest.requestId, matchingRequest.sessionId)
-        // The matching tool.complete will land shortly after, swapping this
-        // panel for the ToolFallback view above.
+        // tool.complete lands next → ClarifyToolSettled.
       } catch (error) {
         notifyError(error, copy.sendFailed)
         setSubmitting(false)

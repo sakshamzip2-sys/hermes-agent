@@ -61,9 +61,10 @@ To reconfigure individual settings later, use the dedicated commands:
 
 ```bash
 opencomputer model          # Choose your LLM provider and model
-opencomputer tools          # Configure which tools are enabled
+hermes tools          # Configure which tools are enabled
 opencomputer gateway setup  # Set up messaging platforms
 opencomputer config set     # Set individual config values
+opencomputer config get     # Inspect individual config values
 opencomputer setup          # Or run the full setup wizard to configure everything at once
 ```
 

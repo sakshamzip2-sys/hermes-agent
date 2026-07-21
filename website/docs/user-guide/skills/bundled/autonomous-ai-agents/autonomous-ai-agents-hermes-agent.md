@@ -15,7 +15,7 @@ Configure, extend, or contribute to OpenComputer.
 | | |
 |---|---|
 | Source | Bundled (installed by default) |
-| Path | `skills/autonomous-ai-agents/hermes-agent` |
+| Path | `skills/autonomous-ai-agents/opencomputer-agent` |
 | Version | `2.1.0` |
 | Author | OpenComputer + Teknium |
 | License | MIT |
@@ -210,7 +210,7 @@ opencomputer webhook test NAME    Send a test POST
 ```
 
 Full setup, route config, payload templating, and event-driven agent-run
-patterns: `skill_view(name="hermes-agent", file_path="references/webhooks.md")`.
+patterns: `skill_view(name="opencomputer-agent", file_path="references/webhooks.md")`.
 
 ### Profiles
 
@@ -286,7 +286,7 @@ The registry of record is `hermes_cli/commands.py` — every consumer
 /config              Show config (CLI)
 /model [name]        Show or change model
 /personality [name]  Set personality
-/reasoning [level]   Set reasoning (none|minimal|low|medium|high|xhigh|show|hide)
+/reasoning [level]   Set reasoning (none|minimal|low|medium|high|xhigh|max|ultra|show|hide)
 /verbose             Cycle: off → new → all → verbose
 /voice [on|off|tts]  Voice mode
 /yolo                Toggle approval bypass
@@ -365,7 +365,7 @@ $HERMES_HOME/skills/        Installed skills
 ~/.hermes/state.db          Canonical session store (SQLite + FTS5)
 ~/.hermes/logs/             Gateway and error logs
 ~/.hermes/auth.json         OAuth tokens and credential pools
-~/.hermes/hermes-agent/     Source code (if git-installed)
+~/.hermes/opencomputer-agent/     Source code (if git-installed)
 ```
 
 Profiles use `~/.hermes/profiles/<name>/` with the same layout.
@@ -492,10 +492,10 @@ opencomputer config set privacy.redact_pii false   # disable (default)
 
 ### Command approval prompts
 
-By default (`approvals.mode: manual`), OpenComputer prompts the user before running shell commands flagged as destructive (`rm -rf`, `git reset --hard`, etc.). The modes are:
+By default (`approvals.mode: smart`), OpenComputer asks an auxiliary LLM to assess shell commands flagged as destructive (`rm -rf`, `git reset --hard`, etc.). The modes are:
 
-- `manual` — always prompt (default)
-- `smart` — use an auxiliary LLM to auto-approve low-risk commands, prompt on high-risk
+- `smart` — auto-approve a low-risk command once, deny high-risk commands, and prompt when uncertain (default)
+- `manual` — always prompt
 - `off` — skip all approval prompts (equivalent to `--yolo`)
 
 ```bash
@@ -875,10 +875,10 @@ opencomputer config set auxiliary.vision.model <model_name>
 ---
 ### Context window shows wrong size
 
-If Hermes reports a smaller context window than your local model supports
+If OpenComputer reports a smaller context window than your local model supports
 (e.g., 128k when llama-server has `-c 262144`):
 
-**Check if `model.context_length` is explicitly set.** Hermes uses a
+**Check if `model.context_length` is explicitly set.** OpenComputer uses a
 multi-source resolution chain (highest priority first):
 
 1. `model.context_length` in config.yaml — **blocks auto-detection if set**
@@ -908,7 +908,7 @@ multi-source resolution chain (highest priority first):
 | CLI commands | `opencomputer --help` or [CLI reference](https://hermes-agent.nousresearch.com/docs/reference/cli-commands) |
 | Gateway logs | `~/.hermes/logs/gateway.log` |
 | Session files | `opencomputer sessions browse` (reads state.db) |
-| Source code | `~/.hermes/hermes-agent/` |
+| Source code | `~/.hermes/opencomputer-agent/` |
 
 ---
 
@@ -920,11 +920,11 @@ For occasional contributors and PR authors. Full developer docs: https://hermes-
 
 <!-- ascii-guard-ignore -->
 ```
-hermes-agent/
+opencomputer-agent/
 ├── run_agent.py          # AIAgent — core conversation loop
 ├── model_tools.py        # Tool discovery and dispatch
 ├── toolsets.py           # Toolset definitions
-├── cli.py                # Interactive CLI (HermesCLI)
+├── cli.py                # Interactive CLI (OpenComputerCLI)
 ├── hermes_state.py       # SQLite session store
 ├── agent/                # Prompt builder, context compression, memory, model routing, credential pooling, skill dispatch
 ├── hermes_cli/           # CLI subcommands, config, setup, commands

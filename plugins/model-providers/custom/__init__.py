@@ -3,7 +3,13 @@
 Covers any endpoint registered as provider="custom", including local
 Ollama instances. Key quirks:
   - ollama_num_ctx → extra_body.options.num_ctx (local context window)
-  - reasoning_config disabled → extra_body.think = False
+  - reasoning_config disabled → top-level reasoning_effort="none"
+    (Ollama /v1/chat/completions ignores think=False — ollama#14820)
+    + extra_body.think = False for /api/chat and proxies
+    (skipped for Claude Haiku, which 400s on the effort parameter)
+  - reasoning_config enabled + effort → top-level reasoning_effort
+    (the native OpenAI-compatible format GLM/ARK expect; unset omits it
+    so the endpoint's server default applies)
 """
 
 from typing import Any
@@ -40,16 +46,29 @@ class CustomProfile(ProviderProfile):
             if _effort == "none" or _enabled is False:
                 # Ollama-style off switch (ignored by remote OpenAI-compat routers).
                 extra_body["think"] = False
+                # Ollama's /v1/chat/completions silently ignores
+                # extra_body.think (only /api/chat honours it — ollama#14820)
+                # but respects the top-level reasoning_effort field, so both
+                # are needed to actually stop a thinking-capable model from
+                # reasoning (#25758). Endpoints that recognize neither simply
+                # ignore them.
+                #
                 # Remote OpenAI-compat routers (the OpenComputer router) ignore
                 # ``think`` but DO honor a top-level ``reasoning_effort``; "none"
                 # is the documented OpenAI off switch (GPT-5.x) which the router
                 # maps to "disable reasoning" for the providers it proxies.
                 # Without this, toggling Thinking OFF was a no-op — ``think`` was
                 # dropped and, with no effort sent, the router fell back to the
-                # model default (reasoning ON). Haiku is excluded because the
-                # router 400s on the effort parameter for it (it already runs
-                # with no reasoning, so OFF is the effective default anyway).
-                if ctx.get("supports_reasoning") and not _is_haiku:
+                # model default (reasoning ON).
+                #
+                # NOTE(merge): upstream sends reasoning_effort="none"
+                # unconditionally here; we keep that (it is what makes the
+                # Ollama off switch work) but retain the fork's Claude Haiku
+                # carve-out — the OpenComputer router 400s on the effort
+                # parameter for Haiku ("This model does not support the effort
+                # parameter"), and Haiku already runs with no reasoning, so OFF
+                # is its effective default anyway.
+                if not _is_haiku:
                     top_level["reasoning_effort"] = "none"
             elif _effort and not _is_haiku:
                 # Custom endpoints are OpenAI-compatible, but may not advertise

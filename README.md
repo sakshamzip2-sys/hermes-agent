@@ -105,13 +105,14 @@ For more context, see the upstream Astral reports: [astral-sh/uv#13553](https://
 ## Getting Started
 
 ```bash
-opencomputer              # Interactive CLI — start a conversation
+hermes              # Interactive CLI — start a conversation
 opencomputer model        # Choose your LLM provider and model
-opencomputer tools        # Configure which tools are enabled
+hermes tools        # Configure which tools are enabled
 opencomputer config set   # Set individual config values
+opencomputer config get   # Print individual config values
 opencomputer gateway      # Start the messaging gateway (Telegram, Discord, etc.)
 opencomputer setup        # Run the full setup wizard (configures everything at once)
-opencomputer claw migrate # Migrate from OpenClaw (if coming from OpenClaw)
+hermes claw migrate # Migrate from OpenClaw (if coming from OpenClaw)
 opencomputer update       # Update to the latest version
 opencomputer doctor       # Diagnose any issues
 ```

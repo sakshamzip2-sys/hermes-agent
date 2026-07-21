@@ -132,7 +132,9 @@ def _capture_chunk_thread_ts(mode_extra: dict, n_chunks: int = 3):
         return {"ts": f"sent.{len(posted)}"}
 
     client.chat_postMessage = _post
-    adapter._get_client = lambda chat_id: client
+    # NOTE(merge): upstream threads the Events API team_id through _get_client
+    # for multi-workspace routing.
+    adapter._get_client = lambda chat_id, team_id=None: client
     # A top-level channel message: metadata.thread_id == the message ts, so
     # _resolve_thread_ts threads under the user's message (thread_ts = "100.1").
     asyncio.run(
@@ -178,7 +180,9 @@ def _capture_tracked_ts(mode_extra: dict, n_chunks: int = 3):
         return {"ts": f"chunk.{idx}"}
 
     client.chat_postMessage = _post
-    adapter._get_client = lambda chat_id: client
+    # NOTE(merge): upstream threads the Events API team_id through _get_client
+    # for multi-workspace routing.
+    adapter._get_client = lambda chat_id, team_id=None: client
     res = asyncio.run(
         adapter.send("C0CHAN", "hi", reply_to="100.1", metadata={"thread_id": "100.1"})
     )
