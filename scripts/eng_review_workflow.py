@@ -2019,7 +2019,7 @@ def _run_claude_process(
                 cleanup_error = direct_exc
         if process.poll() is None:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                os.killpg(process.pid, signal.SIGKILL)  # windows-footgun: ok -- Linux-only systemd fallback
             except ProcessLookupError:
                 pass
             except BaseException as exc:
@@ -2030,7 +2030,7 @@ def _run_claude_process(
                 try:
                     captured_stdout, captured_stderr = process.communicate(timeout=10)
                 except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    os.killpg(process.pid, signal.SIGKILL)  # windows-footgun: ok -- Linux-only systemd fallback
                     captured_stdout, captured_stderr = process.communicate(timeout=10)
         except BaseException as exc:
             if cleanup_error is None:
