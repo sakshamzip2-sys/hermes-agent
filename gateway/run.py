@@ -9823,6 +9823,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             from gateway.status import write_runtime_status
             from gateway.pairing import PairingStore
             served = [active] + sorted(self._profile_adapters.keys())
+            # NOTE(merge): per-profile PairingStores so authz_mixin routes
+            # pairing checks to the right whitelist. The active profile gets a
+            # store at its HERMES_HOME; additional served profiles get one
+            # under profiles/<name>/pairing/. See gateway.pairing.PairingStore.
+            for name in served:
+                if name and name not in self.pairing_stores:
+                    self.pairing_stores[name] = PairingStore(profile=name)
             write_runtime_status(served_profiles=served)
         except Exception:
             logger.debug("could not record served_profiles", exc_info=True)
@@ -15334,15 +15341,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 media_types=media_types,
             )
 
-        with self._profile_session_scope(source) as bundle:
-            with _profile_runtime_scope(bundle.profile_home):
+        # NOTE(merge): the fork scopes to the source profile's concrete session
+        # bundle (runtime scope + session-store isolation). When the source
+        # resolves to a profile this gateway does not serve there is no bundle,
+        # so fall back to upstream's home-only runtime scope rather than
+        # raising — a detached task must still get its profile's secret scope
+        # (#60726), never crash on an unserved profile.
+        try:
+            with self._profile_session_scope(source) as bundle:
+                with _profile_runtime_scope(bundle.profile_home):
+                    return await self._run_background_task_inner(
+                        prompt, source, task_id,
+                        event_message_id, media_urls, media_types,
+                    )
+        except MultiplexConfigError:
+            profile_home = self._resolve_profile_home_for_source(source)
+            with _profile_runtime_scope(profile_home):
                 return await self._run_background_task_inner(
-                    prompt,
-                    source,
-                    task_id,
-                    event_message_id=event_message_id,
-                    media_urls=media_urls,
-                    media_types=media_types,
+                    prompt, source, task_id,
+                    event_message_id, media_urls, media_types,
                 )
 
     async def _run_background_task_inner(
