@@ -6392,7 +6392,12 @@ class AIAgent:
         moa_config: Optional[dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
-        self._maybe_restore_durable_sandbox()
+        # NOTE(merge): fork-only durable-sandbox restore. Guarded because the
+        # wrapper is also driven with minimal stand-in agents (upstream's
+        # runtime-context tests) that do not define it.
+        _restore = getattr(self, "_maybe_restore_durable_sandbox", None)
+        if callable(_restore):
+            _restore()
         from agent.aux_accounting import (
             reset_accounting_context,
             set_accounting_context,

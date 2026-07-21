@@ -4,8 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sys
 
 import pytest
+
+# NOTE(merge): systemd is Linux-only. These two cases additionally need a
+# sun_path shorter than macOS's 104-char limit (pytest tmp paths exceed it)
+# and Linux abstract sockets, so they can only run on Linux.
+_linux_only = pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="systemd notify sockets are Linux-only",
+)
 
 
 def test_notify_without_notify_socket_is_a_noop(monkeypatch):
@@ -16,6 +25,7 @@ def test_notify_without_notify_socket_is_a_noop(monkeypatch):
     assert notify("READY=1") is False
 
 
+@_linux_only
 def test_notify_sends_real_unix_datagram(tmp_path, monkeypatch):
     address = str(tmp_path / "notify.sock")
     receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -30,9 +40,7 @@ def test_notify_sends_real_unix_datagram(tmp_path, monkeypatch):
     receiver.close()
 
 
-@pytest.mark.skipif(
-    not hasattr(socket, "AF_UNIX"), reason="Unix datagram sockets are unavailable"
-)
+@_linux_only
 def test_notify_supports_systemd_abstract_socket(monkeypatch):
     name = "\0hermes-test-notify"
     receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
