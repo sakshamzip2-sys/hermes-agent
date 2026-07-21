@@ -721,7 +721,9 @@ def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
     # `NEEDS: toJSON(needs)` payload instead of per-lane env vars — same
     # detector-bound policy, single source of truth.
     assert env["NEEDS"] == "${{ toJSON(needs) }}"
+    assert 'results = {name: info["result"] for name, info in needs.items()}' in run
     assert 'if results.get("detect") != "success"' in run
+    assert 'if value not in {"true", "false"}' in run
     assert "detect emitted malformed lane outputs" in run
     assert 'required_result = "success" if should_run else "skipped"' in run
     assert '"docker": python_changed or frontend_changed or docker_changed' in run
