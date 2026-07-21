@@ -300,19 +300,12 @@ def _authoritative_workspace_root(task_id: str = "default") -> str | None:
     registered = _registered_task_cwd_override(task_id)
     if registered:
         return registered
-    # When the terminal env was cleaned up mid-conversation, the live cwd is
-    # gone but the directory the agent navigated to is still recorded in the
-    # durable _last_known_cwd registry. Prefer it over the config/process
-    # fallback so a relative-path write resolved BEFORE the env is rebuilt
-    # still lands in the user's directory (root cause of #26211: write happens
-    # via _resolve_path_for_task -> here, which runs before _get_file_ops
-    # rebuilds the env). Keyed by the resolved container id, same as the save.
-    preserved = _last_known_cwd_for(task_id)
-    configured = _configured_terminal_cwd()
-    if preserved:
-        if not configured or _cwd_is_within(preserved, configured):
-            return preserved
-    return configured
+    # NOTE(merge): the fork's durable _last_known_cwd registry (#26211) was
+    # superseded by upstream's record_session_cwd/get_session_cwd, which is
+    # consulted FIRST above and is saved on the very same env-recreation path
+    # (see the stale-cache branch in _get_file_ops). The registry's definition
+    # was removed upstream, so the old consumer block here is gone too.
+    return _configured_terminal_cwd()
 
 
 def _resolve_base_dir(
@@ -747,15 +740,6 @@ def _is_expected_write_exception(exc: Exception) -> bool:
 _file_ops_lock = threading.Lock()
 _file_ops_cache: dict = {}
 
-
-def _cwd_is_within(preserved: str, configured: str) -> bool:
-    """Return True when a preserved cwd belongs to the configured session root."""
-    try:
-        preserved_path = Path(_expand_tilde(preserved)).resolve(strict=False)
-        configured_path = Path(_expand_tilde(configured)).resolve(strict=False)
-        return preserved_path == configured_path or configured_path in preserved_path.parents
-    except Exception:
-        return False
 
 
 # Track files read per task to detect re-read loops and deduplicate reads.

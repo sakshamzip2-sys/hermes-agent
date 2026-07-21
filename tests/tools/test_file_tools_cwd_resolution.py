@@ -286,22 +286,6 @@ def test_absolute_terminal_cwd_anchors_with_empty_registry(_isolated_cwd, monkey
     assert not str(resolved).startswith(str(decoy))
 
 
-def test_stale_preserved_cwd_outside_terminal_cwd_does_not_override_current_session(
-    _isolated_cwd, monkeypatch
-):
-    """A previous default-session cwd must not poison a new TERMINAL_CWD session."""
-    workspace, decoy = _isolated_cwd
-    stale = decoy.parent / "stale-previous-session"
-    stale.mkdir()
-    monkeypatch.setattr(ft, "_get_live_tracking_cwd", lambda task_id="default": None)
-    monkeypatch.setattr(ft, "_last_known_cwd", {"default": str(stale)})
-    monkeypatch.setenv("TERMINAL_CWD", str(workspace))
-
-    resolved = ft._resolve_path_for_task("target.py", task_id="default")
-
-    assert resolved == (workspace / "target.py")
-    assert not str(resolved).startswith(str(stale))
-
 
 def test_registered_task_cwd_override_anchors_before_terminal_env_exists(_isolated_cwd, monkeypatch):
     """TUI/Desktop sessions register cwd by raw session key before tools run.
