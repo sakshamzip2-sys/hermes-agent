@@ -98,8 +98,8 @@ same refresh command needed to activate it.
 |---|---|---|---|
 | plan | engineering · `eng-plan` | Claude Code, read-only → `SPEC.md` (tasks + runnable acceptance commands + approach) | budget $3 aggregate, runtime 1200s, retries 2 |
 | build | engineering · `eng-build` | Codex `exec --full-auto` under `timeout`, bounded fix loop; Claude-write fallback | goal-max-turns 10, runtime 3600s (SIGTERM/SIGKILL), retries 2 |
-| review | engineering · `eng-review` | Bounded dynamic Claude workflow: independent lenses, adversarial verification, held-out synthesis | budget $4, runtime 600s, retries 2 |
-| security | engineering · `eng-security` | Same read-only workflow as a security gate; critical/high or missing evidence blocks | budget $5, runtime 600s, retries 2 |
+| review | engineering · `eng-review` | Bounded dynamic Claude workflow: independent lenses, adversarial verification, held-out synthesis | budget $8, runtime 600s, retries 2 |
+| security | engineering · `eng-security` | Same read-only workflow as a security gate; critical/high or missing evidence blocks | budget $10, runtime 600s, retries 2 |
 | eval | engineering · `eng-eval` | Mandatory exact-candidate local sandbox; static/Ruff trusted gates plus candidate-test rejection signal | goal-max-turns 6, runtime 1200s, retries 2 |
 | deploy-approval | (unassigned) | **A human** | — the gate — |
 | deploy-execute | engineering-ops · `eng-deploy` | Runs the one allowlisted deploy script | runtime 900s, retries 1 (no auto-retry) |
