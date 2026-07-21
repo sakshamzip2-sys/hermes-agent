@@ -594,9 +594,13 @@ async def test_table_only_uses_legacy_when_rich_messages_opt_out():
 
 
 @pytest.mark.asyncio
-async def test_table_only_uses_legacy_with_default_config():
-    """Default config (rich_messages unset → False) keeps tables on legacy path."""
-    config = PlatformConfig(enabled=True, token="fake-token")
+async def test_table_only_uses_legacy_when_rich_messages_disabled():
+    """NOTE(merge): upstream defaults rich_messages OFF; the fork ships it ON
+    (config.yaml: "Bot API 10.1 rich messages ON by default"). Disable it
+    explicitly so this still asserts what it means to: tables fall back to the
+    legacy MarkdownV2 path when rich delivery is off."""
+    config = PlatformConfig(enabled=True, token="fake-token",
+                            extra={"rich_messages": False})
     adapter = TelegramAdapter(config)
     bot = MagicMock()
     bot.do_api_request = AsyncMock(return_value=SimpleNamespace(message_id=123))

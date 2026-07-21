@@ -19606,10 +19606,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
              fallback for sources that bypass ``build_source``.
           3. The active profile (the multiplexer's own home).
         """
+        # NOTE(merge): prefer the fork's concrete session bundle, but fall
+        # through to the home-based resolution below when this gateway does not
+        # serve that profile — raising here made callers that guard with a bare
+        # ``except`` (e.g. /profile) silently report the GLOBAL home instead.
         if _multiplex_session_isolation_enabled(getattr(self, "config", None)):
-            return self._profile_session_bundle_for_source(source).profile_home
+            try:
+                return self._profile_session_bundle_for_source(source).profile_home
+            except MultiplexConfigError:
+                pass
 
-        from hermes_cli.profiles import get_active_profile_name, get_profile_dir
         from hermes_cli.profiles import (
             get_active_profile_name,
             get_profile_dir,
