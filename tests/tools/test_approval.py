@@ -119,10 +119,16 @@ class TestDetectDangerousRm:
         assert key is not None
         assert "delete" in desc.lower()
 
-    def test_nonrecursive_verification_artifact_cleanup_is_not_dangerous(self):
-        with mock_patch("tempfile.gettempdir", return_value="/tmp"):
+    def test_nonrecursive_verification_artifact_cleanup_is_not_dangerous(self, tmp_path):
+        # NOTE(merge): the exemption deliberately only accepts the CANONICAL
+        # temp path (see test_symlinked_temp_dir_only_exempts_canonical_target),
+        # so use a real resolved dir rather than hardcoding "/tmp" — on macOS
+        # /tmp is a symlink to /private/tmp and would be correctly refused.
+        temp_dir = os.path.realpath(tmp_path)
+        with mock_patch("tempfile.gettempdir", return_value=temp_dir):
             for prefix in ("hermes-verify-", "hermes-ad-hoc-"):
-                assert detect_dangerous_command(f"rm -f /tmp/{prefix}example.py") == (
+                target = os.path.join(temp_dir, f"{prefix}example.py")
+                assert detect_dangerous_command(f"rm -f {target}") == (
                     False,
                     None,
                     None,
