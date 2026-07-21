@@ -3354,7 +3354,7 @@ class TestChatCompletionsAgentIncomplete:
             assert resp.status == 502
             data = await resp.json()
             assert data["error"]["code"] == "agent_incomplete"
-            assert "truncated" in data["error"]["message"].lower()
+            assert data["error"]["message"] == "The model request failed. Please retry shortly."
             assert data["error"]["hermes"]["partial"] is True
             assert data["error"]["hermes"]["failed"] is True
             assert resp.headers.get("X-OpenComputer-Completed") == "false"
