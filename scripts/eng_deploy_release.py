@@ -805,8 +805,53 @@ def _validate_artifact(args: argparse.Namespace) -> None:
     _assert_secure_owned_path(args.artifact.parent, directory=True)
 
 
+def _validate_review_control_commit(
+    repo: Path, review_control_commit: str, release_commit: str
+) -> None:
+    if not re.fullmatch(r"[0-9a-f]{40}", review_control_commit):
+        raise SystemExit("release: review control commit must be a full lowercase Git SHA")
+    try:
+        observed_control = _run_git(
+            [
+                "-C",
+                os.fspath(repo),
+                "rev-parse",
+                "--verify",
+                f"{review_control_commit}^{{commit}}",
+            ],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except subprocess.CalledProcessError as error:
+        raise SystemExit("release: review control commit is unavailable") from error
+    if observed_control != review_control_commit:
+        raise SystemExit("release: review control commit did not resolve exactly")
+    try:
+        _run_git(
+            [
+                "-C",
+                os.fspath(repo),
+                "merge-base",
+                "--is-ancestor",
+                review_control_commit,
+                release_commit,
+            ]
+        )
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(
+            "release: review control commit must be an ancestor of the release commit"
+        ) from error
+    if review_control_commit == release_commit:
+        raise SystemExit(
+            "release: review control commit must be a strict ancestor of the release commit"
+        )
+
+
 def _validate_prepare(args: argparse.Namespace) -> tuple[Path, Path]:
     _validate_artifact(args)
+    _validate_review_control_commit(
+        args.repo, args.review_control_commit, args.commit
+    )
     source_python = Path(os.path.abspath(args.source_python))
     source_venv = source_python.parent.parent
     if source_python != source_venv / "bin" / "python" or not (
@@ -1343,7 +1388,9 @@ def _prepare(args: argparse.Namespace) -> int:
                     os.chmod(unit, 0o444)
                     os.chmod(release_uv, 0o555)
                     operator_source = final_release / "operator-source"
-                    _materialize_operator_source(args.repo, args.commit, operator_source)
+                    _materialize_operator_source(
+                        args.repo, args.review_control_commit, operator_source
+                    )
                     for bytecode in final_release.rglob("*.py[co]"):
                         bytecode.unlink()
                     for cache in sorted(
@@ -3170,6 +3217,7 @@ def _parser() -> argparse.ArgumentParser:
     prepare = subparsers.add_parser("prepare", help="build an unsigned immutable release")
     _add_artifact(prepare)
     prepare.add_argument("--repo", required=True, type=Path)
+    prepare.add_argument("--review-control-commit", required=True)
     prepare.add_argument("--source-python", required=True, type=Path)
     prepare.add_argument("--uv-bin", default=DEFAULT_UV_BIN, type=Path)
     prepare.add_argument("--runtime-config", required=True, action="append", type=Path)

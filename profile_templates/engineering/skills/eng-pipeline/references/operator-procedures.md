@@ -76,8 +76,9 @@ is authoritative.
    directly from the reviewed Git object and run it with `env -i`, the fixed system PATH,
    and `/usr/bin/python3 -I`. Install controls under
    `/opt/opencomputer/deploy-control`. Run `eng_deploy_release.py prepare` with the exact
-   digest, repository, source Python, runtime config paths, database-backup reference, and
-   rollback-safety reason. Preparation must not switch the current symlink or restart.
+   digest, repository, source Python, runtime config paths, database-backup reference,
+   rollback-safety reason, and `--review-control-commit` pinned to a reviewed strict ancestor
+   of the release commit. Preparation must not switch the current symlink or restart.
 3. On each isolated signer, extract and install the same commit-pinned controls outside
    the candidate checkout. Sign the canonical manifest with the release-manifest Ed25519
    private key, verify the detached signature, and stage the unchanged manifest and

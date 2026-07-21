@@ -564,6 +564,40 @@ def test_profile_payload_staging_is_hermetic_and_release_bound(tmp_path: Path) -
     assert "profile_roots" not in metadata
 
 
+def test_review_control_commit_must_be_a_strict_ancestor(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    commits = []
+    for value in ("base", "candidate"):
+        (repo / "value").write_text(value, encoding="ascii")
+        subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", value], check=True)
+        commits.append(
+            subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
+
+    release._validate_review_control_commit(repo, commits[0], commits[1])
+    with pytest.raises(SystemExit, match="strict ancestor"):
+        release._validate_review_control_commit(repo, commits[1], commits[1])
+    with pytest.raises(SystemExit, match="must be an ancestor"):
+        release._validate_review_control_commit(repo, commits[1], commits[0])
+    with pytest.raises(SystemExit, match="full lowercase Git SHA"):
+        release._validate_review_control_commit(repo, "main", commits[1])
+    with pytest.raises(SystemExit, match="unavailable"):
+        release._validate_review_control_commit(repo, "f" * 40, commits[1])
+
+
 def test_deployment_lock_is_exclusive_and_rejects_symlink(tmp_path: Path) -> None:
     lock = tmp_path / "deploy.lock"
     with release._deployment_lock(lock):
@@ -2422,6 +2456,14 @@ def test_prepare_builds_lock_bound_runtime_at_its_final_path(
             commit,
             "--repo",
             str(ROOT),
+            "--review-control-commit",
+            subprocess.run(
+                ["git", "rev-parse", f"{commit}^"],
+                cwd=ROOT,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip(),
             "--source-python",
             str(ROOT / ".venv" / "bin" / "python"),
             "--release-root",
@@ -2471,15 +2513,23 @@ def test_prepare_builds_lock_bound_runtime_at_its_final_path(
     ).stdout.strip()
     assert observed_prefix == str(final_release)
     operator_source = final_release / "operator-source"
+    expected_control_commit = subprocess.run(
+        ["git", "rev-parse", f"{commit}^"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
     assert subprocess.run(
         ["git", "-C", str(operator_source), "rev-parse", "HEAD"],
         check=True,
         capture_output=True,
         text=True,
-    ).stdout.strip() == commit
+    ).stdout.strip() == expected_control_commit
     runtime = final_release / "profile-control" / "engineering" / "runtime"
     metadata = json.loads((runtime / "review-runtime.json").read_text(encoding="utf-8"))
     assert metadata["operator_root"] == str(operator_source)
+    assert metadata["approved_control_plane_commit"] == expected_control_commit
     assert metadata["python_executable"] == str(python)
     manifest_path = final_release / release.release_manifest.MANIFEST_NAME
     assert manifest_path.is_file()
