@@ -191,15 +191,7 @@ def test_signed_manifest_verifies_and_tree_tampering_fails_closed(tmp_path: Path
         )
 
 
-def test_runtime_bytecode_does_not_invalidate_signed_release(tmp_path: Path) -> None:
-    """Regenerable bytecode must not break the signed tree digest.
-
-    A live gateway imports modules out of its own release tree, so CPython drops
-    ``__pycache__`` entries into it after activation. When those were digested,
-    the launcher's pre-exec verify started refusing the very release it had just
-    deployed ("release tree digest mismatch", exit 77) and the service could not
-    restart. Real source edits must still be detected.
-    """
+def test_runtime_cache_exclusions_cannot_hide_executable_content(tmp_path: Path) -> None:
     release, wheel, config = _prepared_release(tmp_path)
     package = release / "lib" / "hermes_pkg"
     package.mkdir(parents=True)
@@ -253,10 +245,6 @@ def test_runtime_bytecode_does_not_invalidate_signed_release(tmp_path: Path) -> 
 
     _verify()
 
-    # The interpreter writes bytecode into the activated release tree.
-    cache = package / "__pycache__"
-    cache.mkdir()
-    (cache / "module.cpython-311.pyc").write_bytes(b"\x00bytecode-after-activation")
     # `git status` against the embedded checkout refreshes these caches.
     (git_dir / "index").write_bytes(b"git-index-v2-refreshed")
     (git_dir / "logs").mkdir()
@@ -266,21 +254,29 @@ def test_runtime_bytecode_does_not_invalidate_signed_release(tmp_path: Path) -> 
     verified = _verify()
     assert verified["tree_sha256"] == manifest.tree_sha256(release)
 
-    # Digesting must stay stable while that drift continues.
+    # Digesting stays stable while non-executable Git cache drift continues.
     stable = manifest.tree_sha256(release)
     (git_dir / "index").write_bytes(b"git-index-v3-refreshed-again")
-    (cache / "module.cpython-311.pyc").write_bytes(b"\x00recompiled")
     assert manifest.tree_sha256(release) == stable
 
-    # Bytecode outside __pycache__ can be an intentionally importable
-    # sourceless module, so it remains signed release content.
-    planted_bytecode = package / "planted.pyc"
-    planted_bytecode.write_bytes(b"\x00importable-sourceless-bytecode")
+    cache = package / "__pycache__"
+    cache.mkdir()
+    (cache / "payload.py").write_text("VALUE = 'planted'\n", encoding="utf-8")
     with pytest.raises(
         manifest.ReleaseIntegrityMismatch, match="release tree digest mismatch"
     ):
         _verify()
-    planted_bytecode.unlink()
+    (cache / "payload.py").unlink()
+    cache.rmdir()
+
+    cache.mkdir()
+    (cache / "module.cpython-311.pyc").write_bytes(b"\x00modified-bytecode")
+    with pytest.raises(
+        manifest.ReleaseIntegrityMismatch, match="release tree digest mismatch"
+    ):
+        _verify()
+    (cache / "module.cpython-311.pyc").unlink()
+    cache.rmdir()
 
     # A planted git hook is NOT a regenerable cache and must still be caught.
     (git_dir / "hooks" / "pre-commit").write_text(

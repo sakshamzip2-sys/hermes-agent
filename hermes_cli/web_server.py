@@ -12771,11 +12771,19 @@ class WebhookCreate(BaseModel):
     deliver: str = "log"
     deliver_only: bool = False
     deliver_chat_id: Optional[str] = None
+    profiles: List[str] = []
     # secret: omit to auto-generate
     secret: Optional[str] = None
 
 
-def _webhook_route_summary(name: str, route: Dict[str, Any], base_url: str) -> Dict[str, Any]:
+def _webhook_route_summary(
+    name: str, route: Dict[str, Any], base_url: str
+) -> Dict[str, Any]:
+    import hermes_cli.webhook as wh
+
+    profiles = wh._normalize_route_profiles(
+        route.get("profiles", route.get("profile"))
+    )
     return {
         "name": name,
         "description": route.get("description", ""),
@@ -12787,6 +12795,8 @@ def _webhook_route_summary(name: str, route: Dict[str, Any], base_url: str) -> D
         "skills": list(route.get("skills") or []),
         "created_at": route.get("created_at"),
         "url": f"{base_url}/webhooks/{name}",
+        "profiles": profiles,
+        "profile_urls": wh._route_urls(base_url, name, profiles),
         # Secret is masked on read; full value only returned on create.
         "secret_set": bool(route.get("secret")),
         # Default-enabled; only an explicit enabled:false turns a route off.
@@ -12858,6 +12868,10 @@ async def create_webhook(body: WebhookCreate):
         )
 
     secret = body.secret or _secrets.token_urlsafe(32)
+    try:
+        profiles = wh._normalize_route_profiles(body.profiles)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     route: Dict[str, Any] = {
         "description": body.description or f"Dashboard-created subscription: {name}",
         "events": [e.strip() for e in body.events if e.strip()],
@@ -12867,6 +12881,8 @@ async def create_webhook(body: WebhookCreate):
         "deliver": body.deliver or "log",
         "created_at": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime()),
     }
+    if profiles:
+        route["profiles"] = profiles
     if body.script and body.script.strip():
         route["script"] = body.script.strip()
     if body.deliver_only:
