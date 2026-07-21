@@ -33,7 +33,6 @@ EXCLUDED_TREE_PATHS = frozenset({MANIFEST_NAME, SIGNATURE_NAME})
 # source is still detected. This mirrors the exclusion the reproducible wheel
 # build already applies.
 EXCLUDED_TREE_DIR_NAMES = frozenset({"__pycache__"})
-EXCLUDED_TREE_SUFFIXES = (".pyc", ".pyo")
 # Git rewrites these caches as a side effect of ordinary read-only commands
 # (``status`` refreshes the index, fetches rewrite FETCH_HEAD), so a release
 # that embeds an operator checkout drifts without its content ever changing.
@@ -154,8 +153,6 @@ def _tree_records(root: Path) -> list[bytes]:
         if relative_text in EXCLUDED_TREE_PATHS:
             return
         if stat.S_ISDIR(metadata.st_mode) and relative.name in EXCLUDED_TREE_DIR_NAMES:
-            return
-        if relative.name.endswith(EXCLUDED_TREE_SUFFIXES):
             return
         if _is_volatile_git_cache(relative):
             return
