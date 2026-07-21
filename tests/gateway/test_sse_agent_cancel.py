@@ -416,11 +416,18 @@ class TestSSEAgentFailureFinishReason:
         )
         assert warn_idx < finish_idx
 
-        # Exact user-facing text (default humanize passes a plain message through).
-        assert chunks[warn_idx]["choices"][0]["delta"]["content"] == "⚠️ boom from agent"
+        # NOTE(merge): the fork sanitizes terminal agent errors (ebbfcfacc) —
+        # raw internals like "boom from agent" must NOT leak to the stream;
+        # the user sees the generic retry hint instead.
+        warn_text = chunks[warn_idx]["choices"][0]["delta"]["content"]
+        assert warn_text.startswith("⚠️")
+        assert "boom from agent" not in warn_text
+        assert "retry" in warn_text.lower()
 
         # The finish chunk still carries a proper error envelope + terminator.
         assert reason == "error"
         assert finish["error"]["message"]
-        assert finish["error"]["type"] == "RuntimeError"
+        # NOTE(merge): the exception class is sanitized too — internals never
+        # reach the wire; clients get the stable "agent_error" type.
+        assert finish["error"]["type"] == "agent_error"
         assert "data: [DONE]" in sse

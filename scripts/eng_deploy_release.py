@@ -2822,9 +2822,18 @@ def _activate_for_test(args: argparse.Namespace) -> int:
     if any(path in production_paths for path in isolated_paths):
         raise RuntimeError("test activation cannot use a production path")
     systemctl_path = Path(args.systemctl)
+    try:
+        # strict=True: an unresolvable systemctl (missing binary, dangling
+        # symlink) is a REFUSAL, not a crash — the guard must fail closed
+        # with its own error, never leak FileNotFoundError.
+        systemctl_in_isolated_root = systemctl_path.resolve(
+            strict=True
+        ).is_relative_to(isolated_root)
+    except OSError:
+        systemctl_in_isolated_root = False
     if (
         not systemctl_path.is_absolute()
-        or not systemctl_path.resolve(strict=True).is_relative_to(isolated_root)
+        or not systemctl_in_isolated_root
         or args.service == DEFAULT_SERVICE
     ):
         raise RuntimeError("test activation cannot control the production service")

@@ -1443,7 +1443,16 @@ class TestInstallArgConstruction:
             discovered = shutil.which("uv")
             if discovered is None:
                 pytest.fail("uv is required for the default local-wheel gate")
-            uv = Path(discovered).resolve(strict=True)
+            # NOTE(merge): _validate_secure_absolute_path (correctly) refuses
+            # symlinked or group-writable components. Homebrew's uv lives at
+            # /opt/homebrew/bin/uv -> ../Cellar/... where Cellar is group-
+            # writable, so the discovered path can never pass on macOS. Copy
+            # the binary into a private, owner-only path so the test exercises
+            # the real install flow without weakening the validator.
+            private_uv = Path(os.path.realpath(tmp_path)) / "uv-trusted"
+            shutil.copy2(Path(discovered).resolve(strict=True), private_uv)
+            private_uv.chmod(0o755)
+            uv = private_uv
         wheel = tmp_path / "oc_lazy_fixture-1.2.3-py3-none-any.whl"
         dist_info = "oc_lazy_fixture-1.2.3.dist-info"
         files = {
