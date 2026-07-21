@@ -1454,6 +1454,23 @@ def test_claude_interruption_still_cleans_review_scope(
     assert len(cleaned) == 1
 
 
+def test_review_scope_cleanup_accepts_systemd_reap_race(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    return_codes = iter((0, 1, 3))
+    commands: list[tuple[str, ...]] = []
+
+    def run(command, **_kwargs):
+        commands.append(tuple(command))
+        return subprocess.CompletedProcess(command, next(return_codes))
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    review_workflow_module._kill_review_scope("opencomputer-review-123-deadbeef")
+
+    assert [command[1] for command in commands] == ["is-active", "kill", "is-active"]
+
+
 def test_claude_process_has_cgroup_limits_and_bounded_capture(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
