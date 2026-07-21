@@ -3157,7 +3157,9 @@ class APIServerAdapter(BasePlatformAdapter):
         if unknown:
             return web.json_response(_openai_error(f"Unsupported session fields: {', '.join(unknown)}", code="unsupported_session_field"), status=400)
 
-        db = await self._ensure_session_db_async()
+        # NOTE(merge): upstream re-resolved the shared db here; that would
+        # discard the profile routing above and silently rename/end the wrong
+        # (or a non-existent) row for a profile-only chat. Keep the located db.
         if "title" in body:
             try:
                 await asyncio.to_thread(db.set_session_title, session_id, "" if body["title"] is None else str(body["title"]))
@@ -3760,11 +3762,14 @@ class APIServerAdapter(BasePlatformAdapter):
         fork = db.get_session(fork_id) or {"id": fork_id, "parent_session_id": source_id}
         return web.json_response({"object": "hermes.session", "session": self._session_response(fork)}, status=201)
 
+    @_admit_api_agent_request
     async def _handle_session_chat(self, request: "web.Request") -> "web.Response":
-        """POST /api/sessions/{session_id}/chat — one synchronous agent turn."""
-        auth_err = self._check_auth(request)
-        if auth_err:
-            return auth_err
+        """POST /api/sessions/{session_id}/chat — one synchronous agent turn.
+
+        NOTE(merge): the decorator performs the auth check AND the drain
+        admission gate (it must refuse before the session lookup, or a drain
+        returns 404 instead of 503), so the inline _check_auth is redundant.
+        """
         gateway_session_key, key_err = self._parse_session_key_header(request)
         if key_err is not None:
             return key_err
@@ -7631,6 +7636,21 @@ class APIServerAdapter(BasePlatformAdapter):
         async def _run_and_close():
             try:
                 self._set_run_status(run_id, "running")
+                # NOTE(merge): a /v1/runs/{id}/stop accepted while this task was
+                # still queued must prevent agent construction entirely — check
+                # BEFORE the (expensive) build below, matching upstream.
+                if run_id in self._stopping_run_ids:
+                    _put_event_if_active({
+                        "event": "run.cancelled",
+                        "run_id": run_id,
+                        "timestamp": time.time(),
+                    })
+                    self._set_run_status(
+                        run_id,
+                        "cancelled",
+                        last_event="run.cancelled",
+                    )
+                    return
                 # Build the agent off the event loop. Construction is ~235ms+ of
                 # sync CPU (config load, client/SSL setup) and can issue provider
                 # HTTP probes, so running it inline here stalled every concurrent

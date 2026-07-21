@@ -436,8 +436,10 @@ async def test_secondary_adapter_receives_concrete_profile_store(
     monkeypatch.setattr(mux_runner, "_create_adapter", lambda *_args: adapter)
     monkeypatch.setattr(
         mux_runner,
+        # NOTE(merge): upstream's _configure_profile_adapter passes the
+        # profile_name kwarg through to the auth check.
         "_make_adapter_auth_check",
-        lambda _platform: None,
+        lambda _platform, profile_name=None: None,
     )
 
     connected = await mux_runner._start_one_profile_adapters(
