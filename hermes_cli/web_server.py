@@ -12781,9 +12781,13 @@ def _webhook_route_summary(
 ) -> Dict[str, Any]:
     import hermes_cli.webhook as wh
 
-    profiles = wh._normalize_route_profiles(
+    # Display-lenient on purpose: stored values may be legacy/malformed, and
+    # one bad route must not 500 the whole listing. Invalid entries surface as
+    # the constant marker; URLs are built only from valid profiles.
+    profiles = wh._route_profiles_for_display(
         route.get("profiles", route.get("profile"))
     )
+    valid_profiles = [p for p in profiles if p != wh._INVALID_PROFILE_MARKER]
     return {
         "name": name,
         "description": route.get("description", ""),
@@ -12796,7 +12800,7 @@ def _webhook_route_summary(
         "created_at": route.get("created_at"),
         "url": f"{base_url}/webhooks/{name}",
         "profiles": profiles,
-        "profile_urls": wh._route_urls(base_url, name, profiles),
+        "profile_urls": wh._route_urls(base_url, name, valid_profiles),
         # Secret is masked on read; full value only returned on create.
         "secret_set": bool(route.get("secret")),
         # Default-enabled; only an explicit enabled:false turns a route off.
