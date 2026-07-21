@@ -667,6 +667,78 @@ def test_review_control_commit_requires_complete_compatible_runtime(tmp_path: Pa
         release._validate_review_control_commit(repo, incompatible, candidate)
 
 
+@pytest.mark.parametrize(
+    "workflow_bytes",
+    [
+        b'"""REVIEW_RUNTIME_SCHEMA_VERSION = 1"""\n',
+        b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\nREVIEW_RUNTIME_SCHEMA_VERSION = 1\n",
+        b"REVIEW_RUNTIME_SCHEMA_VERSION = True\n",
+        (
+            b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\n"
+            b"if True:\n    REVIEW_RUNTIME_SCHEMA_VERSION = 999\n"
+        ),
+        (
+            b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\n"
+            b"REVIEW_RUNTIME_SCHEMA_VERSION += 998\n"
+        ),
+        (
+            b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\n"
+            b"REVIEW_RUNTIME_SCHEMA_VERSION, other = (999, 0)\n"
+        ),
+        b"\xff\xfe\n",
+    ],
+    ids=(
+        "docstring",
+        "duplicate",
+        "boolean",
+        "conditional-reassignment",
+        "augmented-reassignment",
+        "tuple-reassignment",
+        "invalid-utf8",
+    ),
+)
+def test_review_control_commit_rejects_false_schema_declarations(
+    tmp_path: Path,
+    workflow_bytes: bytes,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    for relative in release.REVIEW_CONTROL_PLANE_PATHS:
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(
+            workflow_bytes
+            if relative == "scripts/eng_review_workflow.py"
+            else b"control\n"
+        )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "control"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "candidate").write_text("candidate\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "candidate"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "candidate"], check=True)
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    with pytest.raises(SystemExit, match="schema is incompatible"):
+        release._validate_review_control_commit(repo, control, candidate)
+
+
 def test_operator_source_preserves_candidate_ancestry(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

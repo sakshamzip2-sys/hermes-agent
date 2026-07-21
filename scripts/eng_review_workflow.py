@@ -998,8 +998,13 @@ def _remove_candidate(
 ) -> None:
     """Remove the independent candidate repository or fail closed."""
     del operator_repo, git_executable
-    if not destination.exists():
+    try:
+        metadata = destination.lstat()
+    except FileNotFoundError:
         return
+    if stat.S_ISLNK(metadata.st_mode):
+        destination.unlink()
+        raise ValueError("ephemeral candidate repository path was replaced")
     try:
         shutil.rmtree(destination)
     except OSError as exc:
