@@ -323,9 +323,9 @@ Manage dynamic [webhook subscriptions](/user-guide/messaging/webhooks). The
 webhook platform must be enabled in messaging settings first; the page shows a
 hint when it isn't.
 
-- **Create** — name, description, event filter, delivery target, optional direct-delivery mode, and an agent prompt. On creation the page surfaces the route URL and the one-time HMAC secret to copy.
+- **Create** — name, description, event filter, optional multiplex-profile authorization, delivery target, optional direct-delivery mode, and an agent prompt. On creation the page surfaces the unprefixed route URL, authorized profile URLs, and the one-time HMAC secret to copy.
 - **Enable / disable** — toggle a subscription on or off. Disabled routes stay in the subscriptions file but the gateway rejects their incoming events (403). The gateway hot-reloads the file, so the change takes effect on the next event — no restart needed.
-- **List** — each subscription shows its URL, events, and delivery target
+- **List** — each subscription shows its URL, authorized profiles, events, and delivery target
 - **Delete** — remove a subscription
 
 ![Webhooks admin page — subscriptions with enable/disable toggles](/img/dashboard/admin-webhooks.png)
