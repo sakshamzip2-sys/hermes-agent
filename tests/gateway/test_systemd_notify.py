@@ -7,6 +7,7 @@ import socket
 import sys
 
 import pytest
+from pathlib import Path
 
 # NOTE(merge): systemd is Linux-only. These two cases additionally need a
 # sun_path shorter than macOS's 104-char limit (pytest tmp paths exceed it)
@@ -27,7 +28,12 @@ def test_notify_without_notify_socket_is_a_noop(monkeypatch):
 
 @_linux_only
 def test_notify_sends_real_unix_datagram(tmp_path, monkeypatch):
-    address = str(tmp_path / "notify.sock")
+    # NOTE(merge): sun_path caps at ~108 chars on Linux; the parallel runner's
+    # deep basetemp exceeds it, so bind in a short private dir instead.
+    import tempfile
+
+    short_dir = tempfile.mkdtemp(prefix="hn-", dir="/tmp")
+    address = str(Path(short_dir) / "notify.sock")
     receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     receiver.bind(address)
     receiver.settimeout(1.0)
