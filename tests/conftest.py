@@ -810,8 +810,17 @@ def _live_system_guard(request, monkeypatch):
             tokens = cmd_str.split()
         if not tokens:
             return False
-        for tok in tokens:
+        for index, tok in enumerate(tokens):
             head = tok.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+            # NOTE(merge): "skill" (the util-linux signal tool) is also an
+            # everyday word in this repo — a search PATTERN like
+            # `rg "real skill" <basetemp>/...` re-splits into a bare "skill"
+            # token, and the hermes-pytest basetemp name satisfies the
+            # "hermes" substring check, falsely blocking read-only searches
+            # under scripts/run_tests_parallel.py. Match "skill" only in
+            # command position; true killers stay token-wide.
+            if head == "skill" and index != 0:
+                continue
             if head in _PROCESS_KILLERS:
                 low = cmd_str.lower()
                 # pkill -f pattern: catch hermes-themed patterns + a

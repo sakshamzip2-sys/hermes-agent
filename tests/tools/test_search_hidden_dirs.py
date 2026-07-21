@@ -115,20 +115,10 @@ class TestRipgrepAlreadyExcludesHidden:
     )
     def test_rg_finds_visible_content(self, searchable_tree):
         """rg should find content in visible directories."""
-        # NOTE(merge): under a fully-saturated parallel test run the rg spawn
-        # can transiently fail (resource contention), which surfaced as a
-        # once-in-a-full-suite flake. rg itself is deterministic — retry the
-        # spawn a couple of times before judging the assertion.
-        import time as _time
-
-        for attempt in range(3):
-            result = subprocess.run(
-                ["rg", "--no-heading", "real skill", str(searchable_tree)],
-                capture_output=True, text=True,
-            )
-            if "SKILL.md" in result.stdout:
-                break
-            _time.sleep(0.5)
+        result = subprocess.run(
+            ["rg", "--no-heading", "real skill", str(searchable_tree)],
+            capture_output=True, text=True,
+        )
         assert "SKILL.md" in result.stdout, (
             f"rc={result.returncode} stderr={result.stderr!r}"
         )
