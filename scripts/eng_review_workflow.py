@@ -2345,6 +2345,7 @@ def _validated_workflow_limits(
 def _independent_control_plane_commit(
     runtime: ReviewRuntime,
     *,
+    candidate_repo: Path,
     candidate_head: str,
 ) -> str:
     """Bind receipts to an operator-approved strict ancestor of the candidate."""
@@ -2363,7 +2364,7 @@ def _independent_control_plane_commit(
     if control_plane_commit != runtime.approved_control_plane_commit:
         raise ValueError("review control plane is not the operator-approved commit")
     ancestry = _git(
-        runtime.operator_root,
+        candidate_repo,
         "merge-base",
         "--is-ancestor",
         control_plane_commit,
@@ -2514,6 +2515,7 @@ def main() -> int:
         _validate_expected_spec_digest(manifest, args.expected_spec_sha256)
         control_plane_commit = _independent_control_plane_commit(
             runtime,
+            candidate_repo=repo,
             candidate_head=manifest["head"],
         )
         budget, workflow_timeout = _validated_workflow_limits(

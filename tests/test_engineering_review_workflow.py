@@ -1104,6 +1104,7 @@ def test_candidate_cannot_execute_its_own_review_control_plane(
     with pytest.raises(ValueError, match="strict ancestor"):
         review_workflow_module._independent_control_plane_commit(
             runtime,
+            candidate_repo=repo,
             candidate_head=head,
         )
 
@@ -1131,6 +1132,50 @@ def test_distinct_control_plane_commit_is_bound(
 
     assert review_workflow_module._independent_control_plane_commit(
         runtime,
+        candidate_repo=repo,
+        candidate_head=head,
+    ) == base
+
+
+def test_control_plane_ancestry_uses_candidate_repository(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, base, head = _repo(tmp_path)
+    operator_repo = tmp_path / "operator"
+    operator_repo.mkdir()
+    _git(operator_repo, "init", "-q")
+    subprocess.run(
+        ["git", "fetch", "-q", "--depth=1", repo.as_uri(), base],
+        cwd=operator_repo,
+        check=True,
+    )
+    _git(operator_repo, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+    monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("base.txt",))
+    executable = Path(sys.executable).resolve()
+    runtime = ReviewRuntime(
+        profile_home=tmp_path,
+        operator_root=operator_repo,
+        workflow=operator_repo / "workflow.js",
+        python_executable=executable,
+        git_executable=Path("/usr/bin/git"),
+        claude_executable=executable,
+        bwrap_executable=executable,
+        ssh_executable=executable,
+        scp_executable=executable,
+        approved_control_plane_commit=base,
+    )
+
+    absent = subprocess.run(
+        ["git", "cat-file", "-e", head],
+        cwd=operator_repo,
+        capture_output=True,
+        check=False,
+    )
+    assert absent.returncode != 0
+    assert review_workflow_module._independent_control_plane_commit(
+        runtime,
+        candidate_repo=repo,
         candidate_head=head,
     ) == base
 
@@ -1158,6 +1203,7 @@ def test_control_plane_rejects_unapproved_or_candidate_descendant_commit(
     with pytest.raises(ValueError, match="operator-approved"):
         review_workflow_module._independent_control_plane_commit(
             unapproved_runtime,
+            candidate_repo=repo,
             candidate_head=head,
         )
 
@@ -1178,6 +1224,7 @@ def test_control_plane_rejects_unapproved_or_candidate_descendant_commit(
     with pytest.raises(ValueError, match="strict ancestor"):
         review_workflow_module._independent_control_plane_commit(
             descendant_runtime,
+            candidate_repo=repo,
             candidate_head=head,
         )
 
@@ -1207,6 +1254,7 @@ def test_control_plane_rejects_dirty_or_non_blob_exact_bytes(
     with pytest.raises(ValueError, match="worktree is not exact"):
         review_workflow_module._independent_control_plane_commit(
             runtime,
+            candidate_repo=repo,
             candidate_head=head,
         )
     (repo / "untracked.txt").unlink()
@@ -1214,6 +1262,7 @@ def test_control_plane_rejects_dirty_or_non_blob_exact_bytes(
     with pytest.raises(ValueError, match="worktree is not exact"):
         review_workflow_module._independent_control_plane_commit(
             runtime,
+            candidate_repo=repo,
             candidate_head=head,
         )
 
