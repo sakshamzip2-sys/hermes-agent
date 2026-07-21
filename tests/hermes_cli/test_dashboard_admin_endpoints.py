@@ -739,9 +739,20 @@ class TestWebhookToggleEndpoint:
 
     def test_create_toggle_disable(self):
         r = self.client.post(
-            "/api/webhooks", json={"name": "hook1", "deliver": "log", "events": ["push"]}
+            "/api/webhooks",
+            json={
+                "name": "hook1",
+                "deliver": "log",
+                "events": ["push"],
+                "profiles": ["Coder", "research", "coder"],
+            },
         )
         assert r.status_code == 200 and r.json()["enabled"] is True
+        assert r.json()["profiles"] == ["coder", "research"]
+        assert r.json()["profile_urls"] == [
+            "http://localhost:8644/p/coder/webhooks/hook1",
+            "http://localhost:8644/p/research/webhooks/hook1",
+        ]
         r = self.client.put("/api/webhooks/hook1/enabled", json={"enabled": False})
         assert r.status_code == 200 and r.json()["enabled"] is False
         subs = self.client.get("/api/webhooks").json()["subscriptions"]
@@ -749,6 +760,13 @@ class TestWebhookToggleEndpoint:
         assert self.client.put(
             "/api/webhooks/nope/enabled", json={"enabled": True}
         ).status_code == 404
+
+    def test_create_rejects_invalid_profile_entitlement(self):
+        response = self.client.post(
+            "/api/webhooks",
+            json={"name": "hook1", "profiles": ["../ops"]},
+        )
+        assert response.status_code == 400
 
 
 

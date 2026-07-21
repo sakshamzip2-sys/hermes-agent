@@ -601,6 +601,57 @@ def test_review_control_commit_must_be_a_strict_ancestor(tmp_path: Path) -> None
         release._validate_review_control_commit(repo, "f" * 40, commits[1])
 
 
+def test_operator_source_preserves_candidate_ancestry(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    commits = []
+    for value in ("control", "middle", "candidate"):
+        (repo / "value").write_text(value, encoding="ascii")
+        subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", value], check=True)
+        commits.append(
+            subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
+
+    operator_source = tmp_path / "operator-source"
+    release._materialize_operator_source(
+        repo, commits[0], commits[2], operator_source
+    )
+
+    assert subprocess.run(
+        ["git", "-C", str(operator_source), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip() == commits[0]
+    assert subprocess.run(
+        [
+            "git",
+            "-C",
+            str(operator_source),
+            "merge-base",
+            "--is-ancestor",
+            commits[0],
+            commits[2],
+        ],
+        check=False,
+    ).returncode == 0
+
+
 def test_deployment_lock_is_exclusive_and_rejects_symlink(tmp_path: Path) -> None:
     lock = tmp_path / "deploy.lock"
     with release._deployment_lock(lock):

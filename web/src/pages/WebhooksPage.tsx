@@ -30,6 +30,7 @@ import { cn, themedBody } from "@/lib/utils";
 interface CreatedWebhook {
   url: string;
   secret: string;
+  profileUrls: string[];
 }
 
 function CopyButton({ value }: { value: string }) {
@@ -73,6 +74,7 @@ export default function WebhooksPage() {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [events, setEvents] = useState("");
+  const [profiles, setProfiles] = useState("");
   const [deliver, setDeliver] = useState("log");
   const [deliverOnly, setDeliverOnly] = useState(false);
   const [prompt, setPrompt] = useState("");
@@ -179,6 +181,7 @@ export default function WebhooksPage() {
     setName("");
     setDescription("");
     setEvents("");
+    setProfiles("");
     setDeliver("log");
     setDeliverOnly(false);
     setPrompt("");
@@ -195,6 +198,10 @@ export default function WebhooksPage() {
         .split(",")
         .map((e) => e.trim())
         .filter(Boolean);
+      const profileList = profiles
+        .split(",")
+        .map((profile) => profile.trim())
+        .filter(Boolean);
       const res = await api.createWebhook({
         name: name.trim(),
         description: description.trim() || undefined,
@@ -202,9 +209,14 @@ export default function WebhooksPage() {
         deliver,
         deliver_only: deliverOnly,
         prompt: prompt.trim() || undefined,
+        profiles: profileList.length ? profileList : undefined,
       });
       showToast("Created ✓", "success");
-      setCreated({ url: res.url, secret: res.secret });
+      setCreated({
+        url: res.url,
+        secret: res.secret,
+        profileUrls: res.profile_urls,
+      });
       resetForm();
       loadWebhooks();
     } catch (e) {
@@ -346,6 +358,18 @@ export default function WebhooksPage() {
                   </div>
                 </div>
 
+                {created.profileUrls.map((url) => (
+                  <div className="grid gap-2" key={url}>
+                    <Label>Multiplex profile URL</Label>
+                    <div className="flex items-center gap-2 border border-border bg-background/40 px-3 py-2">
+                      <span className="flex-1 min-w-0 truncate font-mono text-xs">
+                        {url}
+                      </span>
+                      <CopyButton value={url} />
+                    </div>
+                  </div>
+                ))}
+
                 <div className="grid gap-2">
                   <Label>Secret (shown once)</Label>
                   <div className="flex items-center gap-2 border border-warning/40 bg-warning/10 px-3 py-2">
@@ -396,6 +420,16 @@ export default function WebhooksPage() {
                     placeholder="comma-separated, leave empty for all"
                     value={events}
                     onChange={(e) => setEvents(e.target.value)}
+                  />
+                </div>
+
+                <div className="grid gap-2">
+                  <Label htmlFor="webhook-profiles">Multiplex profiles</Label>
+                  <Input
+                    id="webhook-profiles"
+                    placeholder="comma-separated profile names (optional)"
+                    value={profiles}
+                    onChange={(e) => setProfiles(e.target.value)}
                   />
                 </div>
 
@@ -564,6 +598,11 @@ export default function WebhooksPage() {
                 )}
 
                 <div className="flex items-center gap-1 flex-wrap mb-2">
+                  {sub.profiles.map((profile) => (
+                    <Badge key={`profile-${profile}`} tone="outline">
+                      profile: {profile}
+                    </Badge>
+                  ))}
                   {sub.events.length === 0 ? (
                     <Badge tone="secondary">(all)</Badge>
                   ) : (

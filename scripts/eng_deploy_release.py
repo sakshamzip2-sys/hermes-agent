@@ -907,7 +907,9 @@ def _copy_profile_tree(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination, copy_function=shutil.copy2)
 
 
-def _materialize_operator_source(repo: Path, commit: str, destination: Path) -> None:
+def _materialize_operator_source(
+    repo: Path, control_commit: str, candidate_commit: str, destination: Path
+) -> None:
     destination.mkdir(mode=0o755)
     _run_git(["init", "--quiet", os.fspath(destination)])
     _run_git(
@@ -916,10 +918,10 @@ def _materialize_operator_source(repo: Path, commit: str, destination: Path) -> 
             os.fspath(destination),
             "fetch",
             "--quiet",
-            "--depth=1",
             "--no-tags",
             os.fspath(repo),
-            commit,
+            control_commit,
+            candidate_commit,
         ]
     )
     _run_git(
@@ -929,7 +931,7 @@ def _materialize_operator_source(repo: Path, commit: str, destination: Path) -> 
             "checkout",
             "--quiet",
             "--detach",
-            commit,
+            control_commit,
         ]
     )
     observed = _run_git(
@@ -942,7 +944,22 @@ def _materialize_operator_source(repo: Path, commit: str, destination: Path) -> 
         capture_output=True,
         text=True,
     ).stdout
-    if observed != commit or status:
+    try:
+        _run_git(
+            [
+                "-C",
+                os.fspath(destination),
+                "merge-base",
+                "--is-ancestor",
+                control_commit,
+                candidate_commit,
+            ]
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            "immutable operator source lacks the candidate ancestry"
+        ) from error
+    if observed != control_commit or status:
         raise RuntimeError("immutable operator source did not resolve the requested commit")
 
 
@@ -1389,7 +1406,10 @@ def _prepare(args: argparse.Namespace) -> int:
                     os.chmod(release_uv, 0o555)
                     operator_source = final_release / "operator-source"
                     _materialize_operator_source(
-                        args.repo, args.review_control_commit, operator_source
+                        args.repo,
+                        args.review_control_commit,
+                        args.commit,
+                        operator_source,
                     )
                     for bytecode in final_release.rglob("*.py[co]"):
                         bytecode.unlink()

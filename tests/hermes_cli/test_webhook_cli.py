@@ -36,6 +36,7 @@ def _make_args(**kwargs):
         "secret": "",
         "payload": "",
         "script": "",
+        "profiles": "",
     }
     defaults.update(kwargs)
     return Namespace(**defaults)
@@ -66,6 +67,25 @@ class TestSubscribe:
         assert route["prompt"] == "Issue: {issue.title}"
         assert route["deliver"] == "telegram"
         assert route["deliver_extra"] == {"chat_id": "12345"}
+
+    def test_multiplex_profiles_are_validated_and_persisted(self, capsys):
+        webhook_command(
+            _make_args(
+                webhook_action="subscribe",
+                name="routed",
+                profiles="Coder, research, coder",
+            )
+        )
+        route = _load_subscriptions()["routed"]
+        assert route["profiles"] == ["coder", "research"]
+        output = capsys.readouterr().out
+        assert "/p/coder/webhooks/routed" in output
+        assert "/p/research/webhooks/routed" in output
+
+        webhook_command(
+            _make_args(webhook_action="subscribe", name="bad", profiles="../ops")
+        )
+        assert "bad" not in _load_subscriptions()
 
     def test_custom_secret(self):
         webhook_command(_make_args(

@@ -102,6 +102,27 @@ def _get_webhook_base_url() -> str:
     return f"http://{display_host}:{port}"
 
 
+def _normalize_route_profiles(values) -> list[str]:
+    from hermes_cli.profiles import normalize_profile_name, validate_profile_name
+
+    if values is None:
+        return []
+    raw_values = values.split(",") if isinstance(values, str) else values
+    profiles: list[str] = []
+    for value in raw_values:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        profile = normalize_profile_name(value)
+        validate_profile_name(profile)
+        if profile not in profiles:
+            profiles.append(profile)
+    return profiles
+
+
+def _route_urls(base_url: str, name: str, profiles: list[str]) -> list[str]:
+    return [f"{base_url}/p/{profile}/webhooks/{name}" for profile in profiles]
+
+
 def _setup_hint() -> str:
     _dhh = display_hermes_home()
     return f"""
@@ -170,6 +191,12 @@ def _cmd_subscribe(args):
     secret = args.secret or secrets.token_urlsafe(32)
     events = [e.strip() for e in args.events.split(",")] if args.events else []
 
+    try:
+        profiles = _normalize_route_profiles(getattr(args, "profiles", ""))
+    except ValueError as error:
+        print(f"Error: {error}")
+        return
+
     route = {
         "description": args.description or f"Agent-created subscription: {name}",
         "events": events,
@@ -179,6 +206,8 @@ def _cmd_subscribe(args):
         "deliver": args.deliver or "log",
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if profiles:
+        route["profiles"] = profiles
 
     if getattr(args, "deliver_only", False):
         if route["deliver"] == "log":
@@ -204,6 +233,10 @@ def _cmd_subscribe(args):
 
     print(f"\n  {status} webhook subscription: {name}")
     print(f"  URL:    {base_url}/webhooks/{name}")
+    for profile, url in zip(
+        profiles, _route_urls(base_url, name, profiles), strict=True
+    ):
+        print(f"  Profile URL ({profile}): {url}")
     print(f"  Secret: {secret}")
     if events:
         print(f"  Events: {', '.join(events)}")
@@ -242,6 +275,13 @@ def _cmd_list(args):
         if desc:
             print(f"    {desc}")
         print(f"    URL:     {base_url}/webhooks/{name}")
+        profiles = _normalize_route_profiles(
+            route.get("profiles", route.get("profile"))
+        )
+        for profile, url in zip(
+            profiles, _route_urls(base_url, name, profiles), strict=True
+        ):
+            print(f"    Profile URL ({profile}): {url}")
         print(f"    Events:  {events}")
         print(f"    Deliver: {deliver}")
         if route.get("script"):
