@@ -4,6 +4,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 
 import pytest
@@ -49,6 +50,18 @@ def test_real_binaries_execute_leading_dash_program_payload(
     """A PATH marker proves these binaries do not reparse '-program' as an option."""
     if shutil.which(tool) is None or (needs_tty and shutil.which("script") is None):
         pytest.skip(f"{tool} or script is not installed")
+    # NOTE(merge): these cases pin GNU/util-linux CLI grammar. macOS ships BSD
+    # variants that reject the very flags under test — `man --pager`/`-P` and
+    # `script -qec` are "illegal option" there, and sort is Apple's, not GNU
+    # coreutils (different --compress-program spill semantics). The security
+    # property they document is unchanged; it just can't be exercised here.
+    if not sys.platform.startswith("linux"):
+        if needs_tty:
+            pytest.skip("script(1) -qec and GNU man --pager are Linux-only")
+        if tool == "sort" and "Apple" in subprocess.run(
+            ["sort", "--version"], capture_output=True, text=True
+        ).stdout:
+            pytest.skip("requires GNU coreutils sort (--compress-program spill)")
 
     marker = tmp_path / "executed"
     payload = tmp_path / "-payload-marker"
