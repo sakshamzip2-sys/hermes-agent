@@ -885,6 +885,67 @@ def test_materialized_candidate_reuses_operator_objects_without_copying_history(
         _remove_candidate(repo, destination)
 
 
+def test_materialized_candidate_supports_gitlink_without_submodule_object(tmp_path: Path):
+    repo, base, _head = _repo(tmp_path)
+    gitlink = "1" * 40
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{gitlink},vendor/sub")
+    _git(repo, "commit", "-qm", "add gitlink")
+    head = _git(repo, "rev-parse", "HEAD")
+    destination = tmp_path / "candidate"
+
+    _materialize_candidate(repo, base, head, destination)
+    try:
+        assert _git(destination, "rev-parse", "HEAD") == head
+        assert gitlink in _git(destination, "ls-tree", "HEAD", "vendor/sub")
+    finally:
+        _remove_candidate(repo, destination)
+
+
+def test_materialized_candidate_preserves_base_ancestry_across_boundary_merge(
+    tmp_path: Path,
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Review Test")
+    _git(repo, "config", "user.email", "review@example.invalid")
+    for value in ("pre", "base", "main"):
+        (repo / "value").write_text(value, encoding="ascii")
+        _git(repo, "add", "value")
+        _git(repo, "commit", "-qm", value)
+        if value == "pre":
+            pre = _git(repo, "rev-parse", "HEAD")
+        elif value == "base":
+            base = _git(repo, "rev-parse", "HEAD")
+    main = _git(repo, "rev-parse", "HEAD")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    merge_result = subprocess.run(
+        ("git", "commit-tree", tree, "-p", main, "-p", pre),
+        cwd=repo,
+        input="merge\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    merge = merge_result.stdout.strip()
+    _git(repo, "reset", "--hard", merge)
+    destination = tmp_path / "candidate"
+
+    _materialize_candidate(repo, base, merge, destination)
+    try:
+        assert _git(destination, "merge-base", "--is-ancestor", base, merge) == ""
+        assert _git(destination, "cat-file", "-e", f"{pre}^{{commit}}") == ""
+        assert subprocess.run(
+            ("git", "cat-file", "-e", f"{pre}^{{tree}}"),
+            cwd=destination,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode != 0
+    finally:
+        _remove_candidate(repo, destination)
+
+
 def test_materialized_candidate_supports_trusted_linked_worktree(tmp_path: Path):
     repo, base, head = _repo(tmp_path)
     linked = tmp_path / "linked"

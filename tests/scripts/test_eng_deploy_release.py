@@ -804,8 +804,9 @@ def test_operator_source_preserves_candidate_ancestry(tmp_path: Path) -> None:
         ],
         check=False,
     ).returncode == 0
+    assert (operator_source / ".git" / "shallow").read_text(encoding="ascii").strip() == commits[0]
     assert subprocess.run(
-        ["git", "-C", str(operator_source), "cat-file", "-e", commits[0]],
+        ["git", "-C", str(operator_source), "cat-file", "-e", f"{commits[0]}^{{tree}}"],
         check=False,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -908,12 +909,61 @@ def test_operator_source_excludes_pre_control_history_across_merge(
         ["git", "-C", str(operator_source), "merge-base", "--is-ancestor", control, candidate],
         check=False,
     ).returncode == 0
+    assert pre_control in (operator_source / ".git" / "shallow").read_text(
+        encoding="ascii"
+    ).splitlines()
     assert subprocess.run(
-        ["git", "-C", str(operator_source), "cat-file", "-e", pre_control],
+        ["git", "-C", str(operator_source), "cat-file", "-e", f"{pre_control}^{{tree}}"],
         check=False,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     ).returncode != 0
+
+
+def test_operator_source_supports_gitlink_without_submodule_object(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    (repo / "base").write_text("base\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "base"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    gitlink = "1" * 40
+    subprocess.run(
+        [
+            "git", "-C", str(repo), "update-index", "--add", "--cacheinfo",
+            f"160000,{gitlink},vendor/sub",
+        ],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "gitlink"], check=True)
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    operator_source = tmp_path / "operator-source"
+
+    release._materialize_operator_source(repo, control, candidate, operator_source)
+
+    listed = subprocess.run(
+        ["git", "-C", str(operator_source), "ls-tree", candidate, "vendor/sub"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert gitlink in listed
 
 
 def test_deployment_lock_is_exclusive_and_rejects_symlink(tmp_path: Path) -> None:

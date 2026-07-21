@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import re
+import selectors
 import shutil
 import stat
 import subprocess
@@ -111,6 +112,7 @@ PROFILE_SKILLS = {
 REVIEW_RUNTIME_SCHEMA_VERSION = 1
 MAX_REVIEW_CONTROL_COMMITS = 1024
 MAX_REVIEW_CONTROL_OBJECTS = 250000
+MAX_REVIEW_CONTROL_OBJECT_LIST_BYTES = 64 * 1024 * 1024
 REVIEW_CONTROL_PLANE_PATHS = (
     "plugins/__init__.py",
     "plugins/oc_orchestrator/__init__.py",
@@ -152,6 +154,65 @@ def _run_git(args: list[str], **kwargs) -> subprocess.CompletedProcess:
     return _run(
         [os.fspath(GIT_BIN), *_TRUSTED_GIT_OPTIONS, *args], env=_git_env(), **kwargs
     )
+
+
+def _run_git_stdout_bounded(
+    args: list[str], *, max_bytes: int, limit_label: str
+) -> bytes:
+    """Capture Git stdout without allowing an attacker-controlled memory spike."""
+    with tempfile.TemporaryFile() as stderr_file:
+        process = subprocess.Popen(
+            [os.fspath(GIT_BIN), *_TRUSTED_GIT_OPTIONS, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            env=_git_env(),
+        )
+        if process.stdout is None:
+            process.kill()
+            process.wait()
+            raise RuntimeError("Git output pipe is unavailable")
+        payload = bytearray()
+        deadline = time.monotonic() + 120
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    process.kill()
+                    process.wait()
+                    raise RuntimeError(f"git {' '.join(args)} timed out")
+                chunk = os.read(
+                    process.stdout.fileno(),
+                    min(65536, max_bytes + 1 - len(payload)),
+                )
+                if not chunk:
+                    break
+                payload.extend(chunk)
+                if len(payload) > max_bytes:
+                    process.kill()
+                    process.wait()
+                    raise RuntimeError(f"{limit_label} exceeds the bounded size limit")
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            raise
+        finally:
+            selector.close()
+            process.stdout.close()
+        try:
+            returncode = process.wait(timeout=max(0.001, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired as error:
+            process.kill()
+            process.wait()
+            raise RuntimeError(f"git {' '.join(args)} timed out") from error
+        if returncode != 0:
+            stderr_file.seek(0)
+            detail = stderr_file.read(65537).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
+        return bytes(payload)
 
 
 def _sha256(path: Path) -> str:
@@ -1004,7 +1065,7 @@ def _materialize_operator_source(
     if any(not re.fullmatch(r"[0-9a-f]{40}", parent) for parent in control_parents):
         raise RuntimeError("review control parent set is invalid")
     exclusions = [f"^{parent}" for parent in control_parents]
-    graph_output = _run_git(
+    graph_output = _run_git_stdout_bounded(
         [
             "-C",
             os.fspath(repo),
@@ -1013,9 +1074,9 @@ def _materialize_operator_source(
             candidate_commit,
             *exclusions,
         ],
-        capture_output=True,
-        text=True,
-    ).stdout
+        max_bytes=MAX_REVIEW_CONTROL_OBJECT_LIST_BYTES,
+        limit_label="review control commit range",
+    ).decode("ascii", errors="strict")
     graph: dict[str, tuple[str, ...]] = {}
     for line in graph_output.splitlines():
         parts = line.split()
@@ -1029,10 +1090,16 @@ def _materialize_operator_source(
     ):
         raise RuntimeError("review control ancestry exceeds the release bound")
 
+    boundary_parents = {
+        parent
+        for parents in graph.values()
+        for parent in parents
+        if parent not in graph
+    }
     destination.mkdir(mode=0o755)
     _run_git(["init", "--quiet", os.fspath(destination)])
-    object_ids: set[str] = set(graph)
-    range_objects = _run_git(
+    object_ids: set[str] = {*graph, *boundary_parents}
+    range_objects = _run_git_stdout_bounded(
         [
             "-C",
             os.fspath(repo),
@@ -1041,9 +1108,9 @@ def _materialize_operator_source(
             candidate_commit,
             *exclusions,
         ],
-        capture_output=True,
-        text=True,
-    ).stdout
+        max_bytes=MAX_REVIEW_CONTROL_OBJECT_LIST_BYTES,
+        limit_label="review control object range",
+    ).decode("utf-8", errors="strict")
     for line in range_objects.splitlines():
         object_id = line.split(" ", 1)[0]
         if not re.fullmatch(r"[0-9a-f]{40}", object_id):
@@ -1058,7 +1125,7 @@ def _materialize_operator_source(
         if not re.fullmatch(r"[0-9a-f]{40}", root_tree):
             raise RuntimeError("review control snapshot tree is invalid")
         object_ids.add(root_tree)
-        snapshot = _run_git(
+        snapshot = _run_git_stdout_bounded(
             [
                 "-C",
                 os.fspath(repo),
@@ -1069,18 +1136,22 @@ def _materialize_operator_source(
                 "--full-tree",
                 revision,
             ],
-            capture_output=True,
-        ).stdout
+            max_bytes=MAX_REVIEW_CONTROL_OBJECT_LIST_BYTES,
+            limit_label="review control snapshot",
+        )
         for entry in (item for item in snapshot.split(b"\0") if item):
             try:
                 metadata, _path = entry.split(b"\t", 1)
-                _mode, _kind, raw_object_id = metadata.split()
+                _mode, kind, raw_object_id = metadata.split()
                 object_id = raw_object_id.decode("ascii", errors="strict")
             except (UnicodeDecodeError, ValueError) as error:
                 raise RuntimeError("review control snapshot is invalid") from error
-            if not re.fullmatch(r"[0-9a-f]{40}", object_id):
+            if kind not in {b"blob", b"tree", b"commit"} or not re.fullmatch(
+                r"[0-9a-f]{40}", object_id
+            ):
                 raise RuntimeError("review control snapshot is invalid")
-            object_ids.add(object_id)
+            if kind != b"commit":
+                object_ids.add(object_id)
     if len(object_ids) > MAX_REVIEW_CONTROL_OBJECTS:
         raise RuntimeError("review control object range exceeds the release bound")
     pack_root = destination / ".git" / "objects" / "pack" / "review"
@@ -1102,14 +1173,9 @@ def _materialize_operator_source(
     ).stdout.decode("ascii", errors="strict").strip()
     if not re.fullmatch(r"[0-9a-f]{40}", packed):
         raise RuntimeError("review control object pack is invalid")
-    boundaries = sorted(
-        commit
-        for commit, parents in graph.items()
-        if any(parent not in graph for parent in parents)
-    )
-    if boundaries:
+    if boundary_parents:
         shallow = destination / ".git" / "shallow"
-        shallow.write_text("\n".join(boundaries) + "\n", encoding="ascii")
+        shallow.write_text("\n".join(sorted(boundary_parents)) + "\n", encoding="ascii")
         os.chmod(shallow, 0o400)
     _run_git(
         [
