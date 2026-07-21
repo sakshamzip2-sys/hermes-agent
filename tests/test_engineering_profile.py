@@ -43,6 +43,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -704,19 +705,20 @@ def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
     jobs = workflow["jobs"]
     gate = workflow["jobs"]["all-checks-pass"]
     required_jobs = {
-        "detect", "tests", "lint", "typecheck", "docs-site", "history-check",
-        "contributor-check", "uv-lockfile", "docker-lint", "docker",
-        "supply-chain", "osv-scanner",
+        "detect", "tests", "lint", "js-tests", "e2e-desktop", "docs-site",
+        "history-check", "contributor-check", "uv-lockfile", "lockfile-diff",
+        "docker-lint", "docker", "supply-chain", "review-labels", "osv-scanner",
     }
     assert set(gate["needs"]) == required_jobs
 
     step = gate["steps"][0]
     run = step["run"]
     env = step["env"]
-    assert env["DETECT_RESULT"] == "${{ needs.detect.result }}"
-    assert env["DOCKER_RESULT"] == "${{ needs.docker.result }}"
-    assert "needs.*.result" not in CI_WORKFLOW.read_text(encoding="utf-8")
-    assert 'if results["detect"] != "success"' in run
+    # The gate consumes the whole needs context as JSON — results AND detect
+    # outputs come from one authoritative payload, not hand-wired env vars.
+    assert env["NEEDS"] == "${{ toJSON(needs) }}"
+    assert 'results = {name: info["result"] for name, info in needs.items()}' in run
+    assert 'if results.get("detect") != "success"' in run
     assert 'if value not in {"true", "false"}' in run
     assert "detect emitted malformed lane outputs" in run
     assert 'required_result = "success" if should_run else "skipped"' in run
@@ -726,10 +728,18 @@ def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
     expected_if = {
         "tests": "needs.detect.outputs.python == 'true'",
         "lint": "needs.detect.outputs.python == 'true'",
-        "typecheck": "needs.detect.outputs.frontend == 'true'",
+        "js-tests": "needs.detect.outputs.frontend == 'true'",
+        "e2e-desktop": (
+            "needs.detect.outputs.python == 'true' || "
+            "needs.detect.outputs.frontend == 'true'"
+        ),
         "docs-site": "needs.detect.outputs.site == 'true'",
         "history-check": "needs.detect.outputs.event_name == 'pull_request'",
         "contributor-check": "needs.detect.outputs.python == 'true'",
+        "lockfile-diff": (
+            "needs.detect.outputs.event_name == 'pull_request' && "
+            "needs.detect.outputs.npm_lock == 'true'"
+        ),
         "docker-lint": "needs.detect.outputs.docker_meta == 'true'",
         "docker": (
             "needs.detect.outputs.python == 'true' || "
@@ -738,7 +748,11 @@ def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
         ),
         "supply-chain": (
             "needs.detect.outputs.event_name == 'pull_request' && "
-            "(needs.detect.outputs.scan == 'true' || needs.detect.outputs.deps == 'true' || "
+            "(needs.detect.outputs.scan == 'true' || needs.detect.outputs.deps == 'true')"
+        ),
+        "review-labels": (
+            "needs.detect.outputs.event_name == 'pull_request' && "
+            "(needs.detect.outputs.ci_review == 'true' || "
             "needs.detect.outputs.mcp_catalog == 'true')"
         ),
     }
@@ -750,32 +764,23 @@ def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
 
     aggregate_code = run.split("python3 <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     compiled_gate = compile(aggregate_code, "ci-all-checks-pass", "exec")
-    result_env = {
-        "detect": "DETECT_RESULT",
-        "tests": "TESTS_RESULT",
-        "lint": "LINT_RESULT",
-        "typecheck": "TYPECHECK_RESULT",
-        "docs-site": "DOCS_SITE_RESULT",
-        "history-check": "HISTORY_CHECK_RESULT",
-        "contributor-check": "CONTRIBUTOR_CHECK_RESULT",
-        "uv-lockfile": "UV_LOCKFILE_RESULT",
-        "docker-lint": "DOCKER_LINT_RESULT",
-        "docker": "DOCKER_RESULT",
-        "supply-chain": "SUPPLY_CHAIN_RESULT",
-        "osv-scanner": "OSV_SCANNER_RESULT",
-    }
-    flag_names = ("PYTHON", "FRONTEND", "SITE", "SCAN", "DEPS", "DOCKER_META", "MCP_CATALOG")
+    flag_names = (
+        "python", "frontend", "site", "scan", "deps", "npm_lock",
+        "docker_meta", "mcp_catalog", "ci_review",
+    )
 
     def gate_rc(case_env: dict[str, str]) -> int:
         previous = os.environ.copy()
         try:
             os.environ.clear()
             os.environ.update(case_env)
-            with contextlib.redirect_stdout(io.StringIO()):
-                try:
-                    exec(compiled_gate, {})
-                except SystemExit as exc:
-                    return int(exc.code or 0)
+            with tempfile.NamedTemporaryFile("w", suffix=".out") as gh_out:
+                os.environ["GITHUB_OUTPUT"] = gh_out.name
+                with contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        exec(compiled_gate, {})
+                    except SystemExit as exc:
+                        return int(exc.code or 0)
             return 0
         finally:
             os.environ.clear()
@@ -784,30 +789,38 @@ def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
     def expected_lanes(flags: dict[str, bool], event_name: str) -> dict[str, bool]:
         is_pr = event_name == "pull_request"
         return {
-            "tests": flags["PYTHON"],
-            "lint": flags["PYTHON"],
-            "typecheck": flags["FRONTEND"],
-            "docs-site": flags["SITE"],
+            "tests": flags["python"],
+            "lint": flags["python"],
+            "js-tests": flags["frontend"],
+            "e2e-desktop": flags["python"] or flags["frontend"],
+            "docs-site": flags["site"],
             "history-check": is_pr,
-            "contributor-check": flags["PYTHON"],
+            "contributor-check": flags["python"],
             "uv-lockfile": True,
-            "docker-lint": flags["DOCKER_META"],
-            "docker": flags["PYTHON"] or flags["FRONTEND"] or flags["DOCKER_META"],
-            "supply-chain": is_pr and (
-                flags["SCAN"] or flags["DEPS"] or flags["MCP_CATALOG"]
-            ),
+            "lockfile-diff": is_pr and flags["npm_lock"],
+            "docker-lint": flags["docker_meta"],
+            "docker": flags["python"] or flags["frontend"] or flags["docker_meta"],
+            "supply-chain": is_pr and (flags["scan"] or flags["deps"]),
+            "review-labels": is_pr and (flags["ci_review"] or flags["mcp_catalog"]),
             "osv-scanner": True,
         }
 
     def aggregate_env(flags: dict[str, bool], event_name: str) -> dict[str, str]:
         selected = expected_lanes(flags, event_name)
-        case = {
-            "DETECT_RESULT": "success",
-            "DETECT_EVENT_NAME": event_name,
-            **{f"DETECT_{name}": str(value).lower() for name, value in flags.items()},
+        needs_payload: dict[str, dict] = {
+            "detect": {
+                "result": "success",
+                "outputs": {
+                    "event_name": event_name,
+                    **{name: str(value).lower() for name, value in flags.items()},
+                },
+            },
         }
-        case.update({result_env[job]: "success" if runs else "skipped" for job, runs in selected.items()})
-        return case
+        needs_payload.update({
+            job: {"result": "success" if runs else "skipped", "outputs": {}}
+            for job, runs in selected.items()
+        })
+        return {"NEEDS": json.dumps(needs_payload)}
 
     # Exhaustively prove the aggregate truth table matches the lane selectors.
     for values in itertools.product((False, True), repeat=len(flag_names)):
@@ -815,22 +828,27 @@ def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
         for event_name in ("push", "pull_request"):
             assert gate_rc(aggregate_env(flags, event_name)) == 0
 
+    def with_result(case: dict[str, str], job: str, result: str) -> dict[str, str]:
+        payload = json.loads(case["NEEDS"])
+        payload[job]["result"] = result
+        return {"NEEDS": json.dumps(payload)}
+
     all_true = {name: True for name in flag_names}
     selected_case = aggregate_env(all_true, "pull_request")
     for job in required_jobs - {"detect"}:
-        broken = dict(selected_case)
-        broken[result_env[job]] = "skipped"
-        assert gate_rc(broken) == 1, f"selected {job} must not accept skipped"
+        assert gate_rc(with_result(selected_case, job, "skipped")) == 1, (
+            f"selected {job} must not accept skipped"
+        )
     all_false = {name: False for name in flag_names}
     unselected_case = aggregate_env(all_false, "push")
     for job in expected_if:
-        broken = dict(unselected_case)
-        broken[result_env[job]] = "success"
-        assert gate_rc(broken) == 1, f"unselected {job} must require skipped"
-    malformed = dict(selected_case, DETECT_DOCKER_META="")
-    assert gate_rc(malformed) == 1
-    detect_failed = dict(selected_case, DETECT_RESULT="failure")
-    assert gate_rc(detect_failed) == 1
+        assert gate_rc(with_result(unselected_case, job, "success")) == 1, (
+            f"unselected {job} must require skipped"
+        )
+    malformed_payload = json.loads(selected_case["NEEDS"])
+    malformed_payload["detect"]["outputs"]["docker_meta"] = ""
+    assert gate_rc({"NEEDS": json.dumps(malformed_payload)}) == 1
+    assert gate_rc(with_result(selected_case, "detect", "failure")) == 1
 
 
 def test_no_committed_secrets_or_env_in_templates():
