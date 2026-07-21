@@ -471,15 +471,24 @@ class WebhookAdapter(BasePlatformAdapter):
         stolen route secret can no longer reach a profile that route was never
         granted. Any unexpected type fails closed.
         """
+        from hermes_cli.profiles import normalize_profile_name, validate_profile_name
+
+        def canonical(value: object) -> str | None:
+            if not isinstance(value, str):
+                return None
+            try:
+                normalized = normalize_profile_name(value)
+                validate_profile_name(normalized)
+            except (TypeError, ValueError):
+                return None
+            return normalized
+
+        requested = canonical(profile)
+        if requested is None:
+            return False
         declared = route_config.get("profiles", route_config.get("profile"))
-        if isinstance(declared, str):
-            return declared.strip() == profile
-        if isinstance(declared, (list, tuple, set)):
-            return any(
-                isinstance(entry, str) and entry.strip() == profile
-                for entry in declared
-            )
-        return False
+        values = declared if isinstance(declared, (list, tuple, set)) else [declared]
+        return any(canonical(entry) == requested for entry in values)
 
     async def _handle_webhook(self, request: "web.Request") -> "web.Response":
         """POST /webhooks/{route_name} — receive and process a webhook event."""

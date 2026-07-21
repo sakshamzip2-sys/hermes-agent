@@ -107,6 +107,14 @@ class TestWebhookRouteProfileEntitlement:
     def test_surrounding_whitespace_is_tolerated(self):
         assert self._allows({"profile": " coder "}, "coder") is True
 
+    def test_legacy_mixed_case_profile_is_canonicalized(self):
+        assert self._allows({"profile": "Coder"}, "coder") is True
+        assert self._allows({"profiles": ["Research", "Coder"]}, "coder") is True
+
+    def test_invalid_or_reserved_profile_declarations_fail_closed(self):
+        for declared in ("Bad Name!", "hermes", ["Bad Name!"], ["hermes"]):
+            assert self._allows({"profiles": declared}, "coder") is False
+
     def test_unexpected_declaration_types_fail_closed(self):
         for declared in (7, {"coder": True}, None, [7], [None]):
             assert self._allows({"profiles": declared}, "coder") is False
