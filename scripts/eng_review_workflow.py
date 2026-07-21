@@ -74,6 +74,7 @@ _MAX_WORKFLOW_ARTIFACT_BYTES = 8 * 1024 * 1024
 _MAX_AUDIT_BYTES = 4 * 1024 * 1024
 _MAX_REVIEW_RANGE_COMMITS = 1024
 _MAX_REVIEW_RANGE_OBJECTS = 250000
+_MAX_REVIEW_OBJECT_LIST_BYTES = 64 * 1024 * 1024
 _REVIEW_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
 _REVIEW_TASKS_MAX = 64
 _CONTROL_PLANE_PATHS = (
@@ -981,14 +982,18 @@ def _materialize_candidate(
     if any(not _SHA_RE.fullmatch(parent) for parent in base_parents):
         raise ValueError("review base parent set is malformed")
     exclusions = tuple(f"^{parent}" for parent in base_parents)
-    graph_output = _git(
+    graph_bytes, _ = _git_stdout_bounded(
         operator_repo,
         "rev-list",
         "--parents",
         head_sha,
         *exclusions,
         executable=git_executable,
-    ).stdout.decode("ascii", errors="strict")
+        max_bytes=_MAX_REVIEW_OBJECT_LIST_BYTES,
+        retain=True,
+        limit_label="review commit range",
+    )
+    graph_output = graph_bytes.decode("ascii", errors="strict")
     graph: dict[str, tuple[str, ...]] = {}
     for line in graph_output.splitlines():
         parts = line.split()
@@ -1002,15 +1007,25 @@ def _materialize_candidate(
     ):
         raise ValueError("review commit range exceeds the bounded limit")
 
-    object_ids: set[str] = set(graph)
-    range_objects = _git(
+    boundary_parents = {
+        parent
+        for parents in graph.values()
+        for parent in parents
+        if parent not in graph
+    }
+    object_ids: set[str] = {*graph, *boundary_parents}
+    range_bytes, _ = _git_stdout_bounded(
         operator_repo,
         "rev-list",
         "--objects",
         head_sha,
         *exclusions,
         executable=git_executable,
-    ).stdout.decode("utf-8", errors="strict")
+        max_bytes=_MAX_REVIEW_OBJECT_LIST_BYTES,
+        retain=True,
+        limit_label="review object range",
+    )
+    range_objects = range_bytes.decode("utf-8", errors="strict")
     for line in range_objects.splitlines():
         object_id = line.split(" ", 1)[0]
         if not _SHA_RE.fullmatch(object_id):
@@ -1026,7 +1041,7 @@ def _materialize_candidate(
         if not _SHA_RE.fullmatch(root_tree):
             raise ValueError("review snapshot tree is malformed")
         object_ids.add(root_tree)
-        snapshot = _git(
+        snapshot, _ = _git_stdout_bounded(
             operator_repo,
             "ls-tree",
             "-r",
@@ -1035,17 +1050,23 @@ def _materialize_candidate(
             "--full-tree",
             revision,
             executable=git_executable,
-        ).stdout
+            max_bytes=_MAX_REVIEW_OBJECT_LIST_BYTES,
+            retain=True,
+            limit_label="review snapshot",
+        )
         for entry in (item for item in snapshot.split(b"\0") if item):
             try:
                 metadata, _path = entry.split(b"\t", 1)
-                _mode, _kind, raw_object_id = metadata.split()
+                _mode, kind, raw_object_id = metadata.split()
                 object_id = raw_object_id.decode("ascii", errors="strict")
             except (UnicodeDecodeError, ValueError) as error:
                 raise ValueError("review snapshot is malformed") from error
-            if not _SHA_RE.fullmatch(object_id):
+            if kind not in {b"blob", b"tree", b"commit"} or not _SHA_RE.fullmatch(
+                object_id
+            ):
                 raise ValueError("review snapshot is malformed")
-            object_ids.add(object_id)
+            if kind != b"commit":
+                object_ids.add(object_id)
     if len(object_ids) > _MAX_REVIEW_RANGE_OBJECTS:
         raise ValueError("review object range exceeds the bounded limit")
 
@@ -1060,14 +1081,9 @@ def _materialize_candidate(
     ).stdout.decode("ascii", errors="strict").strip()
     if not _SHA_RE.fullmatch(packed):
         raise ValueError("review object pack is malformed")
-    boundaries = sorted(
-        commit
-        for commit, parents in graph.items()
-        if any(parent not in graph for parent in parents)
-    )
-    if boundaries:
+    if boundary_parents:
         shallow = destination / ".git" / "shallow"
-        shallow.write_text("\n".join(boundaries) + "\n", encoding="ascii")
+        shallow.write_text("\n".join(sorted(boundary_parents)) + "\n", encoding="ascii")
         os.chmod(shallow, 0o400)
     _git(
         destination,
