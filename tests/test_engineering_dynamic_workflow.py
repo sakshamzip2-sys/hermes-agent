@@ -4,6 +4,8 @@ import shutil
 import signal
 import subprocess
 import sys
+
+import pytest
 import time
 from pathlib import Path
 
@@ -83,6 +85,11 @@ def test_engineering_runtime_launchers_are_operator_pinned():
     assert "<worktree>" not in eval_text
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="the sealed review launcher runs from a memfd (/proc/self/fd) and "
+    "manages cgroups — Linux-only runtime (NOTE(merge): targets the Maya VM)",
+)
 def test_engineering_runtime_launchers_accept_operator_git_worktrees(tmp_path: Path):
     tmp_path.chmod(0o700)
     seed = tmp_path / "seed"

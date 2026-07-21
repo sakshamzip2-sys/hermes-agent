@@ -1376,6 +1376,11 @@ def test_sigterm_unwinds_cleanup_and_kills_review_descendants(tmp_path: Path):
     assert not descendant.exists()
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="the sealed review launcher runs from a memfd (/proc/self/fd) and "
+    "manages cgroups — Linux-only runtime (NOTE(merge): targets the Maya VM)",
+)
 def test_claude_interruption_still_cleans_review_scope(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1414,6 +1419,11 @@ def test_claude_interruption_still_cleans_review_scope(
     assert len(cleaned) == 1
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="the sealed review launcher runs from a memfd (/proc/self/fd) and "
+    "manages cgroups — Linux-only runtime (NOTE(merge): targets the Maya VM)",
+)
 def test_claude_process_has_cgroup_limits_and_bounded_capture(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1452,6 +1462,11 @@ def test_claude_process_has_cgroup_limits_and_bounded_capture(
     assert "--fsize=17" in commands[0]
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="the sealed review launcher runs from a memfd (/proc/self/fd) and "
+    "manages cgroups — Linux-only runtime (NOTE(merge): targets the Maya VM)",
+)
 def test_claude_control_failure_fails_closed_after_process_group_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1495,6 +1510,11 @@ def test_claude_control_failure_fails_closed_after_process_group_fallback(
     assert killed == [(24680, signal.SIGKILL)]
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="the sealed review launcher runs from a memfd (/proc/self/fd) and "
+    "manages cgroups — Linux-only runtime (NOTE(merge): targets the Maya VM)",
+)
 def test_claude_cleanup_failure_does_not_mask_sigterm(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1551,6 +1571,11 @@ def test_candidate_cleanup_failure_does_not_mask_sigterm(
     assert raised.value is termination
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="the sealed review launcher runs from a memfd (/proc/self/fd) and "
+    "manages cgroups — Linux-only runtime (NOTE(merge): targets the Maya VM)",
+)
 def test_claude_control_failure_after_parent_exit_uses_direct_cgroup_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

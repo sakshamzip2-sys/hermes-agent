@@ -479,13 +479,28 @@ class TestStdinHelpers:
         supported path.
         """
         session = registry.spawn_local(
-            'python3 -c "import sys; print(sys.stdin.read().strip())"',
+            "python3 -c \"import sys; sys.stdout.write('PTY_READY\\n'); "
+            'sys.stdout.flush(); print(sys.stdin.read().strip())\"',
             cwd=str(tmp_path),
             use_pty=True,
+            # Isolate from the developer's real shell rc: a conda-heavy or
+            # broken ~/.bash_profile can hang the login shell (`bash -lc`)
+            # before python ever runs, eating the PTY input.
+            env_vars={"HOME": str(tmp_path)},
         )
 
         try:
-            time.sleep(0.5)
+            # NOTE(merge): a fixed 0.5s sleep raced slow interactive shell rc
+            # files (a conda-heavy ~/.zshrc takes >0.5s and swallows the PTY
+            # input typed before python starts reading). Handshake on a READY
+            # marker so stdin is only submitted once the child is listening.
+            ready_deadline = time.time() + 15
+            while time.time() < ready_deadline:
+                if "PTY_READY" in registry.poll(session.id).get("output_preview", ""):
+                    break
+                time.sleep(0.2)
+            else:
+                pytest.fail("PTY child never printed its READY marker")
             assert registry.submit_stdin(session.id, "hello")["status"] == "ok"
             assert registry.close_stdin(session.id)["status"] == "ok"
 
