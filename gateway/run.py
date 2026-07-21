@@ -9950,9 +9950,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # NOTE(merge): upstream's helper bound the SHARED session store and a
         # global topic-recovery fn. The fork serves independent profiles, so
         # both must stay profile-scoped or every profile would share one
-        # session store.
-        profile_bundle = self._profile_session_bundle_for_name(profile_name)
-        adapter.set_session_store(profile_bundle.session_store)
+        # session store. Fall back to the shared store when this gateway has
+        # no bundle for the profile — this runs inside the secondary-reconnect
+        # retry loop, where raising would spin forever instead of reconnecting.
+        try:
+            session_store = self._profile_session_bundle_for_name(
+                profile_name
+            ).session_store
+        except MultiplexConfigError:
+            session_store = self.session_store
+        adapter.set_session_store(session_store)
         adapter.set_busy_session_handler(self._handle_active_session_busy_message)
         adapter.set_topic_recovery_fn(
             self._make_profile_topic_recovery_fn(profile_name)
