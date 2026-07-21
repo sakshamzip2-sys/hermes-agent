@@ -3542,10 +3542,13 @@ class TestChatCompletionsAgentIncomplete:
             assert resp.status == 502
             data = await resp.json()
             assert data["error"]["code"] == "agent_incomplete"
-            # NOTE(merge): ebbfcfacc sanitizes terminal provider errors — the
-            # message is now a generic retry hint, never provider diagnostics
-            # (so "truncated" and transport details must NOT leak through).
+            # ebbfcfacc sanitizes terminal provider errors — the message is now a
+            # generic retry hint, never provider diagnostics (so "truncated" and
+            # transport details must NOT leak through). Exact value asserted plus
+            # the sanitization invariants.
             assert data["error"]["message"] == "The model request failed. Please retry shortly."
+            assert "retry" in data["error"]["message"].lower()
+            assert "truncated" not in data["error"]["message"].lower()
             assert data["error"]["hermes"]["partial"] is True
             assert data["error"]["hermes"]["failed"] is True
             assert resp.headers.get("X-OpenComputer-Completed") == "false"

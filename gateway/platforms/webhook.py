@@ -532,6 +532,9 @@ class WebhookAdapter(BasePlatformAdapter):
         Accepts a single ``profile`` string or a ``profiles`` list. A route that
         declares neither retains legacy unprefixed default-profile behavior.
         Any unexpected type fails closed.
+        A route's HMAC secret authenticates the ROUTE, not the profile, so a
+        stolen route secret can no longer reach a profile that route was never
+        granted. Existing single-profile deployments keep working unchanged.
         """
         from hermes_cli.profiles import normalize_profile_name, validate_profile_name
 
