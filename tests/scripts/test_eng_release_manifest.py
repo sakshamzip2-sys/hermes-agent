@@ -257,7 +257,6 @@ def test_runtime_bytecode_does_not_invalidate_signed_release(tmp_path: Path) -> 
     cache = package / "__pycache__"
     cache.mkdir()
     (cache / "module.cpython-311.pyc").write_bytes(b"\x00bytecode-after-activation")
-    (package / "stray.pyo").write_bytes(b"\x00legacy-optimized-bytecode")
     # `git status` against the embedded checkout refreshes these caches.
     (git_dir / "index").write_bytes(b"git-index-v2-refreshed")
     (git_dir / "logs").mkdir()
@@ -272,6 +271,16 @@ def test_runtime_bytecode_does_not_invalidate_signed_release(tmp_path: Path) -> 
     (git_dir / "index").write_bytes(b"git-index-v3-refreshed-again")
     (cache / "module.cpython-311.pyc").write_bytes(b"\x00recompiled")
     assert manifest.tree_sha256(release) == stable
+
+    # Bytecode outside __pycache__ can be an intentionally importable
+    # sourceless module, so it remains signed release content.
+    planted_bytecode = package / "planted.pyc"
+    planted_bytecode.write_bytes(b"\x00importable-sourceless-bytecode")
+    with pytest.raises(
+        manifest.ReleaseIntegrityMismatch, match="release tree digest mismatch"
+    ):
+        _verify()
+    planted_bytecode.unlink()
 
     # A planted git hook is NOT a regenerable cache and must still be caught.
     (git_dir / "hooks" / "pre-commit").write_text(
