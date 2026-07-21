@@ -768,7 +768,7 @@ def test_operator_source_preserves_candidate_ancestry(tmp_path: Path) -> None:
         check=True,
     )
     commits = []
-    for value in ("control", "middle", "candidate"):
+    for value in ("pre-control", "control", "middle", "candidate"):
         (repo / "value").write_text(value, encoding="ascii")
         subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
         subprocess.run(["git", "-C", str(repo), "commit", "-qm", value], check=True)
@@ -783,7 +783,7 @@ def test_operator_source_preserves_candidate_ancestry(tmp_path: Path) -> None:
 
     operator_source = tmp_path / "operator-source"
     release._materialize_operator_source(
-        repo, commits[0], commits[2], operator_source
+        repo, commits[1], commits[3], operator_source
     )
 
     assert subprocess.run(
@@ -791,7 +791,7 @@ def test_operator_source_preserves_candidate_ancestry(tmp_path: Path) -> None:
         check=True,
         capture_output=True,
         text=True,
-    ).stdout.strip() == commits[0]
+    ).stdout.strip() == commits[1]
     assert subprocess.run(
         [
             "git",
@@ -799,11 +799,121 @@ def test_operator_source_preserves_candidate_ancestry(tmp_path: Path) -> None:
             str(operator_source),
             "merge-base",
             "--is-ancestor",
-            commits[0],
-            commits[2],
+            commits[1],
+            commits[3],
         ],
         check=False,
     ).returncode == 0
+    assert subprocess.run(
+        ["git", "-C", str(operator_source), "cat-file", "-e", commits[0]],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode != 0
+
+
+def test_operator_source_rejects_unbounded_control_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(release, "MAX_REVIEW_CONTROL_COMMITS", 1)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    commits = []
+    for value in ("control", "middle", "candidate"):
+        (repo / "value").write_text(value, encoding="ascii")
+        subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", value], check=True)
+        commits.append(
+            subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
+
+    with pytest.raises(RuntimeError, match="ancestry exceeds"):
+        release._materialize_operator_source(
+            repo, commits[0], commits[2], tmp_path / "operator-source"
+        )
+
+
+def test_operator_source_excludes_pre_control_history_across_merge(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    branch = subprocess.run(
+        ["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "base").write_text("pre-control\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "base"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "pre-control"], check=True)
+    pre_control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "control").write_text("control\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "control"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "control"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "-C", str(repo), "checkout", "-qb", "side", pre_control], check=True
+    )
+    (repo / "side").write_text("side\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "side"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "side"], check=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", branch], check=True)
+    (repo / "main").write_text("main\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "main"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "merge", "--no-ff", "-qm", "candidate", "side"],
+        check=True,
+    )
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    operator_source = tmp_path / "operator-source"
+    release._materialize_operator_source(repo, control, candidate, operator_source)
+
+    assert subprocess.run(
+        ["git", "-C", str(operator_source), "merge-base", "--is-ancestor", control, candidate],
+        check=False,
+    ).returncode == 0
+    assert subprocess.run(
+        ["git", "-C", str(operator_source), "cat-file", "-e", pre_control],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode != 0
 
 
 def test_deployment_lock_is_exclusive_and_rejects_symlink(tmp_path: Path) -> None:

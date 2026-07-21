@@ -109,6 +109,8 @@ PROFILE_SKILLS = {
     "engineering-ops": ("eng-deploy", "eng-monitor", "eng-incident"),
 }
 REVIEW_RUNTIME_SCHEMA_VERSION = 1
+MAX_REVIEW_CONTROL_COMMITS = 1024
+MAX_REVIEW_CONTROL_OBJECTS = 250000
 REVIEW_CONTROL_PLANE_PATHS = (
     "plugins/__init__.py",
     "plugins/oc_orchestrator/__init__.py",
@@ -986,20 +988,129 @@ def _copy_profile_tree(source: Path, destination: Path) -> None:
 def _materialize_operator_source(
     repo: Path, control_commit: str, candidate_commit: str, destination: Path
 ) -> None:
-    destination.mkdir(mode=0o755)
-    _run_git(["init", "--quiet", os.fspath(destination)])
-    _run_git(
+    parent_output = _run_git(
         [
             "-C",
-            os.fspath(destination),
-            "fetch",
-            "--quiet",
-            "--no-tags",
             os.fspath(repo),
+            "show",
+            "-s",
+            "--format=%P",
             control_commit,
+        ],
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    control_parents = parent_output.split() if parent_output else []
+    if any(not re.fullmatch(r"[0-9a-f]{40}", parent) for parent in control_parents):
+        raise RuntimeError("review control parent set is invalid")
+    exclusions = [f"^{parent}" for parent in control_parents]
+    graph_output = _run_git(
+        [
+            "-C",
+            os.fspath(repo),
+            "rev-list",
+            "--parents",
             candidate_commit,
-        ]
+            *exclusions,
+        ],
+        capture_output=True,
+        text=True,
+    ).stdout
+    graph: dict[str, tuple[str, ...]] = {}
+    for line in graph_output.splitlines():
+        parts = line.split()
+        if not parts or any(not re.fullmatch(r"[0-9a-f]{40}", value) for value in parts):
+            raise RuntimeError("review control commit range is invalid")
+        graph[parts[0]] = tuple(parts[1:])
+    if (
+        control_commit not in graph
+        or candidate_commit not in graph
+        or not 0 < len(graph) <= MAX_REVIEW_CONTROL_COMMITS
+    ):
+        raise RuntimeError("review control ancestry exceeds the release bound")
+
+    destination.mkdir(mode=0o755)
+    _run_git(["init", "--quiet", os.fspath(destination)])
+    object_ids: set[str] = set(graph)
+    range_objects = _run_git(
+        [
+            "-C",
+            os.fspath(repo),
+            "rev-list",
+            "--objects",
+            candidate_commit,
+            *exclusions,
+        ],
+        capture_output=True,
+        text=True,
+    ).stdout
+    for line in range_objects.splitlines():
+        object_id = line.split(" ", 1)[0]
+        if not re.fullmatch(r"[0-9a-f]{40}", object_id):
+            raise RuntimeError("review control object range is invalid")
+        object_ids.add(object_id)
+    for revision in (control_commit, candidate_commit):
+        root_tree = _run_git(
+            ["-C", os.fspath(repo), "rev-parse", f"{revision}^{{tree}}"],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", root_tree):
+            raise RuntimeError("review control snapshot tree is invalid")
+        object_ids.add(root_tree)
+        snapshot = _run_git(
+            [
+                "-C",
+                os.fspath(repo),
+                "ls-tree",
+                "-r",
+                "-t",
+                "-z",
+                "--full-tree",
+                revision,
+            ],
+            capture_output=True,
+        ).stdout
+        for entry in (item for item in snapshot.split(b"\0") if item):
+            try:
+                metadata, _path = entry.split(b"\t", 1)
+                _mode, _kind, raw_object_id = metadata.split()
+                object_id = raw_object_id.decode("ascii", errors="strict")
+            except (UnicodeDecodeError, ValueError) as error:
+                raise RuntimeError("review control snapshot is invalid") from error
+            if not re.fullmatch(r"[0-9a-f]{40}", object_id):
+                raise RuntimeError("review control snapshot is invalid")
+            object_ids.add(object_id)
+    if len(object_ids) > MAX_REVIEW_CONTROL_OBJECTS:
+        raise RuntimeError("review control object range exceeds the release bound")
+    pack_root = destination / ".git" / "objects" / "pack" / "review"
+    packed = subprocess.run(
+        [
+            os.fspath(GIT_BIN),
+            *_TRUSTED_GIT_OPTIONS,
+            "-C",
+            os.fspath(repo),
+            "pack-objects",
+            "--quiet",
+            os.fspath(pack_root),
+        ],
+        input=("\n".join(sorted(object_ids)) + "\n").encode("ascii"),
+        capture_output=True,
+        env=_git_env(),
+        timeout=120,
+        check=True,
+    ).stdout.decode("ascii", errors="strict").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", packed):
+        raise RuntimeError("review control object pack is invalid")
+    boundaries = sorted(
+        commit
+        for commit, parents in graph.items()
+        if any(parent not in graph for parent in parents)
     )
+    if boundaries:
+        shallow = destination / ".git" / "shallow"
+        shallow.write_text("\n".join(boundaries) + "\n", encoding="ascii")
+        os.chmod(shallow, 0o400)
     _run_git(
         [
             "-C",

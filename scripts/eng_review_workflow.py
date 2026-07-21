@@ -72,6 +72,8 @@ _MAX_DIFF_BYTES = 64 * 1024 * 1024
 _MAX_CLAUDE_STREAM_BYTES = 16 * 1024 * 1024
 _MAX_WORKFLOW_ARTIFACT_BYTES = 8 * 1024 * 1024
 _MAX_AUDIT_BYTES = 4 * 1024 * 1024
+_MAX_REVIEW_RANGE_COMMITS = 1024
+_MAX_REVIEW_RANGE_OBJECTS = 250000
 _REVIEW_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
 _REVIEW_TASKS_MAX = 64
 _CONTROL_PLANE_PATHS = (
@@ -945,6 +947,7 @@ def _validate_expected_spec_digest(manifest: dict[str, Any], expected: str) -> N
 
 def _materialize_candidate(
     operator_repo: Path,
+    base_sha: str,
     head_sha: str,
     destination: Path,
     *,
@@ -954,9 +957,10 @@ def _materialize_candidate(
 
     A real checkout can execute repository-local clean/smudge/process filters.
     A registered worktree also mutates ``operator_repo/.git/worktrees``, which
-    invalidates a signed release while a review is running. Fetching fixed
-    objects into an independent repository avoids both hazards; the reviewer
-    has no filesystem tools and the narrow Git facade only needs object access.
+    invalidates a signed release while a review is running. This independent
+    repository contains an exact pack for the validated base-to-head range and
+    the full base snapshot, so it neither depends on mutable source objects nor
+    copies history older than the review boundary.
     """
     destination.mkdir(mode=0o700)
     _git(
@@ -965,15 +969,106 @@ def _materialize_candidate(
         "--quiet",
         executable=git_executable,
     )
-    _git(
-        destination,
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        os.fspath(operator_repo),
-        head_sha,
+    parent_output = _git(
+        operator_repo,
+        "show",
+        "-s",
+        "--format=%P",
+        base_sha,
         executable=git_executable,
+    ).stdout.decode("utf-8", errors="strict").strip()
+    base_parents = parent_output.split() if parent_output else []
+    if any(not _SHA_RE.fullmatch(parent) for parent in base_parents):
+        raise ValueError("review base parent set is malformed")
+    exclusions = tuple(f"^{parent}" for parent in base_parents)
+    graph_output = _git(
+        operator_repo,
+        "rev-list",
+        "--parents",
+        head_sha,
+        *exclusions,
+        executable=git_executable,
+    ).stdout.decode("ascii", errors="strict")
+    graph: dict[str, tuple[str, ...]] = {}
+    for line in graph_output.splitlines():
+        parts = line.split()
+        if not parts or any(not _SHA_RE.fullmatch(value) for value in parts):
+            raise ValueError("review commit range is malformed")
+        graph[parts[0]] = tuple(parts[1:])
+    if (
+        base_sha not in graph
+        or head_sha not in graph
+        or not 0 < len(graph) <= _MAX_REVIEW_RANGE_COMMITS
+    ):
+        raise ValueError("review commit range exceeds the bounded limit")
+
+    object_ids: set[str] = set(graph)
+    range_objects = _git(
+        operator_repo,
+        "rev-list",
+        "--objects",
+        head_sha,
+        *exclusions,
+        executable=git_executable,
+    ).stdout.decode("utf-8", errors="strict")
+    for line in range_objects.splitlines():
+        object_id = line.split(" ", 1)[0]
+        if not _SHA_RE.fullmatch(object_id):
+            raise ValueError("review object range is malformed")
+        object_ids.add(object_id)
+    for revision in (base_sha, head_sha):
+        root_tree = _git(
+            operator_repo,
+            "rev-parse",
+            f"{revision}^{{tree}}",
+            executable=git_executable,
+        ).stdout.decode("ascii", errors="strict").strip()
+        if not _SHA_RE.fullmatch(root_tree):
+            raise ValueError("review snapshot tree is malformed")
+        object_ids.add(root_tree)
+        snapshot = _git(
+            operator_repo,
+            "ls-tree",
+            "-r",
+            "-t",
+            "-z",
+            "--full-tree",
+            revision,
+            executable=git_executable,
+        ).stdout
+        for entry in (item for item in snapshot.split(b"\0") if item):
+            try:
+                metadata, _path = entry.split(b"\t", 1)
+                _mode, _kind, raw_object_id = metadata.split()
+                object_id = raw_object_id.decode("ascii", errors="strict")
+            except (UnicodeDecodeError, ValueError) as error:
+                raise ValueError("review snapshot is malformed") from error
+            if not _SHA_RE.fullmatch(object_id):
+                raise ValueError("review snapshot is malformed")
+            object_ids.add(object_id)
+    if len(object_ids) > _MAX_REVIEW_RANGE_OBJECTS:
+        raise ValueError("review object range exceeds the bounded limit")
+
+    pack_root = destination / ".git" / "objects" / "pack" / "review"
+    packed = _git(
+        operator_repo,
+        "pack-objects",
+        "--quiet",
+        os.fspath(pack_root),
+        executable=git_executable,
+        input_bytes=("\n".join(sorted(object_ids)) + "\n").encode("ascii"),
+    ).stdout.decode("ascii", errors="strict").strip()
+    if not _SHA_RE.fullmatch(packed):
+        raise ValueError("review object pack is malformed")
+    boundaries = sorted(
+        commit
+        for commit, parents in graph.items()
+        if any(parent not in graph for parent in parents)
     )
+    if boundaries:
+        shallow = destination / ".git" / "shallow"
+        shallow.write_text("\n".join(boundaries) + "\n", encoding="ascii")
+        os.chmod(shallow, 0o400)
     _git(
         destination,
         "update-ref",
@@ -985,6 +1080,19 @@ def _materialize_candidate(
     checked_out = _resolve_commit(destination, "HEAD", git_executable=git_executable)
     if checked_out != head_sha:
         raise ValueError("candidate checkout HEAD does not match the bound head")
+    if (
+        _git(
+            destination,
+            "merge-base",
+            "--is-ancestor",
+            base_sha,
+            head_sha,
+            check=False,
+            executable=git_executable,
+        ).returncode
+        != 0
+    ):
+        raise ValueError("candidate object repository lost the reviewed ancestry")
     if {entry.name for entry in destination.iterdir()} != {".git"}:
         raise ValueError("candidate object worktree unexpectedly contains checked-out files")
     return destination
@@ -2431,6 +2539,7 @@ def main() -> int:
                 # review-influence hole.
                 _materialize_candidate(
                     repo,
+                    manifest["base"],
                     manifest["head"],
                     candidate_repo,
                     git_executable=runtime.git_executable,

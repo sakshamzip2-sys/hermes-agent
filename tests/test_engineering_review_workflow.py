@@ -843,7 +843,7 @@ def test_materialized_candidate_excludes_malicious_ignored_operator_file(
     )
 
     destination = tmp_path / "candidate"
-    _materialize_candidate(repo, manifest["head"], destination)
+    _materialize_candidate(repo, manifest["base"], manifest["head"], destination)
     try:
         assert {entry.name for entry in destination.iterdir()} == {".git"}
         assert not (destination / "SPEC.md").exists()
@@ -855,10 +855,10 @@ def test_materialized_candidate_excludes_malicious_ignored_operator_file(
 
 
 def test_materialized_candidate_has_only_git_binding_and_matches_bound_head(tmp_path: Path):
-    repo, _base, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     destination = tmp_path / "candidate"
 
-    _materialize_candidate(repo, head, destination)
+    _materialize_candidate(repo, base, head, destination)
     try:
         assert _git(destination, "rev-parse", "HEAD") == head
         assert {entry.name for entry in destination.iterdir()} == {".git"}
@@ -866,8 +866,41 @@ def test_materialized_candidate_has_only_git_binding_and_matches_bound_head(tmp_
         _remove_candidate(repo, destination)
 
 
+def test_materialized_candidate_reuses_operator_objects_without_copying_history(
+    tmp_path: Path,
+):
+    repo, base, head = _repo(tmp_path)
+    destination = tmp_path / "candidate"
+
+    _materialize_candidate(repo, base, head, destination)
+    try:
+        assert not (destination / ".git" / "objects" / "info" / "alternates").exists()
+        assert list((destination / ".git" / "objects" / "pack").glob("*.pack"))
+        assert _git(destination, "rev-parse", "HEAD") == head
+        _git(repo, "reset", "--hard", base)
+        _git(repo, "reflog", "expire", "--expire=now", "--all")
+        _git(repo, "gc", "--prune=now")
+        assert _git(destination, "cat-file", "-e", f"{head}^{{commit}}") == ""
+    finally:
+        _remove_candidate(repo, destination)
+
+
+def test_materialized_candidate_supports_trusted_linked_worktree(tmp_path: Path):
+    repo, base, head = _repo(tmp_path)
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", "--detach", str(linked), head)
+    destination = tmp_path / "candidate"
+
+    _materialize_candidate(linked, base, head, destination)
+    try:
+        assert not (destination / ".git" / "objects" / "info" / "alternates").exists()
+        assert _git(destination, "rev-parse", "HEAD") == head
+    finally:
+        _remove_candidate(linked, destination)
+
+
 def test_materialized_candidate_never_mutates_operator_git_metadata(tmp_path: Path):
-    repo, _base, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
 
     def git_metadata() -> dict[str, bytes]:
         return {
@@ -878,7 +911,7 @@ def test_materialized_candidate_never_mutates_operator_git_metadata(tmp_path: Pa
 
     before = git_metadata()
     destination = tmp_path / "candidate"
-    _materialize_candidate(repo, head, destination)
+    _materialize_candidate(repo, base, head, destination)
     try:
         assert git_metadata() == before
         assert not (repo / ".git" / "worktrees").exists()
@@ -891,7 +924,7 @@ def test_materialized_candidate_does_not_run_repository_checkout_filter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    repo, _base, _head = _repo(tmp_path)
+    repo, base, _head = _repo(tmp_path)
     marker = tmp_path / "smudge-ran"
     helper = tmp_path / "hostile-smudge"
     helper.write_text(
@@ -908,7 +941,7 @@ def test_materialized_candidate_does_not_run_repository_checkout_filter(
     monkeypatch.setenv("OC_REVIEW_ATTESTATION_KEY", "must-not-reach-filter")
 
     destination = tmp_path / "candidate"
-    _materialize_candidate(repo, head, destination)
+    _materialize_candidate(repo, base, head, destination)
     try:
         assert {entry.name for entry in destination.iterdir()} == {".git"}
         assert not marker.exists()
@@ -991,7 +1024,7 @@ def test_candidate_cannot_execute_its_own_review_control_plane(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    repo, _base, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     monkeypatch.setattr(review_workflow_module, "_CONTROL_PLANE_PATHS", ("base.txt",))
     executable = Path(sys.executable).resolve()
     runtime = ReviewRuntime(
@@ -1128,12 +1161,12 @@ def test_materialized_candidate_ignores_operator_worktree_modifications(
     tmp_path: Path,
 ):
     """Uncommitted operator edits never reach the reviewer-visible candidate."""
-    repo, _base, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     # Operator worktree gets a local, uncommitted modification to a tracked file.
     (repo / "change-0.txt").write_text("TAMPERED BY OPERATOR\n", encoding="utf-8")
 
     destination = tmp_path / "candidate"
-    _materialize_candidate(repo, head, destination)
+    _materialize_candidate(repo, base, head, destination)
     try:
         assert {entry.name for entry in destination.iterdir()} == {".git"}
         assert not (destination / "change-0.txt").exists()
@@ -1142,10 +1175,10 @@ def test_materialized_candidate_ignores_operator_worktree_modifications(
 
 
 def test_remove_candidate_drops_independent_repo_and_is_idempotent(tmp_path: Path):
-    repo, _base, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     destination = tmp_path / "candidate"
 
-    _materialize_candidate(repo, head, destination)
+    _materialize_candidate(repo, base, head, destination)
     _remove_candidate(repo, destination)
     assert not destination.exists()
 
@@ -1157,9 +1190,9 @@ def test_remove_candidate_fails_closed_when_removal_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    repo, _base, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     destination = tmp_path / "candidate"
-    _materialize_candidate(repo, head, destination)
+    _materialize_candidate(repo, base, head, destination)
     real_rmtree = review_workflow_module.shutil.rmtree
     monkeypatch.setattr(
         review_workflow_module.shutil,
@@ -1177,9 +1210,9 @@ def test_remove_candidate_rejects_and_unlinks_replacement_symlink(
     tmp_path: Path,
     dangling: bool,
 ):
-    repo, _base, head = _repo(tmp_path)
+    repo, base, head = _repo(tmp_path)
     destination = tmp_path / "candidate"
-    _materialize_candidate(repo, head, destination)
+    _materialize_candidate(repo, base, head, destination)
     shutil.rmtree(destination)
     target = tmp_path / "replacement-target"
     if not dangling:
