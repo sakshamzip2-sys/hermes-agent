@@ -3542,7 +3542,11 @@ class TestChatCompletionsAgentIncomplete:
             assert resp.status == 502
             data = await resp.json()
             assert data["error"]["code"] == "agent_incomplete"
-            assert "truncated" in data["error"]["message"].lower()
+            # NOTE(merge): ebbfcfacc sanitizes terminal provider errors — the
+            # message is now a generic retry hint, never provider diagnostics
+            # (so "truncated" and transport details must NOT leak through).
+            assert "retry" in data["error"]["message"].lower()
+            assert "truncated" not in data["error"]["message"].lower()
             assert data["error"]["hermes"]["partial"] is True
             assert data["error"]["hermes"]["failed"] is True
             assert resp.headers.get("X-OpenComputer-Completed") == "false"
@@ -4368,11 +4372,23 @@ class TestListSessionsAgentScoping:
         app.router.add_get("/api/sessions", adapter._handle_list_sessions)
         return app
 
+    @staticmethod
+    def _stub_shared_db(adapter, monkeypatch, shared):
+        # NOTE(merge): the list handler now resolves the shared db via
+        # upstream's async single-flight init (_ensure_session_db_async),
+        # which bypasses the sync _ensure_session_db — stub both.
+        monkeypatch.setattr(adapter, "_ensure_session_db", lambda: shared)
+
+        async def _async_db():
+            return shared
+
+        monkeypatch.setattr(adapter, "_ensure_session_db_async", _async_db)
+
     @pytest.mark.asyncio
     async def test_header_routes_to_profile_db(self, adapter, monkeypatch):
         shared = self._fake_db("SHARED")
         profile = self._fake_db("PROFILE-finance")
-        monkeypatch.setattr(adapter, "_ensure_session_db", lambda: shared)
+        self._stub_shared_db(adapter, monkeypatch, shared)
         monkeypatch.setattr(
             adapter, "_get_agent_profile_db",
             lambda slug: profile if slug == "finance" else None,
@@ -4391,7 +4407,7 @@ class TestListSessionsAgentScoping:
     @pytest.mark.asyncio
     async def test_no_header_uses_shared_db(self, adapter, monkeypatch):
         shared = self._fake_db("SHARED")
-        monkeypatch.setattr(adapter, "_ensure_session_db", lambda: shared)
+        self._stub_shared_db(adapter, monkeypatch, shared)
         monkeypatch.setattr(adapter, "_get_agent_profile_db", lambda slug: None)
         monkeypatch.setattr(adapter, "_session_response", lambda s: s)
         async with TestClient(TestServer(self._app(adapter))) as cli:
