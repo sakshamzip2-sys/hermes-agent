@@ -1090,8 +1090,19 @@ def _stage_profile_payload(
         _copy_profile_tree(source, destination)
     runtime = payload_root / "engineering" / "runtime"
     runtime.mkdir(parents=True)
-    for name in ("eng_review_workflow", "eng_eval"):
-        source = worktree / "profile_templates" / "engineering" / "runtime" / name
+    runtime_sources = {
+        "eng_review_workflow": operator_root
+        / "profile_templates"
+        / "engineering"
+        / "runtime"
+        / "eng_review_workflow",
+        "eng_eval": worktree
+        / "profile_templates"
+        / "engineering"
+        / "runtime"
+        / "eng_eval",
+    }
+    for name, source in runtime_sources.items():
         destination = runtime / name
         _copy_approved_artifact(source, destination, _sha256(source))
         os.chmod(destination, 0o555)

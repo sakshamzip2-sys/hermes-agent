@@ -526,8 +526,16 @@ def test_profile_payload_staging_is_hermetic_and_release_bound(tmp_path: Path) -
         ],
         check=True,
     )
-    (operator_root / "README").write_text("approved control\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(operator_root), "add", "README"], check=True)
+    control_launcher = (
+        operator_root
+        / "profile_templates"
+        / "engineering"
+        / "runtime"
+        / "eng_review_workflow"
+    )
+    control_launcher.parent.mkdir(parents=True)
+    control_launcher.write_text("approved control launcher\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(operator_root), "add", "."], check=True)
     subprocess.run(
         ["git", "-C", str(operator_root), "commit", "-qm", "approved control"],
         check=True,
@@ -562,6 +570,14 @@ def test_profile_payload_staging_is_hermetic_and_release_bound(tmp_path: Path) -
     assert metadata["operator_root"] == str(operator_root)
     assert metadata["python_executable"] == str(release_python)
     assert "profile_roots" not in metadata
+    assert (runtime / "eng_review_workflow").read_bytes() == control_launcher.read_bytes()
+    assert (runtime / "eng_review_workflow").read_bytes() != (
+        ROOT
+        / "profile_templates"
+        / "engineering"
+        / "runtime"
+        / "eng_review_workflow"
+    ).read_bytes()
 
 
 def test_review_control_commit_must_be_a_strict_ancestor(tmp_path: Path) -> None:
@@ -2723,6 +2739,13 @@ def test_prepare_builds_lock_bound_runtime_at_its_final_path(
     assert metadata["operator_root"] == str(operator_source)
     assert metadata["approved_control_plane_commit"] == expected_control_commit
     assert metadata["python_executable"] == str(python)
+    assert (runtime / "eng_review_workflow").read_bytes() == (
+        operator_source
+        / "profile_templates"
+        / "engineering"
+        / "runtime"
+        / "eng_review_workflow"
+    ).read_bytes()
     manifest_path = final_release / release.release_manifest.MANIFEST_NAME
     assert manifest_path.is_file()
     assert all(
