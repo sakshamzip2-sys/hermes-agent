@@ -849,6 +849,7 @@ def _validate_review_control_commit(
 
 def _validate_prepare(args: argparse.Namespace) -> tuple[Path, Path]:
     _validate_artifact(args)
+    _assert_secure_owned_path(args.repo, directory=True)
     _validate_review_control_commit(
         args.repo, args.review_control_commit, args.commit
     )
@@ -858,7 +859,6 @@ def _validate_prepare(args: argparse.Namespace) -> tuple[Path, Path]:
         source_venv / "pyvenv.cfg"
     ).is_file():
         raise SystemExit("release: source Python must be the canonical venv bin/python path")
-    _assert_secure_owned_path(args.repo, directory=True)
     _assert_secure_owned_path(source_venv, directory=True)
     _assert_secure_owned_path(args.uv_bin, directory=False)
     if not args.uv_bin.is_absolute() or not os.access(args.uv_bin, os.X_OK):

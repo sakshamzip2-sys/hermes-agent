@@ -568,7 +568,10 @@ def test_review_control_commit_must_be_a_strict_ancestor(tmp_path: Path) -> None
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        check=True,
+    )
     subprocess.run(
         ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
         check=True,
