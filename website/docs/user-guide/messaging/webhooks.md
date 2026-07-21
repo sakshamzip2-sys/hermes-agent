@@ -80,6 +80,7 @@ Routes define how different webhook sources are handled. Each route is a named e
 |----------|----------|-------------|
 | `events` | No | List of event types to accept (e.g. `["pull_request"]`). If empty, all events are accepted. Event type is read from `X-GitHub-Event`, `X-GitLab-Event`, or `event_type` in the payload. |
 | `secret` | **Yes** | HMAC secret for signature validation. Falls back to the global `secret` if not set on the route. Set to `"INSECURE_NO_AUTH"` for testing only (skips validation). |
+| `profiles` | No | Profiles this route may target through a `/p/<profile>/webhooks/<route>` URL when [gateway multiplexing](/user-guide/multi-profile-gateways) is enabled. A prefixed request is rejected unless the route explicitly names that profile; unprefixed requests are unchanged. A single legacy `profile` string is also accepted. |
 | `prompt` | No | Template string with dot-notation payload access (e.g. `{pull_request.title}`). If omitted, the full JSON payload is dumped into the prompt. Payload fields are untrusted — see [Authenticated does not mean trusted](#authenticated-does-not-mean-trusted). |
 | `filters` | No | Declarative payload filters evaluated after auth/body/event filtering and before agent or direct delivery work. Non-matches return `{"status":"ignored","reason":"filter"}` with HTTP 200. |
 | `script` | No | Filter/transform script under `~/.hermes/scripts/`. The webhook payload is passed as JSON on stdin. JSON object stdout replaces the payload before templating; text stdout is exposed as `script_output`; empty stdout, `[SILENT]`, or a nonzero exit code ignores the webhook. |
@@ -404,13 +405,17 @@ In addition to static routes in `config.yaml`, you can create webhook subscripti
 ```bash
 opencomputer webhook subscribe github-issues \
   --events "issues" \
+  --profiles "coder,reviewer" \
   --prompt "New issue #{issue.number}: {issue.title}\nBy: {issue.user.login}\n\n{issue.body}" \
   --deliver telegram \
   --deliver-chat-id "-100123456789" \
   --description "Triage new GitHub issues"
 ```
 
-This returns the webhook URL and an auto-generated HMAC secret. Configure your service to POST to that URL.
+This returns the unprefixed webhook URL, one URL for each profile named by
+`--profiles`, and an auto-generated HMAC secret. Configure your service to POST
+to the appropriate URL. Profile URLs work only when gateway multiplexing is
+enabled; the route's profile list is the authorization boundary for those URLs.
 
 ### List subscriptions
 
@@ -436,7 +441,7 @@ opencomputer webhook test github-issues --payload '{"issue": {"number": 42, "tit
 - Subscriptions are stored in `~/.hermes/webhook_subscriptions.json`
 - The webhook adapter hot-reloads this file on each incoming request (mtime-gated, negligible overhead)
 - Static routes from `config.yaml` always take precedence over dynamic ones with the same name
-- Dynamic subscriptions use the same route format and capabilities as static routes (events, prompt templates, skills, delivery)
+- Dynamic subscriptions use the same route format and capabilities as static routes (events, profile authorization, prompt templates, skills, delivery)
 - No gateway restart required — subscribe and it's immediately live
 
 ### Agent-driven subscriptions

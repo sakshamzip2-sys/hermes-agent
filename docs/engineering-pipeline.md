@@ -95,9 +95,11 @@ The release path has four distinct operator-controlled phases:
    incomplete binding; a clean failure consumes it. An exact retry may resume the same incomplete
    binding; after success, the durable completion record makes that token a refused replay.
 
-The root launcher verifies the manifest signature, complete release-tree digest, runtime config
+The root launcher verifies the manifest signature, the release-tree digest, runtime config
 digests, and installed control-file digests on every service start before executing the release's
-own Python. Caller-selected trust anchors and systemctl paths are refused.
+own Python. The tree digest excludes only regenerable Git checkout caches (such as the index,
+reflogs, and lock files); Git objects, refs, hooks, importable content, and all other release files
+remain covered. Caller-selected trust anchors and systemctl paths are refused.
 
 The pre-Bash launcher can clear inherited startup variables before Bash begins, but no script can
 sanitize the environment used by the dynamic loader that starts its own interpreter. This boundary

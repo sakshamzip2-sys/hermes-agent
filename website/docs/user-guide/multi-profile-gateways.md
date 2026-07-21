@@ -155,6 +155,10 @@ Port-binding platforms covered by this rule: `webhook`, `api_server`,
 any of these **only on the default profile**; every profile is reachable through
 its `/p/<profile>/` prefix.
 
+For webhook routes, the prefix alone does not grant access: the route must also
+name the target in its `profiles` list (or legacy `profile` string), otherwise
+the request returns `403`. See [Webhooks: Configuring Routes](./messaging/webhooks.md#configuring-routes).
+
 #### 3. Per-credential platforms still need their own token per profile
 
 Polling/connection platforms (Telegram, Discord, Slack, Matrix, Signal, …) work
