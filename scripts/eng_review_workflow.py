@@ -75,6 +75,7 @@ _MAX_AUDIT_BYTES = 4 * 1024 * 1024
 _MAX_REVIEW_RANGE_COMMITS = 1024
 _MAX_REVIEW_RANGE_OBJECTS = 250000
 _MAX_REVIEW_OBJECT_LIST_BYTES = 64 * 1024 * 1024
+_MAX_REVIEW_PACK_BYTES = 512 * 1024 * 1024
 _REVIEW_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
 _REVIEW_TASKS_MAX = 64
 _CONTROL_PLANE_PATHS = (
@@ -575,6 +576,69 @@ def _git(
     return result
 
 
+def _limit_review_pack_file() -> None:
+    import resource
+
+    soft_cap, hard_cap = resource.getrlimit(resource.RLIMIT_FSIZE)
+    bounded = _MAX_REVIEW_PACK_BYTES
+    if soft_cap != resource.RLIM_INFINITY:
+        bounded = min(bounded, soft_cap)
+    if hard_cap != resource.RLIM_INFINITY:
+        bounded = min(bounded, hard_cap)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (bounded, hard_cap))
+
+
+def _clear_review_pack_directory(pack_directory: Path) -> None:
+    for path in pack_directory.iterdir():
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+
+
+def _pack_review_objects(
+    operator_repo: Path,
+    pack_root: Path,
+    object_ids: set[str],
+    *,
+    git_executable: str | Path,
+) -> str:
+    pack_directory = pack_root.parent
+    try:
+        result = subprocess.run(
+            (
+                os.fspath(git_executable),
+                *_TRUSTED_GIT_OPTIONS,
+                "pack-objects",
+                "--quiet",
+                os.fspath(pack_root),
+            ),
+            cwd=operator_repo,
+            input=("\n".join(sorted(object_ids)) + "\n").encode("ascii"),
+            capture_output=True,
+            env=_git_env(),
+            timeout=120,
+            preexec_fn=_limit_review_pack_file,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise ValueError("review object pack exceeds the bounded size limit")
+        total_bytes = sum(
+            path.stat().st_size
+            for path in pack_directory.iterdir()
+            if path.is_file() and not path.is_symlink()
+        )
+        if total_bytes > _MAX_REVIEW_PACK_BYTES:
+            raise ValueError("review object pack exceeds the bounded size limit")
+        packed = result.stdout.decode("ascii", errors="strict").strip()
+        if not _SHA_RE.fullmatch(packed):
+            raise ValueError("review object pack is malformed")
+        return packed
+    except BaseException:
+        _clear_review_pack_directory(pack_directory)
+        raise
+
+
 def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
     if process.poll() is None:
         process.kill()
@@ -1059,16 +1123,12 @@ def _materialize_candidate(
         raise ValueError("review object range exceeds the bounded limit")
 
     pack_root = destination / ".git" / "objects" / "pack" / "review"
-    packed = _git(
+    _pack_review_objects(
         operator_repo,
-        "pack-objects",
-        "--quiet",
-        os.fspath(pack_root),
-        executable=git_executable,
-        input_bytes=("\n".join(sorted(object_ids)) + "\n").encode("ascii"),
-    ).stdout.decode("ascii", errors="strict").strip()
-    if not _SHA_RE.fullmatch(packed):
-        raise ValueError("review object pack is malformed")
+        pack_root,
+        object_ids,
+        git_executable=git_executable,
+    )
     if boundary_parents:
         shallow = destination / ".git" / "shallow"
         shallow.write_text("\n".join(sorted(boundary_parents)) + "\n", encoding="ascii")

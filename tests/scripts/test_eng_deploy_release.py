@@ -723,7 +723,10 @@ def test_review_control_commit_rejects_false_schema_declarations(
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Release Test"],
+        check=True,
+    )
     subprocess.run(
         ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
         check=True,
@@ -758,9 +761,17 @@ def test_review_control_commit_rejects_false_schema_declarations(
         release._validate_review_control_commit(repo, control, candidate)
 
 
-def test_review_control_commit_rejects_oversized_workflow_blob(
+@pytest.mark.parametrize(
+    "oversized_path",
+    [
+        "scripts/eng_review_workflow.py",
+        "plugins/oc_orchestrator/evaluation/core.py",
+    ],
+)
+def test_review_control_commit_rejects_oversized_control_blob(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    oversized_path: str,
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -776,6 +787,8 @@ def test_review_control_commit_rejects_oversized_workflow_blob(
         path.parent.mkdir(parents=True, exist_ok=True)
         content = b"control\n"
         if relative == "scripts/eng_review_workflow.py":
+            content = b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\n"
+        if relative == oversized_path:
             content = b"REVIEW_RUNTIME_SCHEMA_VERSION = 1\n#" + b"x" * 64 + b"\n"
         path.write_bytes(content)
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
@@ -797,7 +810,7 @@ def test_review_control_commit_rejects_oversized_workflow_blob(
         text=True,
     ).stdout.strip()
 
-    with pytest.raises(SystemExit, match="workflow exceeds the bounded size limit"):
+    with pytest.raises(SystemExit, match="blob exceeds the bounded size limit"):
         release._validate_review_control_commit(repo, control, candidate)
 
 
@@ -913,6 +926,47 @@ def test_operator_source_omits_deleted_intermediate_blob(tmp_path: Path) -> None
         for path in (operator_source / ".git" / "objects" / "pack").glob("*")
     )
     assert pack_bytes < 1024 * 1024
+
+
+def test_operator_source_rejects_oversized_pack_and_cleans_partial_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(release, "MAX_REVIEW_CONTROL_PACK_BYTES", 1024)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Release Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "release@example.invalid"],
+        check=True,
+    )
+    (repo / "value").write_text("control\n", encoding="ascii")
+    subprocess.run(["git", "-C", str(repo), "add", "value"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "control"], check=True)
+    control = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (repo / "payload.bin").write_bytes(os.urandom(16 * 1024))
+    subprocess.run(["git", "-C", str(repo), "add", "payload.bin"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "candidate"], check=True)
+    candidate = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    operator_source = tmp_path / "operator-source"
+
+    with pytest.raises(RuntimeError, match="pack exceeds the bounded size limit"):
+        release._materialize_operator_source(
+            repo, control, candidate, operator_source
+        )
+
+    assert not any((operator_source / ".git" / "objects" / "pack").iterdir())
 
 
 def test_operator_source_rejects_unbounded_control_history(

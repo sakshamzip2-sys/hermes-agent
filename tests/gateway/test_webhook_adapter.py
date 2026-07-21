@@ -1039,6 +1039,52 @@ class TestHTTPHandling:
 class TestIdempotency:
 
     @pytest.mark.asyncio
+    async def test_profile_session_identity_cannot_collide_with_legacy_default(
+        self, monkeypatch
+    ):
+        routes = {
+            "idem": {
+                "secret": _INSECURE_NO_AUTH,
+                "prompt": "test",
+                "profiles": ["default", "coder"],
+            }
+        }
+        adapter = _make_adapter(routes=routes)
+        adapter.handle_message = AsyncMock()
+        adapter.gateway_runner = MagicMock(
+            config=GatewayConfig(multiplex_profiles=True)
+        )
+        monkeypatch.setattr(
+            "hermes_cli.profiles.profiles_to_serve",
+            lambda multiplex: [("default", None), ("coder", None)],
+        )
+
+        app = _create_app(adapter)
+        app.router.add_post(
+            "/p/{profile}/webhooks/{route_name}", adapter._handle_webhook
+        )
+        async with TestClient(TestServer(app)) as cli:
+            default = await cli.post(
+                "/webhooks/idem",
+                json={},
+                headers={"X-GitHub-Delivery": "profile:coder:123"},
+            )
+            coder = await cli.post(
+                "/p/coder/webhooks/idem",
+                json={},
+                headers={"X-GitHub-Delivery": "123"},
+            )
+
+        assert default.status == 202
+        assert coder.status == 202
+        events = [call.args[0] for call in adapter.handle_message.await_args_list]
+        assert len(events) == 2
+        assert events[0].source.chat_id == "webhook:idem:profile:coder:123"
+        assert events[1].source.chat_id.startswith("webhook-profile:")
+        assert events[0].source.chat_id != events[1].source.chat_id
+        assert len(adapter._delivery_info) == 2
+
+    @pytest.mark.asyncio
     async def test_delivery_identity_is_scoped_by_profile(self, monkeypatch):
         routes = {
             "idem": {

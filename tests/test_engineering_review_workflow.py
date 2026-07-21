@@ -919,6 +919,24 @@ def test_materialized_candidate_omits_deleted_intermediate_blob(tmp_path: Path):
         _remove_candidate(repo, destination)
 
 
+def test_materialized_candidate_rejects_oversized_pack_and_cleans_partial_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repo, base, _head = _repo(tmp_path)
+    monkeypatch.setattr(review_workflow_module, "_MAX_REVIEW_PACK_BYTES", 1024)
+    (repo / "payload.bin").write_bytes(os.urandom(16 * 1024))
+    _git(repo, "add", "payload.bin")
+    _git(repo, "commit", "-qm", "large candidate snapshot")
+    head = _git(repo, "rev-parse", "HEAD")
+    destination = tmp_path / "candidate"
+
+    with pytest.raises(ValueError, match="pack exceeds the bounded size limit"):
+        _materialize_candidate(repo, base, head, destination)
+
+    assert not any((destination / ".git" / "objects" / "pack").iterdir())
+
+
 def test_materialized_candidate_supports_gitlink_without_submodule_object(tmp_path: Path):
     repo, base, _head = _repo(tmp_path)
     gitlink = "1" * 40
