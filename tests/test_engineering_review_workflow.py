@@ -866,6 +866,27 @@ def test_materialized_candidate_has_only_git_binding_and_matches_bound_head(tmp_
         _remove_candidate(repo, destination)
 
 
+def test_materialized_candidate_never_mutates_operator_git_metadata(tmp_path: Path):
+    repo, _base, head = _repo(tmp_path)
+
+    def git_metadata() -> dict[str, bytes]:
+        return {
+            path.relative_to(repo / ".git").as_posix(): path.read_bytes()
+            for path in (repo / ".git").rglob("*")
+            if path.is_file()
+        }
+
+    before = git_metadata()
+    destination = tmp_path / "candidate"
+    _materialize_candidate(repo, head, destination)
+    try:
+        assert git_metadata() == before
+        assert not (repo / ".git" / "worktrees").exists()
+    finally:
+        _remove_candidate(repo, destination)
+    assert git_metadata() == before
+
+
 def test_materialized_candidate_does_not_run_repository_checkout_filter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1120,46 +1141,34 @@ def test_materialized_candidate_ignores_operator_worktree_modifications(
         _remove_candidate(repo, destination)
 
 
-def test_remove_candidate_drops_worktree_admin_and_is_idempotent(tmp_path: Path):
+def test_remove_candidate_drops_independent_repo_and_is_idempotent(tmp_path: Path):
     repo, _base, head = _repo(tmp_path)
     destination = tmp_path / "candidate"
 
     _materialize_candidate(repo, head, destination)
-    listed = _git(repo, "worktree", "list", "--porcelain")
-    assert str(destination) in listed
-
     _remove_candidate(repo, destination)
     assert not destination.exists()
-    listed_after = _git(repo, "worktree", "list", "--porcelain")
-    assert str(destination) not in listed_after
 
     # Idempotent: removing an already-gone candidate must not raise.
     _remove_candidate(repo, destination)
 
 
-def test_remove_candidate_fails_closed_when_git_keeps_admin_entry(
+def test_remove_candidate_fails_closed_when_removal_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
     repo, _base, head = _repo(tmp_path)
     destination = tmp_path / "candidate"
     _materialize_candidate(repo, head, destination)
-    real_git = review_workflow_module._git
-
-    def _failed_remove(repo_path, *args, **kwargs):
-        if args[:2] == ("worktree", "remove"):
-            return subprocess.CompletedProcess(
-                args=args,
-                returncode=1,
-                stdout=b"",
-                stderr=b"locked",
-            )
-        return real_git(repo_path, *args, **kwargs)
-
-    monkeypatch.setattr(review_workflow_module, "_git", _failed_remove)
+    real_rmtree = review_workflow_module.shutil.rmtree
+    monkeypatch.setattr(
+        review_workflow_module.shutil,
+        "rmtree",
+        lambda _path: (_ for _ in ()).throw(OSError("locked")),
+    )
     with pytest.raises(ValueError, match="failed to remove"):
         _remove_candidate(repo, destination)
-    monkeypatch.setattr(review_workflow_module, "_git", real_git)
+    monkeypatch.setattr(review_workflow_module.shutil, "rmtree", real_rmtree)
     _remove_candidate(repo, destination)
 
 

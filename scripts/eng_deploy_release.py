@@ -107,6 +107,16 @@ PROFILE_SKILLS = {
     ),
     "engineering-ops": ("eng-deploy", "eng-monitor", "eng-incident"),
 }
+REVIEW_RUNTIME_SCHEMA_VERSION = 1
+REVIEW_CONTROL_PLANE_PATHS = (
+    "plugins/__init__.py",
+    "plugins/oc_orchestrator/__init__.py",
+    "plugins/oc_orchestrator/evaluation/__init__.py",
+    "plugins/oc_orchestrator/evaluation/core.py",
+    "profile_templates/engineering/runtime/eng_review_workflow",
+    "profile_templates/engineering/skills/eng-review/workflows/engineering-review.js",
+    "scripts/eng_review_workflow.py",
+)
 
 
 def _effective_uid() -> int:
@@ -845,6 +855,47 @@ def _validate_review_control_commit(
         raise SystemExit(
             "release: review control commit must be a strict ancestor of the release commit"
         )
+    tree = _run_git(
+        [
+            "-C",
+            os.fspath(repo),
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            review_control_commit,
+            "--",
+            *REVIEW_CONTROL_PLANE_PATHS,
+        ],
+        capture_output=True,
+    ).stdout
+    entries: dict[str, tuple[str, str]] = {}
+    for raw_entry in (entry for entry in tree.split(b"\0") if entry):
+        try:
+            raw_metadata, raw_path = raw_entry.split(b"\t", 1)
+            mode, kind, object_sha = raw_metadata.decode("ascii").split()
+            path = raw_path.decode("utf-8")
+        except (UnicodeDecodeError, ValueError) as error:
+            raise SystemExit("release: review control plane tree is malformed") from error
+        if mode not in {"100644", "100755"} or kind != "blob":
+            raise SystemExit("release: review control plane path is not a regular blob")
+        entries[path] = (mode, object_sha)
+    if set(entries) != set(REVIEW_CONTROL_PLANE_PATHS):
+        raise SystemExit("release: review control commit is missing required runtime paths")
+    workflow_source = _run_git(
+        [
+            "-C",
+            os.fspath(repo),
+            "show",
+            f"{review_control_commit}:scripts/eng_review_workflow.py",
+        ],
+        capture_output=True,
+    ).stdout.decode("utf-8", errors="strict")
+    schema_declaration = (
+        rf"^REVIEW_RUNTIME_SCHEMA_VERSION = {REVIEW_RUNTIME_SCHEMA_VERSION}$"
+    )
+    if re.search(schema_declaration, workflow_source, flags=re.MULTILINE) is None:
+        raise SystemExit("release: review control runtime schema is incompatible")
 
 
 def _validate_prepare(args: argparse.Namespace) -> tuple[Path, Path]:
@@ -985,7 +1036,7 @@ def _review_runtime_metadata(
     if not re.fullmatch(r"[0-9a-f]{40}", control_commit):
         raise RuntimeError("engineering review control commit is invalid")
     payload: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": REVIEW_RUNTIME_SCHEMA_VERSION,
         "operator_root": os.fspath(operator_root.resolve(strict=True)),
         "approved_control_plane_commit": control_commit,
         "python_executable": os.fspath(release_python.absolute()),
