@@ -541,7 +541,15 @@ class TestRunLifecycleSweep:
                 start_resp = await cli.post("/v1/runs", json={"input": "hello"})
                 assert start_resp.status == 202
                 run_id = (await start_resp.json())["run_id"]
-                assert agent_ready.wait(timeout=3.0)
+                # The run task builds the agent via ``await asyncio.to_thread``
+                # before ``run_conversation`` runs, so its progress needs the
+                # event loop free. A synchronous ``agent_ready.wait`` would block
+                # the loop and deadlock that step; poll while yielding instead.
+                for _ in range(60):
+                    if agent_ready.is_set():
+                        break
+                    await asyncio.sleep(0.05)
+                assert agent_ready.is_set()
 
                 task = adapter._active_run_tasks[run_id]
                 assert isinstance(task, asyncio.Task)
@@ -598,7 +606,14 @@ class TestRunLifecycleSweep:
 
                 start_resp = await cli.post("/v1/runs", json={"input": "hello"})
                 run_id = (await start_resp.json())["run_id"]
-                assert agent_ready.wait(timeout=3.0)
+                # Poll while yielding: a blocking wait would freeze the loop the
+                # run task needs to finish building the agent (await to_thread)
+                # before run_conversation sets this event.
+                for _ in range(60):
+                    if agent_ready.is_set():
+                        break
+                    await asyncio.sleep(0.05)
+                assert agent_ready.is_set()
                 expired_queue = adapter._run_streams[run_id]
                 stream_delta = mock_create.call_args.kwargs["stream_delta_callback"]
 
@@ -711,7 +726,14 @@ class TestStopRun:
 
                 resp = await cli.post("/v1/runs", json={"input": "hello"})
                 run_id = (await resp.json())["run_id"]
-                assert started.wait(timeout=3)
+                # Poll while yielding: a blocking wait would freeze the loop the
+                # run task needs to finish building the agent (await to_thread)
+                # before run_conversation sets this event.
+                for _ in range(60):
+                    if started.is_set():
+                        break
+                    await asyncio.sleep(0.05)
+                assert started.is_set()
 
                 stop_resp = await cli.post(f"/v1/runs/{run_id}/stop")
                 assert stop_resp.status == 200
