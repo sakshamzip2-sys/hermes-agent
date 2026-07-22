@@ -12,7 +12,7 @@ import sys
 
 def test_cli_skills_install_yes_sets_skip_confirm(monkeypatch):
     """--yes should set skip_confirm=True but NOT force."""
-    from hermes_cli.main import main
+    from hermes_cli.main import _main_impl
 
     captured = {}
 
@@ -28,7 +28,7 @@ def test_cli_skills_install_yes_sets_skip_confirm(monkeypatch):
         ["hermes", "skills", "install", "official/email/agentmail", "--yes"],
     )
 
-    main()
+    _main_impl()
 
     assert captured["identifier"] == "official/email/agentmail"
     assert captured["yes"] is True
@@ -37,7 +37,7 @@ def test_cli_skills_install_yes_sets_skip_confirm(monkeypatch):
 
 def test_cli_skills_install_y_alias(monkeypatch):
     """-y should behave the same as --yes."""
-    from hermes_cli.main import main
+    from hermes_cli.main import _main_impl
 
     captured = {}
 
@@ -52,7 +52,7 @@ def test_cli_skills_install_y_alias(monkeypatch):
         ["hermes", "skills", "install", "test/skill", "-y"],
     )
 
-    main()
+    _main_impl()
 
     assert captured["yes"] is True
     assert captured["force"] is False
@@ -60,7 +60,7 @@ def test_cli_skills_install_y_alias(monkeypatch):
 
 def test_cli_skills_install_force_sets_force(monkeypatch):
     """--force should set force=True but NOT yes."""
-    from hermes_cli.main import main
+    from hermes_cli.main import _main_impl
 
     captured = {}
 
@@ -75,7 +75,7 @@ def test_cli_skills_install_force_sets_force(monkeypatch):
         ["hermes", "skills", "install", "test/skill", "--force"],
     )
 
-    main()
+    _main_impl()
 
     assert captured["force"] is True
     assert captured["yes"] is False
@@ -83,7 +83,7 @@ def test_cli_skills_install_force_sets_force(monkeypatch):
 
 def test_cli_skills_install_force_and_yes_together(monkeypatch):
     """--force --yes should set both flags."""
-    from hermes_cli.main import main
+    from hermes_cli.main import _main_impl
 
     captured = {}
 
@@ -98,7 +98,7 @@ def test_cli_skills_install_force_and_yes_together(monkeypatch):
         ["hermes", "skills", "install", "test/skill", "--force", "--yes"],
     )
 
-    main()
+    _main_impl()
 
     assert captured["force"] is True
     assert captured["yes"] is True
@@ -106,7 +106,7 @@ def test_cli_skills_install_force_and_yes_together(monkeypatch):
 
 def test_cli_skills_install_no_flags(monkeypatch):
     """Without flags, both force and yes should be False."""
-    from hermes_cli.main import main
+    from hermes_cli.main import _main_impl
 
     captured = {}
 
@@ -121,7 +121,7 @@ def test_cli_skills_install_no_flags(monkeypatch):
         ["hermes", "skills", "install", "test/skill"],
     )
 
-    main()
+    _main_impl()
 
     assert captured["force"] is False
     assert captured["yes"] is False

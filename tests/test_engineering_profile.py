@@ -50,6 +50,7 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[1]
+CLI_COMMAND = [sys.executable, "-m", "hermes_cli.main"]
 TEMPLATES = REPO / "profile_templates"
 ENG = TEMPLATES / "engineering"
 OPS = TEMPLATES / "engineering-ops"
@@ -378,7 +379,7 @@ Path(__file__).with_name("helper-args").write_text("\\n".join(sys.argv[1:]))
 
     def oc(arguments: list[str]) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["oc", "kanban", *arguments],
+            [*CLI_COMMAND, "kanban", *arguments],
             cwd=str(REPO),
             env={**os.environ, "HERMES_HOME": str(home)},
             capture_output=True,
@@ -1346,7 +1347,7 @@ def test_cli_ownership_guard_blocks_worker_completing_unassigned_card(tmp_path):
         env = {**os.environ, "HERMES_HOME": str(home)}
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+        return subprocess.run([*CLI_COMMAND, "kanban", *args], cwd=str(REPO), env=env,
                               capture_output=True, text=True)
 
     oc(["boards", "create", "g", "--switch"])
@@ -1377,7 +1378,7 @@ def test_cli_ownership_guard_blocks_promote_assign_reassign(tmp_path):
         env = {**os.environ, "HERMES_HOME": str(home)}
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+        return subprocess.run([*CLI_COMMAND, "kanban", *args], cwd=str(REPO), env=env,
                               capture_output=True, text=True)
 
     oc(["boards", "create", "g", "--switch"])
@@ -1425,7 +1426,7 @@ def test_cli_ownership_guard_blocks_block_edit_reclaim(tmp_path):
         env = {**os.environ, "HERMES_HOME": str(home)}
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+        return subprocess.run([*CLI_COMMAND, "kanban", *args], cwd=str(REPO), env=env,
                               capture_output=True, text=True)
 
     oc(["boards", "create", "g", "--switch"])
@@ -1462,7 +1463,7 @@ def test_worker_cannot_forge_approval_via_self_unassign_or_rogue_parent(tmp_path
         env = {**os.environ, "HERMES_HOME": str(home)}
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env, capture_output=True, text=True)
+        return subprocess.run([*CLI_COMMAND, "kanban", *args], cwd=str(REPO), env=env, capture_output=True, text=True)
 
     oc(["boards", "create", "g", "--switch"])
     ev = json.loads(oc(["--board", "g", "create", "eval", "--assignee", "engineering", "--json"]).stdout)["id"]
@@ -1502,7 +1503,7 @@ def test_eng_deploy_requires_direct_parent_human_approval(tmp_path):
         env = {**os.environ, "HERMES_HOME": str(home)}
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env, capture_output=True, text=True)
+        return subprocess.run([*CLI_COMMAND, "kanban", *args], cwd=str(REPO), env=env, capture_output=True, text=True)
 
     trust_root = tmp_path / "deploy-trust"
     deploy_script = _deploy_script_with_trust_anchor(tmp_path, trust_root)
@@ -1572,7 +1573,7 @@ def test_eng_deploy_rejects_caller_supplied_public_key_trust_anchor(tmp_path):
 
     def oc(args):
         env = {**os.environ, "HERMES_HOME": str(home)}
-        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+        return subprocess.run([*CLI_COMMAND, "kanban", *args], cwd=str(REPO), env=env,
                               capture_output=True, text=True)
 
     oc(["boards", "create", "trust-anchor", "--switch"])
@@ -1611,7 +1612,7 @@ def test_eng_deploy_rejects_caller_supplied_public_key_file_trust_anchor(tmp_pat
 
     def oc(args):
         env = {**os.environ, "HERMES_HOME": str(home)}
-        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+        return subprocess.run([*CLI_COMMAND, "kanban", *args], cwd=str(REPO), env=env,
                               capture_output=True, text=True)
 
     oc(["boards", "create", "caller-key-file", "--switch"])
@@ -1653,7 +1654,7 @@ def test_eng_deploy_signer_utility_mints_token_accepted_by_deploy_gate(tmp_path)
 
     def oc(args):
         env = {**os.environ, "HERMES_HOME": str(home)}
-        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+        return subprocess.run([*CLI_COMMAND, "kanban", *args], cwd=str(REPO), env=env,
                               capture_output=True, text=True)
 
     key = Ed25519PrivateKey.generate()
@@ -1759,7 +1760,7 @@ def test_eng_deploy_refuses_sqlite_forged_and_env_stripped_approval(tmp_path):
         env = {**os.environ, "HERMES_HOME": str(home)}
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+        return subprocess.run([*CLI_COMMAND, "kanban", *args], cwd=str(REPO), env=env,
                               capture_output=True, text=True)
 
     def deploy_run(task_id, *, include_worker_env=True, extra_args=None):
@@ -1810,7 +1811,7 @@ def test_eng_deploy_refuses_sqlite_forged_completion_event_without_signed_approv
 
     def oc(args):
         env = {**os.environ, "HERMES_HOME": str(home)}
-        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+        return subprocess.run([*CLI_COMMAND, "kanban", *args], cwd=str(REPO), env=env,
                               capture_output=True, text=True)
 
     oc(["boards", "create", "g", "--switch"])
@@ -1985,7 +1986,7 @@ def test_deploy_script_dry_runs_safely_and_refuses_execute_without_target(tmp_pa
 
     def oc(args):
         env = {**os.environ, "HERMES_HOME": str(home)}
-        return subprocess.run(["oc", "kanban", *args], cwd=str(REPO), env=env,
+        return subprocess.run([*CLI_COMMAND, "kanban", *args], cwd=str(REPO), env=env,
                               capture_output=True, text=True)
 
     oc(["boards", "create", "d", "--switch"])

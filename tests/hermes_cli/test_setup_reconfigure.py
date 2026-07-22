@@ -237,7 +237,7 @@ class TestArgparse:
 
     def test_reconfigure_flag_reaches_cmd_setup(self, monkeypatch):
         import sys
-        from hermes_cli.main import main
+        from hermes_cli.main import _main_impl
 
         captured = {}
         monkeypatch.setattr(
@@ -246,7 +246,7 @@ class TestArgparse:
         )
         monkeypatch.setattr(sys, "argv", ["hermes", "setup", "--reconfigure"])
         try:
-            main()
+            _main_impl()
         except SystemExit:
             pass
         assert captured["args"].reconfigure is True
@@ -254,7 +254,7 @@ class TestArgparse:
 
     def test_quick_flag_reaches_cmd_setup(self, monkeypatch):
         import sys
-        from hermes_cli.main import main
+        from hermes_cli.main import _main_impl
 
         captured = {}
         monkeypatch.setattr(
@@ -263,7 +263,7 @@ class TestArgparse:
         )
         monkeypatch.setattr(sys, "argv", ["hermes", "setup", "--quick"])
         try:
-            main()
+            _main_impl()
         except SystemExit:
             pass
         assert captured["args"].quick is True
@@ -271,7 +271,7 @@ class TestArgparse:
 
     def test_bare_setup_has_both_flags_false(self, monkeypatch):
         import sys
-        from hermes_cli.main import main
+        from hermes_cli.main import _main_impl
 
         captured = {}
         monkeypatch.setattr(
@@ -280,7 +280,7 @@ class TestArgparse:
         )
         monkeypatch.setattr(sys, "argv", ["hermes", "setup"])
         try:
-            main()
+            _main_impl()
         except SystemExit:
             pass
         assert captured["args"].reconfigure is False

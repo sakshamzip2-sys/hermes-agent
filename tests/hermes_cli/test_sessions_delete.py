@@ -28,7 +28,7 @@ def test_sessions_delete_accepts_unique_id_prefix(monkeypatch, capsys):
         ["hermes", "sessions", "delete", "20260315_092437_c9a6", "--yes"],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     output = capsys.readouterr().out
     assert captured == {
@@ -60,7 +60,7 @@ def test_sessions_delete_reports_not_found_when_prefix_is_unknown(monkeypatch, c
         ["hermes", "sessions", "delete", "missing-prefix", "--yes"],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     output = capsys.readouterr().out
     assert "Session 'missing-prefix' not found." in output
@@ -88,7 +88,7 @@ def test_sessions_delete_handles_eoferror_on_confirm(monkeypatch, capsys):
     )
     monkeypatch.setattr("builtins.input", lambda _prompt="": (_ for _ in ()).throw(EOFError))
 
-    main_mod.main()
+    main_mod._main_impl()
 
     output = capsys.readouterr().out
     assert "Cancelled" in output
@@ -126,7 +126,7 @@ def test_sessions_prune_handles_eoferror_on_confirm(monkeypatch, capsys):
     )
     monkeypatch.setattr("builtins.input", lambda _prompt="": (_ for _ in ()).throw(EOFError))
 
-    main_mod.main()
+    main_mod._main_impl()
 
     output = capsys.readouterr().out
     assert "Cancelled" in output
@@ -176,7 +176,7 @@ def _run_prune(monkeypatch, capsys, argv_tail, candidates=None):
         sys, "argv", ["hermes", "sessions", "prune", *argv_tail]
     )
     monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
-    main_mod.main()
+    main_mod._main_impl()
     return seen, capsys.readouterr().out
 
 

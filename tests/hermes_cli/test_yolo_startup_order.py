@@ -35,9 +35,9 @@ def _run_main_and_capture_yolo_at_startup(monkeypatch, argv):
     monkeypatch.delenv("HERMES_YOLO_MODE", raising=False)
     monkeypatch.setattr(sys, "argv", argv)
 
-    from hermes_cli.main import main as cli_main
+    from hermes_cli.main import _main_impl
 
-    cli_main()
+    _main_impl()
 
     return yolo_at_startup.get("value")
 

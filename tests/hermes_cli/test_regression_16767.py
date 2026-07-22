@@ -32,8 +32,8 @@ def test_chat_provider_argparse_acceptance(monkeypatch):
     monkeypatch.setattr("hermes_cli.main.cmd_chat", mock_cmd_chat)
     monkeypatch.setattr(sys, "argv", ["hermes", "chat", "--provider", "my-custom-key"])
 
-    from hermes_cli.main import main
-    main()
+    from hermes_cli.main import _main_impl
+    _main_impl()
 
     assert recorded["provider"] == "my-custom-key"
 

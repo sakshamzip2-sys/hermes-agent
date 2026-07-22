@@ -181,6 +181,7 @@ class TestWantsTuiEarly:
 
     def test_env_with_config_cli(self, home_with_interface, monkeypatch):
         home_with_interface("cli")
+        _fake_tty(monkeypatch, True)
         monkeypatch.setenv("HERMES_TUI", "1")
         assert m._wants_tui_early([]) is True
 

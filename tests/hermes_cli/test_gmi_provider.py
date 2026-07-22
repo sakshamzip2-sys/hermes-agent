@@ -320,9 +320,9 @@ class TestGmiMainFlow:
         )
         monkeypatch.setattr(sys, "argv", ["hermes", "chat", "--provider", "gmi"])
 
-        from hermes_cli.main import main
+        from hermes_cli.main import _main_impl
 
-        main()
+        _main_impl()
 
         assert recorded["provider"] == "gmi"
 
