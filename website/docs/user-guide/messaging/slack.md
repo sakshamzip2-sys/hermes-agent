@@ -309,9 +309,11 @@ Only the first token is checked against the known command list, so
 casual messages like `!nice work` pass through to the agent unchanged.
 
 Approval prompts (dangerous command / `execute_code` approval) normally
-render as interactive buttons. When buttons can't be delivered and
-OpenComputer falls back to a text prompt, the prompt instructs you to reply
-with `!approve` / `!deny` — the form that works inside threads.
+render as interactive buttons. Structured clarification questions also render
+their choices as buttons, plus **Other…** for a typed reply; only users
+authorized by the Slack/gateway allowlist can resolve either prompt. When
+approval buttons cannot be delivered and OpenComputer falls back to text,
+reply with `!approve` or `!deny` — the form that works inside threads.
 
 ### Advanced: emit only the slash-commands array
 
@@ -335,10 +337,12 @@ Understanding how OpenComputer behaves in different contexts:
 |---------|----------|
 | **DMs** | Bot responds to every message — no @mention needed |
 | **Channels** | Bot **only responds when @mentioned** (e.g., `@OpenComputer what time is it?`). In channels, OpenComputer replies in a thread attached to that message. |
-| **Threads** | If you @mention OpenComputer inside an existing thread, it replies in that same thread. Once the bot has an active session in a thread, **subsequent replies in that thread do not require @mention** — the bot follows the conversation naturally. |
+| **Threads** | If you @mention OpenComputer inside an existing thread, it replies there. Later human replies in a thread OpenComputer was mentioned in, has an active session in, or started itself do not require another @mention; this routing is rehydrated after gateway restarts. Set `strict_mention: true` to require a fresh mention instead. |
 
 :::tip
-In channels, always @mention the bot to start a conversation. Once the bot is active in a thread, you can reply in that thread without mentioning it. Outside of threads, messages without @mention are ignored to prevent noise in busy channels.
+In channels, @mention the bot to start a conversation. Thread follow-ups use
+the routing rules in the table above; outside threads, unmentioned messages are
+ignored to prevent noise in busy channels.
 :::
 
 ---
@@ -517,7 +521,12 @@ Set this to `true` in busy workspaces where Slack's default "the bot remembers t
 :::
 
 :::info
-Slack supports both patterns: `@mention` required to start a conversation by default, but you can opt specific channels out via `SLACK_FREE_RESPONSE_CHANNELS` (comma-separated channel IDs) or `slack.free_response_channels` in `config.yaml`. Once the bot has an active session in a thread, subsequent thread replies do not require a mention. In **1:1 DMs** the bot always responds without needing a mention.
+Slack requires `@mention` to start a channel conversation by default, but you
+can opt specific channels out via `SLACK_FREE_RESPONSE_CHANNELS`
+(comma-separated channel IDs) or `slack.free_response_channels` in
+`config.yaml`. Thread behavior is defined in [How the Bot
+Responds](#how-the-bot-responds). In **1:1 DMs** the bot always responds
+without a mention.
 :::
 
 :::caution Group DMs (MPIMs) are shared surfaces, not 1:1 DMs

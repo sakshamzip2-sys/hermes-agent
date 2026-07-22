@@ -424,10 +424,9 @@ compression:
   threshold: 0.50
 
   # Per-model threshold overrides: keys are substring-matched against the model
-  # name (longest match wins). Useful when some models need different compaction
-  # points — e.g. a 1M-context model can compress later (0.30) while a 128K
-  # model needs to compress earlier (0.60). The small-context floor (75% for
-  # <512K models) still applies on top of per-model overrides.
+  # name (longest match wins). Higher values compress later; lower values
+  # compress earlier. The small-context floor (75% for <512K models) still
+  # applies on top of per-model overrides.
   # model_thresholds:
   #   "glm-5.2": 0.40
   #   "claude-sonnet": 0.35
@@ -464,14 +463,11 @@ compression:
 
   # Number of non-system messages to protect at the head of the transcript, in
   # ADDITION to the system prompt (which is always implicitly protected).
-  # Head messages are NEVER summarized — they survive every compression
-  # indefinitely. This gives stable early context for short/medium sessions,
-  # but in long-running sessions that rely on rolling compaction the pinned
-  # opening turns may not match how you want the session framed over time.
-  # Set to 0 to preserve ONLY the system prompt (plus the rolling summary
-  # and recent tail) — the cleanest configuration for long-running sessions.
-  # Default 3 preserves the system prompt plus the first three non-system
-  # head messages, matching the pre-feature behaviour.
+  # These head messages stay verbatim through the first compaction, then decay
+  # into the rolling summary so they do not become permanent. Set to 0 to
+  # preserve only the system prompt (plus the rolling summary and recent tail).
+  # Default 3 preserves the system prompt plus the first three non-system head
+  # messages on that first compaction.
   protect_first_n: 3
 
   # To pin a specific model/provider for compression summaries, use the

@@ -74,5 +74,8 @@ export function requestModelOptions({
     return gateway.request<ModelOptionsResponse>('model.options', params)
   }
 
-  return getGlobalModelOptions({ ...(explicitOnly ? { explicitOnly: true } : {}), ...(refresh ? { refresh: true } : {}) })
+  return getGlobalModelOptions({
+    ...(explicitOnly ? { explicitOnly: true } : {}),
+    ...(refresh ? { refresh: true } : {})
+  })
 }

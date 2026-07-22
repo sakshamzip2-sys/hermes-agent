@@ -78,9 +78,10 @@ an `auth_flows` array:
 | `["cookie"]` | Gateway supports only the legacy flow → the app uses the embedded webview |
 | *(field absent)* | Older gateway → the app uses the embedded webview |
 
-If native sign-in is advertised but fails for a local reason — e.g. a security
-tool blocks the loopback listener, or you close the browser tab — the app
-**falls back to the embedded flow automatically** so you can still sign in.
+If the gateway advertises native sign-in, a native-flow failure is shown to the
+user so it can be retried; it is not silently downgraded to cookie capture.
+Automatic embedded fallback is reserved for gateways that do not advertise
+`native_pkce`, which identifies the older compatibility path explicitly.
 
 ## Token lifecycle
 

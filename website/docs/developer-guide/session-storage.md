@@ -22,7 +22,8 @@ Source file: `hermes_state.py`
 Key design decisions:
 - **WAL mode** for concurrent readers + one writer (gateway multi-platform)
 - **FTS5 virtual table** for fast text search across all session messages
-- **Session lineage** via `parent_session_id` chains (compression-triggered splits)
+- **Session lineage** via `parent_session_id` chains (explicit branches and
+  legacy/non-in-place compression splits)
 - **Source tagging** (`cli`, `telegram`, `discord`, etc.) for platform filtering
 - Batch runner and RL trajectories are NOT stored here (separate systems)
 
@@ -105,35 +106,29 @@ Notes:
 ```sql
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     content,
-    content=messages,
-    content_rowid=id
+    tool_name,
+    tool_calls,
+    content='messages',
+    content_rowid='id'
 );
 ```
 
-The FTS5 table is kept in sync via three triggers that fire on INSERT, UPDATE,
-and DELETE of the `messages` table:
+Fresh and optimized databases use this external-content layout so indexed text
+is not duplicated inside the FTS table. `messages_fts_trigram` uses a matching
+external-content view that excludes `role='tool'` rows; ordinary FTS still
+indexes those rows, while CJK tool-only searches fall back to `LIKE`. Existing
+pre-v23 databases keep their working inline indexes until the operator runs
+`hermes sessions optimize-storage`.
 
-```sql
-CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
-    INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
-    INSERT INTO messages_fts(messages_fts, rowid, content)
-        VALUES('delete', old.id, old.content);
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE ON messages BEGIN
-    INSERT INTO messages_fts(messages_fts, rowid, content)
-        VALUES('delete', old.id, old.content);
-    INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-END;
-```
+Insert/update/delete triggers also account for a resumable chunked rebuild, so
+copying them into documentation would be unsafe. `FTS_SQL` and
+`FTS_TRIGRAM_SQL` in `hermes_state.py` are the authoritative DDL.
 
 
 ## Schema Version and Migrations
 
-Current schema version: **21**
+The authoritative current version is the `SCHEMA_VERSION` constant in
+`hermes_state.py`; do not duplicate its numeric value in documentation.
 
 The `schema_version` table stores a single integer. Simple column additions are handled declaratively by `_reconcile_columns()` (which diffs live columns against `SCHEMA_SQL` and ADDs any missing ones). The version-gated chain is reserved for data migrations and index/FTS changes that can't be expressed declaratively:
 
@@ -153,6 +148,8 @@ The `schema_version` table stores a single integer. Simple column additions are 
 | 16 | Tag delegate subagent rows in `model_config` (`$._delegate_from`) so session pickers stay clean after parent deletes orphan them |
 | 18 | Gateway metadata consolidation — backfill `display_name` / `origin_json` / `expiry_finalized` from `sessions.json` |
 | 20 | Per-model usage attribution — seed `session_model_usage` rows from historical per-session aggregate totals |
+| 22 | Extend `session_model_usage` attribution with the task dimension. |
+| 23 | Add the opt-in compact external-content FTS layout and resumable index rebuild; existing databases retain the legacy inline layout until `hermes sessions optimize-storage`. |
 
 Versions not listed above were declarative column additions handled by `_reconcile_columns()` (version bump only, no data migration).
 
@@ -300,8 +297,10 @@ The `_sanitize_fts5_query()` method handles edge cases:
 
 ## Session Lineage
 
-Sessions can form chains via `parent_session_id`. This happens when context
-compression triggers a session split in the gateway.
+Sessions can form chains via `parent_session_id`. Explicit branching always
+uses lineage. Compression also uses it when `compression.in_place` is disabled;
+the default in-place mode keeps one session ID and archives compacted rows
+under that session instead.
 
 ### Query: Find Session Lineage
 

@@ -1593,12 +1593,11 @@ DEFAULT_CONFIG = {
                                       # rounds cannot clear the request estimate.
                                       # Validated >= 1, hard-capped at 10.
         "hygiene_hard_message_limit": 5000,  # gateway session-hygiene force-compress threshold by message count
-        "protect_first_n": 3,         # non-system head messages always preserved
-                                      # verbatim, in ADDITION to the system prompt
-                                      # (which is always implicitly protected). Set to
-                                      # 0 for long-running rolling-compaction sessions
-                                      # where you want nothing pinned except the
-                                      # system prompt + rolling summary + recent tail.
+        "protect_first_n": 3,         # non-system head messages preserved verbatim
+                                      # through the first compaction, in ADDITION to
+                                      # the system prompt (always protected). Later
+                                      # passes decay them into the rolling summary.
+                                      # Set to 0 to skip this first-pass protection.
         "abort_on_summary_failure": False,  # When True, auto-compression that fails
                                       # to generate a summary (aux LLM errored / returned
                                       # non-JSON / timed out) aborts entirely instead of

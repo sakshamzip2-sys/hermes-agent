@@ -24,7 +24,7 @@ The SQLite database stores:
 - Full message history (role, content, tool calls, tool results)
 - Token counts (input/output)
 - Timestamps (started_at, ended_at)
-- Parent session ID (for compression-triggered session splitting)
+- Parent session ID (for explicit branches and legacy/non-in-place compression splits)
 
 ### What Counts Toward Context
 
@@ -523,9 +523,26 @@ Database size: 12.4 MB
 
 For deeper analytics — token usage, cost estimates, tool breakdown, and activity patterns — use [`hermes insights`](/reference/cli-commands#hermes-insights).
 
+### Optimize Search-Index Storage
+
+Existing databases keep their legacy search-index layout after an update. If
+Hermes reports that compact storage is available, migrate it explicitly:
+
+```bash
+hermes sessions optimize-storage
+```
+
+The command rebuilds only the FTS search index; conversation rows are not
+changed. It checks disk headroom, runs in the foreground with progress, and is
+safe to interrupt and rerun. By default it finishes with `VACUUM` to return
+freed pages to the operating system; `--no-vacuum` reduces temporary disk
+requirements but defers that space reclamation to `hermes sessions optimize`.
+Use `sessions.fts_optimize_notice: off` to suppress the update advisory, or
+`require` for the firmer operator notice (`advise` is the default).
+
 ## Session Search Tool
 
-The agent has a built-in `session_search` tool that performs full-text search across all past conversations using SQLite's FTS5 engine — and lets the agent scroll through any session it finds. No LLM calls, no summarization, no truncation. Every shape returns actual messages from the DB.
+The agent has a built-in `session_search` tool that performs full-text search across all past conversations using SQLite's FTS5 engine — and lets the agent scroll through any session it finds. No LLM calls or summarization are involved. Every shape returns actual messages from the DB. FTS-discovered results bound content (1,200 characters per bookend and 4,000 per match-window message) and mark truncated entries; exact-title discovery and explicit scroll calls return the full stored content.
 
 ### Three calling shapes
 
@@ -541,9 +558,9 @@ Runs FTS5, dedupes hits by session lineage, returns the top N sessions. Each res
 
 - `session_id`, `title`, `when`, `source`
 - `snippet` — FTS5-highlighted match excerpt
-- `bookend_start` — first 3 user+assistant messages of the session (the goal/kickoff)
+- `bookend_start` — first 3 user+assistant messages of the session (the goal/kickoff); FTS results exclude generated compaction summaries
 - `messages` — ±5 messages around the FTS5 match, with the anchor message flagged (the hit in context)
-- `bookend_end` — last 3 user+assistant messages of the session (the resolution/decisions)
+- `bookend_end` — last 3 user+assistant messages of the session (the resolution/decisions); FTS results exclude generated compaction summaries
 - `match_message_id`, `messages_before`, `messages_after`
 
 Bookends + window together reconstruct goal → match → resolution without paying for the whole transcript. Typical wall time: 15–50ms on a real session DB.

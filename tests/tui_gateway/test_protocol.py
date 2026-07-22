@@ -19,8 +19,8 @@ def _restore_stdout():
     sys.stdout = _original_stdout
 
 
-@pytest.fixture()
-def server():
+@pytest.fixture(scope="module")
+def _server_module():
     with patch.dict("sys.modules", {
         "hermes_constants": MagicMock(get_hermes_home=MagicMock(return_value="/tmp/hermes_test")),
         "hermes_cli.env_loader": MagicMock(),
@@ -30,17 +30,28 @@ def server():
         import importlib
         mod = importlib.import_module("tui_gateway.server")
         yield mod
-        # Reset module-level session state without re-importing. importlib.reload
-        # would re-register the module's atexit hooks (ThreadPoolExecutor
-        # shutdown, _shutdown_sessions); the duplicates race the stderr
-        # buffer at interpreter shutdown and surface as Fatal Python error:
-        # _enter_buffered_busy. Clearing the per-session dicts gives the
-        # next test a clean slate; _methods is NOT cleared because it's
-        # populated at module import time and re-registration only happens
-        # via reload (which we don't do).
-        mod._sessions.clear()
-        mod._pending.clear()
-        mod._answers.clear()
+
+
+@pytest.fixture()
+def server(_server_module):
+    mod = _server_module
+    yield mod
+    # Keep the import and its process-wide background workers module-scoped.
+    # Function-scoped patch.dict removes newly imported modules from
+    # sys.modules on exit, so importing there created one immortal idle-reaper
+    # thread per test and eventually aborted the Python process.
+    #
+    # Reset module-level session state without re-importing. importlib.reload
+    # would re-register the module's atexit hooks (ThreadPoolExecutor
+    # shutdown, _shutdown_sessions); the duplicates race the stderr
+    # buffer at interpreter shutdown and surface as Fatal Python error:
+    # _enter_buffered_busy. Clearing the per-session dicts gives the
+    # next test a clean slate; _methods is NOT cleared because it's
+    # populated at module import time and re-registration only happens
+    # via reload (which we don't do).
+    mod._sessions.clear()
+    mod._pending.clear()
+    mod._answers.clear()
 
 
 @pytest.fixture()
