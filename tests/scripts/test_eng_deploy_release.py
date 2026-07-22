@@ -462,6 +462,7 @@ def test_health_verified_recovery_removes_changed_signature(
     tmp_path: Path, monkeypatch, replacement: str
 ) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
@@ -1870,6 +1871,7 @@ def _patch_activation_runtime(
     release.release_manifest.verify_release = lambda **_kwargs: {}
     release._probe = lambda *_args, **_kwargs: True
     release._service_identity = lambda *_args: "service-v1"
+    release._service_is_inactive = lambda *_args: True
     release._capture_health_identity = lambda _url: release._HealthIdentity(
         "open-computer", "0.18.8", None
     )
@@ -1885,6 +1887,11 @@ def _wait_for_crash(pid: int) -> None:
         assert os.WEXITSTATUS(status) in {91, 92}
     else:
         assert os.WTERMSIG(status) == signal.SIGKILL  # windows-footgun: ok - POSIX crash test
+
+
+def _mock_inactive_service(monkeypatch) -> None:
+    """Model the post-stop systemd state for activation recovery tests."""
+    monkeypatch.setattr(release, "_service_is_inactive", lambda *_args: True)
 
 
 def _crash_activation(
@@ -2333,6 +2340,7 @@ def test_profile_backup_cleanup_failure_resumes_healthy_release(
 @requires_root_activation
 def test_failed_first_activation_restores_original_controls(tmp_path: Path, monkeypatch) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     baseline = release._HealthIdentity("open-computer", "0.18.8", None)
     probe_results = iter((False, True))
     probes: list[tuple[str | None, release._HealthIdentity | None]] = []
@@ -2485,6 +2493,7 @@ def test_failed_first_activation_rejects_changed_systemd_identity(
     tmp_path: Path, monkeypatch
 ) -> None:
     args, _final_release, _old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     service_identities = iter(("service-v1", "attacker-service"))
     baseline = release._HealthIdentity("open-computer", "0.18.8", None)
     monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
@@ -2606,6 +2615,7 @@ def test_post_health_candidate_integrity_failure_rolls_back(
     tmp_path: Path, monkeypatch
 ) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
@@ -2665,6 +2675,7 @@ def test_post_health_deleted_candidate_tree_rolls_back(
     tmp_path: Path, monkeypatch
 ) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
@@ -2714,6 +2725,7 @@ def test_post_health_structural_control_violation_rolls_back(
     tmp_path: Path, monkeypatch, mutation: str
 ) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
@@ -2766,6 +2778,7 @@ def test_final_health_probe_mutation_is_caught_before_ledger(
     tmp_path: Path, monkeypatch
 ) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
@@ -2814,6 +2827,7 @@ def test_post_health_release_owner_violation_rolls_back_before_ledger(
     tmp_path: Path, monkeypatch
 ) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
@@ -2866,6 +2880,7 @@ def test_crash_retry_reads_health_verified_journal_before_damaged_candidate(
     tmp_path: Path, monkeypatch
 ) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
@@ -3002,6 +3017,7 @@ def test_post_health_invalid_candidate_runtime_rolls_back(
     tmp_path: Path, monkeypatch, failure: str
 ) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
@@ -3260,6 +3276,7 @@ def test_crash_stopped_activation_recovers_and_completes_exact_release(
     tmp_path: Path, monkeypatch, phase: str
 ) -> None:
     args, final_release, old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
@@ -3309,6 +3326,7 @@ def test_durable_recovery_survives_a_second_process_crash(
     tmp_path: Path, monkeypatch
 ) -> None:
     args, final_release, _old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
@@ -3358,6 +3376,7 @@ def test_in_progress_journal_refuses_a_different_service_binding(
     tmp_path: Path, monkeypatch
 ) -> None:
     args, final_release, _old_controls = _activation_fixture(tmp_path)
+    _mock_inactive_service(monkeypatch)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
