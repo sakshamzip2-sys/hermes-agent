@@ -1646,7 +1646,11 @@ class MoAChatCompletions:
         agg_messages = prepared["messages"]
         aggregator = prepared["aggregator"]
         aggregator_temperature = prepared["aggregator_temperature"]
-        preset = prepared.get("preset") or self._current_preset()
+        # Direct/private callers may supply the minimal upstream prepared
+        # shape. OpenComputer-specific advisor routing is opt-in metadata on
+        # prepared requests created by this facade, so an absent preset means
+        # "plain prepared aggregator", not "reload an unrelated global preset".
+        preset = prepared.get("preset") or {}
         source_messages = list(
             prepared.get("source_messages") or prepared["messages"]
         )
