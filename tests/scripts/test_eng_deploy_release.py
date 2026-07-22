@@ -1619,6 +1619,71 @@ def test_test_activation_refuses_filesystem_root_boundary(tmp_path: Path) -> Non
         release._activate_for_test(args)
 
 
+def _write_legacy_manifest(release_dir: Path, commit: str) -> None:
+    payload = {
+        "artifact_basename": "hermes_agent-0.18.8-py3-none-any.whl",
+        "created_at": "2026-07-20T15:05:00Z",
+        "db_backup_ref": "/root/.hermes/predeploy-backups/legacy",
+        "git_commit": commit,
+        "launcher_sha256": "c" * 64,
+        "profile_tree_digests": {},
+        "python_executable_sha256": "a" * 64,
+        "python_version": "3.11.15",
+        "release_tag": "v0.18.8",
+        "rollback_reason": "legacy",
+        "rollback_safe": True,
+        "runtime_config_digests": {},
+        "schema_version": 1,
+        "tree_algorithm": "sha256-path-type-mode-content-v2",
+        "tree_sha256": "d" * 64,
+        "unit_sha256": "9" * 64,
+        "verifier_sha256": "e" * 64,
+        "wheel_sha256": "f" * 64,
+    }
+    manifest = release_dir / release.release_manifest.MANIFEST_NAME
+    manifest.write_bytes(release.release_manifest.canonical_bytes(payload))
+
+
+def test_release_commit_reads_a_legacy_tree_algorithm_predecessor(
+    tmp_path: Path,
+) -> None:
+    commit = "b" * 40
+    previous = tmp_path / f"{commit}-3f05c5673e8f9fc5"
+    previous.mkdir()
+    _write_legacy_manifest(previous, commit)
+
+    assert release._release_commit(previous) == commit
+
+
+def test_release_commit_refuses_a_legacy_manifest_with_a_mismatched_name(
+    tmp_path: Path,
+) -> None:
+    commit = "b" * 40
+    previous = tmp_path / "other-release-3f05c5673e8f9fc5"
+    previous.mkdir()
+    _write_legacy_manifest(previous, commit)
+
+    with pytest.raises(release.release_manifest.ManifestError):
+        release._release_commit(previous)
+
+
+def test_release_commit_refuses_a_current_algorithm_manifest_that_fails_validation(
+    tmp_path: Path,
+) -> None:
+    commit = "b" * 40
+    previous = tmp_path / f"{commit}-3f05c5673e8f9fc5"
+    previous.mkdir()
+    _write_legacy_manifest(previous, commit)
+    manifest_path = previous / release.release_manifest.MANIFEST_NAME
+    data = json.loads(manifest_path.read_bytes())
+    data["tree_algorithm"] = release.release_manifest.TREE_ALGORITHM
+    data["schema_version"] = 99
+    manifest_path.write_bytes(release.release_manifest.canonical_bytes(data))
+
+    with pytest.raises(release.release_manifest.ManifestError):
+        release._release_commit(previous)
+
+
 def test_schema_v1_activation_journal_recovers_as_active_predecessor(
     tmp_path: Path, monkeypatch
 ) -> None:

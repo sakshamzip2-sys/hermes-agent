@@ -1969,7 +1969,27 @@ def _release_commit(path: Path) -> str:
     payload = release_manifest._read_canonical_manifest(
         path / release_manifest.MANIFEST_NAME
     )
-    release_manifest._validate_payload(payload)
+    try:
+        release_manifest._validate_payload(payload)
+    except release_manifest.ManifestError:
+        # Predecessor releases installed before a tree-algorithm upgrade
+        # cannot pass full modern validation, but rollback bookkeeping only
+        # needs the predecessor's commit identity. Accept a legacy manifest
+        # only when its commit is well-formed, its tree algorithm is a
+        # genuinely different (older) scheme, and the commit matches the
+        # immutable release directory name it lives in.
+        commit = payload.get("git_commit")
+        algorithm = payload.get("tree_algorithm")
+        if (
+            isinstance(commit, str)
+            and re.fullmatch(r"[0-9a-f]{40}", commit)
+            and isinstance(algorithm, str)
+            and algorithm
+            and algorithm != release_manifest.TREE_ALGORITHM
+            and path.name.startswith(f"{commit}-")
+        ):
+            return commit
+        raise
     return str(payload["git_commit"])
 
 
