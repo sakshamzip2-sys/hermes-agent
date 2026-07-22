@@ -433,8 +433,12 @@ class TestDefaultContextLengths:
 class TestCodexOAuthContextLength:
     """ChatGPT Codex OAuth context windows come from the authenticated
     /models catalogue and may differ from the static fallback table or the
-    direct OpenAI API allocation. The fallback values below are conservative
-    defaults used only when the live probe is unavailable.
+    direct OpenAI API allocation. The fallback values are conservative
+    defaults used only when the live probe is unavailable (most models 272k;
+    models.dev reports 1.05M for gpt-5.5/gpt-5.4 and 400k for the rest).
+    This checkout intentionally raises the effective working window for the
+    gpt-5.5 / gpt-5.4 / gpt-5.4-mini family to 544k via a local floor.
+    (Known exception: gpt-5.3-codex-spark remains 128k.)
     """
 
     def setup_method(self):

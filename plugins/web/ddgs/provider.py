@@ -12,8 +12,9 @@ whether the package is importable; the plugin still registers either way so
 Isolation note (#68096): ``ddgs``/``primp`` can block inside native code while
 holding the Python GIL. A ``ThreadPoolExecutor`` + ``future.result(timeout=…)``
 cap (see #52118) cannot fire in that state — the waiter never reacquires the
-GIL — so the whole Hermes process freezes through Ctrl+C/SIGTERM. Each search
-therefore runs in a disposable child process the parent can terminate/kill.
+GIL — so the whole OpenComputer process freezes through Ctrl+C/SIGTERM. Each
+search therefore runs in a disposable child process the parent can
+terminate/kill.
 """
 
 from __future__ import annotations

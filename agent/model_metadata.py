@@ -4,6 +4,7 @@ Pure utility functions with no AIAgent dependency. Used by ContextCompressor
 and run_agent.py for pre-flight context checks.
 """
 
+import base64
 import hashlib
 import ipaddress
 import json
@@ -1961,6 +1962,34 @@ def _codex_oauth_token_fingerprint(access_token: str) -> str:
     return hashlib.sha256(access_token.encode("utf-8")).hexdigest()[:16]
 
 
+def _extract_chatgpt_account_id(access_token: str) -> Optional[str]:
+    """Extract ``chatgpt_account_id`` from the Codex OAuth JWT.
+
+    The Codex ``/backend-api/codex/models`` endpoint returns the per-account
+    catalog only when the ``ChatGPT-Account-Id`` header is present; without
+    it, the endpoint returns ``{"models":[]}`` (HTTP 200) and the context
+    probe falls back to the hardcoded defaults — which can be stale or
+    wrong for the active account's plan. Mirrors the same extraction done
+    in ``auxiliary_client.py`` for the request path.
+
+    Returns ``None`` on any parse error rather than raising, so a bad
+    token still surfaces as a normal probe failure instead of crashing
+    the metadata resolver.
+    """
+    try:
+        parts = access_token.split(".")
+        if len(parts) < 2:
+            return None
+        payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload_b64))
+        if not isinstance(claims, dict):
+            return None
+        acct_id = claims.get("https://api.openai.com/auth", {}).get("chatgpt_account_id")
+        return acct_id if isinstance(acct_id, str) and acct_id else None
+    except Exception:
+        return None
+
+
 def _fetch_codex_oauth_context_lengths_with_source(
     access_token: str,
 ) -> Tuple[Dict[str, int], bool]:
@@ -1981,10 +2010,15 @@ def _fetch_codex_oauth_context_lengths_with_source(
         if now - cached_at < _CODEX_OAUTH_CONTEXT_CACHE_TTL:
             return cached_models, False
 
+    headers = {"Authorization": f"Bearer {access_token}"}
+    acct_id = _extract_chatgpt_account_id(access_token)
+    if acct_id:
+        headers["ChatGPT-Account-Id"] = acct_id
+
     try:
         resp = requests.get(
             "https://chatgpt.com/backend-api/codex/models?client_version=1.0.0",
-            headers={"Authorization": f"Bearer {access_token}"},
+            headers=headers,
             timeout=(5, 10),
             verify=_resolve_requests_verify(),
         )
@@ -2066,6 +2100,7 @@ def _resolve_codex_oauth_context_length_with_source(
         if slug in model_lower:
             return max(ctx, floor or 0), "fallback"
 
+    # Local floor as last resort (fork override; not a live provider value).
     if floor is not None:
         return floor, "fallback"
     return None, ""
@@ -2512,9 +2547,10 @@ def get_model_context_length(
                 save_context_length(model, base_url, ctx)
             return ctx
     if effective_provider == "openai-codex":
-        # Codex OAuth enforces lower context limits than the direct OpenAI
-        # API for the same slug (e.g. gpt-5.5 is 1.05M on the API but 272K
-        # on Codex). Authoritative source is Codex's own /models endpoint.
+        # Codex OAuth enforces its own context limits for these slugs. We probe
+        # Codex's /models endpoint first (authoritative source), then apply this
+        # checkout's local floor override for the named GPT-5.x family inside
+        # the resolver. Only a fresh live probe is eligible for persistence.
         codex_ctx, codex_source = _resolve_codex_oauth_context_length_with_source(
             model, access_token=api_key or "",
         )
