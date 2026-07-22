@@ -27,7 +27,10 @@ def db():
         d.append_message(
             "s", "user", content="I deploy production services on Hetzner Cloud VMs."
         )
-        yield d
+        try:
+            yield d
+        finally:
+            d.close()
 
 
 def test_nl_query_recovered_by_or_fallback(db):

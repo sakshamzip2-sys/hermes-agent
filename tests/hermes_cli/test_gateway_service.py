@@ -898,6 +898,10 @@ class TestLaunchdServiceRecovery:
     def test_launchd_restart_self_requests_graceful_restart_without_kickstart(self, monkeypatch, capsys):
         calls = []
 
+        # Resolve the per-test launchd domain before forbidding subprocesses;
+        # the cache-isolation fixture intentionally clears this probe result.
+        gateway_cli._launchd_domain()
+
         monkeypatch.setattr(
             "gateway.status.get_running_pid",
             lambda: 321,
