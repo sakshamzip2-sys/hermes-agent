@@ -23,7 +23,7 @@ import urllib.request
 from urllib.parse import urlsplit
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterator, NamedTuple, cast
+from typing import Iterator, NamedTuple
 
 try:
     import eng_release_manifest as release_manifest
@@ -548,9 +548,8 @@ def _capture_health_identity(url: str) -> _HealthIdentity:
     return _health_identity(payload)
 
 
-def _service_identity(systemctl: str, service: str) -> str:
-    _run([systemctl, "is-active", "--quiet", service])
-    identity = _run(
+def _service_definition_identity(systemctl: str, service: str) -> str:
+    return _run(
         [
             systemctl,
             "show",
@@ -563,6 +562,11 @@ def _service_identity(systemctl: str, service: str) -> str:
         capture_output=True,
         text=True,
     ).stdout
+
+
+def _service_identity(systemctl: str, service: str) -> str:
+    _run([systemctl, "is-active", "--quiet", service])
+    identity = _service_definition_identity(systemctl, service)
     confirmation = subprocess.run(
         [systemctl, "is-active", "--quiet", service],
         check=False,
@@ -575,6 +579,15 @@ def _service_identity(systemctl: str, service: str) -> str:
             confirmation.returncode,
             [systemctl, "is-active", "--quiet", service],
         )
+    return identity
+
+
+def _inactive_service_identity(systemctl: str, service: str) -> str:
+    if not _service_is_inactive(systemctl, service):
+        raise RuntimeError("previous inactive service unexpectedly became active")
+    identity = _service_definition_identity(systemctl, service)
+    if not _service_is_inactive(systemctl, service):
+        raise RuntimeError("previous inactive service unexpectedly became active")
     return identity
 
 
@@ -2399,7 +2412,8 @@ def _new_activation_journal(
     binding: dict[str, object],
     profile_targets: list[_ProfileTarget],
     previous: Path | None,
-    previous_service_identity: str | None,
+    previous_service_identity: str,
+    previous_service_active: bool,
     bootstrap_health_identity: _HealthIdentity | None,
     previous_link_snapshot: _LinkSnapshot,
 ) -> dict[str, object]:
@@ -2431,13 +2445,14 @@ def _new_activation_journal(
     _fsync_directory(backup_root)
     binding_sha256 = _binding_digest(binding)
     journal: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "phase": "prepared",
         "binding": binding,
         "binding_sha256": binding_sha256,
         "previous": os.fspath(previous) if previous else None,
         "previous_commit": _release_commit(previous) if previous else None,
         "previous_service_identity": previous_service_identity,
+        "previous_service_active": previous_service_active,
         "bootstrap_health_identity": _health_to_json(bootstrap_health_identity),
         "previous_link": {
             "existed": previous_link_snapshot.existed,
@@ -2556,6 +2571,7 @@ def _validate_activation_journal(
         "previous",
         "previous_commit",
         "previous_service_identity",
+        "previous_service_active",
         "bootstrap_health_identity",
         "previous_link",
         "controls",
@@ -2563,7 +2579,7 @@ def _validate_activation_journal(
         "ledger",
         "candidate_service_identity",
     }
-    if set(journal) != required or journal.get("schema_version") != 1:
+    if set(journal) != required or journal.get("schema_version") != 2:
         raise RuntimeError("activation journal schema is invalid")
     phase = journal["phase"]
     if phase not in {"prepared", "rolled_back", "health_verified", "completed"}:
@@ -2578,10 +2594,10 @@ def _validate_activation_journal(
             raise RuntimeError("activation journal has a commit without a previous release")
     elif previous_commit != _release_commit(previous):
         raise RuntimeError("activation journal previous release commit changed")
-    if journal["previous_service_identity"] is not None and not isinstance(
-        journal["previous_service_identity"], str
-    ):
+    if not isinstance(journal["previous_service_identity"], str):
         raise RuntimeError("activation journal service identity is invalid")
+    if not isinstance(journal["previous_service_active"], bool):
+        raise RuntimeError("activation journal service state is invalid")
     bootstrap_health = _health_from_json(journal["bootstrap_health_identity"])
     previous_link = _validate_previous_link_snapshot(
         journal["previous_link"], args.previous_link, args.release_root
@@ -2781,14 +2797,17 @@ def _verify_prior_state(
             observed = None
         if observed != expected:
             raise RuntimeError(f"previous deployment state did not recover: {target}")
-    previous_service_identity = journal["previous_service_identity"]
-    if previous_service_identity is None:
-        if not _service_is_inactive(args.systemctl, args.service):
-            raise RuntimeError("previous inactive service unexpectedly became active")
+    previous_service_identity = str(journal["previous_service_identity"])
+    if not journal["previous_service_active"]:
+        if not _same_service_identity(
+            _inactive_service_identity(args.systemctl, args.service),
+            previous_service_identity,
+        ):
+            raise RuntimeError("systemd service identity did not recover")
         return
     if not _same_service_identity(
         _service_identity(args.systemctl, args.service),
-        cast(str, previous_service_identity),
+        previous_service_identity,
     ):
         raise RuntimeError("systemd service identity did not recover")
     if not _probe(
@@ -2857,10 +2876,9 @@ def _recover_uncommitted_activation(
         except BaseException as exc:
             errors.append(f"{label}: {type(exc).__name__}: {exc}")
 
-    if journal["previous_service_identity"] is None:
-        _run([args.systemctl, "stop", args.service])
-        if not _service_is_inactive(args.systemctl, args.service):
-            raise RuntimeError("candidate service remained active after stop")
+    _run([args.systemctl, "stop", args.service])
+    if not _service_is_inactive(args.systemctl, args.service):
+        raise RuntimeError("candidate service remained active after stop")
     for entry, candidate in zip(
         reversed(profiles), reversed(binding["profiles"]), strict=True
     ):
@@ -2911,7 +2929,7 @@ def _recover_uncommitted_activation(
         lambda: _reseal_failed_release(final_release),
     )
     attempt("reload restored systemd configuration", lambda: _run([args.systemctl, "daemon-reload"]))
-    if journal["previous_service_identity"] is not None:
+    if journal["previous_service_active"]:
         attempt("restart restored service", lambda: _run([args.systemctl, "restart", args.service]))
     attempt(
         "verify recovered deployment",
@@ -3501,11 +3519,14 @@ def _activate_impl(args: argparse.Namespace) -> int:
         try:
             previous_service_identity = _service_identity(args.systemctl, args.service)
         except subprocess.CalledProcessError:
-            if previous is None or not _service_is_inactive(
-                args.systemctl, args.service
-            ):
+            if previous is None:
                 raise
-            previous_service_identity = None
+            previous_service_identity = _inactive_service_identity(
+                args.systemctl, args.service
+            )
+            previous_service_active = False
+        else:
+            previous_service_active = True
         bootstrap_health_identity = (
             _capture_health_identity(args.health_url) if previous is None else None
         )
@@ -3526,6 +3547,7 @@ def _activate_impl(args: argparse.Namespace) -> int:
             profile_targets,
             previous,
             previous_service_identity,
+            previous_service_active,
             bootstrap_health_identity,
             previous_link_snapshot,
         )

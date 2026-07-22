@@ -1011,10 +1011,18 @@ class TelegramAdapter(BasePlatformAdapter):
             return True
 
         # Adapter-level allow_from / group_allow_from: when set, they are the
-        # sole authority.  Group chats use group_allow_from; DMs use allow_from.
+        # sole authority. Group chats accept the union because allow_from is
+        # platform-wide, while group_allow_from adds group-only principals.
         chat_type = source.chat_type or ""
         if chat_type in ("group", "forum", "channel"):
-            adapter_allow_from = self.config.extra.get("group_allow_from")
+            global_allow_from = self.config.extra.get("allow_from")
+            group_allow_from = self.config.extra.get("group_allow_from")
+            adapter_allow_from = (
+                _coerce_allow_set(global_allow_from)
+                | _coerce_allow_set(group_allow_from)
+                if global_allow_from is not None or group_allow_from is not None
+                else None
+            )
         else:
             adapter_allow_from = self.config.extra.get("allow_from")
         if adapter_allow_from is not None:
@@ -9402,12 +9410,20 @@ def _apply_yaml_config(yaml_cfg: dict, telegram_cfg: dict) -> dict | None:
         if isinstance(allowed_users, list):
             allowed_users = ",".join(str(v) for v in allowed_users)
         os.environ["TELEGRAM_ALLOWED_USERS"] = str(allowed_users)
-    group_allowed_users = telegram_cfg.get("group_allow_from") or _telegram_extra.get("group_allow_from")
+    group_allowed_users = (
+        telegram_cfg["group_allow_from"]
+        if "group_allow_from" in telegram_cfg
+        else _telegram_extra.get("group_allow_from")
+    )
     if group_allowed_users is not None and not os.getenv("TELEGRAM_GROUP_ALLOWED_USERS"):
         if isinstance(group_allowed_users, list):
             group_allowed_users = ",".join(str(v) for v in group_allowed_users)
         os.environ["TELEGRAM_GROUP_ALLOWED_USERS"] = str(group_allowed_users)
-    group_allowed_chats = telegram_cfg.get("group_allowed_chats") or _telegram_extra.get("group_allowed_chats")
+    group_allowed_chats = (
+        telegram_cfg["group_allowed_chats"]
+        if "group_allowed_chats" in telegram_cfg
+        else _telegram_extra.get("group_allowed_chats")
+    )
     if group_allowed_chats is not None and not os.getenv("TELEGRAM_GROUP_ALLOWED_CHATS"):
         if isinstance(group_allowed_chats, list):
             group_allowed_chats = ",".join(str(v) for v in group_allowed_chats)
@@ -9426,6 +9442,7 @@ def _apply_yaml_config(yaml_cfg: dict, telegram_cfg: dict) -> dict | None:
         "unauthorized_dm_behavior", "notice_delivery", "require_mention",
         "channel_skill_bindings", "channel_prompts", "gateway_restart_notification",
         "allow_from", "allow_admin_from", "dm_policy", "group_policy",
+        "group_allow_from", "group_allowed_chats",
     }
     for _k, _v in _telegram_extra.items():
         if _k not in _GENERIC_MERGE_KEYS:

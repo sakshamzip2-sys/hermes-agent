@@ -227,6 +227,20 @@ def test_is_user_authorized_from_message_group_allow_from():
     assert adapter._is_user_authorized_from_message(msg) is False
 
 
+def test_is_user_authorized_from_message_unions_global_and_group_allowlists():
+    adapter = _make_adapter(allow_from=["111"], group_allow_from=["222"])
+
+    assert adapter._is_user_authorized_from_message(
+        _make_message(from_user_id=111, chat_type="group")
+    ) is True
+    assert adapter._is_user_authorized_from_message(
+        _make_message(from_user_id=222, chat_type="group")
+    ) is True
+    assert adapter._is_user_authorized_from_message(
+        _make_message(from_user_id=333, chat_type="group")
+    ) is False
+
+
 def test_is_user_authorized_from_message_wildcard():
     """_is_user_authorized_from_message should accept wildcard '*'."""
     adapter = _make_adapter(allow_from=["*"])

@@ -914,6 +914,35 @@ def test_config_env_overrides_telegram_user_allowlists(monkeypatch, tmp_path):
     assert __import__("os").environ["TELEGRAM_GROUP_ALLOWED_USERS"] == "888"
 
 
+def test_empty_top_level_group_allowlists_override_nested_extra(monkeypatch, tmp_path):
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    (hermes_home / "config.yaml").write_text(
+        "telegram:\n"
+        "  group_allow_from: []\n"
+        "  group_allowed_chats: []\n"
+        "  extra:\n"
+        "    group_allow_from:\n"
+        "      - \"333\"\n"
+        "    group_allowed_chats:\n"
+        "      - \"-100\"\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.delenv("TELEGRAM_GROUP_ALLOWED_USERS", raising=False)
+    monkeypatch.delenv("TELEGRAM_GROUP_ALLOWED_CHATS", raising=False)
+
+    config = load_gateway_config()
+
+    assert config is not None
+    telegram = config.platforms[Platform.TELEGRAM]
+    assert telegram.extra["group_allow_from"] == []
+    assert telegram.extra["group_allowed_chats"] == []
+    assert __import__("os").environ["TELEGRAM_GROUP_ALLOWED_USERS"] == ""
+    assert __import__("os").environ["TELEGRAM_GROUP_ALLOWED_CHATS"] == ""
+
+
 def test_dm_allow_from_is_enforced_by_gateway_authorization_not_trigger_gate():
     adapter = _make_adapter(allow_from=["111", "222"])
 

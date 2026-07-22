@@ -2033,6 +2033,9 @@ def test_activate_recovers_from_an_inactive_predecessor(
         return "candidate-service"
 
     monkeypatch.setattr(release, "_service_identity", service_identity)
+    monkeypatch.setattr(
+        release, "_service_definition_identity", lambda *_args: "previous-service"
+    )
     monkeypatch.setattr(release, "_service_is_inactive", lambda *_args: True)
     monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
@@ -2121,13 +2124,16 @@ def test_inactive_predecessor_recovery_requires_confirmed_candidate_stop(
     def service_is_inactive(*_args: object) -> bool:
         nonlocal inactive_checks
         inactive_checks += 1
-        if inactive_checks == 1 or prerequisite_failure is None:
+        if inactive_checks <= 2 or prerequisite_failure is None:
             return True
         if prerequisite_failure == "transitioning":
             raise RuntimeError("previous service is transitioning")
         return False
 
     monkeypatch.setattr(release, "_service_identity", service_identity)
+    monkeypatch.setattr(
+        release, "_service_definition_identity", lambda *_args: "previous-service"
+    )
     monkeypatch.setattr(release, "_service_is_inactive", service_is_inactive)
     monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: False)
 
@@ -2173,6 +2179,78 @@ def test_inactive_predecessor_recovery_requires_confirmed_candidate_stop(
         assert not any(kind == "restore" for kind, _value in events)
         assert args.current_link.resolve() == final_release
         assert len(journals) == 1
+
+
+def test_active_predecessor_recovery_stops_candidate_before_restoration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    args, final_release, _old_controls = _activation_fixture(tmp_path)
+    previous = args.release_root / "previous-release"
+    previous.mkdir()
+    release._atomic_symlink(previous, args.current_link)
+    events: list[tuple[str, object]] = []
+
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_release_commit", lambda _path: "b" * 40)
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
+    monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
+    monkeypatch.setattr(release, "_service_is_inactive", lambda *_args: True)
+    monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(release, "_verify_prior_state", lambda *_args: None)
+
+    def tracked_restore_snapshot(*restore_args, **_kwargs):
+        events.append(("restore", restore_args[0]["target"]))
+
+    def run(command: list[str], **_kwargs) -> subprocess.CompletedProcess:
+        events.append(("command", command))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(release, "_restore_snapshot", tracked_restore_snapshot)
+    monkeypatch.setattr(release, "_run", run)
+
+    with pytest.raises(RuntimeError, match="commit-bound health"):
+        release._activate_for_test(args)
+
+    stop_index = next(
+        index
+        for index, event in enumerate(events)
+        if event[0] == "command" and event[1][1] == "stop"
+    )
+    restore_index = next(
+        index for index, event in enumerate(events) if event[0] == "restore"
+    )
+    assert stop_index < restore_index
+    assert sum(
+        event[0] == "command" and event[1][1] == "restart" for event in events
+    ) == 2
+
+
+def test_inactive_prior_state_verification_compares_systemd_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    previous = tmp_path / "previous-release"
+    previous.mkdir()
+    current = tmp_path / "current"
+    release._atomic_symlink(previous, current)
+    args = argparse.Namespace(
+        current_link=current,
+        systemctl="systemctl",
+        service="test.service",
+        health_url="http://127.0.0.1/health",
+        health_attempts=1,
+    )
+    journal = {
+        "previous_service_identity": "expected-service",
+        "previous_service_active": False,
+        "previous_commit": "b" * 40,
+    }
+    monkeypatch.setattr(
+        release, "_inactive_service_identity", lambda *_args: "changed-service"
+    )
+
+    with pytest.raises(RuntimeError, match="systemd service identity did not recover"):
+        release._verify_prior_state(args, journal, previous, None, [], [])
 
 
 def test_profile_backup_cleanup_failure_resumes_healthy_release(
