@@ -69,10 +69,29 @@ From now on, every `opencomputer` invocation pulls fresh secrets at startup. You
 |---|---|
 | `opencomputer secrets bitwarden setup` | Interactive wizard (install binary, prompt for token, pick project, test fetch) |
 | `opencomputer secrets bitwarden status` | Show config + binary version + token presence |
+| `opencomputer secrets bitwarden token` | Rotate the access token: validate the new token against Bitwarden, then store it in `.env` |
 | `opencomputer secrets bitwarden sync` | Dry-run: pull secrets now and show what would be applied |
 | `opencomputer secrets bitwarden sync --apply` | Pull and export into the current shell's environment |
 | `opencomputer secrets bitwarden install` | Just download the pinned `bws` binary (no auth required) |
 | `opencomputer secrets bitwarden disable` | Flip `enabled: false`; leaves token + project id in place |
+
+## Rotating an expired or revoked token
+
+When the machine-account token expires, gets revoked, or the account is deleted, startup shows:
+
+```
+Bitwarden Secrets Manager: Bitwarden rejected the machine-account access token (BWS_ACCESS_TOKEN) — it was likely revoked, expired, or belongs to another region.  (...)
+Bitwarden Secrets Manager: → Run `opencomputer secrets bitwarden token` to paste a fresh access token ...
+```
+
+Fix it without re-running the whole wizard:
+
+```bash
+opencomputer secrets bitwarden token               # masked prompt
+opencomputer secrets bitwarden token --access-token 0.…  # non-interactive
+```
+
+The command probes Bitwarden with the new token **before** writing anything — a rejected token leaves your current `.env` untouched. On success it stores the token, clears the fetch caches, and warns if the configured project is not visible to the new machine account.
 
 ## Configuration
 
@@ -107,11 +126,13 @@ Bitwarden never blocks OpenComputer startup. If anything goes wrong, you'll see 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `BWS_ACCESS_TOKEN is not set` | Enabled in config but token cleared from `.env` | Re-run `opencomputer secrets bitwarden setup` |
-| `bws exited 1: invalid access token` | Token revoked or wrong | Generate a new token, re-run setup |
-| `[400 Bad Request] {"error":"invalid_client"}` | Token is for a Bitwarden region other than the one `bws` is calling (e.g. EU token hitting the US identity endpoint) | Re-run setup and pick the right region, or set `secrets.bitwarden.server_url` to `https://vault.bitwarden.eu` (or your self-hosted URL) |
+| `Bitwarden rejected the machine-account access token … invalid_client` | Token revoked, expired, machine account deleted — or the token belongs to another region (e.g. EU token hitting the US identity endpoint) | Run `opencomputer secrets bitwarden token` to paste a fresh token; for region mismatches re-run setup and pick EU/self-hosted (or set `secrets.bitwarden.server_url`) |
+| `bws exited 1: invalid access token` | Token revoked or wrong | Run `opencomputer secrets bitwarden token` with a new token |
 | `bws timed out` | Network blocked or Bitwarden API slow | Check connectivity to `api.bitwarden.com` (or your `server_url`) |
 | `bws binary not available` | `auto_install: false` and `bws` not on PATH | Install manually from [github.com/bitwarden/sdk-sm/releases](https://github.com/bitwarden/sdk-sm/releases) or flip `auto_install` back on |
 | `Checksum mismatch` | Download corrupted or tampered | Re-run, will retry; if it persists, file an issue |
+
+Startup warnings now include a `→` remediation line telling you exactly which command fixes the failure.
 
 ## Security notes
 

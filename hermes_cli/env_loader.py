@@ -419,6 +419,11 @@ def _apply_external_secret_sources(home_path: Path) -> None:
             )
         if source_report.result.error:
             print(f"  {label}: {source_report.result.error}", file=sys.stderr)
+            hint = _remediation_hint(
+                source_report.name, source_report.result.error_kind, cfg
+            )
+            if hint:
+                print(f"  {label}: → {hint}", file=sys.stderr)
         for warn in source_report.result.warnings:
             print(f"  {label}: {warn}", file=sys.stderr)
         for skipped in source_report.skipped_existing:
@@ -433,6 +438,26 @@ def _apply_external_secret_sources(home_path: Path) -> None:
             )
     for conflict in report.conflicts:
         print(f"  Secret sources: {conflict}", file=sys.stderr)
+
+
+def _remediation_hint(source_name: str, error_kind, secrets_cfg: dict) -> str:
+    """Ask the failed source for its one-line fix-it hint.
+
+    Defensive wrapper: remediation() is a pure mapping and shouldn't
+    raise, but a plugin source could — and startup must never break on
+    a status line.
+    """
+    try:
+        from agent.secret_sources.registry import get_source
+
+        source = get_source(source_name)
+        if source is None:
+            return ""
+        src_cfg = secrets_cfg.get(source_name)
+        src_cfg = src_cfg if isinstance(src_cfg, dict) else {}
+        return str(source.remediation(error_kind, src_cfg) or "").strip()
+    except Exception:  # noqa: BLE001 — hints must never block startup
+        return ""
 
 
 def _load_secrets_config(home_path: Path) -> dict:
