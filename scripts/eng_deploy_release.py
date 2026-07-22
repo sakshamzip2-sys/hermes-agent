@@ -1785,7 +1785,6 @@ def _prepare(args: argparse.Namespace) -> int:
                         env=env,
                     )
                     _write_identity(release_python, args.commit)
-                    _precompile_release_bytecode(release_python, final_release)
                     smoke_root = temporary_root / "smoke"
                     smoke_root.mkdir(mode=0o700)
                     _run(
@@ -1860,6 +1859,12 @@ def _prepare(args: argparse.Namespace) -> int:
                     ):
                         with contextlib.suppress(OSError):
                             cache.rmdir()
+                    # Recompile deterministically AFTER the strip above: the
+                    # strip removes incidental build-time bytecode, this pass
+                    # puts a reproducible checked-hash .pyc for every library
+                    # module inside the digested tree so first-boot imports
+                    # have nothing left to write (see _precompile_release_bytecode).
+                    _precompile_release_bytecode(release_python, final_release)
                     profile_trees = _stage_profile_payload(
                         worktree,
                         final_release,
