@@ -102,9 +102,11 @@ describe('panes store', () => {
       setPaneWidthOverride('files', 300)
 
       const persisted = window.localStorage.getItem(STORAGE_KEY)
+      const dimensions = window.localStorage.getItem('hermes.desktop.paneDimensions.v1')
 
       expect(persisted).not.toBeNull()
-      expect(JSON.parse(persisted ?? '{}')).toEqual({ files: { open: true, widthOverride: 300 } })
+      expect(JSON.parse(persisted ?? '{}')).toEqual({ files: { open: true } })
+      expect(JSON.parse(dimensions ?? '{}')).toEqual({ files: { widthOverride: 300 } })
     })
 
     it('open flag is persisted across changes', () => {
