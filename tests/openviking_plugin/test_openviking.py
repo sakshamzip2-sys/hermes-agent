@@ -342,20 +342,22 @@ class TestOpenVikingSkillQuerySafety:
 
 
 class TestOpenVikingConfigSchema:
-    def test_recall_policy_options_are_exposed_in_setup_schema(self):
+    def test_recall_policy_options_are_exposed_in_setup_schema(self, monkeypatch):
         provider = OpenVikingMemoryProvider()
 
         schema = provider.get_config_schema()
-        env_vars = {entry.get("env_var") for entry in schema}
+        keys = {entry["key"] for entry in schema}
 
-        assert "OPENVIKING_RECALL_LIMIT" in env_vars
-        assert "OPENVIKING_RECALL_SCORE_THRESHOLD" in env_vars
-        assert "OPENVIKING_RECALL_MAX_INJECTED_CHARS" in env_vars
-        assert "OPENVIKING_RECALL_TIMEOUT_SECONDS" in env_vars
-        assert "OPENVIKING_RECALL_REQUEST_TIMEOUT_SECONDS" in env_vars
-        assert "OPENVIKING_RECALL_FULL_READ_LIMIT" in env_vars
-        assert "OPENVIKING_RECALL_PREFER_ABSTRACT" in env_vars
-        assert "OPENVIKING_RECALL_RESOURCES" in env_vars
+        assert "recall_limit" in keys
+        assert "recall_score_threshold" in keys
+        assert "recall_max_injected_chars" in keys
+        assert "recall_timeout_seconds" in keys
+        assert "recall_request_timeout_seconds" in keys
+        assert "recall_full_read_limit" in keys
+        assert "recall_prefer_abstract" in keys
+        assert "recall_resources" in keys
+        assert "profile_token_budget" in keys
+        monkeypatch.setattr(openviking_plugin, "_load_hermes_openviking_config", lambda: {})
         assert provider._recall_config() == {
             "limit": 6,
             "score_threshold": 0.15,
@@ -366,6 +368,16 @@ class TestOpenVikingConfigSchema:
             "prefer_abstract": False,
             "resources": False,
         }
+
+    def test_profile_token_budget_prefers_config_yaml(self, monkeypatch):
+        monkeypatch.setenv("OPENVIKING_PROFILE_TOKEN_BUDGET", "7000")
+        monkeypatch.setattr(
+            openviking_plugin,
+            "_load_hermes_openviking_config",
+            lambda: {"profile_token_budget": 9000},
+        )
+
+        assert OpenVikingMemoryProvider()._profile_token_budget() == 9000
 
 
 class TestOpenVikingTurnConversion:

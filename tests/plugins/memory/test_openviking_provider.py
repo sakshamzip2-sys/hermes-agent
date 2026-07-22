@@ -197,6 +197,24 @@ def test_openviking_env_overrides_linked_ovcli_config(tmp_path, monkeypatch):
     }
 
 
+def test_openviking_config_overrides_legacy_nonsecret_env(monkeypatch):
+    _clear_openviking_env(monkeypatch)
+    monkeypatch.setenv("OPENVIKING_ENDPOINT", "http://legacy.local")
+    monkeypatch.setenv("OPENVIKING_AGENT", "legacy-agent")
+
+    settings = openviking_module._resolve_connection_settings({
+        "endpoint": "http://configured.local",
+        "account": "configured-account",
+        "user": "configured-user",
+        "agent": "configured-agent",
+    })
+
+    assert settings["endpoint"] == "http://configured.local"
+    assert settings["account"] == "configured-account"
+    assert settings["user"] == "configured-user"
+    assert settings["agent"] == "configured-agent"
+
+
 def test_openviking_cli_config_env_overrides_saved_profile_path(tmp_path, monkeypatch):
     _clear_openviking_env(monkeypatch)
     saved_path = tmp_path / "ovcli.conf.saved"
@@ -421,11 +439,15 @@ def test_post_setup_create_remote_user_can_keep_hermes_only(tmp_path, monkeypatc
     OpenVikingMemoryProvider().post_setup(str(hermes_home), config)
 
     assert config["memory"]["provider"] == "openviking"
-    assert config["memory"]["openviking"] == {"use_ovcli_config": False}
+    assert config["memory"]["openviking"] == {
+        "use_ovcli_config": False,
+        "endpoint": "https://openviking.example",
+        "agent": "agent",
+    }
     env_text = (hermes_home / ".env").read_text(encoding="utf-8")
-    assert "OPENVIKING_ENDPOINT=https://openviking.example" in env_text
     assert "OPENVIKING_API_KEY=user-secret" in env_text
-    assert "OPENVIKING_AGENT=agent" in env_text
+    assert "OPENVIKING_ENDPOINT" not in env_text
+    assert "OPENVIKING_AGENT" not in env_text
     assert not (tmp_path / "home" / ".openviking").exists()
 
 
@@ -479,9 +501,13 @@ def test_post_setup_create_openviking_service_validates_after_api_key(tmp_path, 
         True,
     )]
     env_text = (hermes_home / ".env").read_text(encoding="utf-8")
-    assert "OPENVIKING_ENDPOINT=https://api.vikingdb.cn-beijing.volces.com/openviking" in env_text
     assert "OPENVIKING_API_KEY=service-secret" in env_text
-    assert "OPENVIKING_AGENT=agent" in env_text
+    assert config["memory"]["openviking"]["endpoint"] == (
+        "https://api.vikingdb.cn-beijing.volces.com/openviking"
+    )
+    assert config["memory"]["openviking"]["agent"] == "agent"
+    assert "OPENVIKING_ENDPOINT" not in env_text
+    assert "OPENVIKING_AGENT" not in env_text
 
 
 def test_post_setup_remote_blank_api_key_cancels_without_saving(tmp_path, monkeypatch):
@@ -554,9 +580,12 @@ def test_post_setup_user_key_path_can_route_detected_root_key_to_root_setup(tmp_
     assert prompt_events.count("Hermes peer ID in OpenViking") == 1
     env_text = (hermes_home / ".env").read_text(encoding="utf-8")
     assert "OPENVIKING_API_KEY=root-secret" in env_text
-    assert "OPENVIKING_ACCOUNT=acct" in env_text
-    assert "OPENVIKING_USER=alice" in env_text
-    assert "OPENVIKING_AGENT=agent" in env_text
+    assert config["memory"]["openviking"]["account"] == "acct"
+    assert config["memory"]["openviking"]["user"] == "alice"
+    assert config["memory"]["openviking"]["agent"] == "agent"
+    assert "OPENVIKING_ACCOUNT" not in env_text
+    assert "OPENVIKING_USER" not in env_text
+    assert "OPENVIKING_AGENT" not in env_text
 
 
 def test_post_setup_root_key_path_can_route_detected_user_key_to_user_setup(tmp_path, monkeypatch):
@@ -593,7 +622,8 @@ def test_post_setup_root_key_path_can_route_detected_user_key_to_user_setup(tmp_
 
     env_text = (hermes_home / ".env").read_text(encoding="utf-8")
     assert "OPENVIKING_API_KEY=user-secret" in env_text
-    assert "OPENVIKING_AGENT=agent" in env_text
+    assert config["memory"]["openviking"]["agent"] == "agent"
+    assert "OPENVIKING_AGENT" not in env_text
     assert "OPENVIKING_ACCOUNT" not in env_text
     assert "OPENVIKING_USER" not in env_text
 
@@ -1102,9 +1132,11 @@ def test_post_setup_local_server_down_can_offer_autostart(tmp_path, monkeypatch)
 
     assert started == ["http://localhost:1933"]
     assert reachability_calls == ["http://localhost:1933"]
-    env_text = (hermes_home / ".env").read_text(encoding="utf-8")
-    assert "OPENVIKING_ENDPOINT=http://localhost:1933" in env_text
-    assert "OPENVIKING_API_KEY" not in env_text
+    env_path = hermes_home / ".env"
+    if env_path.exists():
+        assert "OPENVIKING_" not in env_path.read_text(encoding="utf-8")
+    assert config["memory"]["openviking"]["endpoint"] == "http://localhost:1933"
+    assert config["memory"]["openviking"]["agent"] == "agent"
 
 
 def test_post_setup_invalid_env_profile_can_create_new_config(tmp_path, monkeypatch):
@@ -3143,7 +3175,7 @@ def test_initialize_recovers_free_owner_lock_once_and_cleans_marker(tmp_path, mo
     commit = ("/api/v1/sessions/old-sid/commit", {"keep_recent_count": 0})
     assert posts.count(commit) == 1
     assert not marker.exists()
-    assert not owner_lock.exists()
+    assert owner_lock.exists()
 
     later = OpenVikingMemoryProvider()
     later.initialize("third-sid", hermes_home=str(tmp_path))
@@ -3209,7 +3241,7 @@ def test_initialize_recovers_multiple_pending_sessions_for_one_dead_owner(tmp_pa
     )) == 1
     assert not (pending_dir / "old-sid-a.json").exists()
     assert not (pending_dir / "old-sid-b.json").exists()
-    assert not owner_lock.exists()
+    assert owner_lock.exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX advisory locks")
@@ -3312,10 +3344,20 @@ def test_initialize_recovers_legacy_pending_session_marker(
     assert not marker.exists()
 
 
-def test_initialize_skips_owned_pending_marker_when_fcntl_unavailable(tmp_path, monkeypatch):
+def test_initialize_recovers_owned_pending_marker_with_windows_lock(tmp_path, monkeypatch):
     _clear_openviking_env(monkeypatch)
     monkeypatch.setenv("OPENVIKING_ENDPOINT", "http://test")
     monkeypatch.setattr(openviking_module, "fcntl", None)
+
+    class FakeMsvcrt:
+        LK_NBLCK = 1
+        LK_UNLCK = 2
+
+        @staticmethod
+        def locking(_fd, _mode, _size):
+            return None
+
+    monkeypatch.setattr(openviking_module, "msvcrt", FakeMsvcrt)
 
     pending_dir = tmp_path / openviking_module._PENDING_SESSIONS_RELATIVE_DIR
     pending_dir.mkdir(parents=True)
@@ -3349,13 +3391,15 @@ def test_initialize_skips_owned_pending_marker_when_fcntl_unavailable(tmp_path, 
     assert (
         "/api/v1/sessions/owned-sid/commit",
         {"keep_recent_count": 0},
-    ) not in posts
-    assert marker.exists()
+    ) in posts
+    assert not marker.exists()
+    assert owner_lock.exists()
 
 
 def test_sync_turn_does_not_mark_owned_session_without_advisory_lock(tmp_path, monkeypatch):
     _clear_openviking_env(monkeypatch)
     monkeypatch.setattr(openviking_module, "fcntl", None)
+    monkeypatch.setattr(openviking_module, "msvcrt", None)
 
     class StubClient:
         def __init__(self, *args, **kwargs):
@@ -3527,6 +3571,28 @@ def test_shutdown_waits_for_memory_write_worker(monkeypatch):
     assert not returned_before_worker_finished
     assert worker_finished.is_set()
     assert provider._memory_write_threads == set()
+
+
+def test_shutdown_does_not_timeout_before_releasing_run_lock():
+    provider = OpenVikingMemoryProvider()
+    joins = []
+
+    class Worker:
+        def is_alive(self):
+            return True
+
+        def join(self, timeout=None):
+            joins.append(timeout)
+
+    worker = Worker()
+    provider._inflight_writers = {"sid": {worker}}
+    released = []
+    provider._release_run_lock = lambda: released.append(True)
+
+    provider.shutdown()
+
+    assert joins == [None]
+    assert released == [True]
 
 
 @pytest.mark.parametrize(

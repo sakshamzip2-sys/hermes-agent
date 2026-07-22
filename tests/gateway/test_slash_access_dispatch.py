@@ -18,6 +18,7 @@ Coverage targets:
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -130,6 +131,23 @@ async def test_whoami_admin_user():
     runner = _make_runner(platform_extra={"allow_admin_from": ["111"]})
     result = await runner._handle_message(_make_event("/whoami", _make_source(user_id="111")))
     assert "**admin**" in result
+
+
+def test_whoami_uses_authorization_source_without_changing_routing_source():
+    async def run():
+        runner = _make_runner(platform_extra={"allow_admin_from": ["111"]})
+        routing_source = _make_source(user_id=None)
+        authorization_source = _make_source(user_id="111")
+        event = _make_event("/whoami", routing_source)
+        event.authorization_source = authorization_source
+
+        result = await runner._handle_message(event)
+
+        assert "**admin**" in result
+        assert "User ID: `111`" in result
+        assert event.source is routing_source
+
+    asyncio.run(run())
 
 
 @pytest.mark.asyncio

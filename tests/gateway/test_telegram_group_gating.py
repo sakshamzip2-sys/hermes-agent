@@ -346,9 +346,21 @@ def test_observed_group_context_preserves_slash_command_text_for_dispatch():
 
     assert attributed.text == "/new@hermes_bot"
     assert attributed.get_command() == "new"
-    # Commands preserve sender identity for slash-access control (#67816).
-    assert attributed.source.user_id == "111"
-    assert attributed.source.user_name == "Alice"
+    assert attributed.source.user_id is None
+    assert attributed.source.user_name is None
+    assert attributed.authorization_source.user_id == "111"
+    assert attributed.authorization_source.user_name == "Alice"
+    from gateway.session import build_session_key
+
+    assert build_session_key(
+        attributed.source,
+        group_sessions_per_user=True,
+        thread_sessions_per_user=False,
+    ) == build_session_key(
+        adapter._telegram_group_observe_shared_source(event.source),
+        group_sessions_per_user=True,
+        thread_sessions_per_user=False,
+    )
     assert "observed Telegram group context" in attributed.channel_prompt
 
 

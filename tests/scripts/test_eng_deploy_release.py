@@ -1618,6 +1618,47 @@ def test_test_activation_refuses_filesystem_root_boundary(tmp_path: Path) -> Non
         release._activate_for_test(args)
 
 
+def test_schema_v1_activation_journal_recovers_as_active_predecessor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    args, final_release, _old_controls = _activation_fixture(tmp_path)
+    previous = args.release_root / "previous-release"
+    previous.mkdir()
+    args.ledger_root.mkdir()
+    previous_commit = "b" * 40
+    monkeypatch.setattr(release, "_release_commit", lambda _path: previous_commit)
+    payload = release.release_manifest._read_canonical_manifest(
+        final_release / release.release_manifest.MANIFEST_NAME
+    )
+    profile_targets = release._profile_targets(
+        final_release / "profile-control", args.profile_roots
+    )
+    binding = release._activation_binding(
+        args, final_release, payload, profile_targets
+    )
+    journal = release._new_activation_journal(
+        args,
+        final_release,
+        payload,
+        binding,
+        profile_targets,
+        previous,
+        "service-v1",
+        True,
+        None,
+        release._LinkSnapshot(False),
+    )
+    journal["schema_version"] = 1
+    del journal["previous_service_active"]
+
+    release._validate_activation_journal(
+        journal, args, final_release, binding, profile_targets
+    )
+
+    assert journal["schema_version"] == 2
+    assert journal["previous_service_active"] is True
+
+
 @pytest.mark.parametrize(
     ("returncode", "state", "expected"),
     [(0, None, False), (3, "inactive", True), (3, "failed", True)],

@@ -7,13 +7,8 @@ automatic memory extraction, and session management.
 Original PR #3369 by Mibayy, rewritten to use the full OpenViking session
 lifecycle instead of read-only search endpoints.
 
-Config via environment variables (profile-scoped via each profile's .env)
-or a linked OpenViking CLI config:
-  OPENVIKING_ENDPOINT  — Server URL (default: http://127.0.0.1:1933)
-  OPENVIKING_API_KEY   — API key (required for authenticated servers)
-  OPENVIKING_ACCOUNT   — Tenant account for local/trusted mode (default: default)
-  OPENVIKING_USER      — Tenant user for local/trusted mode (default: default)
-  OPENVIKING_AGENT     — Hermes peer ID in OpenViking (default: hermes)
+Connection settings come from memory.openviking in config.yaml or a linked
+OpenViking CLI config. OPENVIKING_API_KEY remains available for credentials.
 
 Capabilities:
   - Automatic memory extraction on session commit (6 categories)
@@ -56,6 +51,11 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows
     fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
 
 logger = logging.getLogger(__name__)
 
@@ -915,28 +915,33 @@ def _resolve_connection_settings(provider_config: Optional[dict] = None) -> dict
     agent_env = _env_value("OPENVIKING_AGENT")
 
     return {
-        "endpoint": _first_nonempty(endpoint_env, ovcli_values.get("endpoint"), default=_DEFAULT_ENDPOINT),
-        "api_key": api_key_env if api_key_env is not None else ovcli_values.get("api_key", ""),
-        "account": account_env if account_env is not None else ovcli_values.get("account", ""),
-        "user": user_env if user_env is not None else ovcli_values.get("user", ""),
-        "agent": _first_nonempty(agent_env, ovcli_values.get("agent"), default=_DEFAULT_AGENT),
+        "endpoint": _first_nonempty(
+            _clean_config_value(provider_config.get("endpoint")),
+            endpoint_env,
+            ovcli_values.get("endpoint"),
+            default=_DEFAULT_ENDPOINT,
+        ),
+        "api_key": api_key_env if api_key_env is not None else _first_nonempty(
+            _clean_config_value(provider_config.get("api_key")),
+            ovcli_values.get("api_key"),
+        ),
+        "account": _first_nonempty(
+            _clean_config_value(provider_config.get("account")),
+            account_env,
+            ovcli_values.get("account"),
+        ),
+        "user": _first_nonempty(
+            _clean_config_value(provider_config.get("user")),
+            user_env,
+            ovcli_values.get("user"),
+        ),
+        "agent": _first_nonempty(
+            _clean_config_value(provider_config.get("agent")),
+            agent_env,
+            ovcli_values.get("agent"),
+            default=_DEFAULT_AGENT,
+        ),
     }
-
-
-def _env_writes_from_connection_values(values: dict) -> dict:
-    writes = {}
-    mapping = {
-        "OPENVIKING_ENDPOINT": "endpoint",
-        "OPENVIKING_API_KEY": "api_key",
-        "OPENVIKING_ACCOUNT": "account",
-        "OPENVIKING_USER": "user",
-        "OPENVIKING_AGENT": "agent",
-    }
-    for env_key, value_key in mapping.items():
-        value = _clean_config_value(values.get(value_key))
-        if value:
-            writes[env_key] = value
-    return writes
 
 
 def _restrict_secret_file_permissions(path: Path) -> None:
@@ -1611,10 +1616,19 @@ def _save_hermes_only_config(
 ) -> None:
     provider_config["use_ovcli_config"] = False
     provider_config.pop("ovcli_config_path", None)
+    for key in ("endpoint", "account", "user", "agent"):
+        value = _clean_config_value(values.get(key))
+        if value:
+            provider_config[key] = value
+        else:
+            provider_config.pop(key, None)
+    provider_config.pop("api_key", None)
+    provider_config.pop("root_api_key", None)
     _set_openviking_provider(config, provider_config)
+    api_key = _clean_config_value(values.get("api_key"))
     _write_env_vars(
         env_path,
-        _env_writes_from_connection_values(values),
+        {"OPENVIKING_API_KEY": api_key} if api_key else {},
         remove_keys=_OPENVIKING_ENV_KEYS,
     )
 
@@ -1760,7 +1774,7 @@ def _run_create_profile_setup(
     save_choice = select(
         "  Save OpenViking config",
         [
-            ("Keep in Hermes only", "write values only to Hermes .env"),
+            ("Keep in Hermes only", "write settings to config.yaml and the API key to .env"),
             ("Mirror to OpenViking store", "write ~/.openviking/ovcli.conf.<name> and link it"),
         ],
         default=1,
@@ -1793,7 +1807,7 @@ def _run_create_profile_setup(
         env_path=env_path,
         values=values,
     )
-    _print_openviking_ready("Connection saved to Hermes .env.")
+    _print_openviking_ready("Connection saved to Hermes config.")
     return True
 
 
@@ -1866,6 +1880,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
         if os.environ.get("OPENVIKING_ENDPOINT"):
             return True
         provider_config = _load_hermes_openviking_config()
+        if _clean_config_value(provider_config.get("endpoint")):
+            return True
         if not provider_config.get("use_ovcli_config"):
             return False
         try:
@@ -1881,7 +1897,6 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 "description": "OpenViking server URL",
                 "required": True,
                 "default": _DEFAULT_ENDPOINT,
-                "env_var": "OPENVIKING_ENDPOINT",
             },
             {
                 "key": "api_key",
@@ -1892,12 +1907,10 @@ class OpenVikingMemoryProvider(MemoryProvider):
             {
                 "key": "account",
                 "description": "OpenViking tenant account ID (blank for user API keys)",
-                "env_var": "OPENVIKING_ACCOUNT",
             },
             {
                 "key": "user",
                 "description": "OpenViking user ID within the account (blank for user API keys)",
-                "env_var": "OPENVIKING_USER",
             },
             {
                 "key": "agent",
@@ -1906,61 +1919,51 @@ class OpenVikingMemoryProvider(MemoryProvider):
                     "used for peer-scoped memories"
                 ),
                 "default": "hermes",
-                "env_var": "OPENVIKING_AGENT",
             },
             {
                 "key": "recall_limit",
                 "description": "Maximum memories injected by automatic recall",
                 "default": _DEFAULT_RECALL_LIMIT,
-                "env_var": "OPENVIKING_RECALL_LIMIT",
             },
             {
                 "key": "recall_score_threshold",
                 "description": "Minimum relevance score for automatic recall",
                 "default": _DEFAULT_RECALL_SCORE_THRESHOLD,
-                "env_var": "OPENVIKING_RECALL_SCORE_THRESHOLD",
             },
             {
                 "key": "recall_max_injected_chars",
                 "description": "Maximum total characters injected by recall",
                 "default": _DEFAULT_RECALL_MAX_INJECTED_CHARS,
-                "env_var": "OPENVIKING_RECALL_MAX_INJECTED_CHARS",
             },
             {
                 "key": "profile_token_budget",
                 "description": "Maximum session-start memory tokens injected",
                 "default": _DEFAULT_PROFILE_TOKEN_BUDGET,
-                "env_var": "OPENVIKING_PROFILE_TOKEN_BUDGET",
             },
             {
                 "key": "recall_timeout_seconds",
                 "description": "Total timeout for recall (seconds)",
                 "default": _DEFAULT_RECALL_TIMEOUT_SECONDS,
-                "env_var": "OPENVIKING_RECALL_TIMEOUT_SECONDS",
             },
             {
                 "key": "recall_request_timeout_seconds",
                 "description": "Per-request timeout for recall (seconds)",
                 "default": _DEFAULT_RECALL_REQUEST_TIMEOUT_SECONDS,
-                "env_var": "OPENVIKING_RECALL_REQUEST_TIMEOUT_SECONDS",
             },
             {
                 "key": "recall_full_read_limit",
                 "description": "Max full L2 content reads per recall",
                 "default": _DEFAULT_RECALL_FULL_READ_LIMIT,
-                "env_var": "OPENVIKING_RECALL_FULL_READ_LIMIT",
             },
             {
                 "key": "recall_prefer_abstract",
                 "description": "Use abstracts instead of full L2 reads",
                 "default": False,
-                "env_var": "OPENVIKING_RECALL_PREFER_ABSTRACT",
             },
             {
                 "key": "recall_resources",
                 "description": "Include resources in recall",
                 "default": False,
-                "env_var": "OPENVIKING_RECALL_RESOURCES",
             },
         ]
 
@@ -2373,6 +2376,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
         thread = threading.Thread(target=_wrapped, daemon=True, name=name)
         holder.append(thread)
         with self._inflight_lock:
+            if self._shutting_down:
+                return
             self._inflight_writers.setdefault(sid, set()).add(thread)
         thread.start()
 
@@ -2522,14 +2527,14 @@ class OpenVikingMemoryProvider(MemoryProvider):
         path = self._run_lock_path_for(self._run_id)
         if path is None:
             return
-        if fcntl is None:
+        if fcntl is None and msvcrt is None:
             logger.debug("OpenViking run locks are not supported on this platform")
             return
         lock_file = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            lock_file = path.open("a+", encoding="utf-8")
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file = path.open("a+b")
+            self._lock_file_nonblocking(lock_file)
             self._run_lock_path = path
             self._run_lock_file = lock_file
         except Exception as e:
@@ -2539,11 +2544,29 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 except Exception:
                     pass
             self._run_lock_path = None
-            try:
-                path.unlink(missing_ok=True)
-            except Exception:
-                pass
             logger.debug("Could not acquire OpenViking run lock %s: %s", path, e)
+
+    @staticmethod
+    def _lock_file_nonblocking(lock_file: Any) -> None:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        if msvcrt is None:
+            raise RuntimeError("cross-process file locking is unavailable")
+        lock_file.seek(0, os.SEEK_END)
+        if lock_file.tell() == 0:
+            lock_file.write(b"\0")
+            lock_file.flush()
+        lock_file.seek(0)
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+
+    @staticmethod
+    def _unlock_file(lock_file: Any) -> None:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
 
     def _release_run_lock(self) -> None:
         lock_file = self._run_lock_file
@@ -2552,19 +2575,13 @@ class OpenVikingMemoryProvider(MemoryProvider):
         self._run_lock_path = None
         if lock_file is not None:
             try:
-                if fcntl is not None:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                self._unlock_file(lock_file)
             except Exception as e:
                 logger.debug("Could not unlock OpenViking run lock %s: %s", path, e)
             try:
                 lock_file.close()
             except Exception as e:
                 logger.debug("Could not close OpenViking run lock %s: %s", path, e)
-        if path is not None:
-            try:
-                path.unlink(missing_ok=True)
-            except Exception as e:
-                logger.debug("Could not remove OpenViking run lock %s: %s", path, e)
 
     def _claim_owner_run_for_recovery(self, owner_run_id: str) -> tuple[bool, Optional[Any]]:
         owner_run_id = str(owner_run_id or "").strip()
@@ -2573,7 +2590,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
         path = self._recovery_lock_path_for(owner_run_id)
         if path is None:
             return False, None
-        if fcntl is None:
+        if fcntl is None and msvcrt is None:
             if not owner_run_id:
                 # Legacy markers were recoverable before run ownership existed.
                 # Preserve that upgrade path on platforms without POSIX locks;
@@ -2589,8 +2606,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
         lock_file = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            lock_file = path.open("a+", encoding="utf-8")
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file = path.open("a+b")
+            self._lock_file_nonblocking(lock_file)
             return True, lock_file
         except OSError as e:
             if lock_file is not None:
@@ -2624,27 +2641,13 @@ class OpenVikingMemoryProvider(MemoryProvider):
     ) -> None:
         if lock_file is not None:
             try:
-                if fcntl is not None:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                self._unlock_file(lock_file)
             except Exception:
                 pass
             try:
                 lock_file.close()
             except Exception:
                 pass
-        self._cleanup_owner_run_lock(owner_run_id)
-
-    def _cleanup_owner_run_lock(self, owner_run_id: str) -> None:
-        owner_run_id = str(owner_run_id or "").strip()
-        if owner_run_id == self._run_id:
-            return
-        path = self._recovery_lock_path_for(owner_run_id)
-        if path is None:
-            return
-        try:
-            path.unlink(missing_ok=True)
-        except Exception as e:
-            logger.debug("Could not remove OpenViking owner run lock %s: %s", path, e)
 
     def _mark_session_pending(self, sid: str) -> None:
         if not sid or self._has_committed_session(sid):
@@ -2754,6 +2757,9 @@ class OpenVikingMemoryProvider(MemoryProvider):
             )
             holder.append(thread)
             with self._deferred_commit_lock:
+                if self._shutting_down:
+                    self._release_owner_run_claim(owner_run_id, owner_lock_file)
+                    continue
                 self._deferred_commit_threads.add(thread)
             thread.start()
 
@@ -2838,6 +2844,9 @@ class OpenVikingMemoryProvider(MemoryProvider):
         )
         holder.append(thread)
         with self._deferred_commit_lock:
+            if self._shutting_down:
+                self._deferred_commit_sids.discard(sid)
+                return
             self._deferred_commit_threads.add(thread)
         thread.start()
 
@@ -2930,51 +2939,93 @@ class OpenVikingMemoryProvider(MemoryProvider):
             value = default
         return max(minimum, min(maximum, value))
 
+    @staticmethod
+    def _setting_value(key: str, env_name: str) -> Any:
+        provider_config = _load_hermes_openviking_config()
+        if key in provider_config:
+            return provider_config[key]
+        return os.environ.get(env_name)
+
+    @classmethod
+    def _setting_bool(cls, key: str, env_name: str, default: bool = False) -> bool:
+        raw = cls._setting_value(key, env_name)
+        if raw is None or raw == "":
+            return default
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+    @classmethod
+    def _setting_int(
+        cls, key: str, env_name: str, default: int, *, minimum: int, maximum: int
+    ) -> int:
+        raw = cls._setting_value(key, env_name)
+        try:
+            value = int(float(raw)) if raw not in {None, ""} else default
+        except (TypeError, ValueError):
+            value = default
+        return max(minimum, min(maximum, value))
+
+    @classmethod
+    def _setting_float(
+        cls, key: str, env_name: str, default: float, *, minimum: float, maximum: float
+    ) -> float:
+        raw = cls._setting_value(key, env_name)
+        try:
+            value = float(raw) if raw not in {None, ""} else default
+        except (TypeError, ValueError):
+            value = default
+        return max(minimum, min(maximum, value))
+
     def _recall_config(self) -> Dict[str, Any]:
         return {
-            "limit": self._env_int(
-                "OPENVIKING_RECALL_LIMIT",
+            "limit": self._setting_int(
+                "recall_limit", "OPENVIKING_RECALL_LIMIT",
                 _DEFAULT_RECALL_LIMIT,
                 minimum=1,
                 maximum=100,
             ),
-            "score_threshold": self._env_float(
-                "OPENVIKING_RECALL_SCORE_THRESHOLD",
+            "score_threshold": self._setting_float(
+                "recall_score_threshold", "OPENVIKING_RECALL_SCORE_THRESHOLD",
                 _DEFAULT_RECALL_SCORE_THRESHOLD,
                 minimum=0.0,
                 maximum=1.0,
             ),
-            "max_injected_chars": self._env_int(
-                "OPENVIKING_RECALL_MAX_INJECTED_CHARS",
+            "max_injected_chars": self._setting_int(
+                "recall_max_injected_chars", "OPENVIKING_RECALL_MAX_INJECTED_CHARS",
                 _DEFAULT_RECALL_MAX_INJECTED_CHARS,
                 minimum=100,
                 maximum=50000,
             ),
-            "timeout_seconds": self._env_float(
-                "OPENVIKING_RECALL_TIMEOUT_SECONDS",
+            "timeout_seconds": self._setting_float(
+                "recall_timeout_seconds", "OPENVIKING_RECALL_TIMEOUT_SECONDS",
                 _DEFAULT_RECALL_TIMEOUT_SECONDS,
                 minimum=0.25,
                 maximum=60.0,
             ),
-            "request_timeout_seconds": self._env_float(
-                "OPENVIKING_RECALL_REQUEST_TIMEOUT_SECONDS",
+            "request_timeout_seconds": self._setting_float(
+                "recall_request_timeout_seconds", "OPENVIKING_RECALL_REQUEST_TIMEOUT_SECONDS",
                 _DEFAULT_RECALL_REQUEST_TIMEOUT_SECONDS,
                 minimum=0.25,
                 maximum=60.0,
             ),
-            "full_read_limit": self._env_int(
-                "OPENVIKING_RECALL_FULL_READ_LIMIT",
+            "full_read_limit": self._setting_int(
+                "recall_full_read_limit", "OPENVIKING_RECALL_FULL_READ_LIMIT",
                 _DEFAULT_RECALL_FULL_READ_LIMIT,
                 minimum=0,
                 maximum=100,
             ),
-            "prefer_abstract": self._env_bool("OPENVIKING_RECALL_PREFER_ABSTRACT", False),
-            "resources": self._env_bool("OPENVIKING_RECALL_RESOURCES", False),
+            "prefer_abstract": self._setting_bool(
+                "recall_prefer_abstract", "OPENVIKING_RECALL_PREFER_ABSTRACT", False
+            ),
+            "resources": self._setting_bool(
+                "recall_resources", "OPENVIKING_RECALL_RESOURCES", False
+            ),
         }
 
     def _profile_token_budget(self) -> int:
-        return self._env_int(
-            "OPENVIKING_PROFILE_TOKEN_BUDGET",
+        return self._setting_int(
+            "profile_token_budget", "OPENVIKING_PROFILE_TOKEN_BUDGET",
             _DEFAULT_PROFILE_TOKEN_BUDGET,
             minimum=500,
             maximum=50000,
@@ -4042,9 +4093,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
     def shutdown(self) -> None:
         # Stop deferred finalizers from issuing new commits against a
         # torn-down client, then drain everything still in flight.
-        self._shutting_down = True
-        # Wait for every in-flight writer across all tracked sessions.
         with self._inflight_lock:
+            self._shutting_down = True
             all_workers = [
                 t for workers in self._inflight_writers.values() for t in workers
             ]
@@ -4054,13 +4104,13 @@ class OpenVikingMemoryProvider(MemoryProvider):
             memory_write_workers = list(self._memory_write_threads)
         for t in all_workers:
             if t.is_alive():
-                t.join(timeout=5.0)
+                t.join()
         for t in deferred_workers:
             if t.is_alive():
-                t.join(timeout=5.0)
+                t.join()
         for t in memory_write_workers:
             if t.is_alive():
-                t.join(timeout=5.0)
+                t.join()
         # Clear atexit reference so it doesn't double-commit.
         global _last_active_provider
         if _last_active_provider is self:

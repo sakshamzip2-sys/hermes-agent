@@ -35,17 +35,21 @@ Or manually:
 opencomputer config set memory.provider openviking
 ```
 
-Add the connection settings to the active profile's `.env` file. For the
-default profile that is `~/.hermes/.env`; for a named profile use
-`~/.hermes/profiles/<profile>/.env`.
+Add non-secret connection settings to the active profile's `config.yaml`:
 
-```text
-OPENVIKING_ENDPOINT=http://127.0.0.1:1933
-# OPENVIKING_API_KEY=...
-# OPENVIKING_ACCOUNT=default
-# OPENVIKING_USER=default
-# OPENVIKING_AGENT=hermes
+```yaml
+memory:
+  provider: openviking
+  openviking:
+    endpoint: http://127.0.0.1:1933
+    account: default
+    user: default
+    agent: hermes
+    profile_token_budget: 6000
 ```
+
+For an authenticated server, put only the credential in the active profile's
+`.env` file as `OPENVIKING_API_KEY=...`.
 
 ## Config
 
@@ -58,16 +62,16 @@ OpenViking's server config is separate from Hermes:
   `account`, and `user`. It is read from `OPENVIKING_CLI_CONFIG_FILE` or
   `~/.openviking/ovcli.conf`.
 
-Hermes-side provider config is read from environment variables in the active
-profile's `.env`:
+Hermes-side provider settings are read from `memory.openviking` in the active
+profile's `config.yaml`:
 
-| Env Var | Default | Description |
-|---------|---------|-------------|
-| `OPENVIKING_ENDPOINT` | `http://127.0.0.1:1933` | Server URL |
-| `OPENVIKING_API_KEY` | (none) | User/admin API key for authenticated servers |
-| `OPENVIKING_ACCOUNT` | `default` | Tenant account for local/trusted mode |
-| `OPENVIKING_USER` | `default` | Tenant user for local/trusted mode |
-| `OPENVIKING_AGENT` | `hermes` | Hermes peer ID in OpenViking, used for peer-scoped memories |
+| Config key | Default | Description |
+|------------|---------|-------------|
+| `endpoint` | `http://127.0.0.1:1933` | Server URL |
+| `account` | `default` | Tenant account for local/trusted mode |
+| `user` | `default` | Tenant user for local/trusted mode |
+| `agent` | `hermes` | Hermes peer ID in OpenViking, used for peer-scoped memories |
+| `profile_token_budget` | `6000` | Maximum session-start memory tokens injected |
 
 When `OPENVIKING_API_KEY` is set, Hermes lets OpenViking derive account/user
 identity from the key. In local or trusted deployments without an API key,

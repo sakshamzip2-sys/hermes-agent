@@ -2579,7 +2579,13 @@ def _validate_activation_journal(
         "ledger",
         "candidate_service_identity",
     }
-    if set(journal) != required or journal.get("schema_version") != 2:
+    schema_version = journal.get("schema_version")
+    if schema_version == 1 and set(journal) == required - {"previous_service_active"}:
+        if not isinstance(journal.get("previous_service_identity"), str):
+            raise RuntimeError("activation journal service identity is invalid")
+        journal["schema_version"] = 2
+        journal["previous_service_active"] = True
+    elif schema_version != 2 or set(journal) != required:
         raise RuntimeError("activation journal schema is invalid")
     phase = journal["phase"]
     if phase not in {"prepared", "rolled_back", "health_verified", "completed"}:
