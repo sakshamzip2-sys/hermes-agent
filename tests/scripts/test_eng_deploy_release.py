@@ -1629,8 +1629,13 @@ def test_service_is_inactive_accepts_only_stable_systemd_states(
     if state is not None:
         responses.extend(
             [
-                subprocess.CompletedProcess([], 0, stdout=f"{state}\n"),
+                subprocess.CompletedProcess(
+                    [], 0, stdout=f"LoadState=loaded\nActiveState={state}\n"
+                ),
                 subprocess.CompletedProcess([], returncode),
+                subprocess.CompletedProcess(
+                    [], 0, stdout=f"LoadState=loaded\nActiveState={state}\n"
+                ),
             ]
         )
     monkeypatch.setattr(
@@ -1645,7 +1650,9 @@ def test_service_is_inactive_accepts_only_stable_systemd_states(
 def test_service_is_inactive_refuses_service_that_reactivates(monkeypatch) -> None:
     responses = [
         subprocess.CompletedProcess([], 3),
-        subprocess.CompletedProcess([], 0, stdout="inactive\n"),
+        subprocess.CompletedProcess(
+            [], 0, stdout="LoadState=loaded\nActiveState=inactive\n"
+        ),
         subprocess.CompletedProcess([], 0),
     ]
     monkeypatch.setattr(
@@ -1685,11 +1692,63 @@ def test_service_is_inactive_refuses_other_systemctl_errors(monkeypatch) -> None
         release._service_is_inactive("systemctl", "test.service")
 
 
+def test_service_is_inactive_refuses_missing_unit_reported_as_inactive(monkeypatch) -> None:
+    active_checks = 0
+
+    def systemctl(command: list[str], **_kwargs) -> subprocess.CompletedProcess:
+        nonlocal active_checks
+        if command[1] == "is-active":
+            active_checks += 1
+            return subprocess.CompletedProcess(command, 3)
+        if "--property=LoadState" in command:
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout="LoadState=not-found\nActiveState=inactive\n",
+            )
+        return subprocess.CompletedProcess(command, 0, stdout="inactive\n")
+
+    monkeypatch.setattr(
+        release.subprocess,
+        "run",
+        systemctl,
+    )
+
+    with pytest.raises(RuntimeError, match="previous service state is unavailable"):
+        release._service_is_inactive("systemctl", "missing.service")
+    assert active_checks == 1
+
+
+def test_service_is_inactive_refuses_unit_missing_during_confirmation(
+    monkeypatch,
+) -> None:
+    responses = [
+        subprocess.CompletedProcess([], 3),
+        subprocess.CompletedProcess(
+            [], 0, stdout="LoadState=loaded\nActiveState=inactive\n"
+        ),
+        subprocess.CompletedProcess([], 3),
+        subprocess.CompletedProcess(
+            [], 0, stdout="LoadState=not-found\nActiveState=inactive\n"
+        ),
+    ]
+    monkeypatch.setattr(
+        release.subprocess,
+        "run",
+        lambda *_args, **_kwargs: responses.pop(0),
+    )
+
+    with pytest.raises(RuntimeError, match="previous service state is unavailable"):
+        release._service_is_inactive("systemctl", "missing.service")
+
+
 @pytest.mark.parametrize("state", ["activating", "deactivating", "reloading", "unknown"])
 def test_service_is_inactive_refuses_systemd_transitions(monkeypatch, state: str) -> None:
     responses = [
         subprocess.CompletedProcess([], 3),
-        subprocess.CompletedProcess([], 0, stdout=f"{state}\n"),
+        subprocess.CompletedProcess(
+            [], 0, stdout=f"LoadState=loaded\nActiveState={state}\n"
+        ),
     ]
     monkeypatch.setattr(
         release.subprocess,

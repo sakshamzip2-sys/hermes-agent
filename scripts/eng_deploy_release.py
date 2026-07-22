@@ -580,6 +580,37 @@ def _service_identity(systemctl: str, service: str) -> str:
 
 def _service_is_inactive(systemctl: str, service: str) -> bool:
     """Return true only when the service is stably inactive or failed."""
+    def read_state() -> str:
+        state = subprocess.run(
+            [
+                systemctl,
+                "show",
+                service,
+                "--property=LoadState",
+                "--property=ActiveState",
+                "--no-pager",
+            ],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        if state.returncode != 0:
+            raise RuntimeError("previous service state is unavailable")
+        properties: dict[str, str] = {}
+        for line in state.stdout.splitlines():
+            key, separator, value = line.partition("=")
+            if not separator or key in properties:
+                raise RuntimeError("previous service state is unavailable")
+            properties[key] = value
+        if set(properties) != {"LoadState", "ActiveState"}:
+            raise RuntimeError("previous service state is unavailable")
+        if properties["LoadState"] != "loaded":
+            raise RuntimeError("previous service state is unavailable")
+        if properties["ActiveState"] not in {"inactive", "failed"}:
+            raise RuntimeError("previous service is transitioning")
+        return properties["ActiveState"]
+
     active = subprocess.run(
         [systemctl, "is-active", "--quiet", service],
         check=False,
@@ -591,17 +622,7 @@ def _service_is_inactive(systemctl: str, service: str) -> bool:
         return False
     if active.returncode != 3:
         raise RuntimeError("previous service state is unavailable")
-    state = subprocess.run(
-        [systemctl, "show", service, "--property=ActiveState", "--value", "--no-pager"],
-        check=False,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-    )
-    if state.returncode != 0:
-        raise RuntimeError("previous service state is unavailable")
-    if state.stdout.strip() not in {"inactive", "failed"}:
-        raise RuntimeError("previous service is transitioning")
+    initial_state = read_state()
     confirmation = subprocess.run(
         [systemctl, "is-active", "--quiet", service],
         check=False,
@@ -610,6 +631,8 @@ def _service_is_inactive(systemctl: str, service: str) -> bool:
         stderr=subprocess.DEVNULL,
     )
     if confirmation.returncode == 3:
+        if read_state() != initial_state:
+            raise RuntimeError("previous service is transitioning")
         return True
     if confirmation.returncode == 0:
         raise RuntimeError("previous service is transitioning")
