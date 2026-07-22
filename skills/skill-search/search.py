@@ -80,6 +80,17 @@ def _load_catalog(extra_index: Optional[List[Dict[str, str]]] = None) -> List[Di
 
 def _fallback_scan() -> List[Dict[str, str]]:
     """Minimal frontmatter scan if the router module cannot be imported."""
+    try:
+        from agent.skill_utils import is_excluded_skill_path
+    except ImportError:
+        # Keep the standalone edge skill usable when copied outside the repo,
+        # while still failing closed for publisher rollback slots.
+        def is_excluded_skill_path(path: Path) -> bool:
+            return any(
+                part.startswith(".") and ".rollback." in part
+                for part in path.parts
+            )
+
     out: Dict[str, Dict[str, str]] = {}
     home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
     roots = [Path(home) / "skills"]
@@ -93,6 +104,8 @@ def _fallback_scan() -> List[Dict[str, str]]:
         if not base.is_dir():
             continue
         for skill_md in base.rglob("SKILL.md"):
+            if is_excluded_skill_path(skill_md):
+                continue
             try:
                 with skill_md.open("r", encoding="utf-8") as fh:
                     if fh.readline().strip().lstrip("﻿") != "---":
