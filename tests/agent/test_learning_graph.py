@@ -66,6 +66,20 @@ def test_skill_node_timestamp_uses_iso_usage_activity(tmp_path, monkeypatch):
     assert nodes["iso-skill"].timestamp == 1_777_550_400
 
 
+def test_skill_nodes_exclude_hidden_publish_rollbacks(tmp_path, monkeypatch):
+    live = tmp_path / "skills" / "dev" / "live"
+    rollback = tmp_path / "skills" / "dev" / ".live.rollback.txn"
+    live.mkdir(parents=True)
+    rollback.mkdir(parents=True)
+    live.joinpath("SKILL.md").write_text("---\nname: live\n---\n", encoding="utf-8")
+    rollback.joinpath("SKILL.md").write_text("---\nname: rollback\n---\n", encoding="utf-8")
+    monkeypatch.setattr(learning_graph, "_load_usage", lambda: {})
+
+    nodes = learning_graph.build_skill_nodes([("profile", tmp_path / "skills")])
+
+    assert set(nodes) == {"live"}
+
+
 def test_memory_is_cards_split_on_separator(tmp_path):
     home = tmp_path / ".hermes"
     (home / "memories").mkdir(parents=True)

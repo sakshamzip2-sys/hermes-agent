@@ -64,4 +64,41 @@ describe('user widget loading', () => {
     expect(result.removed).toEqual(['soon-gone'])
     expect(getWidgetApp('soon-gone')).toBeUndefined()
   })
+
+  it('replaces a file registration when its app id changes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'tui-widgets-'))
+    const file = join(dir, 'renamed.mjs')
+
+    await writeFile(file, WIDGET.replace('test-user-widget', 'old-widget-id'))
+    await loadUserWidgets(dir)
+    await writeFile(file, WIDGET.replace('test-user-widget', 'new-widget-id'))
+
+    const result = await loadUserWidgets(dir)
+
+    expect(result.added).toContain('new-widget-id')
+    expect(result.removed).toContain('old-widget-id')
+    expect(getWidgetApp('old-widget-id')).toBeUndefined()
+    expect(getWidgetApp('new-widget-id')).toBeDefined()
+  })
+
+  it('restores a file previous registrations when hot reload fails', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'tui-widgets-'))
+    const file = join(dir, 'rollback.mjs')
+
+    await writeFile(file, WIDGET.replace('test-user-widget', 'stable-widget-id'))
+    await loadUserWidgets(dir)
+    await writeFile(
+      file,
+      WIDGET.replace('test-user-widget', 'broken-widget-id').replace(
+        "sdk.defineWidgetApp({",
+        "sdk.defineWidgetApp({ id: (() => { throw new Error('registration failed') })(),"
+      )
+    )
+
+    const result = await loadUserWidgets(dir)
+
+    expect(result.errors).toMatchObject([{ file: 'rollback.mjs', message: 'registration failed' }])
+    expect(getWidgetApp('stable-widget-id')).toBeDefined()
+    expect(getWidgetApp('broken-widget-id')).toBeUndefined()
+  })
 })

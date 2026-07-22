@@ -4,6 +4,7 @@ The whole point is that changing one token never disturbs the rest of the look
 (background especially), which hand-authoring kept getting wrong.
 """
 
+import pytest
 import yaml
 
 from hermes_cli import skin_cmd
@@ -55,3 +56,17 @@ def test_set_forks_a_builtin_without_inventing_a_background():
 def test_set_rejects_non_hex():
     _activate("default")
     assert skin_cmd._skin_set("ui_tool", "teal", None) == 1
+
+
+@pytest.mark.parametrize("name", ["../config", "/tmp/escape", "nested/skin", ".."])
+def test_set_rejects_skin_names_that_escape_the_skins_directory(name):
+    assert skin_cmd._skin_set("ui_tool", "#00FFFF", name) == 1
+
+
+def test_set_rejects_symlinked_skin(tmp_path):
+    outside = tmp_path / "outside.yaml"
+    outside.write_text('name: outside\ncolors: {}\n', encoding="utf-8")
+    (_skins() / "linked.yaml").symlink_to(outside)
+
+    assert skin_cmd._skin_set("ui_tool", "#00FFFF", "linked") == 1
+    assert "ui_tool" not in outside.read_text(encoding="utf-8")

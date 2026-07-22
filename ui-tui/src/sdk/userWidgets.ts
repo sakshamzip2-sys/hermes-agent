@@ -16,7 +16,7 @@ import { recordParentLifecycle } from '../lib/parentLog.js'
 
 import { openWidget, updateWidget } from './host.js'
 import { defineWidgetApp, listWidgetApps, removeWidgetApp } from './registry.js'
-import { isCtrl } from './types.js'
+import { isCtrl, type WidgetApp } from './types.js'
 
 /**
  * User widget apps — Hermes authors its own TUI widgets, mirroring the
@@ -71,7 +71,12 @@ export interface UserWidgetLoadResult {
 
 /** Which app ids each user file registered — the delete-sync source of
  *  truth (file gone on the next scan ⇒ its apps unregister). */
-const fileApps = new Map<string, string[]>()
+interface FileRegistration {
+  displaced: Map<string, WidgetApp<never>>
+  ids: string[]
+}
+
+const fileApps = new Map<string, FileRegistration>()
 
 const listeners = new Set<(result: UserWidgetLoadResult) => void>()
 
@@ -98,21 +103,23 @@ export async function loadUserWidgets(dir = widgetsDir()): Promise<UserWidgetLoa
     // No directory: fall through so previously-loaded files still delete-sync.
   }
 
-  for (const [file, ids] of fileApps) {
+  for (const [file, registration] of fileApps) {
     if (!files.includes(file)) {
       fileApps.delete(file)
 
-      for (const id of ids) {
+      for (const id of registration.ids) {
         if (removeWidgetApp(id)) {
           result.removed.push(id)
+        }
+        const displaced = registration.displaced.get(id)
+        if (displaced) {
+          defineWidgetApp(displaced)
         }
       }
     }
   }
 
   for (const file of files) {
-    const before = new Set(listWidgetApps().map(app => app.id))
-
     try {
       const mod = (await import(`${pathToFileURL(join(dir, file)).href}?t=${Date.now()}`)) as {
         default?: (sdk: WidgetSdk) => void
@@ -122,17 +129,51 @@ export async function loadUserWidgets(dir = widgetsDir()): Promise<UserWidgetLoa
         throw new Error('default export must be register(sdk)')
       }
 
-      mod.default(widgetSdk)
+      const previous = fileApps.get(file)
+      const previousIds = previous?.ids ?? []
+      const registryBefore = new Map(listWidgetApps().map(app => [app.id, app]))
+
+      for (const id of previousIds) {
+        removeWidgetApp(id)
+        const displaced = previous?.displaced.get(id)
+        if (displaced) {
+          defineWidgetApp(displaced)
+        }
+      }
+      const registryBaseline = new Map(listWidgetApps().map(app => [app.id, app]))
+
+      try {
+        mod.default(widgetSdk)
+      } catch (error) {
+        for (const app of listWidgetApps()) {
+          removeWidgetApp(app.id)
+        }
+        for (const app of registryBefore.values()) {
+          defineWidgetApp(app)
+        }
+        throw error
+      }
+
       result.loaded.push(file)
 
       const ids = listWidgetApps()
+        .filter(app => registryBaseline.get(app.id) !== app)
         .map(app => app.id)
-        .filter(id => !before.has(id))
 
-      // Re-registrations of existing ids keep their prior file attribution.
-      if (ids.length) {
-        fileApps.set(file, ids)
-        result.added.push(...ids)
+      const displaced = new Map<string, WidgetApp<never>>()
+      for (const id of ids) {
+        const app = registryBaseline.get(id)
+        if (app) {
+          displaced.set(id, app)
+        }
+      }
+      fileApps.set(file, { displaced, ids })
+      result.added.push(...ids.filter(id => !previousIds.includes(id)))
+
+      for (const id of previousIds) {
+        if (!ids.includes(id)) {
+          result.removed.push(id)
+        }
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)

@@ -1654,6 +1654,30 @@ def test_reconcile_display_with_live_trusts_db_when_tail_absent():
     assert server._reconcile_display_with_live(db_display, []) == db_display
 
 
+def test_reconcile_display_with_live_anchors_before_db_only_tail():
+    db_display = [
+        {"role": "user", "content": "turn 1"},
+        {"role": "assistant", "content": "verified reply"},
+        {
+            "role": "assistant",
+            "content": "persisted candidate",
+            "finish_reason": "verification_required",
+        },
+    ]
+    in_memory = [
+        {"role": "user", "content": "turn 1"},
+        {"role": "assistant", "content": "verified reply"},
+        {"role": "user", "content": "turn 2 not flushed"},
+        {"role": "assistant", "content": "turn 2 reply not flushed"},
+    ]
+
+    assert server._reconcile_display_with_live(db_display, in_memory) == [
+        *db_display,
+        {"role": "user", "content": "turn 2 not flushed"},
+        {"role": "assistant", "content": "turn 2 reply not flushed"},
+    ]
+
+
 def test_live_visible_history_matches_eager_resume_with_real_db(tmp_path):
     """E2E cross-builder consistency against a real SessionDB.
 

@@ -6787,8 +6787,8 @@ def _reconcile_display_with_live(
       but it is the collapsed *model* projection, so it is missing candidates.
 
     The merge keeps the DB display (candidate-inclusive) as the base and appends
-    only the in-memory tail that the DB does not yet cover, anchored on the last
-    DB row's ``(role, text)``. This satisfies BOTH invariants at once: the
+    only the in-memory tail that the DB does not yet cover, anchored on the
+    latest row shared by both projections. This satisfies BOTH invariants at once: the
     substantive verification answer survives a warm/live switch (matching the
     eager resume + REST payloads), and a not-yet-flushed live turn is not
     dropped.
@@ -6801,11 +6801,19 @@ def _reconcile_display_with_live(
     def _key(msg: dict) -> tuple:
         return (msg.get("role"), _coerce_message_text(msg.get("content")))
 
-    anchor = _key(db_display[-1])
-    last_shared = -1
+    memory_positions: dict[tuple, list[int]] = {}
     for idx, msg in enumerate(in_memory):
-        if isinstance(msg, dict) and _key(msg) == anchor:
-            last_shared = idx
+        if isinstance(msg, dict):
+            memory_positions.setdefault(_key(msg), []).append(idx)
+
+    last_shared = -1
+    for msg in reversed(db_display):
+        if not isinstance(msg, dict):
+            continue
+        positions = memory_positions.get(_key(msg))
+        if positions:
+            last_shared = positions[-1]
+            break
     if last_shared == -1:
         # The DB tail isn't present in memory (DB is ahead, or the histories
         # diverged) — trust the persisted display rather than risk duplicating.
@@ -13213,6 +13221,8 @@ def _(rid, params: dict) -> dict:
                 if after == loaded:
                     break
                 loaded = after
+            else:
+                raise RuntimeError("MCP config did not stabilize during reload")
 
             _refresh_session_agent()
             _mcp_reload_loaded_rev = loaded

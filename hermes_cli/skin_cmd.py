@@ -18,6 +18,7 @@ from pathlib import Path
 from hermes_constants import display_hermes_home, get_hermes_home
 
 _HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_SKIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def _skins_dir() -> Path:
@@ -46,7 +47,20 @@ def _skin_set(key: str, value: str, skin: str | None) -> int:
         return 1
 
     name = skin or _active_skin()
-    path = _skins_dir() / f"{name}.yaml"
+    if not _SKIN_NAME_RE.fullmatch(name) or name in {".", ".."}:
+        print(f"✗ {name!r} is not a valid skin name", file=sys.stderr)
+        return 1
+
+    skins_dir = _skins_dir()
+    path = skins_dir / f"{name}.yaml"
+    try:
+        path.resolve(strict=False).relative_to(skins_dir.resolve(strict=False))
+    except ValueError:
+        print(f"✗ skin path escapes {display_hermes_home()}/skins", file=sys.stderr)
+        return 1
+    if path.is_symlink():
+        print(f"✗ refusing to edit symlinked skin {name!r}", file=sys.stderr)
+        return 1
 
     if path.exists():
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -58,7 +72,10 @@ def _skin_set(key: str, value: str, skin: str | None) -> int:
 
         resolved = load_skin(name)
         target = f"{name}-custom"
-        path = _skins_dir() / f"{target}.yaml"
+        path = skins_dir / f"{target}.yaml"
+        if path.is_symlink():
+            print(f"✗ refusing to edit symlinked skin {target!r}", file=sys.stderr)
+            return 1
         data = {
             "name": target,
             "description": f"{name} + custom {key}",
@@ -72,7 +89,7 @@ def _skin_set(key: str, value: str, skin: str | None) -> int:
     data["colors"][key] = value
     data.setdefault("name", target)
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    skins_dir.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
     if target != name:

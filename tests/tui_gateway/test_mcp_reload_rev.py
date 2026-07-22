@@ -100,6 +100,19 @@ def test_leader_rehashes_until_stable_when_config_changes_mid_reload(reload_env,
     assert srv._mcp_reload_gen == 1
 
 
+def test_reload_errors_when_config_never_stabilizes(reload_env, monkeypatch):
+    calls, _ = reload_env
+    revisions = iter(["rev-a", "rev-b", "rev-c", "rev-d"])
+    monkeypatch.setattr(srv, "_compute_mcp_rev", lambda: next(revisions))
+
+    envelope = _reload(rev="rev-a")
+
+    assert envelope["error"]["message"] == "MCP config did not stabilize during reload"
+    assert calls["discover"] == srv._MCP_RELOAD_MAX_PASSES
+    assert srv._mcp_reload_gen == 0
+    assert srv._mcp_reload_loaded_rev == ""
+
+
 class _WaiterLock:
     """Lock wrapper that signals when a FOLLOWER enters the blocking ``with``
     path. The handler snapshots ``gen_before`` on the line before ``with``,

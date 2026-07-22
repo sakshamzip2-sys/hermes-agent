@@ -271,3 +271,23 @@ def test_index_dirs_reads_external_dirs(tmp_path, monkeypatch):
     r = route.route("exploit and pwn the target host", usage={})
     assert r["chosen"] == "exploiting-the-target", r
     assert r["requires_confirmation"] is True, r
+
+
+def test_load_index_excludes_hidden_publish_rollbacks(tmp_path, monkeypatch):
+    home = tmp_path / "profile"
+    live = home / "skills" / "general" / "live"
+    rollback = home / "skills" / "general" / ".live.rollback.txn"
+    live.mkdir(parents=True)
+    rollback.mkdir(parents=True)
+    live.joinpath("SKILL.md").write_text(
+        "---\nname: live\ndescription: current skill\n---\n", encoding="utf-8"
+    )
+    rollback.joinpath("SKILL.md").write_text(
+        "---\nname: rollback\ndescription: stale copy\n---\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    names = {entry["name"] for entry in route.load_index()}
+
+    assert "live" in names
+    assert "rollback" not in names
