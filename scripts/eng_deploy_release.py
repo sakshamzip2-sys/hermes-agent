@@ -550,7 +550,7 @@ def _capture_health_identity(url: str) -> _HealthIdentity:
 
 def _service_identity(systemctl: str, service: str) -> str:
     _run([systemctl, "is-active", "--quiet", service])
-    return _run(
+    identity = _run(
         [
             systemctl,
             "show",
@@ -563,6 +563,19 @@ def _service_identity(systemctl: str, service: str) -> str:
         capture_output=True,
         text=True,
     ).stdout
+    confirmation = subprocess.run(
+        [systemctl, "is-active", "--quiet", service],
+        check=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if confirmation.returncode != 0:
+        raise subprocess.CalledProcessError(
+            confirmation.returncode,
+            [systemctl, "is-active", "--quiet", service],
+        )
+    return identity
 
 
 def _service_is_inactive(systemctl: str, service: str) -> bool:
@@ -587,9 +600,20 @@ def _service_is_inactive(systemctl: str, service: str) -> bool:
     )
     if state.returncode != 0:
         raise RuntimeError("previous service state is unavailable")
-    if state.stdout.strip() in {"inactive", "failed"}:
+    if state.stdout.strip() not in {"inactive", "failed"}:
+        raise RuntimeError("previous service is transitioning")
+    confirmation = subprocess.run(
+        [systemctl, "is-active", "--quiet", service],
+        check=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if confirmation.returncode == 3:
         return True
-    raise RuntimeError("previous service is transitioning")
+    if confirmation.returncode == 0:
+        raise RuntimeError("previous service is transitioning")
+    raise RuntimeError("previous service state is unavailable")
 
 
 _TRANSIENT_EXEC_START_FIELDS = frozenset(

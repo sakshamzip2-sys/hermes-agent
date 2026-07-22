@@ -1627,7 +1627,12 @@ def test_service_is_inactive_accepts_only_stable_systemd_states(
 ) -> None:
     responses = [subprocess.CompletedProcess([], returncode)]
     if state is not None:
-        responses.append(subprocess.CompletedProcess([], 0, stdout=f"{state}\n"))
+        responses.extend(
+            [
+                subprocess.CompletedProcess([], 0, stdout=f"{state}\n"),
+                subprocess.CompletedProcess([], returncode),
+            ]
+        )
     monkeypatch.setattr(
         release.subprocess,
         "run",
@@ -1635,6 +1640,38 @@ def test_service_is_inactive_accepts_only_stable_systemd_states(
     )
 
     assert release._service_is_inactive("systemctl", "test.service") is expected
+
+
+def test_service_is_inactive_refuses_service_that_reactivates(monkeypatch) -> None:
+    responses = [
+        subprocess.CompletedProcess([], 3),
+        subprocess.CompletedProcess([], 0, stdout="inactive\n"),
+        subprocess.CompletedProcess([], 0),
+    ]
+    monkeypatch.setattr(
+        release.subprocess,
+        "run",
+        lambda *_args, **_kwargs: responses.pop(0),
+    )
+
+    with pytest.raises(RuntimeError, match="previous service is transitioning"):
+        release._service_is_inactive("systemctl", "test.service")
+
+
+def test_service_identity_refuses_service_that_stops_during_snapshot(monkeypatch) -> None:
+    responses = [
+        subprocess.CompletedProcess([], 0),
+        subprocess.CompletedProcess([], 0, stdout="service-v1\n"),
+        subprocess.CompletedProcess([], 3),
+    ]
+    monkeypatch.setattr(
+        release.subprocess,
+        "run",
+        lambda *_args, **_kwargs: responses.pop(0),
+    )
+
+    with pytest.raises(subprocess.CalledProcessError):
+        release._service_identity("systemctl", "test.service")
 
 
 def test_service_is_inactive_refuses_other_systemctl_errors(monkeypatch) -> None:
