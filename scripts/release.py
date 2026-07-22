@@ -34,6 +34,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 VERSION_FILE = REPO_ROOT / "hermes_cli" / "__init__.py"
 PYPROJECT_FILE = REPO_ROOT / "pyproject.toml"
 
+# Version-locked with pyproject.toml by the release bump.
+ACP_REGISTRY_MANIFEST = REPO_ROOT / "acp_registry" / "agent.json"
+
 # ──────────────────────────────────────────────────────────────────────
 # Git email → GitHub username mapping
 # ──────────────────────────────────────────────────────────────────────
@@ -2192,6 +2195,43 @@ def update_version_files(semver: str, calver_date: str):
         )
         desktop_pkg.write_text(pkg_text, encoding="utf-8")
 
+    _update_acp_registry_versions(semver)
+
+
+def _update_acp_registry_versions(semver: str) -> None:
+    """Bump the ACP Registry manifest and its uvx package pin together."""
+    if not ACP_REGISTRY_MANIFEST.exists():
+        return
+    manifest = json.loads(ACP_REGISTRY_MANIFEST.read_text(encoding="utf-8"))
+    manifest["version"] = semver
+    uvx = manifest.get("distribution", {}).get("uvx", {})
+    if "package" in uvx:
+        uvx["package"] = f"hermes-agent[acp]=={semver}"
+    ACP_REGISTRY_MANIFEST.write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def build_release_artifacts(semver: str) -> list[Path]:
+    """Build the wheel and sdist attached to an OpenComputer release."""
+    dist_dir = REPO_ROOT / "dist"
+    shutil.rmtree(dist_dir, ignore_errors=True)
+    uv_bin = shutil.which("uv")
+    cmd = [uv_bin, "build", "--sdist", "--wheel"] if uv_bin else [
+        sys.executable, "-m", "build", "--sdist", "--wheel"
+    ]
+    result = subprocess.run(
+        cmd, cwd=str(REPO_ROOT), capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        print("  ⚠ Could not build Python release artifacts.")
+        detail = result.stderr.strip() or result.stdout.strip()
+        if detail:
+            print(f"    {detail.splitlines()[-1]}")
+        return []
+    artifacts = sorted(path for path in dist_dir.iterdir() if path.is_file())
+    return [path for path in artifacts if semver in path.name]
+
 
 def resolve_author(name: str, email: str) -> str:
     """Resolve a git author to a GitHub @mention."""
@@ -2531,6 +2571,8 @@ def main():
 
             # Commit version bump
             add_files = [str(VERSION_FILE), str(PYPROJECT_FILE)]
+            if ACP_REGISTRY_MANIFEST.exists():
+                add_files.append(str(ACP_REGISTRY_MANIFEST))
             add_result = git_result("add", *add_files)
             if add_result.returncode != 0:
                 print(f"  ✗ Failed to stage version files: {add_result.stderr.strip()}")
@@ -2563,6 +2605,12 @@ def main():
             print("    Continue manually after fixing access:")
             print("    git push origin HEAD --tags")
 
+        artifacts = build_release_artifacts(new_version)
+        if artifacts:
+            print("  ✓ Built release artifacts:")
+            for artifact in artifacts:
+                print(f"    - {artifact.relative_to(REPO_ROOT)}")
+
         # Create GitHub release
         changelog_file = REPO_ROOT / ".release_notes.md"
         changelog_file.write_text(changelog, encoding="utf-8")
@@ -2572,6 +2620,7 @@ def main():
             "--title", f"OpenComputer v{new_version} ({calver_date})",
             "--notes-file", str(changelog_file),
         ]
+        gh_cmd.extend(str(path) for path in artifacts)
 
         gh_bin = shutil.which("gh")
         if gh_bin:
