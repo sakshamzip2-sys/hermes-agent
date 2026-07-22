@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from agent.skill_utils import is_excluded_skill_path
 from hermes_constants import get_hermes_home
 
 
@@ -78,6 +79,8 @@ def _iter_skill_files(roots: list[tuple[str, Path]]):
     for source, root in roots:
         if root.exists():
             for path in root.rglob("SKILL.md"):
+                if is_excluded_skill_path(path):
+                    continue
                 yield source, path
 
 
@@ -127,8 +130,6 @@ def build_skill_nodes(skill_roots: list[tuple[str, Path]]) -> dict[str, SkillNod
     nodes: dict[str, SkillNode] = {}
 
     for source, skill_md in _iter_skill_files(skill_roots):
-        if any(p in {".archive", ".hub", "node_modules", ".git"} for p in skill_md.parts):
-            continue
         try:
             fm = _frontmatter(skill_md.read_text(encoding="utf-8")[:4000])
         except OSError:

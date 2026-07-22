@@ -8,6 +8,7 @@ filtering, and an empty-query guard. Uses an explicit in-memory catalog
 
 from __future__ import annotations
 
+import builtins
 import importlib.util
 from pathlib import Path
 
@@ -79,3 +80,39 @@ def test_fts_query_sanitizes_punctuation():
     assert search_mod._fts_query("!!!") == ""
     expr = search_mod._fts_query("memory-dump (credential)")
     assert "memory" in expr and "credential" in expr
+
+
+def test_standalone_fallback_scan_excludes_hidden_publish_rollbacks(
+    tmp_path, monkeypatch
+):
+    skills = tmp_path / "skills"
+    live = skills / "release-helper" / "SKILL.md"
+    rollback = skills / ".release-helper.rollback.publish-20260722" / "SKILL.md"
+    live.parent.mkdir(parents=True)
+    rollback.parent.mkdir(parents=True)
+    live.write_text(
+        "---\nname: release-helper\ndescription: Live release helper\n---\n",
+        encoding="utf-8",
+    )
+    rollback.write_text(
+        "---\nname: rollback-shadow\ndescription: Stale rollback copy\n---\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    # Exercise the fail-closed predicate embedded in the standalone edge skill,
+    # rather than the shared helper available only in a full repo install.
+    real_import = builtins.__import__
+
+    def import_without_agent_skill_utils(name, *args, **kwargs):
+        if name == "agent.skill_utils":
+            raise ImportError("standalone skill-search install")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_agent_skill_utils)
+
+    catalog = search_mod._fallback_scan()
+    names = {entry["name"] for entry in catalog}
+
+    assert "release-helper" in names
+    assert "rollback-shadow" not in names

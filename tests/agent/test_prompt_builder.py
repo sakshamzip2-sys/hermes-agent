@@ -14,6 +14,7 @@ from agent.prompt_builder import (
     _skill_should_show,
     _find_hermes_md,
     _find_git_root,
+    _build_skills_manifest,
     _strip_yaml_frontmatter,
     build_skills_system_prompt,
     build_nous_subscription_prompt,
@@ -35,6 +36,24 @@ from agent.prompt_builder import (
     WSL_ENVIRONMENT_HINT,
 )
 from hermes_cli.nous_subscription import NousFeatureState, NousSubscriptionFeatures
+
+
+def test_skills_manifest_excludes_hidden_publish_rollbacks(tmp_path):
+    live = tmp_path / "skills" / "engineering" / "release-helper"
+    rollback = (
+        tmp_path
+        / "skills"
+        / "engineering"
+        / ".release-helper.rollback.publish-20260722"
+    )
+    live.mkdir(parents=True)
+    rollback.mkdir(parents=True)
+    live.joinpath("SKILL.md").write_text("live", encoding="utf-8")
+    rollback.joinpath("SKILL.md").write_text("rollback", encoding="utf-8")
+
+    manifest = _build_skills_manifest(tmp_path / "skills")
+
+    assert set(manifest) == {"engineering/release-helper/SKILL.md"}
 
 
 # =========================================================================

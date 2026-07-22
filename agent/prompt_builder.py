@@ -24,6 +24,7 @@ from agent.skill_utils import (
     extract_skill_description,
     get_all_skills_dirs,
     get_disabled_skill_names,
+    is_excluded_skill_path,
     iter_skill_index_files,
     parse_frontmatter,
     skill_matches_environment,
@@ -1408,6 +1409,7 @@ def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
             d
             for d in dirs
             if d not in EXCLUDED_SKILL_DIRS
+            and not is_excluded_skill_path(Path(root) / d)
             and not (has_skill_md and d in SKILL_SUPPORT_DIRS)
         ]
         for filename in ("SKILL.md", "DESCRIPTION.md"):

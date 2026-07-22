@@ -111,6 +111,21 @@ def test_iter_skill_index_files_prunes_dependency_dirs(tmp_path):
     assert found == [real / "SKILL.md"]
 
 
+def test_iter_skill_index_files_prunes_publish_rollback_dirs(tmp_path):
+    """Interrupted publish backups cannot create duplicate active skills."""
+    live = tmp_path / "eng-plan"
+    live.mkdir()
+    (live / "SKILL.md").write_text("---\nname: eng-plan\n---\n", encoding="utf-8")
+
+    rollback = tmp_path / ".eng-plan.rollback.transaction-123"
+    rollback.mkdir()
+    rollback_skill = rollback / "SKILL.md"
+    rollback_skill.write_text("---\nname: eng-plan\n---\n", encoding="utf-8")
+
+    assert list(iter_skill_index_files(tmp_path, "SKILL.md")) == [live / "SKILL.md"]
+    assert is_excluded_skill_path(rollback_skill) is True
+
+
 def test_skill_config_helpers_share_raw_config_parse_cache(tmp_path, monkeypatch):
     """Repeated skill config helpers should parse config.yaml only once."""
     from agent import skill_utils

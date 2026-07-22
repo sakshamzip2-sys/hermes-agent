@@ -27,6 +27,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
+from agent.skill_utils import is_excluded_skill_path
+
 _STOPWORDS = {
     "a", "an", "the", "to", "of", "for", "and", "or", "in", "on", "at", "is",
     "are", "do", "does", "did", "i", "me", "my", "you", "your", "it", "that",
@@ -216,6 +218,8 @@ def load_index(extra_index: Optional[List[Dict[str, str]]] = None) -> List[Dict[
     out: Dict[str, Dict[str, str]] = {}
     for base in _index_dirs():
         for skill_md in base.rglob("SKILL.md"):
+            if is_excluded_skill_path(skill_md):
+                continue
             fm = _parse_frontmatter(skill_md)
             if fm and fm["name"] not in out:
                 out[fm["name"]] = fm

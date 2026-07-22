@@ -51,6 +51,11 @@ EXCLUDED_SKILL_DIRS = frozenset(
 SKILL_SUPPORT_DIRS = frozenset(("references", "templates", "assets", "scripts"))
 
 
+def _is_skill_rollback_component(component: str) -> bool:
+    """Return whether a path component is a publish-transaction rollback slot."""
+    return component.startswith(".") and ".rollback." in component
+
+
 def is_excluded_skill_path(path) -> bool:
     """True if *path* should be skipped by active skill scanners.
 
@@ -66,8 +71,12 @@ def is_excluded_skill_path(path) -> bool:
     except AttributeError:
         from pathlib import PurePath
         parts = PurePath(str(path)).parts
-    return any(part in EXCLUDED_SKILL_DIRS for part in parts) or is_skill_support_path(
-        path
+    return (
+        any(
+            part in EXCLUDED_SKILL_DIRS or _is_skill_rollback_component(part)
+            for part in parts
+        )
+        or is_skill_support_path(path)
     )
 
 
@@ -1205,6 +1214,7 @@ def iter_skill_index_files(skills_dir: Path, filename: str):
             d
             for d in dirs
             if d not in EXCLUDED_SKILL_DIRS
+            and not _is_skill_rollback_component(d)
             and not (has_skill_md and d in SKILL_SUPPORT_DIRS)
         ]
         if filename in files:
