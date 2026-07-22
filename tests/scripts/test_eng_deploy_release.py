@@ -1595,7 +1595,6 @@ def _activation_fixture(tmp_path: Path) -> tuple[argparse.Namespace, Path, dict[
         lazy_install_root=tmp_path / "lazy-packages",
         systemctl=os.fspath(fake_systemctl),
         health_attempts=1,
-        allow_inactive_previous_service=False,
         profile_roots=_live_profile_roots(tmp_path),
     )
     return args, final_release, old_controls
@@ -1663,6 +1662,41 @@ def test_service_is_inactive_refuses_systemd_transitions(monkeypatch, state: str
 
     with pytest.raises(RuntimeError, match="previous service is transitioning"):
         release._service_is_inactive("systemctl", "test.service")
+
+
+def test_inactive_recovery_has_no_caller_controlled_bypass(capsys) -> None:
+    deploy = DEPLOY_PATH.read_text(encoding="utf-8")
+    assert "allow-inactive-previous-service" not in deploy
+
+    with pytest.raises(SystemExit):
+        release._parser().parse_args(
+            [
+                "activate",
+                "--artifact",
+                "/tmp/release.whl",
+                "--artifact-sha256",
+                "a" * 64,
+                "--commit",
+                "b" * 40,
+                "--signature",
+                "/tmp/release.sig",
+                "--manifest-sha256",
+                "c" * 64,
+                "--signature-sha256",
+                "d" * 64,
+                "--release-public-key-sha256",
+                "e" * 64,
+                "--service",
+                "test.service",
+                "--health-url",
+                "http://127.0.0.1:8642/health",
+                "--allow-inactive-previous-service",
+            ]
+        )
+    assert (
+        "unrecognized arguments: --allow-inactive-previous-service"
+        in capsys.readouterr().err
+    )
 
 
 def test_secure_path_components_reject_symlinked_ancestry(tmp_path: Path) -> None:
@@ -1880,15 +1914,13 @@ def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, mo
     assert not list(args.ledger_root.glob(".*activation*"))
 
 
-@requires_root_activation
-def test_activate_recovers_from_an_explicitly_inactive_predecessor(
+def test_activate_recovers_from_an_inactive_predecessor(
     tmp_path: Path, monkeypatch
 ) -> None:
     args, final_release, _old_controls = _activation_fixture(tmp_path)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
-    args.allow_inactive_previous_service = True
     commands: list[list[str]] = []
 
     monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
@@ -1922,7 +1954,6 @@ def test_activate_recovers_from_an_explicitly_inactive_predecessor(
     assert [command[1] for command in commands].count("restart") == 1
 
 
-@requires_root_activation
 def test_inactive_predecessor_recovery_does_not_restart_a_known_broken_service(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1930,8 +1961,7 @@ def test_inactive_predecessor_recovery_does_not_restart_a_known_broken_service(
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
-    args.allow_inactive_previous_service = True
-    commands: list[list[str]] = []
+    events: list[tuple[str, object]] = []
 
     monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
     monkeypatch.setattr(release, "_release_commit", lambda _path: "b" * 40)
@@ -1949,17 +1979,34 @@ def test_inactive_predecessor_recovery_does_not_restart_a_known_broken_service(
     monkeypatch.setattr(release, "_service_identity", service_identity)
     monkeypatch.setattr(release, "_service_is_inactive", lambda *_args: True)
     monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: False)
+
+    def tracked_restore_snapshot(*restore_args, **restore_kwargs):
+        events.append(("restore", restore_args[0]["target"]))
+
+    monkeypatch.setattr(release, "_restore_snapshot", tracked_restore_snapshot)
+    monkeypatch.setattr(release, "_verify_prior_state", lambda *_args: None)
     monkeypatch.setattr(
         release,
         "_run",
-        lambda command, **_kwargs: commands.append(command)
+        lambda command, **_kwargs: events.append(("command", command))
         or subprocess.CompletedProcess(command, 0),
     )
 
     with pytest.raises(RuntimeError, match="commit-bound health"):
         release._activate_for_test(args)
 
+    commands = [value for kind, value in events if kind == "command"]
     assert [command[1] for command in commands].count("restart") == 1
+    assert [command[1] for command in commands].count("stop") == 1
+    stop_index = next(
+        index
+        for index, event in enumerate(events)
+        if event[0] == "command" and event[1][1] == "stop"
+    )
+    restore_index = next(
+        index for index, event in enumerate(events) if event[0] == "restore"
+    )
+    assert stop_index < restore_index
     assert args.current_link.resolve() == previous
 
 

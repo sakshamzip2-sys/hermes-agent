@@ -2810,6 +2810,11 @@ def _recover_uncommitted_activation(
         except BaseException as exc:
             errors.append(f"{label}: {type(exc).__name__}: {exc}")
 
+    if journal["previous_service_identity"] is None:
+        attempt(
+            "stop failed candidate service",
+            lambda: _run([args.systemctl, "stop", args.service]),
+        )
     for entry, candidate in zip(
         reversed(profiles), reversed(binding["profiles"]), strict=True
     ):
@@ -3441,10 +3446,8 @@ def _activate_impl(args: argparse.Namespace) -> int:
         try:
             previous_service_identity = _service_identity(args.systemctl, args.service)
         except subprocess.CalledProcessError:
-            if (
-                previous is None
-                or not getattr(args, "allow_inactive_previous_service", False)
-                or not _service_is_inactive(args.systemctl, args.service)
+            if previous is None or not _service_is_inactive(
+                args.systemctl, args.service
             ):
                 raise
             previous_service_identity = None
@@ -3625,7 +3628,6 @@ def _parser() -> argparse.ArgumentParser:
     )
     activate.add_argument("--systemctl", default="/usr/bin/systemctl")
     activate.add_argument("--health-attempts", type=int, default=6)
-    activate.add_argument("--allow-inactive-previous-service", action="store_true")
     return parser
 
 

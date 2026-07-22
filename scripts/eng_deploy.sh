@@ -1192,11 +1192,6 @@ PY
       fi
       echo "eng_deploy.sh: resuming exact previously authorized activation."
     fi
-    activation_recovery_args=()
-    if ! /usr/bin/systemctl is-active --quiet "$MAYA_SERVICE"; then
-      activation_recovery_args=(--allow-inactive-previous-service)
-      echo "eng_deploy.sh: predecessor is inactive; using signed recovery activation."
-    fi
     set +e
     "$PYTHON_BIN" -I "$RELEASE_HELPER" activate \
       --artifact "$WHEEL" \
@@ -1207,8 +1202,7 @@ PY
       --signature-sha256 "$SIGNATURE_SHA256" \
       --release-public-key-sha256 "$RELEASE_PUBLIC_KEY_SHA256" \
       --service "$MAYA_SERVICE" \
-      --health-url "$MAYA_HEALTH_URL" \
-      "${activation_recovery_args[@]}"
+      --health-url "$MAYA_HEALTH_URL"
     helper_status=$?
     set -e
     if [ "$helper_status" -ne 0 ]; then
