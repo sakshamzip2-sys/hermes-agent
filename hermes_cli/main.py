@@ -13671,7 +13671,7 @@ def cmd_claw(args):
     claw_command(args)
 
 
-def main():
+def _main_impl():
     """Main entry point for hermes CLI."""
     # Cosmetic: make the process show up as 'hermes' instead of 'python3.11'
     # in ps/top/htop.  Non-fatal — just a nicer UX.
@@ -15651,6 +15651,60 @@ def main():
         return result if type(result) is int else 0
     else:
         parser.print_help()
+
+
+def _hard_exit(rc):
+    """Flush and hard-exit, bypassing CPython interpreter finalization.
+
+    The oc/hermes CLI loads native C-extensions (protobuf upb, aiohttp,
+    websockets, yaml, psutil, ...) that can call abort() during interpreter
+    finalization, poisoning the process exit code with SIGABRT (rc -6) AFTER the
+    command's real work and output have completed. For a run-and-exit CLI
+    invocation nothing we depend on is left to finalize, so we flush the streams
+    and os._exit() past finalization (and past the abort). Validated by exit-code
+    measurement on the deploy target.
+    """
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    if isinstance(rc, bool):
+        code = 0 if rc else 1
+    elif isinstance(rc, int):
+        code = rc
+    elif rc is None:
+        code = 0
+    else:
+        try:
+            sys.stderr.write(f"{rc}\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+        code = 1
+    os._exit(code)
+
+
+def main():
+    """Console-script entry (``oc`` / ``hermes``). Wraps the real CLI so that
+    run-and-exit invocations hard-exit past interpreter finalization, dodging a
+    native C-extension teardown SIGABRT (rc -6) that fires after the command's
+    work and output are done. The long-running ``gateway`` server is exempt so
+    its clean-shutdown / atexit path (log flush, socket close) is preserved."""
+    try:
+        rc = _main_impl()
+    except SystemExit as exc:
+        rc = exc.code
+    # The long-running gateway must shut down cleanly; only run-and-exit CLI
+    # paths take the hard exit.
+    if "gateway" in sys.argv[1:]:
+        if isinstance(rc, int) and not isinstance(rc, bool):
+            return rc
+        return None
+    _hard_exit(rc)
 
 
 if __name__ == "__main__":
