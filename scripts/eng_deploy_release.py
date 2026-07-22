@@ -3462,6 +3462,15 @@ def _activate_impl(args: argparse.Namespace) -> int:
             raise SystemExit(
                 "release: manifest wheel basename does not match approved artifact"
             )
+        release_manifest.verify_release(
+            release=final_release,
+            manifest_path=manifest_path,
+            signature_path=args.signature,
+            public_key_path=args.public_key,
+            launcher=launcher_template,
+            verifier=verifier_template,
+            unit=unit_template,
+        )
 
         profile_targets = _profile_targets(
             final_release / "profile-control", profile_roots

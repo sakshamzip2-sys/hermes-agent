@@ -2050,6 +2050,45 @@ def test_activate_recovers_from_an_inactive_predecessor(
     assert [command[1] for command in commands].count("restart") == 1
 
 
+def test_inactive_predecessor_is_not_accepted_before_signature_verification(
+    tmp_path: Path, monkeypatch
+) -> None:
+    args, _final_release, _old_controls = _activation_fixture(tmp_path)
+    previous = args.release_root / "previous-release"
+    previous.mkdir()
+    release._atomic_symlink(previous, args.current_link)
+    systemd_checks = 0
+
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_release_commit", lambda _path: "b" * 40)
+
+    def service_identity(*_args: object) -> str:
+        nonlocal systemd_checks
+        systemd_checks += 1
+        raise subprocess.CalledProcessError(3, ["systemctl", "is-active"])
+
+    monkeypatch.setattr(release, "_service_identity", service_identity)
+    monkeypatch.setattr(release, "_service_is_inactive", lambda *_args: True)
+    monkeypatch.setattr(release, "_verify_prior_state", lambda *_args: None)
+    monkeypatch.setattr(
+        release,
+        "_run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0),
+    )
+    monkeypatch.setattr(
+        release.release_manifest,
+        "verify_release",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("invalid signature")),
+    )
+
+    with pytest.raises(RuntimeError, match="invalid signature"):
+        release._activate_for_test(args)
+
+    assert systemd_checks == 0
+    assert args.current_link.resolve() == previous
+    assert not list(args.ledger_root.glob(".*activation.json"))
+
+
 @pytest.mark.parametrize(
     "prerequisite_failure",
     [None, "stop", "active", "transitioning"],
@@ -2242,15 +2281,21 @@ def test_failed_first_activation_accepts_restarted_service_with_same_unit(
     monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(release, "_run", run)
 
-    def reject_stale_runtime_config(**_kwargs) -> None:
-        raise release.release_manifest.ManifestError(
-            "runtime config digest mismatch: /root/.hermes/config.yaml"
-        )
+    verify_calls = 0
+
+    def reject_stale_runtime_config_after_preflight(**_kwargs) -> dict:
+        nonlocal verify_calls
+        verify_calls += 1
+        if verify_calls == 2:
+            raise release.release_manifest.ManifestError(
+                "runtime config digest mismatch: /root/.hermes/config.yaml"
+            )
+        return {}
 
     monkeypatch.setattr(
         release.release_manifest,
         "verify_release",
-        reject_stale_runtime_config,
+        reject_stale_runtime_config_after_preflight,
     )
 
     with pytest.raises(
@@ -2457,7 +2502,7 @@ def test_post_health_candidate_integrity_failure_rolls_back(
     def fail_final_candidate_verification(**_kwargs) -> dict:
         nonlocal verify_calls
         verify_calls += 1
-        if verify_calls == 3:
+        if verify_calls == 4:
             raise release.release_manifest.ReleaseIntegrityMismatch(
                 "release tree digest mismatch"
             )
@@ -2483,7 +2528,7 @@ def test_post_health_candidate_integrity_failure_rolls_back(
     with pytest.raises(RuntimeError, match="candidate activation validation failed"):
         release._activate_for_test(args)
 
-    assert verify_calls == 3
+    assert verify_calls == 4
     assert args.current_link.resolve() == previous
     assert args.previous_link.resolve() == older
     assert probes == [args.commit, previous_commit]
@@ -2512,7 +2557,7 @@ def test_post_health_deleted_candidate_tree_rolls_back(
     def delete_final_candidate(**_kwargs) -> dict:
         nonlocal verify_calls
         verify_calls += 1
-        if verify_calls == 3:
+        if verify_calls == 4:
             release.shutil.rmtree(final_release)
             raise release.release_manifest.ReleaseIntegrityViolation(
                 "release tree disappeared"
@@ -2533,7 +2578,7 @@ def test_post_health_deleted_candidate_tree_rolls_back(
     with pytest.raises(RuntimeError, match="candidate activation validation failed"):
         release._activate_for_test(args)
 
-    assert verify_calls == 3
+    assert verify_calls == 4
     assert args.current_link.resolve() == previous
     assert not final_release.exists()
     assert all(path.read_bytes() == original for path, original in old_controls.items())
@@ -2756,7 +2801,7 @@ def test_post_health_operational_failure_preserves_resumable_candidate(
     def verify_release(**_kwargs) -> dict:
         nonlocal verify_calls
         verify_calls += 1
-        if failure == "integrity_io" and verify_calls == 3:
+        if failure == "integrity_io" and verify_calls == 4:
             raise OSError("temporary release read failure")
         return {}
 
