@@ -6227,8 +6227,10 @@ class TestApplyWalProbe:
             for fd_name in os.listdir(fd_dir):
                 try:
                     target = os.readlink(os.path.join(fd_dir, fd_name))
-                    if "(deleted)" in target and (
-                        "wal" in target.lower() or "shm" in target.lower()
+                    if (
+                        "(deleted)" in target
+                        and str(db_path) in target
+                        and ("wal" in target.lower() or "shm" in target.lower())
                     ):
                         deleted_fds.append(target)
                 except OSError:
@@ -7103,4 +7105,3 @@ class TestLoneSurrogatePersistence:
         db.create_session("s1", source="cli")
         assert db.set_session_title("s1", "title \ud835 bad") is True
         assert db.get_session("s1")["title"] == "title \ufffd bad"
-
