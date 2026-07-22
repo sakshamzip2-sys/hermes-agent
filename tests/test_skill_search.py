@@ -8,6 +8,7 @@ filtering, and an empty-query guard. Uses an explicit in-memory catalog
 
 from __future__ import annotations
 
+import builtins
 import importlib.util
 from pathlib import Path
 
@@ -81,7 +82,9 @@ def test_fts_query_sanitizes_punctuation():
     assert "memory" in expr and "credential" in expr
 
 
-def test_fallback_scan_excludes_hidden_publish_rollbacks(tmp_path, monkeypatch):
+def test_standalone_fallback_scan_excludes_hidden_publish_rollbacks(
+    tmp_path, monkeypatch
+):
     skills = tmp_path / "skills"
     live = skills / "release-helper" / "SKILL.md"
     rollback = skills / ".release-helper.rollback.publish-20260722" / "SKILL.md"
@@ -96,6 +99,17 @@ def test_fallback_scan_excludes_hidden_publish_rollbacks(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    # Exercise the fail-closed predicate embedded in the standalone edge skill,
+    # rather than the shared helper available only in a full repo install.
+    real_import = builtins.__import__
+
+    def import_without_agent_skill_utils(name, *args, **kwargs):
+        if name == "agent.skill_utils":
+            raise ImportError("standalone skill-search install")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_agent_skill_utils)
 
     catalog = search_mod._fallback_scan()
     names = {entry["name"] for entry in catalog}
