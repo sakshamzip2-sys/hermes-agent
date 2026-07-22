@@ -545,7 +545,14 @@ def test_repair_rebuilds_stale_btree_indexes(tmp_path):
     # The real detector must see the real corruption...
     reason = hermes_state._db_opens_cleanly(db_path)
     assert reason is not None
-    assert "wrong # of entries in index idx_messages_session" in reason
+    # NOTE(merge): SQLite phrases index corruption differently across
+    # versions — macOS says "wrong # of entries in index <name>", Linux
+    # (3.45+) says "row N missing from index <name>". Production handles
+    # both (kanban_db.py regexes; hermes_state keys on != "ok").
+    assert (
+        "wrong # of entries in index idx_messages_session" in reason
+        or "missing from index idx_messages_session" in reason
+    )
 
     # ...and the real repair ladder must fix it via REINDEX.
     report = repair_state_db_schema(db_path)
