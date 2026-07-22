@@ -2357,6 +2357,7 @@ def test_failed_first_activation_accepts_restarted_service_with_same_unit(
     monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
     monkeypatch.setattr(release, "_capture_health_identity", lambda _url: baseline)
     monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(release, "_service_is_inactive", lambda *_args: True)
     monkeypatch.setattr(release, "_run", run)
 
     verify_calls = 0
@@ -2475,6 +2476,7 @@ def test_profile_rollback_error_does_not_skip_service_recovery(
     monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
     monkeypatch.setattr(release, "_service_identity", lambda *_args: "service-v1")
     monkeypatch.setattr(release, "_capture_health_identity", lambda _url: baseline)
+    monkeypatch.setattr(release, "_service_is_inactive", lambda *_args: True)
     monkeypatch.setattr(
         release,
         "_probe",
