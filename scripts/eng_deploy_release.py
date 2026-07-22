@@ -565,6 +565,33 @@ def _service_identity(systemctl: str, service: str) -> str:
     ).stdout
 
 
+def _service_is_inactive(systemctl: str, service: str) -> bool:
+    """Return true only when the predecessor is fully inactive or failed."""
+    active = subprocess.run(
+        [systemctl, "is-active", "--quiet", service],
+        check=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if active.returncode == 0:
+        return False
+    if active.returncode != 3:
+        raise RuntimeError("previous service state is unavailable")
+    state = subprocess.run(
+        [systemctl, "show", service, "--property=ActiveState", "--value", "--no-pager"],
+        check=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    if state.returncode != 0:
+        raise RuntimeError("previous service state is unavailable")
+    if state.stdout.strip() in {"inactive", "failed"}:
+        return True
+    raise RuntimeError("previous service is transitioning")
+
+
 _TRANSIENT_EXEC_START_FIELDS = frozenset(
     {"start_time", "stop_time", "pid", "code", "status"}
 )
@@ -2325,7 +2352,7 @@ def _new_activation_journal(
     binding: dict[str, object],
     profile_targets: list[_ProfileTarget],
     previous: Path | None,
-    previous_service_identity: str,
+    previous_service_identity: str | None,
     bootstrap_health_identity: _HealthIdentity | None,
     previous_link_snapshot: _LinkSnapshot,
 ) -> dict[str, object]:
@@ -2504,7 +2531,9 @@ def _validate_activation_journal(
             raise RuntimeError("activation journal has a commit without a previous release")
     elif previous_commit != _release_commit(previous):
         raise RuntimeError("activation journal previous release commit changed")
-    if not isinstance(journal["previous_service_identity"], str):
+    if journal["previous_service_identity"] is not None and not isinstance(
+        journal["previous_service_identity"], str
+    ):
         raise RuntimeError("activation journal service identity is invalid")
     bootstrap_health = _health_from_json(journal["bootstrap_health_identity"])
     previous_link = _validate_previous_link_snapshot(
@@ -2705,9 +2734,14 @@ def _verify_prior_state(
             observed = None
         if observed != expected:
             raise RuntimeError(f"previous deployment state did not recover: {target}")
+    previous_service_identity = journal["previous_service_identity"]
+    if previous_service_identity is None:
+        if not _service_is_inactive(args.systemctl, args.service):
+            raise RuntimeError("previous inactive service unexpectedly became active")
+        return
     if not _same_service_identity(
         _service_identity(args.systemctl, args.service),
-        str(journal["previous_service_identity"]),
+        previous_service_identity,
     ):
         raise RuntimeError("systemd service identity did not recover")
     if not _probe(
@@ -2826,7 +2860,8 @@ def _recover_uncommitted_activation(
         lambda: _reseal_failed_release(final_release),
     )
     attempt("reload restored systemd configuration", lambda: _run([args.systemctl, "daemon-reload"]))
-    attempt("restart restored service", lambda: _run([args.systemctl, "restart", args.service]))
+    if journal["previous_service_identity"] is not None:
+        attempt("restart restored service", lambda: _run([args.systemctl, "restart", args.service]))
     attempt(
         "verify recovered deployment",
         lambda: _verify_prior_state(
@@ -3403,7 +3438,16 @@ def _activate_impl(args: argparse.Namespace) -> int:
             raise SystemExit("release: prepared release already contains a signature")
 
         previous = _optional_current_release(args.current_link, args.release_root)
-        previous_service_identity = _service_identity(args.systemctl, args.service)
+        try:
+            previous_service_identity = _service_identity(args.systemctl, args.service)
+        except subprocess.CalledProcessError:
+            if (
+                previous is None
+                or not getattr(args, "allow_inactive_previous_service", False)
+                or not _service_is_inactive(args.systemctl, args.service)
+            ):
+                raise
+            previous_service_identity = None
         bootstrap_health_identity = (
             _capture_health_identity(args.health_url) if previous is None else None
         )
@@ -3581,6 +3625,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     activate.add_argument("--systemctl", default="/usr/bin/systemctl")
     activate.add_argument("--health-attempts", type=int, default=6)
+    activate.add_argument("--allow-inactive-previous-service", action="store_true")
     return parser
 
 

@@ -1595,6 +1595,7 @@ def _activation_fixture(tmp_path: Path) -> tuple[argparse.Namespace, Path, dict[
         lazy_install_root=tmp_path / "lazy-packages",
         systemctl=os.fspath(fake_systemctl),
         health_attempts=1,
+        allow_inactive_previous_service=False,
         profile_roots=_live_profile_roots(tmp_path),
     )
     return args, final_release, old_controls
@@ -1616,6 +1617,52 @@ def test_test_activation_refuses_filesystem_root_boundary(tmp_path: Path) -> Non
 
     with pytest.raises(RuntimeError, match="filesystem root"):
         release._activate_for_test(args)
+
+
+@pytest.mark.parametrize(
+    ("returncode", "state", "expected"),
+    [(0, None, False), (3, "inactive", True), (3, "failed", True)],
+)
+def test_service_is_inactive_accepts_only_stable_systemd_states(
+    monkeypatch, returncode: int, state: str | None, expected: bool
+) -> None:
+    responses = [subprocess.CompletedProcess([], returncode)]
+    if state is not None:
+        responses.append(subprocess.CompletedProcess([], 0, stdout=f"{state}\n"))
+    monkeypatch.setattr(
+        release.subprocess,
+        "run",
+        lambda *_args, **_kwargs: responses.pop(0),
+    )
+
+    assert release._service_is_inactive("systemctl", "test.service") is expected
+
+
+def test_service_is_inactive_refuses_other_systemctl_errors(monkeypatch) -> None:
+    monkeypatch.setattr(
+        release.subprocess,
+        "run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 4),
+    )
+
+    with pytest.raises(RuntimeError, match="previous service state is unavailable"):
+        release._service_is_inactive("systemctl", "test.service")
+
+
+@pytest.mark.parametrize("state", ["activating", "deactivating", "reloading", "unknown"])
+def test_service_is_inactive_refuses_systemd_transitions(monkeypatch, state: str) -> None:
+    responses = [
+        subprocess.CompletedProcess([], 3),
+        subprocess.CompletedProcess([], 0, stdout=f"{state}\n"),
+    ]
+    monkeypatch.setattr(
+        release.subprocess,
+        "run",
+        lambda *_args, **_kwargs: responses.pop(0),
+    )
+
+    with pytest.raises(RuntimeError, match="previous service is transitioning"):
+        release._service_is_inactive("systemctl", "test.service")
 
 
 def test_secure_path_components_reject_symlinked_ancestry(tmp_path: Path) -> None:
@@ -1831,6 +1878,89 @@ def test_activate_bootstraps_without_existing_current_release(tmp_path: Path, mo
     assert len(ledgers) == 1
     _assert_profile_trees(args, "new")
     assert not list(args.ledger_root.glob(".*activation*"))
+
+
+@requires_root_activation
+def test_activate_recovers_from_an_explicitly_inactive_predecessor(
+    tmp_path: Path, monkeypatch
+) -> None:
+    args, final_release, _old_controls = _activation_fixture(tmp_path)
+    previous = args.release_root / "previous-release"
+    previous.mkdir()
+    release._atomic_symlink(previous, args.current_link)
+    args.allow_inactive_previous_service = True
+    commands: list[list[str]] = []
+
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_release_commit", lambda _path: "b" * 40)
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
+    identity_calls = 0
+
+    def service_identity(*_args: object) -> str:
+        nonlocal identity_calls
+        identity_calls += 1
+        if identity_calls == 1:
+            raise subprocess.CalledProcessError(3, ["systemctl", "is-active"])
+        return "candidate-service"
+
+    monkeypatch.setattr(release, "_service_identity", service_identity)
+    monkeypatch.setattr(release, "_service_is_inactive", lambda *_args: True)
+    monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        release,
+        "_run",
+        lambda command, **_kwargs: commands.append(command)
+        or subprocess.CompletedProcess(command, 0),
+    )
+
+    assert release._activate_for_test(args) == 0
+
+    assert args.current_link.resolve() == final_release
+    assert args.previous_link.resolve() == previous
+    assert identity_calls >= 3
+    assert [command[1] for command in commands].count("restart") == 1
+
+
+@requires_root_activation
+def test_inactive_predecessor_recovery_does_not_restart_a_known_broken_service(
+    tmp_path: Path, monkeypatch
+) -> None:
+    args, _final_release, _old_controls = _activation_fixture(tmp_path)
+    previous = args.release_root / "previous-release"
+    previous.mkdir()
+    release._atomic_symlink(previous, args.current_link)
+    args.allow_inactive_previous_service = True
+    commands: list[list[str]] = []
+
+    monkeypatch.setattr(release, "_validate_artifact", lambda _args: None)
+    monkeypatch.setattr(release, "_release_commit", lambda _path: "b" * 40)
+    monkeypatch.setattr(release, "_seal_release_directories", lambda _root: None)
+    monkeypatch.setattr(release.release_manifest, "verify_release", lambda **_kwargs: {})
+    identity_calls = 0
+
+    def service_identity(*_args: object) -> str:
+        nonlocal identity_calls
+        identity_calls += 1
+        if identity_calls == 1:
+            raise subprocess.CalledProcessError(3, ["systemctl", "is-active"])
+        return "candidate-service"
+
+    monkeypatch.setattr(release, "_service_identity", service_identity)
+    monkeypatch.setattr(release, "_service_is_inactive", lambda *_args: True)
+    monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        release,
+        "_run",
+        lambda command, **_kwargs: commands.append(command)
+        or subprocess.CompletedProcess(command, 0),
+    )
+
+    with pytest.raises(RuntimeError, match="commit-bound health"):
+        release._activate_for_test(args)
+
+    assert [command[1] for command in commands].count("restart") == 1
+    assert args.current_link.resolve() == previous
 
 
 def test_profile_backup_cleanup_failure_resumes_healthy_release(
