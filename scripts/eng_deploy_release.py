@@ -1667,6 +1667,43 @@ def _python_version(python: Path) -> str:
     ).stdout.strip()
 
 
+def _precompile_release_bytecode(release_python: Path, final_release: Path) -> None:
+    """Byte-compile the release's library tree before it is digested and sealed.
+
+    The release venv is intentionally built with PYTHONDONTWRITEBYTECODE=1, so
+    without this pass the first runtime import that reaches a module with no
+    cached bytecode (e.g. the virtualenv-seeded ``_virtualenv.py`` loaded via a
+    ``.pth`` hook from an env-scrubbed subprocess, where the launcher's
+    PYTHONDONTWRITEBYTECODE export does not apply) writes a ``__pycache__``
+    entry into the sealed tree and invalidates the recorded tree digest — the
+    exact self-invalidation class that took down the 2f5b3e0a release. Compiling
+    everything up front puts every ``.pyc`` inside the signed digest;
+    ``checked-hash`` invalidation embeds the source hash so a healthy runtime
+    never rewrites them. Vendored files that do not compile are skipped: an
+    uncompilable module cannot produce runtime bytecode either.
+    """
+    library_root = final_release / "lib"
+    if not library_root.is_dir():
+        raise RuntimeError("release library tree is missing before bytecode compilation")
+    subprocess.run(
+        [
+            os.fspath(release_python),
+            "-I",
+            "-m",
+            "compileall",
+            "-q",
+            "--invalidation-mode",
+            "checked-hash",
+            os.fspath(library_root),
+        ],
+        check=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONNOUSERSITE": "1"},
+    )
+
+
 def _entrypoint_is_bound(entrypoint: Path, python: Path) -> bool:
     header = entrypoint.open("rb").read(1024)
     first_line = header.splitlines()[0] if header else b""
@@ -1748,6 +1785,7 @@ def _prepare(args: argparse.Namespace) -> int:
                         env=env,
                     )
                     _write_identity(release_python, args.commit)
+                    _precompile_release_bytecode(release_python, final_release)
                     smoke_root = temporary_root / "smoke"
                     smoke_root.mkdir(mode=0o700)
                     _run(
