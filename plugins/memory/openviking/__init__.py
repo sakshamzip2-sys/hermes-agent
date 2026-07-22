@@ -7,13 +7,8 @@ automatic memory extraction, and session management.
 Original PR #3369 by Mibayy, rewritten to use the full OpenViking session
 lifecycle instead of read-only search endpoints.
 
-Config via environment variables (profile-scoped via each profile's .env)
-or a linked OpenViking CLI config:
-  OPENVIKING_ENDPOINT  — Server URL (default: http://127.0.0.1:1933)
-  OPENVIKING_API_KEY   — API key (required for authenticated servers)
-  OPENVIKING_ACCOUNT   — Tenant account for local/trusted mode (default: default)
-  OPENVIKING_USER      — Tenant user for local/trusted mode (default: default)
-  OPENVIKING_AGENT     — Hermes peer ID in OpenViking (default: hermes)
+Connection settings come from memory.openviking in config.yaml or a linked
+OpenViking CLI config. OPENVIKING_API_KEY remains available for credentials.
 
 Capabilities:
   - Automatic memory extraction on session commit (6 categories)
@@ -26,6 +21,7 @@ Capabilities:
 from __future__ import annotations
 
 import atexit
+import errno
 import json
 import logging
 import mimetypes
@@ -42,7 +38,7 @@ import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 from urllib.request import url2pathname
 
 from agent.message_content import flatten_message_text
@@ -50,6 +46,16 @@ from agent.memory_provider import MemoryProvider
 from agent.skill_commands import extract_user_instruction_from_skill_message
 from tools.registry import tool_error
 from utils import atomic_json_write, env_var_enabled
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
 
 logger = logging.getLogger(__name__)
 
@@ -70,11 +76,13 @@ _OPENVIKING_ENV_KEYS = (
 _TIMEOUT = 30.0
 _SESSION_DRAIN_TIMEOUT = 10.0
 _DEFERRED_COMMIT_TIMEOUT = (_TIMEOUT * 2) + 5.0
+_SESSION_MESSAGE_BATCH_LIMIT = 100
 _REMOTE_RESOURCE_PREFIXES = ("http://", "https://", "git@", "ssh://", "git://")
 _SYNC_TRACE_ENV = "HERMES_OPENVIKING_SYNC_TRACE"
 _DEFAULT_RECALL_LIMIT = 6
 _DEFAULT_RECALL_SCORE_THRESHOLD = 0.15
 _DEFAULT_RECALL_MAX_INJECTED_CHARS = 4000
+_DEFAULT_PROFILE_TOKEN_BUDGET = 6000
 _DEFAULT_RECALL_TIMEOUT_SECONDS = 4.0
 _DEFAULT_RECALL_REQUEST_TIMEOUT_SECONDS = 3.0
 _DEFAULT_RECALL_FULL_READ_LIMIT = 2
@@ -82,6 +90,15 @@ _RECALL_QUERY_MIN_CHARS = 5
 _RECALL_MIN_TIMEOUT_SECONDS = 0.05
 _READ_BATCH_LIMIT = 3
 _READ_BATCH_FULL_LIMIT = 2500
+_PROFILE_URI = "viking://user/memories/profile.md"
+_PREFERENCES_URI = "viking://user/memories/preferences"
+_ENTITIES_URI = "viking://user/memories/entities"
+_SESSION_START_LIST_PARAMS = {
+    "output": "agent",
+    "recursive": True,
+    "abs_limit": 512,
+    "node_limit": 512,
+}
 
 # Maps the viking_remember `category` enum to a viking:// subdirectory.
 # Keep in sync with REMEMBER_SCHEMA.parameters.properties.category.enum.
@@ -111,6 +128,10 @@ _LOCAL_OPENVIKING_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _LOCAL_OPENVIKING_AUTOSTART_TIMEOUT = 60.0
 _OPENVIKING_SERVER_LOG_RELATIVE_PATH = Path("logs") / "openviking-server.log"
 _OPENVIKING_RESPONDED_FAILURE_PREFIX = "OpenViking server responded"
+_PENDING_SESSIONS_RELATIVE_DIR = Path("openviking") / "pending_sessions"
+_RUN_LOCKS_RELATIVE_DIR = Path("openviking") / "runs"
+_LEGACY_RECOVERY_LOCK_FILENAME = "legacy-recovery.lock"
+_LOCK_BUSY_ERRNOS = {errno.EWOULDBLOCK, errno.EACCES, errno.EAGAIN}
 _SETUP_CANCELLED = object()
 
 
@@ -205,6 +226,11 @@ def _atexit_commit_sessions():
         provider.on_session_end([])
     except Exception:
         pass  # best-effort at shutdown time
+    finally:
+        try:
+            provider._release_run_lock()
+        except Exception:
+            pass
 
 
 atexit.register(_atexit_commit_sessions)
@@ -889,28 +915,33 @@ def _resolve_connection_settings(provider_config: Optional[dict] = None) -> dict
     agent_env = _env_value("OPENVIKING_AGENT")
 
     return {
-        "endpoint": _first_nonempty(endpoint_env, ovcli_values.get("endpoint"), default=_DEFAULT_ENDPOINT),
-        "api_key": api_key_env if api_key_env is not None else ovcli_values.get("api_key", ""),
-        "account": account_env if account_env is not None else ovcli_values.get("account", ""),
-        "user": user_env if user_env is not None else ovcli_values.get("user", ""),
-        "agent": _first_nonempty(agent_env, ovcli_values.get("agent"), default=_DEFAULT_AGENT),
+        "endpoint": _first_nonempty(
+            _clean_config_value(provider_config.get("endpoint")),
+            endpoint_env,
+            ovcli_values.get("endpoint"),
+            default=_DEFAULT_ENDPOINT,
+        ),
+        "api_key": api_key_env if api_key_env is not None else _first_nonempty(
+            _clean_config_value(provider_config.get("api_key")),
+            ovcli_values.get("api_key"),
+        ),
+        "account": _first_nonempty(
+            _clean_config_value(provider_config.get("account")),
+            account_env,
+            ovcli_values.get("account"),
+        ),
+        "user": _first_nonempty(
+            _clean_config_value(provider_config.get("user")),
+            user_env,
+            ovcli_values.get("user"),
+        ),
+        "agent": _first_nonempty(
+            _clean_config_value(provider_config.get("agent")),
+            agent_env,
+            ovcli_values.get("agent"),
+            default=_DEFAULT_AGENT,
+        ),
     }
-
-
-def _env_writes_from_connection_values(values: dict) -> dict:
-    writes = {}
-    mapping = {
-        "OPENVIKING_ENDPOINT": "endpoint",
-        "OPENVIKING_API_KEY": "api_key",
-        "OPENVIKING_ACCOUNT": "account",
-        "OPENVIKING_USER": "user",
-        "OPENVIKING_AGENT": "agent",
-    }
-    for env_key, value_key in mapping.items():
-        value = _clean_config_value(values.get(value_key))
-        if value:
-            writes[env_key] = value
-    return writes
 
 
 def _restrict_secret_file_permissions(path: Path) -> None:
@@ -1585,10 +1616,19 @@ def _save_hermes_only_config(
 ) -> None:
     provider_config["use_ovcli_config"] = False
     provider_config.pop("ovcli_config_path", None)
+    for key in ("endpoint", "account", "user", "agent"):
+        value = _clean_config_value(values.get(key))
+        if value:
+            provider_config[key] = value
+        else:
+            provider_config.pop(key, None)
+    provider_config.pop("api_key", None)
+    provider_config.pop("root_api_key", None)
     _set_openviking_provider(config, provider_config)
+    api_key = _clean_config_value(values.get("api_key"))
     _write_env_vars(
         env_path,
-        _env_writes_from_connection_values(values),
+        {"OPENVIKING_API_KEY": api_key} if api_key else {},
         remove_keys=_OPENVIKING_ENV_KEYS,
     )
 
@@ -1734,7 +1774,7 @@ def _run_create_profile_setup(
     save_choice = select(
         "  Save OpenViking config",
         [
-            ("Keep in Hermes only", "write values only to Hermes .env"),
+            ("Keep in Hermes only", "write settings to config.yaml and the API key to .env"),
             ("Mirror to OpenViking store", "write ~/.openviking/ovcli.conf.<name> and link it"),
         ],
         default=1,
@@ -1767,7 +1807,7 @@ def _run_create_profile_setup(
         env_path=env_path,
         values=values,
     )
-    _print_openviking_ready("Connection saved to Hermes .env.")
+    _print_openviking_ready("Connection saved to Hermes config.")
     return True
 
 
@@ -1800,6 +1840,10 @@ class OpenVikingMemoryProvider(MemoryProvider):
         self._agent = ""
         self._session_id = ""
         self._turn_count = 0
+        self._hermes_home = ""
+        self._run_id = uuid.uuid4().hex
+        self._run_lock_file: Optional[Any] = None
+        self._run_lock_path: Optional[Path] = None
         # Guards the (_session_id, _turn_count) pair. sync_turn runs on the
         # MemoryManager's background sync executor while on_session_end /
         # on_session_switch run on the caller's thread, so the snapshot+reset
@@ -1817,10 +1861,12 @@ class OpenVikingMemoryProvider(MemoryProvider):
         self._deferred_commit_lock = threading.Lock()
         self._committed_session_ids: Set[str] = set()
         self._committed_session_lock = threading.Lock()
+        self._pending_marked_sids: Set[str] = set()
         self._runtime_start_lock = threading.Lock()
         self._runtime_start_thread: Optional[threading.Thread] = None
         self._memory_write_lock = threading.Lock()
         self._memory_write_threads: Set[threading.Thread] = set()
+        self._profile_prefetched_sessions: Set[str] = set()
         # Set on shutdown so deferred-commit / writer finalizers stop issuing
         # network writes against a torn-down provider.
         self._shutting_down = False
@@ -1834,6 +1880,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
         if os.environ.get("OPENVIKING_ENDPOINT"):
             return True
         provider_config = _load_hermes_openviking_config()
+        if _clean_config_value(provider_config.get("endpoint")):
+            return True
         if not provider_config.get("use_ovcli_config"):
             return False
         try:
@@ -1849,7 +1897,6 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 "description": "OpenViking server URL",
                 "required": True,
                 "default": _DEFAULT_ENDPOINT,
-                "env_var": "OPENVIKING_ENDPOINT",
             },
             {
                 "key": "api_key",
@@ -1860,12 +1907,10 @@ class OpenVikingMemoryProvider(MemoryProvider):
             {
                 "key": "account",
                 "description": "OpenViking tenant account ID (blank for user API keys)",
-                "env_var": "OPENVIKING_ACCOUNT",
             },
             {
                 "key": "user",
                 "description": "OpenViking user ID within the account (blank for user API keys)",
-                "env_var": "OPENVIKING_USER",
             },
             {
                 "key": "agent",
@@ -1874,55 +1919,51 @@ class OpenVikingMemoryProvider(MemoryProvider):
                     "used for peer-scoped memories"
                 ),
                 "default": "hermes",
-                "env_var": "OPENVIKING_AGENT",
             },
             {
                 "key": "recall_limit",
                 "description": "Maximum memories injected by automatic recall",
                 "default": _DEFAULT_RECALL_LIMIT,
-                "env_var": "OPENVIKING_RECALL_LIMIT",
             },
             {
                 "key": "recall_score_threshold",
                 "description": "Minimum relevance score for automatic recall",
                 "default": _DEFAULT_RECALL_SCORE_THRESHOLD,
-                "env_var": "OPENVIKING_RECALL_SCORE_THRESHOLD",
             },
             {
                 "key": "recall_max_injected_chars",
                 "description": "Maximum total characters injected by recall",
                 "default": _DEFAULT_RECALL_MAX_INJECTED_CHARS,
-                "env_var": "OPENVIKING_RECALL_MAX_INJECTED_CHARS",
+            },
+            {
+                "key": "profile_token_budget",
+                "description": "Maximum session-start memory tokens injected",
+                "default": _DEFAULT_PROFILE_TOKEN_BUDGET,
             },
             {
                 "key": "recall_timeout_seconds",
                 "description": "Total timeout for recall (seconds)",
                 "default": _DEFAULT_RECALL_TIMEOUT_SECONDS,
-                "env_var": "OPENVIKING_RECALL_TIMEOUT_SECONDS",
             },
             {
                 "key": "recall_request_timeout_seconds",
                 "description": "Per-request timeout for recall (seconds)",
                 "default": _DEFAULT_RECALL_REQUEST_TIMEOUT_SECONDS,
-                "env_var": "OPENVIKING_RECALL_REQUEST_TIMEOUT_SECONDS",
             },
             {
                 "key": "recall_full_read_limit",
                 "description": "Max full L2 content reads per recall",
                 "default": _DEFAULT_RECALL_FULL_READ_LIMIT,
-                "env_var": "OPENVIKING_RECALL_FULL_READ_LIMIT",
             },
             {
                 "key": "recall_prefer_abstract",
                 "description": "Use abstracts instead of full L2 reads",
                 "default": False,
-                "env_var": "OPENVIKING_RECALL_PREFER_ABSTRACT",
             },
             {
                 "key": "recall_resources",
                 "description": "Include resources in recall",
                 "default": False,
-                "env_var": "OPENVIKING_RECALL_RESOURCES",
             },
         ]
 
@@ -2088,6 +2129,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
             return
 
         self._client = client
+        self._recover_pending_sessions()
         _emit_runtime_status(
             f"Local OpenViking server at {endpoint} is reachable; OpenViking memory is active for later turns.",
             status_callback,
@@ -2139,6 +2181,16 @@ class OpenVikingMemoryProvider(MemoryProvider):
         self._agent = settings["agent"]
         self._session_id = session_id
         self._turn_count = 0
+        hermes_home = str(kwargs.get("hermes_home") or "").strip()
+        if not hermes_home:
+            try:
+                from hermes_constants import get_hermes_home
+                hermes_home = str(get_hermes_home())
+            except Exception:
+                hermes_home = str(Path.home() / ".hermes")
+        self._hermes_home = hermes_home
+        self._acquire_run_lock()
+        self._profile_prefetched_sessions.clear()
         warning_callback = (
             kwargs.get("warning_callback")
             if kwargs.get("platform") == "cli"
@@ -2170,6 +2222,9 @@ class OpenVikingMemoryProvider(MemoryProvider):
         except ImportError:
             logger.warning("httpx not installed — OpenViking plugin disabled")
             self._client = None
+
+        if self._client:
+            self._recover_pending_sessions()
 
         # Register as the last active provider for atexit safety net
         global _last_active_provider
@@ -2216,7 +2271,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 "# OpenViking Knowledge Base\n"
                 f"Active. Endpoint: {self._endpoint}\n"
                 "Use viking_search, viking_read, viking_browse, "
-                "viking_remember, viking_forget, viking_add_resource. "
+                "viking_remember, viking_forget, "
+                "viking_add_resource. "
                 "If repeated searches "
                 "return the same evidence or no stronger evidence, answer "
                 "from available evidence and state uncertainty if needed."
@@ -2225,17 +2281,24 @@ class OpenVikingMemoryProvider(MemoryProvider):
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """Return recall context for this query/session."""
         query_text = _derive_openviking_user_text(query).strip()
-        if not self._client or len(query_text) < _RECALL_QUERY_MIN_CHARS:
+        if not self._client:
             return ""
 
         effective_session_id = str(session_id or self._session_id or "").strip()
-        result = self._search_prefetch_context(
-            query_text,
-            session_id=effective_session_id,
-        )
-        if not result:
+        parts: List[str] = []
+        session_memory = self._session_start_memory_context(effective_session_id)
+        if session_memory:
+            parts.append(session_memory)
+        if len(query_text) >= _RECALL_QUERY_MIN_CHARS:
+            result = self._search_prefetch_context(
+                query_text,
+                session_id=effective_session_id,
+            )
+            if result:
+                parts.append(result)
+        if not parts:
             return ""
-        return f"## OpenViking Context\n{result}"
+        return "## OpenViking Context\n" + "\n\n".join(parts)
 
     @staticmethod
     def _remaining_recall_timeout(deadline: float, per_request_timeout: float) -> float:
@@ -2313,6 +2376,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
         thread = threading.Thread(target=_wrapped, daemon=True, name=name)
         holder.append(thread)
         with self._inflight_lock:
+            if self._shutting_down:
+                return
             self._inflight_writers.setdefault(sid, set()).add(thread)
         thread.start()
 
@@ -2423,6 +2488,281 @@ class OpenVikingMemoryProvider(MemoryProvider):
         with self._committed_session_lock:
             self._committed_session_ids.add(sid)
 
+    def _pending_session_dir(self) -> Optional[Path]:
+        if not self._hermes_home:
+            return None
+        return Path(self._hermes_home) / _PENDING_SESSIONS_RELATIVE_DIR
+
+    def _pending_session_marker_path(self, sid: str) -> Optional[Path]:
+        sid = str(sid or "").strip()
+        directory = self._pending_session_dir()
+        if not sid or directory is None:
+            return None
+        return directory / f"{quote(sid, safe='')}.json"
+
+    def _run_lock_dir(self) -> Optional[Path]:
+        if not self._hermes_home:
+            return None
+        return Path(self._hermes_home) / _RUN_LOCKS_RELATIVE_DIR
+
+    def _run_lock_path_for(self, run_id: str) -> Optional[Path]:
+        run_id = str(run_id or "").strip()
+        directory = self._run_lock_dir()
+        if not run_id or directory is None:
+            return None
+        return directory / f"{quote(run_id, safe='')}.lock"
+
+    def _recovery_lock_path_for(self, owner_run_id: str) -> Optional[Path]:
+        owner_run_id = str(owner_run_id or "").strip()
+        if owner_run_id:
+            return self._run_lock_path_for(owner_run_id)
+        directory = self._run_lock_dir()
+        if directory is None:
+            return None
+        return directory / _LEGACY_RECOVERY_LOCK_FILENAME
+
+    def _acquire_run_lock(self) -> None:
+        if self._run_lock_path is not None:
+            return
+        path = self._run_lock_path_for(self._run_id)
+        if path is None:
+            return
+        if fcntl is None and msvcrt is None:
+            logger.debug("OpenViking run locks are not supported on this platform")
+            return
+        lock_file = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock_file = path.open("a+b")
+            self._lock_file_nonblocking(lock_file)
+            self._run_lock_path = path
+            self._run_lock_file = lock_file
+        except Exception as e:
+            if lock_file is not None:
+                try:
+                    lock_file.close()
+                except Exception:
+                    pass
+            self._run_lock_path = None
+            logger.debug("Could not acquire OpenViking run lock %s: %s", path, e)
+
+    @staticmethod
+    def _lock_file_nonblocking(lock_file: Any) -> None:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        if msvcrt is None:
+            raise RuntimeError("cross-process file locking is unavailable")
+        lock_file.seek(0, os.SEEK_END)
+        if lock_file.tell() == 0:
+            lock_file.write(b"\0")
+            lock_file.flush()
+        lock_file.seek(0)
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+
+    @staticmethod
+    def _unlock_file(lock_file: Any) -> None:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+
+    def _release_run_lock(self) -> None:
+        lock_file = self._run_lock_file
+        path = self._run_lock_path
+        self._run_lock_file = None
+        self._run_lock_path = None
+        if lock_file is not None:
+            try:
+                self._unlock_file(lock_file)
+            except Exception as e:
+                logger.debug("Could not unlock OpenViking run lock %s: %s", path, e)
+            try:
+                lock_file.close()
+            except Exception as e:
+                logger.debug("Could not close OpenViking run lock %s: %s", path, e)
+
+    def _claim_owner_run_for_recovery(self, owner_run_id: str) -> tuple[bool, Optional[Any]]:
+        owner_run_id = str(owner_run_id or "").strip()
+        if owner_run_id == self._run_id:
+            return False, None
+        path = self._recovery_lock_path_for(owner_run_id)
+        if path is None:
+            return False, None
+        if fcntl is None and msvcrt is None:
+            if not owner_run_id:
+                # Legacy markers were recoverable before run ownership existed.
+                # Preserve that upgrade path on platforms without POSIX locks;
+                # concurrent shared-profile recovery is guarded on POSIX only.
+                return True, None
+            logger.debug(
+                "Skipping OpenViking pending-session recovery for owner %s; "
+                "advisory locks are not supported",
+                owner_run_id or "legacy",
+            )
+            return False, None
+
+        lock_file = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock_file = path.open("a+b")
+            self._lock_file_nonblocking(lock_file)
+            return True, lock_file
+        except OSError as e:
+            if lock_file is not None:
+                lock_file.close()
+            if e.errno in _LOCK_BUSY_ERRNOS:
+                return False, None
+            logger.debug(
+                "Skipping OpenViking pending-session recovery for owner %s; "
+                "could not check run lock %s: %s",
+                owner_run_id,
+                path,
+                e,
+            )
+            return False, None
+        except Exception as e:
+            if lock_file is not None:
+                lock_file.close()
+            logger.debug(
+                "Skipping OpenViking pending-session recovery for owner %s; "
+                "could not check run lock %s: %s",
+                owner_run_id,
+                path,
+                e,
+            )
+            return False, None
+
+    def _release_owner_run_claim(
+        self,
+        owner_run_id: str,
+        lock_file: Optional[Any],
+    ) -> None:
+        if lock_file is not None:
+            try:
+                self._unlock_file(lock_file)
+            except Exception:
+                pass
+            try:
+                lock_file.close()
+            except Exception:
+                pass
+
+    def _mark_session_pending(self, sid: str) -> None:
+        if not sid or self._has_committed_session(sid):
+            return
+        if sid in self._pending_marked_sids:
+            return
+        path = self._pending_session_marker_path(sid)
+        if path is None:
+            return
+        if self._run_lock_path is None:
+            logger.debug("Could not safely mark OpenViking session %s pending without a run lock", sid)
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json_write(
+                path,
+                {"session_id": sid, "owner_run_id": self._run_id},
+                mode=0o600,
+            )
+            self._pending_marked_sids.add(sid)
+        except Exception as e:
+            logger.debug("Could not mark OpenViking session %s pending: %s", sid, e)
+
+    def _clear_pending_session(self, sid: str) -> None:
+        self._pending_marked_sids.discard(sid)
+        path = self._pending_session_marker_path(sid)
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except Exception as e:
+            logger.debug("Could not clear OpenViking pending session %s: %s", sid, e)
+
+    def _pending_sessions(self) -> List[tuple[str, str]]:
+        directory = self._pending_session_dir()
+        if directory is None or not directory.is_dir():
+            return []
+        sessions: List[tuple[str, str]] = []
+        for path in sorted(directory.glob("*.json")):
+            sid = ""
+            owner_run_id = ""
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    sid = str(raw.get("session_id") or "").strip()
+                    owner_run_id = str(raw.get("owner_run_id") or "").strip()
+            except Exception:
+                sid = ""
+            sid = sid or unquote(path.stem).strip()
+            if sid:
+                sessions.append((sid, owner_run_id))
+        return sessions
+
+    def _recover_pending_sessions(self) -> None:
+        if not self._client:
+            return
+        pending_by_owner: Dict[str, List[str]] = {}
+        for sid, owner_run_id in self._pending_sessions():
+            pending_by_owner.setdefault(owner_run_id, []).append(sid)
+
+        for owner_run_id, sids in pending_by_owner.items():
+            recoverable, owner_lock_file = self._claim_owner_run_for_recovery(owner_run_id)
+            if not recoverable:
+                continue
+
+            holder: List[threading.Thread] = []
+
+            def _recover_owner(
+                pending_sids: tuple = tuple(sids),
+                pending_owner_run_id: str = owner_run_id,
+                pending_owner_lock_file: Optional[Any] = owner_lock_file,
+            ) -> None:
+                try:
+                    for pending_sid in pending_sids:
+                        with self._deferred_commit_lock:
+                            if self._shutting_down or pending_sid in self._deferred_commit_sids:
+                                continue
+                            self._deferred_commit_sids.add(pending_sid)
+                        try:
+                            if self._has_committed_session(pending_sid):
+                                self._clear_pending_session(pending_sid)
+                                continue
+                            if self._shutting_down:
+                                continue
+                            self._commit_session(
+                                pending_sid,
+                                0,
+                                context="during startup recovery",
+                                clear_missing=True,
+                            )
+                        finally:
+                            with self._deferred_commit_lock:
+                                self._deferred_commit_sids.discard(pending_sid)
+                finally:
+                    self._release_owner_run_claim(
+                        pending_owner_run_id,
+                        pending_owner_lock_file,
+                    )
+                    with self._deferred_commit_lock:
+                        if holder:
+                            self._deferred_commit_threads.discard(holder[0])
+
+            thread = threading.Thread(
+                target=_recover_owner,
+                daemon=True,
+                name=f"openviking-recover-owner-{owner_run_id or 'legacy'}",
+            )
+            holder.append(thread)
+            with self._deferred_commit_lock:
+                if self._shutting_down:
+                    self._release_owner_run_claim(owner_run_id, owner_lock_file)
+                    continue
+                self._deferred_commit_threads.add(thread)
+            thread.start()
+
     def _session_needs_commit(self, sid: str, turn_count: int) -> bool:
         # Already-committed sessions never need a second commit, regardless of
         # the turn counter — a racing sync_turn can re-increment _turn_count
@@ -2433,16 +2773,28 @@ class OpenVikingMemoryProvider(MemoryProvider):
             return True
         return self._session_has_pending_tokens(sid)
 
-    def _commit_session(self, sid: str, turn_count: int, *, context: str) -> bool:
+    def _commit_session(
+        self,
+        sid: str,
+        turn_count: int,
+        *,
+        context: str,
+        clear_missing: bool = False,
+    ) -> bool:
         try:
             self._client.post(
                 f"/api/v1/sessions/{sid}/commit",
                 {"keep_recent_count": 0},
             )
             self._mark_session_committed(sid)
+            self._clear_pending_session(sid)
             logger.info("OpenViking session %s committed %s (%d turns)", sid, context, turn_count)
             return True
         except Exception as e:
+            if clear_missing and _status_code_from_error(e) == 404:
+                self._clear_pending_session(sid)
+                logger.debug("OpenViking pending session %s no longer exists; dropped marker", sid)
+                return False
             logger.warning("OpenViking session commit failed for %s: %s", sid, e)
             return False
 
@@ -2492,6 +2844,9 @@ class OpenVikingMemoryProvider(MemoryProvider):
         )
         holder.append(thread)
         with self._deferred_commit_lock:
+            if self._shutting_down:
+                self._deferred_commit_sids.discard(sid)
+                return
             self._deferred_commit_threads.add(thread)
         thread.start()
 
@@ -2584,47 +2939,401 @@ class OpenVikingMemoryProvider(MemoryProvider):
             value = default
         return max(minimum, min(maximum, value))
 
+    @staticmethod
+    def _setting_value(key: str, env_name: str) -> Any:
+        provider_config = _load_hermes_openviking_config()
+        if key in provider_config:
+            return provider_config[key]
+        return os.environ.get(env_name)
+
+    @classmethod
+    def _setting_bool(cls, key: str, env_name: str, default: bool = False) -> bool:
+        raw = cls._setting_value(key, env_name)
+        if raw is None or raw == "":
+            return default
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+    @classmethod
+    def _setting_int(
+        cls, key: str, env_name: str, default: int, *, minimum: int, maximum: int
+    ) -> int:
+        raw = cls._setting_value(key, env_name)
+        try:
+            value = int(float(raw)) if raw not in {None, ""} else default
+        except (TypeError, ValueError):
+            value = default
+        return max(minimum, min(maximum, value))
+
+    @classmethod
+    def _setting_float(
+        cls, key: str, env_name: str, default: float, *, minimum: float, maximum: float
+    ) -> float:
+        raw = cls._setting_value(key, env_name)
+        try:
+            value = float(raw) if raw not in {None, ""} else default
+        except (TypeError, ValueError):
+            value = default
+        return max(minimum, min(maximum, value))
+
     def _recall_config(self) -> Dict[str, Any]:
         return {
-            "limit": self._env_int(
-                "OPENVIKING_RECALL_LIMIT",
+            "limit": self._setting_int(
+                "recall_limit", "OPENVIKING_RECALL_LIMIT",
                 _DEFAULT_RECALL_LIMIT,
                 minimum=1,
                 maximum=100,
             ),
-            "score_threshold": self._env_float(
-                "OPENVIKING_RECALL_SCORE_THRESHOLD",
+            "score_threshold": self._setting_float(
+                "recall_score_threshold", "OPENVIKING_RECALL_SCORE_THRESHOLD",
                 _DEFAULT_RECALL_SCORE_THRESHOLD,
                 minimum=0.0,
                 maximum=1.0,
             ),
-            "max_injected_chars": self._env_int(
-                "OPENVIKING_RECALL_MAX_INJECTED_CHARS",
+            "max_injected_chars": self._setting_int(
+                "recall_max_injected_chars", "OPENVIKING_RECALL_MAX_INJECTED_CHARS",
                 _DEFAULT_RECALL_MAX_INJECTED_CHARS,
                 minimum=100,
                 maximum=50000,
             ),
-            "timeout_seconds": self._env_float(
-                "OPENVIKING_RECALL_TIMEOUT_SECONDS",
+            "timeout_seconds": self._setting_float(
+                "recall_timeout_seconds", "OPENVIKING_RECALL_TIMEOUT_SECONDS",
                 _DEFAULT_RECALL_TIMEOUT_SECONDS,
                 minimum=0.25,
                 maximum=60.0,
             ),
-            "request_timeout_seconds": self._env_float(
-                "OPENVIKING_RECALL_REQUEST_TIMEOUT_SECONDS",
+            "request_timeout_seconds": self._setting_float(
+                "recall_request_timeout_seconds", "OPENVIKING_RECALL_REQUEST_TIMEOUT_SECONDS",
                 _DEFAULT_RECALL_REQUEST_TIMEOUT_SECONDS,
                 minimum=0.25,
                 maximum=60.0,
             ),
-            "full_read_limit": self._env_int(
-                "OPENVIKING_RECALL_FULL_READ_LIMIT",
+            "full_read_limit": self._setting_int(
+                "recall_full_read_limit", "OPENVIKING_RECALL_FULL_READ_LIMIT",
                 _DEFAULT_RECALL_FULL_READ_LIMIT,
                 minimum=0,
                 maximum=100,
             ),
-            "prefer_abstract": self._env_bool("OPENVIKING_RECALL_PREFER_ABSTRACT", False),
-            "resources": self._env_bool("OPENVIKING_RECALL_RESOURCES", False),
+            "prefer_abstract": self._setting_bool(
+                "recall_prefer_abstract", "OPENVIKING_RECALL_PREFER_ABSTRACT", False
+            ),
+            "resources": self._setting_bool(
+                "recall_resources", "OPENVIKING_RECALL_RESOURCES", False
+            ),
         }
+
+    def _profile_token_budget(self) -> int:
+        return self._setting_int(
+            "profile_token_budget", "OPENVIKING_PROFILE_TOKEN_BUDGET",
+            _DEFAULT_PROFILE_TOKEN_BUDGET,
+            minimum=500,
+            maximum=50000,
+        )
+
+    @staticmethod
+    def _extract_text_content(resp: Any) -> str:
+        result = OpenVikingMemoryProvider._unwrap_result(resp)
+        if isinstance(result, str):
+            return result.strip()
+        if isinstance(result, dict):
+            return str(result.get("content") or result.get("text") or "").strip()
+        return ""
+
+    @staticmethod
+    def _extract_memory_listing(resp: Any) -> List[Dict[str, str]]:
+        result = OpenVikingMemoryProvider._unwrap_result(resp)
+        if not isinstance(result, list):
+            return []
+
+        entries: List[Dict[str, str]] = []
+        for raw in result:
+            if not isinstance(raw, dict) or raw.get("isDir"):
+                continue
+            name = str(raw.get("rel_path") or raw.get("name") or "").strip()
+            if not name.endswith(".md"):
+                continue
+            abstract = " ".join(str(raw.get("abstract") or "").split())[:200]
+            entries.append({"name": name, "abstract": abstract})
+        entries.sort(key=lambda entry: entry["name"])
+        return entries
+
+    @staticmethod
+    def _token_units(content: str) -> int:
+        """Return quarter-token units using the shared OpenViking estimator."""
+        return sum(6 if ord(ch) >= 0x3000 else 1 for ch in content)
+
+    @classmethod
+    def _estimate_tokens(cls, content: str) -> int:
+        units = cls._token_units(content)
+        return (units + 3) // 4
+
+    @classmethod
+    def _take_token_prefix(cls, content: str, max_units: int) -> str:
+        if max_units <= 0:
+            return ""
+        used = 0
+        for index, ch in enumerate(content):
+            used += 6 if ord(ch) >= 0x3000 else 1
+            if used > max_units:
+                return content[:index]
+        return content
+
+    @classmethod
+    def _take_token_suffix(cls, content: str, max_units: int) -> str:
+        if max_units <= 0:
+            return ""
+        used = 0
+        start = len(content)
+        for idx in range(len(content) - 1, -1, -1):
+            ch = content[idx]
+            used += 6 if ord(ch) >= 0x3000 else 1
+            if used > max_units:
+                return content[start:]
+            start = idx
+        return content
+
+    @classmethod
+    def _truncate_profile_content(cls, content: str, max_units: int) -> str:
+        content = content.strip()
+        if cls._token_units(content) <= max_units:
+            return content
+
+        def _head_only() -> str:
+            marker = "\n... [profile truncated]"
+            marker_units = cls._token_units(marker)
+            if marker_units >= max_units:
+                return cls._take_token_prefix(content, max_units)
+            head = cls._take_token_prefix(content, max_units - marker_units).rstrip()
+            return f"{head}{marker}" if head else cls._take_token_prefix(content, max_units)
+
+        lines = content.split("\n")
+        head_line_count = 8
+        if len(lines) <= head_line_count + 4:
+            return _head_only()
+
+        marker = "\n... [profile middle elided] ...\n"
+        remaining = max_units - cls._token_units(marker)
+        if remaining <= 0:
+            return _head_only()
+
+        head = cls._take_token_prefix(
+            "\n".join(lines[:head_line_count]),
+            remaining // 2,
+        ).rstrip()
+        tail = cls._take_token_suffix(
+            "\n".join(lines[head_line_count:]),
+            remaining - cls._token_units(head),
+        ).lstrip()
+        return f"{head}{marker}{tail}" if tail else _head_only()
+
+    def _read_session_start_profile(
+        self,
+        client: _VikingClient,
+        *,
+        deadline: float,
+        request_timeout: float,
+    ) -> Optional[str]:
+        try:
+            timeout = self._remaining_recall_timeout(deadline, request_timeout)
+            resp = client.get(
+                "/api/v1/content/read",
+                params={"uri": _PROFILE_URI},
+                timeout=timeout,
+            )
+        except Exception as e:
+            if _status_code_from_error(e) in {404, 410}:
+                return ""
+            return None
+        return self._extract_text_content(resp)
+
+    def _list_session_start_memories(
+        self,
+        client: _VikingClient,
+        uri: str,
+        *,
+        deadline: float,
+        request_timeout: float,
+    ) -> List[Dict[str, str]]:
+        try:
+            timeout = self._remaining_recall_timeout(deadline, request_timeout)
+            resp = client.get(
+                "/api/v1/fs/ls",
+                params={"uri": uri, **_SESSION_START_LIST_PARAMS},
+                timeout=timeout,
+            )
+        except Exception:
+            return []
+        return self._extract_memory_listing(resp)
+
+    def _read_session_start_memory_parts(
+        self,
+        *,
+        client: Optional[_VikingClient] = None,
+        deadline: float,
+        request_timeout: float,
+    ) -> Dict[str, Any]:
+        active_client = client or self._client
+        if not active_client:
+            return {}
+
+        profile = self._read_session_start_profile(
+            active_client,
+            deadline=deadline,
+            request_timeout=request_timeout,
+        )
+        if profile is None:
+            return {"profile": None, "preferences": [], "entities": []}
+        return {
+            "profile": profile,
+            "preferences": self._list_session_start_memories(
+                active_client,
+                _PREFERENCES_URI,
+                deadline=deadline,
+                request_timeout=request_timeout,
+            ),
+            "entities": self._list_session_start_memories(
+                active_client,
+                _ENTITIES_URI,
+                deadline=deadline,
+                request_timeout=request_timeout,
+            ),
+        }
+
+    @staticmethod
+    def _assemble_session_start_memory_block(
+        profile: str,
+        preference_lines: List[str],
+        entity_lines: List[str],
+    ) -> str:
+        lines: List[str] = []
+        if profile:
+            lines.extend([
+                f'<user-profile uri="{_PROFILE_URI}">',
+                profile,
+                "</user-profile>",
+            ])
+        if preference_lines or entity_lines:
+            lines.append("<available-memories>")
+            lines.extend(preference_lines)
+            lines.extend(entity_lines)
+            lines.append("</available-memories>")
+        return "\n".join(lines)
+
+    @classmethod
+    def _format_memory_listing(
+        cls,
+        uri: str,
+        entries: List[Dict[str, str]],
+        max_units: int,
+    ) -> tuple[List[str], int]:
+        if not entries or max_units <= 0:
+            return [], 0
+
+        header = f"  {uri}/"
+        header_units = cls._token_units(header)
+        if header_units > max_units:
+            stub = f"  {uri}/  ({len(entries)} entries; use `viking_search`)"
+            stub_units = cls._token_units(stub)
+            return ([stub], stub_units) if stub_units <= max_units else ([], 0)
+
+        lines = [header]
+        used = header_units
+        newline_units = cls._token_units("\n")
+        for index, entry in enumerate(entries):
+            abstract = entry.get("abstract", "")
+            description = f" — {abstract}" if abstract else ""
+            line = f"    - {entry['name']}{description}"
+            line_units = newline_units + cls._token_units(line)
+            if used + line_units > max_units:
+                remaining = len(entries) - index
+                tail = f"    ... +{remaining} more, use `viking_search`"
+                tail_units = newline_units + cls._token_units(tail)
+                if used + tail_units <= max_units:
+                    lines.append(tail)
+                    used += tail_units
+                break
+            lines.append(line)
+            used += line_units
+        return lines, used
+
+    @classmethod
+    def _build_session_start_memory_block(
+        cls,
+        *,
+        profile: str,
+        preferences: List[Dict[str, str]],
+        entities: List[Dict[str, str]],
+        token_budget: int,
+    ) -> str:
+        profile = profile.strip()
+        if not profile and not preferences and not entities:
+            return ""
+
+        placeholder = "\0"
+        scaffold = cls._assemble_session_start_memory_block(
+            placeholder if profile else "",
+            [placeholder] if preferences else [],
+            [placeholder] if entities else [],
+        )
+        placeholder_count = int(bool(profile)) + int(bool(preferences)) + int(bool(entities))
+        overhead_units = cls._token_units(scaffold) - placeholder_count
+        available_units = max(0, (token_budget * 4) - overhead_units)
+
+        profile_text = ""
+        if profile and available_units > 0:
+            profile_units = min(available_units, token_budget * 2)
+            profile_text = cls._truncate_profile_content(profile, profile_units)
+            available_units -= cls._token_units(profile_text)
+
+        preference_lines: List[str] = []
+        entity_lines: List[str] = []
+        if preferences and entities:
+            preference_budget = available_units // 2
+        else:
+            preference_budget = available_units
+        preference_lines, preference_units = cls._format_memory_listing(
+            _PREFERENCES_URI,
+            preferences,
+            preference_budget,
+        )
+        available_units -= preference_units
+        entity_lines, _ = cls._format_memory_listing(
+            _ENTITIES_URI,
+            entities,
+            available_units,
+        )
+
+        return cls._assemble_session_start_memory_block(
+            profile_text,
+            preference_lines,
+            entity_lines,
+        )
+
+    def _session_start_memory_context(self, session_id: str) -> str:
+        session_key = session_id or self._session_id or "__openviking_default_session__"
+        if session_key in self._profile_prefetched_sessions:
+            return ""
+        try:
+            cfg = self._recall_config()
+            deadline = time.monotonic() + cfg["timeout_seconds"]
+            raw_parts = self._read_session_start_memory_parts(
+                deadline=deadline,
+                request_timeout=cfg["request_timeout_seconds"],
+            )
+        except Exception as e:
+            logger.debug("OpenViking session-start memory prefetch failed: %s", e)
+            return ""
+        profile = raw_parts.get("profile")
+        if profile is None:
+            return ""
+        self._profile_prefetched_sessions.add(session_key)
+        return self._build_session_start_memory_block(
+            profile=profile,
+            preferences=raw_parts.get("preferences") or [],
+            entities=raw_parts.get("entities") or [],
+            token_budget=self._profile_token_budget(),
+        )
 
     @staticmethod
     def _clamp_score(value: Any) -> float:
@@ -3105,24 +3814,57 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 return
             self._turn_count += 1
 
+        self._mark_session_pending(sid)
+
         def _sync():
-            def _post_turn(client: _VikingClient) -> None:
-                if batch_messages:
-                    payload = {"messages": batch_messages}
+            next_batch_index = 0
+
+            def _post_unsent_messages_individually(client: _VikingClient) -> None:
+                nonlocal next_batch_index
+                path = f"/api/v1/sessions/{sid}/messages"
+                while next_batch_index < len(batch_messages):
                     if _sync_trace_enabled():
                         logger.info(
-                            "OpenViking sync_turn trace: POST /api/v1/sessions/%s/messages/batch payload=%s",
-                            sid,
-                            json.dumps(payload, ensure_ascii=False),
+                            "OpenViking sync_turn trace: POST %s message_index=%d payload=%s",
+                            path,
+                            next_batch_index,
+                            json.dumps(batch_messages[next_batch_index], ensure_ascii=False),
                         )
-                    try:
-                        client.post(f"/api/v1/sessions/{sid}/messages/batch", payload)
+                    client.post(path, batch_messages[next_batch_index])
+                    next_batch_index += 1
+
+            def _post_turn(client: _VikingClient) -> None:
+                nonlocal next_batch_index
+                if batch_messages:
+                    while next_batch_index < len(batch_messages):
+                        batch_end = min(
+                            next_batch_index + _SESSION_MESSAGE_BATCH_LIMIT,
+                            len(batch_messages),
+                        )
+                        payload = {"messages": batch_messages[next_batch_index:batch_end]}
+                        if _sync_trace_enabled():
+                            logger.info(
+                                "OpenViking sync_turn trace: POST "
+                                "/api/v1/sessions/%s/messages/batch range=%d:%d payload=%s",
+                                sid,
+                                next_batch_index,
+                                batch_end,
+                                json.dumps(payload, ensure_ascii=False),
+                            )
+                        try:
+                            client.post(f"/api/v1/sessions/{sid}/messages/batch", payload)
+                        except Exception as batch_error:
+                            if next_batch_index:
+                                raise
+                            logger.warning(
+                                "OpenViking structured sync failed; falling back to text sync: %s",
+                                batch_error,
+                            )
+                            break
+                        next_batch_index = batch_end
+
+                    if next_batch_index == len(batch_messages):
                         return
-                    except Exception as batch_error:
-                        logger.warning(
-                            "OpenViking structured sync failed; falling back to text sync: %s",
-                            batch_error,
-                        )
 
                 self._post_session_turn(
                     client,
@@ -3136,10 +3878,32 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 _post_turn(client)
             except Exception as e:
                 logger.debug("OpenViking sync_turn failed, reconnecting: %s", e)
+                retry_client = None
                 try:
-                    client = self._new_client()
-                    _post_turn(client)
+                    retry_client = self._new_client()
+                    _post_turn(retry_client)
                 except Exception as retry_error:
+                    if (
+                        retry_client is not None
+                        and batch_messages
+                        and next_batch_index < len(batch_messages)
+                    ):
+                        logger.warning(
+                            "OpenViking structured sync retry failed; writing %d remaining "
+                            "messages individually: %s",
+                            len(batch_messages) - next_batch_index,
+                            retry_error,
+                        )
+                        try:
+                            _post_unsent_messages_individually(retry_client)
+                            return
+                        except Exception as fallback_error:
+                            logger.warning(
+                                "OpenViking sync_turn failed during individual-message "
+                                "fallback: %s",
+                                fallback_error,
+                            )
+                            return
                     logger.warning("OpenViking sync_turn failed: %s", retry_error)
 
         self._spawn_writer(sid, _sync, name="openviking-sync")
@@ -3205,6 +3969,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
             return
 
         rewound = bool(kwargs.get("rewound"))
+        compression = kwargs.get("reason") == "compression"
 
         # Rotate cached session state synchronously (cheap, in-memory) and
         # snapshot the old session under the lock so a concurrent sync_turn
@@ -3220,6 +3985,14 @@ class OpenVikingMemoryProvider(MemoryProvider):
             if rotate:
                 self._session_id = new_id
                 self._turn_count = 0
+
+        if compression:
+            # Discard both old and new session IDs so the profile is re-injected
+            # after in-place or forked compression. The key stored in
+            # _profile_prefetched_sessions may be either the session_id passed
+            # to prefetch() or self._session_id, so discard both to be safe.
+            self._profile_prefetched_sessions.discard(old_session_id)
+            self._profile_prefetched_sessions.discard(new_id)
 
         if not rotate:
             # Same-session rewind (/undo) or no-op rotation: no commit and no
@@ -3320,9 +4093,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
     def shutdown(self) -> None:
         # Stop deferred finalizers from issuing new commits against a
         # torn-down client, then drain everything still in flight.
-        self._shutting_down = True
-        # Wait for every in-flight writer across all tracked sessions.
         with self._inflight_lock:
+            self._shutting_down = True
             all_workers = [
                 t for workers in self._inflight_writers.values() for t in workers
             ]
@@ -3332,17 +4104,18 @@ class OpenVikingMemoryProvider(MemoryProvider):
             memory_write_workers = list(self._memory_write_threads)
         for t in all_workers:
             if t.is_alive():
-                t.join(timeout=5.0)
+                t.join()
         for t in deferred_workers:
             if t.is_alive():
-                t.join(timeout=5.0)
+                t.join()
         for t in memory_write_workers:
             if t.is_alive():
-                t.join(timeout=5.0)
+                t.join()
         # Clear atexit reference so it doesn't double-commit.
         global _last_active_provider
         if _last_active_provider is self:
             _last_active_provider = None
+        self._release_run_lock()
 
     # -- Tool implementations ------------------------------------------------
 

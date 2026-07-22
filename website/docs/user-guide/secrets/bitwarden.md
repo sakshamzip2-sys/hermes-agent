@@ -68,7 +68,7 @@ From now on, every `opencomputer` invocation pulls fresh secrets at startup. You
 | Command | What it does |
 |---|---|
 | `opencomputer secrets bitwarden setup` | Interactive wizard (install binary, prompt for token, pick project, test fetch) |
-| `opencomputer secrets bitwarden status` | Show config + binary version + token presence |
+| `opencomputer secrets bitwarden status` | Show config + binary version + token presence/validation |
 | `opencomputer secrets bitwarden token` | Rotate the access token: validate the new token against Bitwarden, then store it in `.env` |
 | `opencomputer secrets bitwarden sync` | Dry-run: pull secrets now and show what would be applied |
 | `opencomputer secrets bitwarden sync --apply` | Pull and export into the current shell's environment |

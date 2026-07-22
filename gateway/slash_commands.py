@@ -450,7 +450,7 @@ class GatewaySlashCommandsMixin:
         """
         from gateway.slash_access import policy_for_source as _policy_for_source
 
-        source = event.source
+        source = getattr(event, "authorization_source", None) or event.source
         policy = _policy_for_source(self.config, source)
         platform = source.platform.value if source and source.platform else "?"
         chat_type = (source.chat_type if source else "") or "dm"

@@ -6248,12 +6248,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # creating a session.  The busy path must enforce the same check;
         # otherwise unauthorized users in shared threads (Slack/Telegram/Discord)
         # can inject messages into an active session they don't own.
-        if not self._is_user_authorized(event.source):
+        authorization_source = getattr(event, "authorization_source", None) or event.source
+        if not self._is_user_authorized(authorization_source):
             logger.warning(
                 "Dropping message from unauthorized user in active session: "
                 "user=%s (%s), platform=%s, session=%s",
-                event.source.user_id,
-                event.source.user_name,
+                authorization_source.user_id,
+                authorization_source.user_name,
                 event.source.platform.value if event.source.platform else "unknown",
                 session_key,
             )
@@ -10539,6 +10540,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     return await self._handle_message(event)
 
         source = event.source
+        authorization_source = getattr(event, "authorization_source", None) or source
 
         # 🔴 Cross-session leak guard. This handler runs inside a per-message
         # asyncio task created via create_task(), which snapshots the spawning
@@ -10614,24 +10616,32 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if isinstance(_new_text, str):
                         event = dataclasses.replace(event, text=_new_text)
                         source = event.source
+                        authorization_source = (
+                            getattr(event, "authorization_source", None) or source
+                        )
                     break
                 if _action == "allow":
                     break
 
         if is_internal:
             pass
-        elif source.user_id is None:
+        elif authorization_source.user_id is None:
             # Messages with no user identity (Telegram service messages,
             # channel forwards, anonymous admin posts, sender_chat) can't
             # be paired, but they can still be authorized via a
             # chat-scoped allowlist (e.g. TELEGRAM_GROUP_ALLOWED_CHATS
             # authorizes every member of the listed chat regardless of
             # sender). Defer to _is_user_authorized so that path runs.
-            if not self._is_user_authorized(source):
+            if not self._is_user_authorized(authorization_source):
                 logger.debug("Ignoring message with no user_id from %s", source.platform.value)
                 return None
-        elif not self._is_user_authorized(source):
-            logger.warning("Unauthorized user: %s (%s) on %s", source.user_id, source.user_name, source.platform.value)
+        elif not self._is_user_authorized(authorization_source):
+            logger.warning(
+                "Unauthorized user: %s (%s) on %s",
+                authorization_source.user_id,
+                authorization_source.user_name,
+                authorization_source.platform.value,
+            )
             # In DMs: offer pairing code. In groups: silently ignore.
             if (
                 source.chat_type == "dm"
@@ -10645,10 +10655,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # Rate-limit ALL pairing responses (code or rejection) to
                 # prevent spamming the user with repeated messages when
                 # multiple DMs arrive in quick succession.
-                if self.pairing_store._is_rate_limited(platform_name, source.user_id):
+                if self.pairing_store._is_rate_limited(platform_name, authorization_source.user_id):
                     return None
                 code = self.pairing_store.generate_code(
-                    platform_name, source.user_id, source.user_name or ""
+                    platform_name,
+                    authorization_source.user_id,
+                    authorization_source.user_name or "",
                 )
                 if code:
                     adapter = self._adapter_for_source(source)
@@ -10669,7 +10681,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             "Please try again later!"
                         )
                     # Record rate limit so subsequent messages are silently ignored
-                    self.pairing_store._record_rate_limit(platform_name, source.user_id)
+                    self.pairing_store._record_rate_limit(
+                        platform_name, authorization_source.user_id
+                    )
             return None
         
         # Intercept messages that are responses to a pending /update prompt.
@@ -10925,7 +10939,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # session state. /help and /whoami fall under the always-allowed
             # floor inside _check_slash_access.
             if _evt_cmd and _cmd_def_inner is not None:
-                _denied = self._check_slash_access(source, _cmd_def_inner.name)
+                _denied = self._check_slash_access(
+                    authorization_source, _cmd_def_inner.name
+                )
                 if _denied is not None:
                     return _denied
 
@@ -11348,7 +11364,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # ``user_allowed_commands`` (plus the always-allowed floor: /help,
         # /whoami). Plain chat is unaffected — only slash commands gate.
         if command and canonical and is_gateway_known_command(canonical):
-            _denied = self._check_slash_access(source, canonical)
+            _denied = self._check_slash_access(authorization_source, canonical)
             if _denied is not None:
                 return _denied
 
@@ -11363,7 +11379,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             raw_args = event.get_command_args().strip()
             hook_ctx = {
                 "platform": source.platform.value if source.platform else "",
-                "user_id": source.user_id,
+                "user_id": authorization_source.user_id,
                 "command": canonical,
                 "raw_command": command,
                 "args": raw_args,
@@ -11725,7 +11741,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # dispatch sink unchecked. Apply the same admin/user policy to
                 # the raw typed name here so non-admins can't invoke admin-only
                 # quick commands. (#44727)
-                _denied = self._check_slash_access(source, command)
+                _denied = self._check_slash_access(authorization_source, command)
                 if _denied is not None:
                     return _denied
                 qcmd = quick_commands[command]

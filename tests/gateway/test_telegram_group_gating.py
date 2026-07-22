@@ -347,6 +347,20 @@ def test_observed_group_context_preserves_slash_command_text_for_dispatch():
     assert attributed.text == "/new@hermes_bot"
     assert attributed.get_command() == "new"
     assert attributed.source.user_id is None
+    assert attributed.source.user_name is None
+    assert attributed.authorization_source.user_id == "111"
+    assert attributed.authorization_source.user_name == "Alice"
+    from gateway.session import build_session_key
+
+    assert build_session_key(
+        attributed.source,
+        group_sessions_per_user=True,
+        thread_sessions_per_user=False,
+    ) == build_session_key(
+        adapter._telegram_group_observe_shared_source(event.source),
+        group_sessions_per_user=True,
+        thread_sessions_per_user=False,
+    )
     assert "observed Telegram group context" in attributed.channel_prompt
 
 
@@ -910,6 +924,35 @@ def test_config_env_overrides_telegram_user_allowlists(monkeypatch, tmp_path):
     assert config is not None
     assert __import__("os").environ["TELEGRAM_ALLOWED_USERS"] == "999"
     assert __import__("os").environ["TELEGRAM_GROUP_ALLOWED_USERS"] == "888"
+
+
+def test_empty_top_level_group_allowlists_override_nested_extra(monkeypatch, tmp_path):
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    (hermes_home / "config.yaml").write_text(
+        "telegram:\n"
+        "  group_allow_from: []\n"
+        "  group_allowed_chats: []\n"
+        "  extra:\n"
+        "    group_allow_from:\n"
+        "      - \"333\"\n"
+        "    group_allowed_chats:\n"
+        "      - \"-100\"\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.delenv("TELEGRAM_GROUP_ALLOWED_USERS", raising=False)
+    monkeypatch.delenv("TELEGRAM_GROUP_ALLOWED_CHATS", raising=False)
+
+    config = load_gateway_config()
+
+    assert config is not None
+    telegram = config.platforms[Platform.TELEGRAM]
+    assert telegram.extra["group_allow_from"] == []
+    assert telegram.extra["group_allowed_chats"] == []
+    assert __import__("os").environ["TELEGRAM_GROUP_ALLOWED_USERS"] == ""
+    assert __import__("os").environ["TELEGRAM_GROUP_ALLOWED_CHATS"] == ""
 
 
 def test_dm_allow_from_is_enforced_by_gateway_authorization_not_trigger_gate():

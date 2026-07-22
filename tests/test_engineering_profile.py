@@ -686,7 +686,10 @@ def test_ops_skills_do_not_require_an_open_shell():
     assert "Environment-injected tokens are a direct human/test facility" in deploy
     assert "rebuilds the wheel from the signed commit offline" in deploy_flat
     assert "atomically switches" in deploy_flat
-    assert "failed activation auto-restores" in deploy_flat
+    assert "an active predecessor must recover identity and health" in deploy_flat
+    assert "an inactive/failed predecessor remains stopped" in deploy_flat
+    assert "never healthy" in deploy_flat
+    assert "fresh signed release and human-gated deployment" in deploy_flat
     assert "post-success rollback requires" in deploy_flat
     assert "terminal(" not in monitor
     assert "EXTERNAL MONITOR RECEIPT" in monitor

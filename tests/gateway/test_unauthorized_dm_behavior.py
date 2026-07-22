@@ -74,6 +74,33 @@ def _make_runner(platform: Platform, config: GatewayConfig):
     return runner, adapter
 
 
+def test_telegram_config_group_authorization_unions_global_and_group_allowlists(
+    monkeypatch,
+):
+    _clear_auth_env(monkeypatch)
+    config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                enabled=True,
+                token="t",
+                extra={"allow_from": ["111"], "group_allow_from": ["222"]},
+            )
+        }
+    )
+    runner, adapter = _make_runner(Platform.TELEGRAM, config)
+    adapter.config = config.platforms[Platform.TELEGRAM]
+
+    for user_id in ("111", "222"):
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            user_id=user_id,
+            chat_id="-100",
+            user_name="tester",
+            chat_type="group",
+        )
+        assert runner._is_user_authorized(source) is True
+
+
 def test_whatsapp_lid_user_matches_phone_allowlist_via_session_mapping(monkeypatch, tmp_path):
     _clear_auth_env(monkeypatch)
     monkeypatch.setenv("WHATSAPP_ALLOWED_USERS", "15550000001")
