@@ -77,6 +77,7 @@ interface FileRegistration {
 }
 
 const fileApps = new Map<string, FileRegistration>()
+let importRevision = 0
 
 const listeners = new Set<(result: UserWidgetLoadResult) => void>()
 
@@ -121,7 +122,7 @@ export async function loadUserWidgets(dir = widgetsDir()): Promise<UserWidgetLoa
 
   for (const file of files) {
     try {
-      const mod = (await import(`${pathToFileURL(join(dir, file)).href}?t=${Date.now()}`)) as {
+      const mod = (await import(`${pathToFileURL(join(dir, file)).href}?revision=${++importRevision}`)) as {
         default?: (sdk: WidgetSdk) => void
       }
 
