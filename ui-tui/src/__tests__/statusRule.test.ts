@@ -69,7 +69,9 @@ describe('statusBarSegments', () => {
       compressions: true,
       voice: true,
       bg: true,
-      subagents: true
+      subagents: true,
+      // NOTE(merge): the fork's cost segment renders from 96 cols.
+      cost: true
     } satisfies StatusBarSegments)
   })
 

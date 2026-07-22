@@ -393,6 +393,7 @@ export const DARK_THEME: Theme = {
   bannerHero: ''
 }
 
+export const LIGHT_THEME: Theme = {
   color: buildPalette(LIGHT_SEEDS, true),
   brand: BRAND,
   bannerLogo: '',
