@@ -3,13 +3,13 @@ from unittest.mock import patch
 import pytest
 
 
-def test_unknown_install_detected_when_no_git_dir(tmp_path):
-    """When PROJECT_ROOT has no .git, detect as 'unknown' (not 'pip')."""
+def test_pip_install_detected_when_no_git_dir(tmp_path):
+    """When PROJECT_ROOT has no .git, retain the packaged-install fallback."""
     with patch("hermes_cli.config.get_managed_system", return_value=None), \
          patch("hermes_cli.config.get_hermes_home", return_value=tmp_path):
         from hermes_cli.config import detect_install_method
         method = detect_install_method(project_root=tmp_path)
-        assert method == "unknown"
+        assert method == "pip"
 
 
 def test_git_install_detected_when_git_dir_exists(tmp_path):
@@ -41,28 +41,26 @@ def test_stamp_file_takes_precedence(tmp_path):
         assert detect_install_method(project_root=tmp_path) == "docker"
 
 
-@pytest.mark.parametrize("retired_method", ["pip", "homebrew"])
-def test_code_scoped_retired_stamp_falls_back_to_unknown(tmp_path, retired_method):
-    """Removed install methods must not survive in an upgraded code stamp."""
-    (tmp_path / ".install_method").write_text(retired_method + "\n")
+@pytest.mark.parametrize("packaged_method", ["pip", "homebrew"])
+def test_code_scoped_packaged_stamp_is_retained(tmp_path, packaged_method):
+    (tmp_path / ".install_method").write_text(packaged_method + "\n")
     with patch("hermes_cli.config.get_managed_system", return_value=None), \
          patch("hermes_cli.config.get_hermes_home", return_value=tmp_path):
         from hermes_cli.config import detect_install_method
-        assert detect_install_method(project_root=tmp_path) == "unknown"
+        assert detect_install_method(project_root=tmp_path) == packaged_method
 
 
-@pytest.mark.parametrize("retired_method", ["pip", "homebrew"])
-def test_home_scoped_retired_stamp_falls_back_to_unknown(tmp_path, retired_method):
-    """Removed install methods must not survive in an upgraded home stamp."""
+@pytest.mark.parametrize("packaged_method", ["pip", "homebrew"])
+def test_home_scoped_packaged_stamp_is_retained(tmp_path, packaged_method):
     code = tmp_path / "code"
     home = tmp_path / "home"
     code.mkdir()
     home.mkdir()
-    (home / ".install_method").write_text(retired_method + "\n")
+    (home / ".install_method").write_text(packaged_method + "\n")
     with patch("hermes_cli.config.get_managed_system", return_value=None), \
          patch("hermes_cli.config.get_hermes_home", return_value=home):
         from hermes_cli.config import detect_install_method
-        assert detect_install_method(project_root=code) == "unknown"
+        assert detect_install_method(project_root=code) == packaged_method
 
 
 def test_code_scoped_stamp_wins_over_home_stamp(tmp_path):
@@ -175,13 +173,22 @@ def test_container_without_stamp_is_not_docker(tmp_path):
         assert detect_install_method(project_root=tmp_path) == "git"
 
 
-def test_container_unknown_install_without_stamp_is_unknown(tmp_path):
-    """Container + no .git + no stamp -> unknown, not docker (issue #34397)."""
+def test_container_packaged_install_without_stamp_is_pip(tmp_path):
+    """Container + no .git + no stamp -> pip, not docker (issue #34397)."""
     with patch("hermes_cli.config.get_managed_system", return_value=None), \
          patch("hermes_cli.config.get_hermes_home", return_value=tmp_path), \
          patch("hermes_constants.is_container", return_value=True):
         from hermes_cli.config import detect_install_method
-        assert detect_install_method(project_root=tmp_path) == "unknown"
+        assert detect_install_method(project_root=tmp_path) == "pip"
+
+
+def test_recommended_update_command_pip():
+    from hermes_cli.config import recommended_update_command_for_method
+
+    command = recommended_update_command_for_method("pip")
+    assert "pip install" in command or "uv pip install" in command
+    assert "--upgrade" in command
+    assert "hermes-agent" in command
 
 
 def test_recommended_update_command_docker():
