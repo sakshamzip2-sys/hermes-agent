@@ -748,11 +748,9 @@ def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
             "needs.detect.outputs.event_name == 'pull_request' && "
             "needs.detect.outputs.npm_lock == 'true'"
         ),
-        "review-labels": (
-            "needs.detect.outputs.event_name == 'pull_request' && "
-            "(needs.detect.outputs.ci_review == 'true' || "
-            "needs.detect.outputs.mcp_catalog == 'true')"
-        ),
+        # NOTE(merge): review-labels now also fires on supply-chain critical
+        # findings, so it needs [detect, supply-chain] and is always()-guarded;
+        # asserted separately below the loop.
         "supply-chain": (
             "needs.detect.outputs.event_name == 'pull_request' && "
             "(needs.detect.outputs.scan == 'true' || needs.detect.outputs.deps == 'true')"
@@ -761,6 +759,13 @@ def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
     for job, condition in expected_if.items():
         assert jobs[job]["needs"] == "detect"
         assert jobs[job]["if"] == condition
+    assert jobs["review-labels"]["needs"] == ["detect", "supply-chain"]
+    assert jobs["review-labels"]["if"] == (
+        "always() && needs.detect.outputs.event_name == 'pull_request' && "
+        "(needs.detect.outputs.ci_review == 'true' || "
+        "needs.detect.outputs.mcp_catalog == 'true' || "
+        "needs.supply-chain.outputs.critical_findings == 'true')"
+    )
     assert "if" not in jobs["uv-lockfile"]
     assert "if" not in jobs["osv-scanner"]
 
