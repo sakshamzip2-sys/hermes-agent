@@ -612,7 +612,11 @@ def _apply_profile_override() -> None:
             active_path = get_default_hermes_root() / "active_profile"
             if active_path.exists():
                 name = active_path.read_text().strip()
-                if name and name != "default":
+                if (
+                    isinstance(name, str)
+                    and name != "default"
+                    and re.match(r"^[a-z0-9][a-z0-9_-]{0,63}$", name)
+                ):
                     profile_name = name
                     consume = 0  # don't strip anything from argv
         except (UnicodeDecodeError, OSError):
