@@ -298,7 +298,12 @@ def test_fts_read_corruption_detected_by_read_probe(tmp_path):
     reason = _db_opens_cleanly(db_path)
     assert reason is not None
     assert "messages_fts" in reason
-    assert "malformed" in reason.lower() or "database disk image" in reason.lower()
+    assert (
+        "malformed" in reason.lower()
+        or "database disk image" in reason.lower()
+        # Linux SQLite 3.45+ phrasing for the same FTS shadow corruption.
+        or "vtable constructor failed" in reason.lower()
+    )
 
 
 def test_fts_read_corruption_repaired_in_place(tmp_path):

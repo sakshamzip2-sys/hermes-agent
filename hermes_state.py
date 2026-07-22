@@ -522,6 +522,10 @@ def _log_wal_fallback_once(db_label: str, exc: Exception) -> None:
 _MALFORMED_SCHEMA_MARKERS = (
     "malformed database schema",
     "database disk image is malformed",
+    # Linux SQLite (3.45+) surfaces FTS5 shadow-table corruption as a vtable
+    # construction failure instead of the malformed-schema wording macOS
+    # emits; same corruption class, same sqlite_master-surgery recovery.
+    "vtable constructor failed",
 )
 
 # Process-global guard so auto-repair is attempted at most once per DB path
