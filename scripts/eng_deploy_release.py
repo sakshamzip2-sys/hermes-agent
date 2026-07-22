@@ -23,7 +23,7 @@ import urllib.request
 from urllib.parse import urlsplit
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterator, NamedTuple
+from typing import Iterator, NamedTuple, cast
 
 try:
     import eng_release_manifest as release_manifest
@@ -566,7 +566,7 @@ def _service_identity(systemctl: str, service: str) -> str:
 
 
 def _service_is_inactive(systemctl: str, service: str) -> bool:
-    """Return true only when the predecessor is fully inactive or failed."""
+    """Return true only when the service is stably inactive or failed."""
     active = subprocess.run(
         [systemctl, "is-active", "--quiet", service],
         check=False,
@@ -2741,7 +2741,7 @@ def _verify_prior_state(
         return
     if not _same_service_identity(
         _service_identity(args.systemctl, args.service),
-        previous_service_identity,
+        cast(str, previous_service_identity),
     ):
         raise RuntimeError("systemd service identity did not recover")
     if not _probe(

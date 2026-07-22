@@ -108,18 +108,25 @@ that supplies the launcher's environment are root-controlled and not attacker-wr
 who can alter those files or inject loader state before `/bin/sh` starts is already inside the host
 execution trust boundary and must be contained by the OS/service manager, not this shell control.
 
-First deployment is supported when no current symlink or release controls exist. If activation
-fails, the activator restores the previous symlink when one existed, restores or removes the prior
-control files as appropriate, restarts the service, and requires the original systemd definition
-and pre-deploy health identity to recover. Rolling back an already healthy deployment is a new
-human-gated deployment, not an automatic post-success action.
+First deployment is supported when no current symlink or release controls exist. An existing
+release may also be activated when its service is not running, but only after the normal signed
+approval and token gates and only when systemd reports the predecessor as stably `inactive` or
+`failed`; a missing, unreadable, active, or transitioning service state fails closed. If activation
+fails, the activator first proves the candidate stopped, then restores the previous symlink when
+one existed and restores or removes the prior control files as appropriate. A predecessor that
+was running is restarted and must recover its original systemd definition and pre-deploy health
+identity. A predecessor that was already inactive or failed remains stopped and is verified only
+as stably inactive or failed, so recovery never reports that known-broken release as healthy.
+Rolling back an already healthy deployment is a new human-gated deployment, not an automatic
+post-success action.
 
 Before the signature or any live control, profile, or link is changed, activation fsyncs a
 root-owned journal and exact rollback backups under the deployment-ledger root. A retry validates
 that journal against paths and digests derived from the current approved arguments. Pre-health
-transactions are restored and restarted before the same activation begins again; transactions
-that durably reached commit-bound health are finalized forward. The journal and transaction debris
-are removed only after the immutable ledger and coherent candidate state have been verified.
+transactions are restored to their prior running or stably inactive state before the same
+activation begins again; transactions that durably reached commit-bound health are finalized
+forward. The journal and transaction debris are removed only after the immutable ledger and
+coherent candidate state have been verified.
 
 This architecture being present in the repository is not evidence that it has been activated in
 production. Production status requires a matching signed receipt, immutable ledger, commit-bound

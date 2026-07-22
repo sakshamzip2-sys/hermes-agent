@@ -140,7 +140,9 @@ ENTRYPOINT: /opt/opencomputer/deploy-control/eng_deploy argc=0 exit=<code> elaps
 IDENTITY: expected=<full-sha> observed=<full-sha|missing> result=PASS|FAIL|UNMEASURED(<why>)
 HEALTH: <bounded script evidence | UNMEASURED(<why>)>
 ROLLBACK: failed first activation removes the new current link and restores/removes controls;
-          failed upgrade restores the prior release and controls; both require recovery health.
+          failed upgrade follows the canonical rollback contract in docs/engineering-pipeline.md:
+          an active predecessor must recover identity and health; an inactive/failed predecessor
+          remains stopped and is reported only as inactive/failed, never healthy.
           Post-success rollback requires a fresh signed release and human-gated deployment.
 NOT VERIFIED: <items and reasons | none>
 ```
@@ -158,7 +160,8 @@ Never add arguments, improvise shell commands, reuse a token, or self-approve.
 4. **No self-release**: workers never prepare, stage, sign, deliver, complete approval, or
    unblock. This gated deploy worker may only activate the exact prepared release.
 5. **Bounded bootstrap and rollback**: first deploy may start without an existing current
-   symlink or installed release controls. Failed activation restores the exact pre-activation
-   symlink/control state and requires recovery health; failed activation auto-restores before
-   returning failure. A post-success rollback requires a fresh human-gated deployment.
+   symlink or installed release controls. Failed activation follows the canonical rollback
+   contract in `docs/engineering-pipeline.md`, restoring the exact pre-activation symlink/control
+   state while preserving whether the predecessor was running or stably inactive/failed. A
+   post-success rollback requires a fresh human-gated deployment.
 6. **One attempt**: a refusal or failure returns to the operator with evidence.
