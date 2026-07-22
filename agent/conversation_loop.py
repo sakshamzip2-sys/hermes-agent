@@ -807,7 +807,8 @@ def run_conversation(
             pass
 
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
-        _redirect_text = agent._drain_pending_redirect()
+        _drain_redirect = getattr(agent, "_drain_pending_redirect", None)
+        _redirect_text = _drain_redirect() if callable(_drain_redirect) else None
         if _redirect_text:
             _apply_active_turn_redirect(agent, messages, _redirect_text)
             if isinstance(original_user_message, str):
