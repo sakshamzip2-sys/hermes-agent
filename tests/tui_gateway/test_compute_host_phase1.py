@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tui_gateway import host_supervisor as host_supervisor_module
 from tui_gateway.compute_host import ComputeHost, _default_workers
 from tui_gateway.host_supervisor import (
     MUTATOR_ROUTE_TABLE,
@@ -324,6 +325,55 @@ def test_append_log_record_single_write_lines(tmp_path):
     assert len(lines) == 32
     assert sorted(line.split("-", 2)[1] for line in lines) == [f"{i:03d}" for i in range(32)]
     assert all(line.endswith("x" * 2000) for line in lines)
+
+
+def test_pid_alive_uses_psutil_without_signalling(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        host_supervisor_module.psutil,
+        "pid_exists",
+        lambda pid: calls.append(pid) or True,
+    )
+    monkeypatch.setattr(
+        host_supervisor_module.os,
+        "kill",
+        lambda *_args: pytest.fail("PID probes must not signal on Windows"),
+    )
+
+    assert host_supervisor_module._pid_alive(1234) is True
+    assert calls == [1234]
+
+
+def test_terminate_pid_uses_psutil_on_windows(tmp_path, monkeypatch):
+    actions = []
+
+    class FakeProcess:
+        def __init__(self, pid):
+            actions.append(("open", pid))
+
+        def terminate(self):
+            actions.append(("terminate",))
+
+        def kill(self):
+            actions.append(("kill",))
+
+    supervisor = HostSupervisor(
+        registry_path=tmp_path / "registry.json",
+        argv=[sys.executable, "-c", ""],
+        autostart=False,
+    )
+    monkeypatch.setattr(host_supervisor_module.sys, "platform", "win32")
+    monkeypatch.setattr(host_supervisor_module.psutil, "Process", FakeProcess)
+    monkeypatch.setattr(host_supervisor_module, "_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(
+        host_supervisor_module.os,
+        "kill",
+        lambda *_args: pytest.fail("Windows termination must use psutil"),
+    )
+
+    supervisor._terminate_pid(4321, timeout=0)
+
+    assert actions == [("open", 4321), ("terminate",), ("open", 4321), ("kill",)]
 
 
 def test_supervisor_startup_reconcile_pid_reuse_guard(tmp_path, monkeypatch):

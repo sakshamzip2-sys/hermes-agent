@@ -22,6 +22,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 from hermes_constants import get_hermes_home
 from tools.environments.local import hermes_subprocess_env
 
@@ -86,15 +88,7 @@ def _default_registry_path() -> Path:
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except Exception:
-        return False
+    return psutil.pid_exists(pid)
 
 
 def _pid_command(pid: int) -> str:
@@ -523,8 +517,11 @@ class HostSupervisor:
 
     def _terminate_pid(self, pid: int, *, timeout: float = _SHUTDOWN_TIMEOUT_SECS) -> None:
         try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
+            if sys.platform == "win32":
+                psutil.Process(pid).terminate()
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, psutil.NoSuchProcess):
             return
         except Exception:
             logger.debug("failed to SIGTERM compute host pid=%s", pid, exc_info=True)
@@ -535,8 +532,11 @@ class HostSupervisor:
                 return
             time.sleep(0.05)
         try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
+            if sys.platform == "win32":
+                psutil.Process(pid).kill()
+            else:
+                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except (ProcessLookupError, psutil.NoSuchProcess):
             return
         except Exception:
             logger.debug("failed to SIGKILL compute host pid=%s", pid, exc_info=True)
