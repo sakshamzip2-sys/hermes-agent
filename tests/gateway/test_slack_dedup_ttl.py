@@ -10,10 +10,9 @@ replays >5 min later slipped through.
 Follows the slack-bolt mocking pattern from test_slack_mention.py.
 """
 
-import os
 import sys
 import time
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 
 def _ensure_slack_mock():
@@ -53,20 +52,17 @@ from plugins.platforms.slack.adapter import _slack_dedup_ttl_seconds  # noqa: E4
 def test_default_ttl_outlasts_slack_reconnect_redelivery_window():
     # The whole point of the fix: the window must be much longer than the
     # ~6 min reconnect-redelivery gap that caused the duplicate reply.
-    with patch.dict(os.environ, {}, clear=True):
-        assert _slack_dedup_ttl_seconds() >= 1800.0
+    assert _slack_dedup_ttl_seconds() >= 1800.0
 
 
-def test_env_override_is_respected():
-    with patch.dict(os.environ, {"SLACK_DEDUP_TTL_SECONDS": "120"}, clear=True):
-        assert _slack_dedup_ttl_seconds() == 120.0
+def test_config_override_is_respected():
+    assert _slack_dedup_ttl_seconds({"dedup_ttl_seconds": 120}) == 120.0
 
 
-def test_invalid_env_falls_back_to_default():
-    with patch.dict(os.environ, {"SLACK_DEDUP_TTL_SECONDS": "not-a-number"}, clear=True):
-        assert _slack_dedup_ttl_seconds() >= 1800.0
-    with patch.dict(os.environ, {"SLACK_DEDUP_TTL_SECONDS": "0"}, clear=True):
-        assert _slack_dedup_ttl_seconds() >= 1800.0
+def test_invalid_config_falls_back_to_default():
+    assert _slack_dedup_ttl_seconds({"dedup_ttl_seconds": "not-a-number"}) >= 1800.0
+    assert _slack_dedup_ttl_seconds({"dedup_ttl_seconds": 0}) >= 1800.0
+    assert _slack_dedup_ttl_seconds({"dedup_ttl_seconds": True}) >= 1800.0
 
 
 def test_redelivery_six_minutes_later_is_suppressed():

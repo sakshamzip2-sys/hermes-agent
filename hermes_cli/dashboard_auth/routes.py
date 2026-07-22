@@ -352,7 +352,11 @@ async def auth_native_authorize(
     try:
         ls = p.start_login(redirect_uri=_redirect_uri(request))
     except ProviderError as e:
+        native_flow.cancel_pending(broker_state)
         raise HTTPException(status_code=503, detail=f"Provider unreachable: {e}")
+    except Exception:
+        native_flow.cancel_pending(broker_state)
+        raise
 
     audit_log(
         AuditEvent.NATIVE_AUTHORIZE_START,

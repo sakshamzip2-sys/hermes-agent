@@ -37,7 +37,12 @@ function makeFakeServerFactory(port = 51234) {
 
   // Drive a synthetic browser hit to the loopback callback.
   state.hitCallback = (query: string) => {
-    const res: any = { writeHead: () => undefined, end: () => undefined }
+    const res: any = {
+      writeHead: () => undefined,
+      end: (body: string) => {
+        state.responseBody = body
+      }
+    }
     state.handler({ url: `/callback?${query}` }, res)
   }
 
@@ -96,6 +101,7 @@ test('runNativeLogin completes the loopback round trip and returns tokens', asyn
   assert.ok(tokenPostBody.code_verifier && tokenPostBody.code_verifier.length >= 43)
   // Listener was cleaned up.
   assert.equal(state.closed, true)
+  assert.match(state.responseBody, /Signed in to OpenComputer/)
 })
 
 test('runNativeLogin rejects on a state mismatch (CSRF) without redeeming', async () => {

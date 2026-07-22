@@ -28,10 +28,11 @@ from fastapi.testclient import TestClient
 from hermes_cli import web_server
 from hermes_cli.dashboard_auth import (
     clear_providers,
+    get_provider,
     register_provider,
 )
 from hermes_cli.dashboard_auth import native_flow
-from hermes_cli.dashboard_auth.base import Session
+from hermes_cli.dashboard_auth.base import ProviderError, Session
 from tests.hermes_cli.conftest_dashboard_auth import StubAuthProvider
 
 
@@ -384,6 +385,32 @@ def test_native_authorize_requires_s256(gated_client):
     )
     assert r.status_code == 400
     assert "s256" in r.json()["detail"].lower()
+
+
+def test_native_authorize_provider_failure_releases_pending_slot(
+    gated_client, monkeypatch
+):
+    provider = get_provider("stub")
+
+    def fail_start_login(*, redirect_uri):
+        raise ProviderError("offline")
+
+    monkeypatch.setattr(provider, "start_login", fail_start_login)
+    _verifier, challenge = _make_pkce()
+    before = len(native_flow._pending)
+    response = gated_client.get(
+        "/auth/native/authorize",
+        params={
+            "provider": "stub",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "redirect_uri": "http://127.0.0.1:53999/cb",
+            "state": "s",
+        },
+    )
+
+    assert response.status_code == 503
+    assert len(native_flow._pending) == before
 
 
 # ---------------------------------------------------------------------------

@@ -3870,7 +3870,11 @@ function fetchJson(url, token, options: any = {}) {
           const text = Buffer.concat(chunks).toString('utf8')
 
           if ((res.statusCode || 500) >= 400) {
-            reject(new Error(`${res.statusCode}: ${text || res.statusMessage}`))
+            const error = new Error(`${res.statusCode}: ${text || res.statusMessage}`) as Error & {
+              statusCode: number
+            }
+            error.statusCode = res.statusCode || 500
+            reject(error)
 
             return
           }
@@ -5758,12 +5762,8 @@ function _persistNativeTokens(baseUrl: string, tokens: NativeTokenSet | null) {
     delete store[baseUrl]
   }
 
-  try {
-    fs.mkdirSync(path.dirname(_nativeTokenStorePath()), { recursive: true })
-    fs.writeFileSync(_nativeTokenStorePath(), JSON.stringify(store), { mode: 0o600 })
-  } catch (error) {
-    rememberLog(`[native-oauth] failed to persist tokens: ${(error as Error).message}`)
-  }
+  fs.mkdirSync(path.dirname(_nativeTokenStorePath()), { recursive: true })
+  fs.writeFileSync(_nativeTokenStorePath(), JSON.stringify(store), { mode: 0o600 })
 }
 
 function _loadNativeTokens(baseUrl: string): NativeTokenSet | null {
@@ -5797,13 +5797,13 @@ function _loadNativeTokens(baseUrl: string): NativeTokenSet | null {
 }
 
 function _storeNativeTokens(baseUrl: string, tokens: NativeTokenSet) {
-  _nativeTokens.set(baseUrl, tokens)
   _persistNativeTokens(baseUrl, tokens)
+  _nativeTokens.set(baseUrl, tokens)
 }
 
 function _clearNativeTokens(baseUrl: string) {
-  _nativeTokens.delete(baseUrl)
   _persistNativeTokens(baseUrl, null)
+  _nativeTokens.delete(baseUrl)
 }
 
 // True when we hold native bearer tokens for this gateway (the native-flow
@@ -5875,7 +5875,7 @@ async function ensureNativeAccessToken(baseUrl: string): Promise<string | null> 
 // callers treat that as "needs re-login".
 async function mintGatewayWsTicket(baseUrl) {
   // Native flow: mint the ticket with the bearer token, no cookie involved.
-  const nativeAt = await ensureNativeAccessToken(baseUrl).catch(() => null)
+  const nativeAt = await ensureNativeAccessToken(baseUrl)
 
   if (nativeAt) {
     const body = (await fetchJson(`${baseUrl}/api/auth/ws-ticket`, null, {
@@ -7133,7 +7133,7 @@ async function requestJsonForProfile(profile: string, path: string, method: stri
   if (conn.authMode === 'oauth') {
     // Native RFC 8252 flow: authenticate with the bearer token (cookieless)
     // when we hold one for this gateway; otherwise use the cookie partition.
-    const nativeAt = await ensureNativeAccessToken(conn.baseUrl).catch(() => null)
+    const nativeAt = await ensureNativeAccessToken(conn.baseUrl)
 
     if (nativeAt) {
       return fetchJson(url, null, { ...opts, bearer: nativeAt })
@@ -8937,36 +8937,19 @@ ipcMain.handle('hermes:connection-config:oauth-login', async (_event, rawUrl) =>
   // identified older runtime" the desktop guide requires.
   const baseUrl = normalizeRemoteBaseUrl(rawUrl)
 
-  let statusBody: any = null
-
-  try {
-    statusBody = await fetchPublicJson(`${baseUrl}/api/status`, { timeoutMs: 8_000 })
-  } catch {
-    // Can't read status — fall through to the embedded flow, which has its
-    // own error handling and works against any gated gateway.
-  }
+  const statusBody = await fetchPublicJson(`${baseUrl}/api/status`, { timeoutMs: 8_000 })
 
   const strategy = resolveLoginStrategy(statusBody)
 
   if (strategy === 'native') {
-    try {
-      const tokens = await runNativeLogin(baseUrl, {
-        openExternal: url => shell.openExternal(url),
-        postJson: (url, body, opts) => postJsonNoAuth(url, body, opts),
-        rememberLog
-      })
-      _storeNativeTokens(baseUrl, tokens)
+    const tokens = await runNativeLogin(baseUrl, {
+      openExternal: url => shell.openExternal(url),
+      postJson: (url, body, opts) => postJsonNoAuth(url, body, opts),
+      rememberLog
+    })
+    _storeNativeTokens(baseUrl, tokens)
 
-      return { ok: true, baseUrl, connected: true }
-    } catch (error) {
-      rememberLog(
-        `[native-oauth] native login failed (${
-          error instanceof Error ? error.message : String(error)
-        }); falling back to embedded flow`
-      )
-      // Fall through to the embedded flow so a native-flow hiccup (blocked
-      // loopback, user closed the browser) still lets the user sign in.
-    }
+    return { ok: true, baseUrl, connected: true }
   }
 
   // Legacy embedded-webview cookie flow.
@@ -9365,7 +9348,7 @@ ipcMain.handle('hermes:api', async (_event, request) => {
     // Native bearer first (cookieless). ensureNativeAccessToken transparently
     // refreshes a near-expiry AT via /auth/native/refresh; a null return means
     // no native session (resolveOauthRestAuth then selects the cookie path).
-    const nativeAt = await ensureNativeAccessToken(connection.baseUrl).catch(() => null)
+    const nativeAt = await ensureNativeAccessToken(connection.baseUrl)
     const restAuth = resolveOauthRestAuth(nativeAt)
 
     if (restAuth.kind === 'bearer') {

@@ -1382,8 +1382,7 @@ class TestConvertMessages:
         assert isinstance(result[0]["content"], list)
         assert result[0]["content"] == [{"type": "text", "text": "(empty message)"}]
 
-    def test_leading_assistant_after_compaction_gets_user_turn_prepended(self):
-        """The adapter backstops compactors that emit a leading assistant summary."""
+    def test_leading_assistant_is_not_rewritten_as_synthetic_user(self):
         messages = [
             {"role": "system", "content": "You are helpful."},
             {"role": "assistant", "content": "[Context compaction summary] earlier work…"},
@@ -1393,22 +1392,13 @@ class TestConvertMessages:
         system, result = convert_messages_to_anthropic(messages)
 
         assert system == "You are helpful."
-        assert result[0]["role"] == "user"
-        assert result[0]["content"] == [{"type": "text", "text": " "}]
-        assert result[1]["role"] == "assistant"
+        assert result[0]["role"] == "assistant"
         assert any(
             m["role"] == "assistant" and "Context compaction summary" in str(m["content"])
             for m in result
         )
 
-    def test_double_compaction_no_system_in_messages_leads_with_user(self):
-        """Exact post-double-compaction shape on the auto path (#52160).
-
-        On the auto path the system prompt is NOT inside messages[] and after
-        the second compaction protect_head has decayed to 0, so the
-        assistant-role summary is messages[0]. The converted payload must
-        still lead with a user turn or Anthropic 400s.
-        """
+    def test_adapter_does_not_fabricate_user_for_malformed_compaction_boundary(self):
         messages = [
             {"role": "assistant", "content": "[Context compaction summary] earlier work…"},
             {"role": "user", "content": "continue"},
@@ -1417,10 +1407,8 @@ class TestConvertMessages:
         system, result = convert_messages_to_anthropic(messages)
 
         assert system is None
-        assert result[0]["role"] == "user"
-        assert result[0]["content"] == [{"type": "text", "text": " "}]
-        assert result[1]["role"] == "assistant"
-        assert "Context compaction summary" in str(result[1]["content"])
+        assert result[0]["role"] == "assistant"
+        assert "Context compaction summary" in str(result[0]["content"])
 
     def test_leading_user_message_is_not_modified(self):
         """A normal transcript that already starts with user must be untouched."""
@@ -1436,8 +1424,7 @@ class TestConvertMessages:
         assert result[0]["role"] == "user"
         assert result[0]["content"] == "hello"
 
-    def test_leading_assistant_with_tool_use_after_compaction_is_repaired(self):
-        """Repair the leading role without disturbing adjacent tool pairs."""
+    def test_leading_assistant_with_tool_use_is_not_rewritten(self):
         messages = [
             {"role": "system", "content": "sys"},
             {
@@ -1453,7 +1440,7 @@ class TestConvertMessages:
 
         _, result = convert_messages_to_anthropic(messages)
 
-        assert result[0]["role"] == "user"
+        assert result[0]["role"] == "assistant"
         asst_idx = next(
             i for i, m in enumerate(result)
             if m["role"] == "assistant"

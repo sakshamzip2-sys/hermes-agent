@@ -62,6 +62,12 @@ def _make_adapter():
     return adapter
 
 
+def _add_overlapping_workspace(adapter):
+    adapter._team_clients["T2"] = AsyncMock()
+    adapter._team_bot_user_ids["T2"] = "U_BOT_2"
+    return adapter._team_clients["T2"]
+
+
 class _AuthRunner:
     def __init__(self, auth_fn=None):
         self._auth_fn = auth_fn or (lambda _source: True)
@@ -190,6 +196,25 @@ class TestSlackSendClarify:
         assert mock_client.chat_postMessage.call_args[1].get("thread_ts") == "8888.0000"
 
     @pytest.mark.asyncio
+    async def test_metadata_routes_overlapping_channel_to_workspace(self):
+        adapter = _make_adapter()
+        secondary = _add_overlapping_workspace(adapter)
+        secondary.chat_postMessage = AsyncMock(return_value={"ts": "2.1"})
+
+        result = await adapter.send_clarify(
+            chat_id="C1",
+            question="Pick",
+            choices=["a"],
+            clarify_id="cid-team",
+            session_key="sk-team",
+            metadata={"team_id": "T2"},
+        )
+
+        assert result.success is True
+        secondary.chat_postMessage.assert_awaited_once()
+        adapter._team_clients["T1"].chat_postMessage.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_not_connected(self):
         adapter = _make_adapter()
         adapter._app = None
@@ -266,6 +291,33 @@ class TestSlackClarifyChoiceAction:
         update_kwargs = mock_client.chat_update.call_args[1]
         assert "green" in update_kwargs["text"]
         assert all(b["type"] != "actions" for b in update_kwargs["blocks"])
+
+    @pytest.mark.asyncio
+    async def test_choice_uses_event_workspace_for_auth_and_update(self):
+        from tools import clarify_gateway as cm
+
+        seen_sources = []
+        adapter = _make_adapter()
+        secondary = _add_overlapping_workspace(adapter)
+        secondary.chat_update = AsyncMock()
+        _attach_auth_runner(adapter, auth_fn=lambda source: seen_sources.append(source) or True)
+        cm.register("cid-team", "sk-team", "Pick", ["green"])
+        adapter._clarify_resolved["22.1"] = False
+
+        await adapter._handle_clarify_action(
+            AsyncMock(),
+            {
+                "team": {"id": "T2"},
+                "message": {"ts": "22.1", "blocks": []},
+                "channel": {"id": "C1"},
+                "user": {"name": "norbert", "id": "U_NORBERT"},
+            },
+            {"action_id": "hermes_clarify_choice_0", "value": "cid-team|0"},
+        )
+
+        assert seen_sources[0].scope_id == "T2"
+        secondary.chat_update.assert_awaited_once()
+        adapter._team_clients["T1"].chat_update.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_prevents_double_click(self):

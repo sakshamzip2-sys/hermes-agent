@@ -508,7 +508,7 @@ def _resolve_slack_proxy_url() -> Optional[str]:
     return proxy_url
 
 
-def _slack_dedup_ttl_seconds() -> float:
+def _slack_dedup_ttl_seconds(extra: Optional[Dict[str, Any]] = None) -> float:
     """Dedup window for redelivered Socket Mode events (#4777).
 
     Slack buffers un-acked Socket Mode events and replays them when the
@@ -517,18 +517,22 @@ def _slack_dedup_ttl_seconds() -> float:
     treated as a new message and produce a duplicate bot reply. Memory is
     bounded by ``MessageDeduplicator(max_size=...)`` (LRU pruning), not by
     the TTL, so the window can safely span the worst-case reconnect gap.
-    Override with ``SLACK_DEDUP_TTL_SECONDS``.
+    Override with ``platforms.slack.extra.dedup_ttl_seconds``.
     """
-    raw = os.getenv("SLACK_DEDUP_TTL_SECONDS", "")
-    if raw:
+    raw = (extra or {}).get("dedup_ttl_seconds")
+    if raw is not None:
         try:
+            if isinstance(raw, bool):
+                raise ValueError(raw)
             value = float(raw)
             if value > 0:
                 return value
-        except ValueError:
-            logger.warning(
-                "[Slack] Invalid SLACK_DEDUP_TTL_SECONDS=%r; using default", raw
-            )
+        except (TypeError, ValueError):
+            pass
+        logger.warning(
+            "[Slack] Invalid platforms.slack.extra.dedup_ttl_seconds=%r; using default",
+            raw,
+        )
     return 3600.0  # 1 hour — covers Slack reconnect redelivery windows
 
 
@@ -686,7 +690,9 @@ class SlackAdapter(BasePlatformAdapter):
         # 300s default let replays that landed >5 min later slip through and
         # produce a second reply. max_size bounds memory, so the long window
         # is safe.
-        self._dedup = MessageDeduplicator(ttl_seconds=_slack_dedup_ttl_seconds())
+        self._dedup = MessageDeduplicator(
+            ttl_seconds=_slack_dedup_ttl_seconds(self.config.extra)
+        )
         # Track pending approval message_ts → resolved flag to prevent
         # double-clicks on approval buttons.
         self._approval_resolved: Dict[str, bool] = {}
@@ -4907,7 +4913,9 @@ class SlackAdapter(BasePlatformAdapter):
             if thread_ts:
                 kwargs["thread_ts"] = thread_ts
 
-            result = await self._get_client(chat_id).chat_postMessage(**kwargs)
+            result = await self._get_client(
+                chat_id, team_id=self._metadata_team_id(metadata)
+            ).chat_postMessage(**kwargs)
             msg_ts = result.get("ts", "")
             if msg_ts:
                 # Mark unresolved so the action handler's atomic-pop guard can
@@ -5259,6 +5267,7 @@ class SlackAdapter(BasePlatformAdapter):
         msg_ts: str,
         question_text: str,
         decision_text: str,
+        team_id: str = "",
     ) -> None:
         """Rewrite a clarify message to show the outcome and drop the buttons."""
         updated_blocks = [
@@ -5272,7 +5281,7 @@ class SlackAdapter(BasePlatformAdapter):
             },
         ]
         try:
-            await self._get_client(channel_id).chat_update(
+            await self._get_client(channel_id, team_id=team_id or None).chat_update(
                 channel=channel_id,
                 ts=msg_ts,
                 text=decision_text,
@@ -5292,11 +5301,13 @@ class SlackAdapter(BasePlatformAdapter):
         channel_id = body.get("channel", {}).get("id", "")
         user_name = body.get("user", {}).get("name", "unknown")
         user_id = body.get("user", {}).get("id", "")
+        team_id = self._event_team_id({}, body)
 
         if not self._is_interactive_user_authorized(
             user_id,
             channel_id=channel_id,
             user_name=user_name,
+            team_id=team_id,
         ):
             logger.warning(
                 "[Slack] Unauthorized clarify click by %s (%s) - ignoring",
@@ -5335,11 +5346,13 @@ class SlackAdapter(BasePlatformAdapter):
                 await self._update_clarify_message(
                     channel_id, msg_ts, original_text,
                     f"⏳ This prompt expired — please send a new request. (by {user_name})",
+                    team_id,
                 )
                 return
             await self._update_clarify_message(
                 channel_id, msg_ts, original_text,
                 f"✏️ Awaiting typed answer from {user_name}…",
+                team_id,
             )
             return
 
@@ -5367,6 +5380,7 @@ class SlackAdapter(BasePlatformAdapter):
             await self._update_clarify_message(
                 channel_id, msg_ts, original_text,
                 f"✅ {user_name}: {resolved_text}",
+                team_id,
             )
             logger.info(
                 "Slack button resolved clarify (id=%s, choice=%r, user=%s)",
@@ -5378,6 +5392,7 @@ class SlackAdapter(BasePlatformAdapter):
             await self._update_clarify_message(
                 channel_id, msg_ts, original_text,
                 f"⏳ This prompt expired — please send a new request. (by {user_name})",
+                team_id,
             )
             logger.warning(
                 "[Slack] clarify resolve returned False (id=%s) — expired/reset",

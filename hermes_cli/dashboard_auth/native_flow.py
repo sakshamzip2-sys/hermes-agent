@@ -225,6 +225,11 @@ def get_pending(broker_state: str, *, now: Optional[int] = None) -> _Pending:
         return entry
 
 
+def cancel_pending(broker_state: str) -> None:
+    with _lock:
+        _pending.pop(broker_state, None)
+
+
 def complete_pending(
     broker_state: str,
     *,
