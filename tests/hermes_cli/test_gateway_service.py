@@ -19,6 +19,14 @@ from gateway.restart import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _reset_launchd_domain_cache():
+    """Keep the process-scoped launchd probe cache isolated per test."""
+    gateway_cli._resolved_launchd_domain = None
+    yield
+    gateway_cli._resolved_launchd_domain = None
+
+
 class TestUserSystemdPrivateSocketPreflight:
     def test_preflight_accepts_private_socket_without_dbus_bus(self, monkeypatch):
         monkeypatch.setattr(gateway_cli, "_ensure_user_systemd_env", lambda: None)
