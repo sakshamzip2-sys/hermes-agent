@@ -214,7 +214,7 @@ class TestSafeRootDenialMessageIntegration:
     def ops(self, tmp_path: Path):
         from tools.environments.local import LocalEnvironment
         from tools.file_operations import ShellFileOperations
-        env = LocalEnvironment(cwd=str(tmp_path))
+        env = LocalEnvironment(cwd=str(tmp_path), trusted_startup_environment=True)
         return ShellFileOperations(env, cwd=str(tmp_path))
 
     def test_write_file_safe_root_outside_shows_safe_root_message(
@@ -310,7 +310,7 @@ class TestAtomicWrite:
     def ops(self, tmp_path: Path):
         from tools.environments.local import LocalEnvironment
         from tools.file_operations import ShellFileOperations
-        env = LocalEnvironment(cwd=str(tmp_path))
+        env = LocalEnvironment(cwd=str(tmp_path), trusted_startup_environment=True)
         return ShellFileOperations(env, cwd=str(tmp_path))
 
     def test_overwrite_changes_inode(self, ops, tmp_path: Path):
@@ -388,7 +388,7 @@ class TestBomHandling:
     def ops(self, tmp_path: Path):
         from tools.environments.local import LocalEnvironment
         from tools.file_operations import ShellFileOperations
-        env = LocalEnvironment(cwd=str(tmp_path))
+        env = LocalEnvironment(cwd=str(tmp_path), trusted_startup_environment=True)
         return ShellFileOperations(env, cwd=str(tmp_path))
 
     def test_helpers(self):

@@ -19,6 +19,11 @@ from agent.lsp.client import LSPClient
 
 MOCK_SERVER = str(Path(__file__).parent / "_mock_lsp_server.py")
 
+# These end-to-end tests intentionally spawn and terminate a dedicated mock
+# language-server subprocess. Opt out of the live-system signal guard so a
+# fast server exit cannot be misclassified as a foreign PID during teardown.
+pytestmark = pytest.mark.live_system_guard_bypass
+
 
 def _client(workspace: Path, script: str = "clean") -> LSPClient:
     env = {"MOCK_LSP_SCRIPT": script, "PYTHONPATH": os.environ.get("PYTHONPATH", "")}

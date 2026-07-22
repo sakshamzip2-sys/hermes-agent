@@ -37,11 +37,21 @@ from tools.interrupt import (
 def _isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "logs").mkdir(exist_ok=True)
+    original_get_env_config = tt._get_env_config
+
+    def _fast_local_config():
+        config = original_get_env_config()
+        config["trusted_startup_environment"] = True
+        return config
+
+    monkeypatch.setattr(tt, "_get_env_config", _fast_local_config)
+    tt.cleanup_all_environments()
     # Clean interrupt slate before and after every test so a stale tid left in
     # the module-global set can't leak across tests in the same worker.
     with _lock:
         _interrupted_threads.clear()
     yield
+    tt.cleanup_all_environments()
     with _lock:
         _interrupted_threads.clear()
 

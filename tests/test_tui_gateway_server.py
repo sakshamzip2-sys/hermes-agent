@@ -2878,6 +2878,13 @@ def test_init_session_fires_reset_hook(monkeypatch):
             return None
 
     monkeypatch.setattr(server, "_SlashWorker", _FakeWorker)
+    # This test exercises only the session-boundary hook. Starting the real
+    # daemon poller here leaks it past the test's registry cleanup, and because
+    # the poller resolves the process-global completion queue on every loop it
+    # can steal events from later tests after monkeypatch swaps that queue.
+    monkeypatch.setattr(
+        server, "_start_notification_poller", lambda *_args: threading.Event()
+    )
     monkeypatch.setattr(server, "_wire_callbacks", lambda _sid: None)
     monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -3651,26 +3658,15 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
         assert nested_started.wait(timeout=5)
         threads[0].join(timeout=5)
         assert not threads[0].is_alive()
-        # Membership, not order: the completion_queue is process-global, and
-        # notification pollers leaked by earlier session.init tests in this
-        # file legitimately steal-and-requeue foreign-session events (see
-        # _notification_poller_loop's belongs-elsewhere branch), rotating the
-        # queue. The requeue contract is that batch_2 and batch_3 both remain
-        # queued (never consumed) while batch_1's turn is in flight — so drain
-        # with a deadline (an event may be transiently held by a poller
-        # mid-cycle) and assert exactly {batch_2, batch_3} come back.
-        queued: dict = {}
-        deadline = time.time() + 5.0
-        while time.time() < deadline and set(queued) != {
+        # The requeue contract is that batch_2 and batch_3 both remain queued
+        # (never consumed) while batch_1's nested turn is in flight. No daemon
+        # poller from another test may outlive its owner and rotate this queue.
+        queued = [isolated_queue.get_nowait(), isolated_queue.get_nowait()]
+        assert {evt["session_id"] for evt in queued} == {
             "proc_batch_2",
             "proc_batch_3",
-        }:
-            try:
-                evt = isolated_queue.get(timeout=0.1)
-            except _queue_mod.Empty:
-                continue
-            queued[evt["session_id"]] = evt
-        assert set(queued) == {"proc_batch_2", "proc_batch_3"}
+        }
+        assert isolated_queue.empty()
     finally:
         release_nested.set()
         for thread in threads:

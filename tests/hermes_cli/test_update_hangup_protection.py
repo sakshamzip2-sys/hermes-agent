@@ -22,6 +22,8 @@ from hermes_cli.main import (
     _run_logged_subprocess,
 )
 
+SIGHUP = getattr(signal, "SIGHUP", None)
+
 
 # -----------------------------------------------------------------------------
 # _UpdateOutputStream
@@ -164,7 +166,7 @@ class TestInstallHangupProtection:
     def test_gateway_mode_is_noop(self):
         """In gateway mode the process is already detached — don't touch stdio or signals."""
         prev_out, prev_err = sys.stdout, sys.stderr
-        prev_sighup = signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
+        prev_sighup = signal.getsignal(SIGHUP) if SIGHUP is not None else None
 
         state = _install_hangup_protection(gateway_mode=True)
 
@@ -173,13 +175,13 @@ class TestInstallHangupProtection:
             assert sys.stderr is prev_err
             assert state["log_file"] is None
             assert state["installed"] is False
-            if hasattr(signal, "SIGHUP"):
-                assert signal.getsignal(signal.SIGHUP) == prev_sighup
+            if SIGHUP is not None:
+                assert signal.getsignal(SIGHUP) == prev_sighup
         finally:
             _finalize_update_output(state)
 
     @pytest.mark.skipif(
-        not hasattr(signal, "SIGHUP"), reason="SIGHUP not available on this platform"
+        SIGHUP is None, reason="SIGHUP not available on this platform"
     )
     def test_installs_sighup_ignore(self, tmp_path, monkeypatch):
         """SIGHUP should be set to SIG_IGN so SSH disconnect doesn't kill the update."""
@@ -189,15 +191,15 @@ class TestInstallHangupProtection:
         if hasattr(_cfg, "_HERMES_HOME_CACHE"):
             _cfg._HERMES_HOME_CACHE = None  # type: ignore[attr-defined]
 
-        original_handler = signal.getsignal(signal.SIGHUP)
+        original_handler = signal.getsignal(SIGHUP)
         state = _install_hangup_protection(gateway_mode=False)
 
         try:
-            assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+            assert signal.getsignal(SIGHUP) == signal.SIG_IGN
         finally:
             _finalize_update_output(state)
             # Restore whatever was there before so we don't leak to other tests.
-            signal.signal(signal.SIGHUP, original_handler)
+            signal.signal(SIGHUP, original_handler)
 
     def test_wraps_stdout_and_stderr_with_mirror(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -259,7 +261,7 @@ class TestInstallHangupProtection:
         )
 
         original_handler = (
-            signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
+            signal.getsignal(SIGHUP) if SIGHUP is not None else None
         )
 
         state = _install_hangup_protection(gateway_mode=False)
@@ -269,12 +271,12 @@ class TestInstallHangupProtection:
             assert sys.stderr is prev_err
             assert state["installed"] is False
             # SIGHUP must still be installed even when log setup fails.
-            if hasattr(signal, "SIGHUP"):
-                assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+            if SIGHUP is not None:
+                assert signal.getsignal(SIGHUP) == signal.SIG_IGN
         finally:
             _finalize_update_output(state)
-            if hasattr(signal, "SIGHUP") and original_handler is not None:
-                signal.signal(signal.SIGHUP, original_handler)
+            if SIGHUP is not None and original_handler is not None:
+                signal.signal(SIGHUP, original_handler)
 
 
 # -----------------------------------------------------------------------------

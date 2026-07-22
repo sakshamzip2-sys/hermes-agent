@@ -67,6 +67,7 @@ VERIFY = REPO / "scripts" / "eng_verify.sh"
 PREFLIGHT = REPO / "scripts" / "eng_preflight.sh"
 DEPLOY = REPO / "scripts" / "eng_deploy.sh"
 CI_WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
+OSV_WORKFLOW = REPO / ".github" / "workflows" / "osv-scanner.yml"
 EUID = getattr(os, "geteuid", lambda: -1)()
 
 SHARED_APPENDIX_MARKER = "## Using your skills"
@@ -707,6 +708,14 @@ def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
     workflow = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
     jobs = workflow["jobs"]
     gate = workflow["jobs"]["all-checks-pass"]
+    osv_jobs = yaml.safe_load(OSV_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    assert osv_jobs["scan"]["with"]["results-file-name"] == "osv-results.sarif"
+    download_step = next(
+        step
+        for step in osv_jobs["emit-status"]["steps"]
+        if step.get("name") == "Download SARIF result"
+    )
+    assert download_step["with"]["name"] == "OSV Scanner SARIF file"
     # NOTE(merge): the upstream sync extended the gate — typecheck was folded
     # into js-tests, and e2e-desktop / lockfile-diff / review-labels became
     # gated lanes. The gate is a strict superset of the old policy.
