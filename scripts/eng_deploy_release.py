@@ -2811,10 +2811,9 @@ def _recover_uncommitted_activation(
             errors.append(f"{label}: {type(exc).__name__}: {exc}")
 
     if journal["previous_service_identity"] is None:
-        attempt(
-            "stop failed candidate service",
-            lambda: _run([args.systemctl, "stop", args.service]),
-        )
+        _run([args.systemctl, "stop", args.service])
+        if not _service_is_inactive(args.systemctl, args.service):
+            raise RuntimeError("candidate service remained active after stop")
     for entry, candidate in zip(
         reversed(profiles), reversed(binding["profiles"]), strict=True
     ):

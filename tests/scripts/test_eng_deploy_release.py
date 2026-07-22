@@ -1954,10 +1954,15 @@ def test_activate_recovers_from_an_inactive_predecessor(
     assert [command[1] for command in commands].count("restart") == 1
 
 
-def test_inactive_predecessor_recovery_does_not_restart_a_known_broken_service(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize(
+    "prerequisite_failure",
+    [None, "stop", "active", "transitioning"],
+    ids=["stop-confirmed", "stop-failed", "still-active", "transitioning"],
+)
+def test_inactive_predecessor_recovery_requires_confirmed_candidate_stop(
+    tmp_path: Path, monkeypatch, prerequisite_failure: str | None
 ) -> None:
-    args, _final_release, _old_controls = _activation_fixture(tmp_path)
+    args, final_release, _old_controls = _activation_fixture(tmp_path)
     previous = args.release_root / "previous-release"
     previous.mkdir()
     release._atomic_symlink(previous, args.current_link)
@@ -1976,8 +1981,19 @@ def test_inactive_predecessor_recovery_does_not_restart_a_known_broken_service(
             raise subprocess.CalledProcessError(3, ["systemctl", "is-active"])
         return "candidate-service"
 
+    inactive_checks = 0
+
+    def service_is_inactive(*_args: object) -> bool:
+        nonlocal inactive_checks
+        inactive_checks += 1
+        if inactive_checks == 1 or prerequisite_failure is None:
+            return True
+        if prerequisite_failure == "transitioning":
+            raise RuntimeError("previous service is transitioning")
+        return False
+
     monkeypatch.setattr(release, "_service_identity", service_identity)
-    monkeypatch.setattr(release, "_service_is_inactive", lambda *_args: True)
+    monkeypatch.setattr(release, "_service_is_inactive", service_is_inactive)
     monkeypatch.setattr(release, "_probe", lambda *_args, **_kwargs: False)
 
     def tracked_restore_snapshot(*restore_args, **restore_kwargs):
@@ -1985,14 +2001,21 @@ def test_inactive_predecessor_recovery_does_not_restart_a_known_broken_service(
 
     monkeypatch.setattr(release, "_restore_snapshot", tracked_restore_snapshot)
     monkeypatch.setattr(release, "_verify_prior_state", lambda *_args: None)
-    monkeypatch.setattr(
-        release,
-        "_run",
-        lambda command, **_kwargs: events.append(("command", command))
-        or subprocess.CompletedProcess(command, 0),
-    )
 
-    with pytest.raises(RuntimeError, match="commit-bound health"):
+    def run(command: list[str], **_kwargs) -> subprocess.CompletedProcess:
+        events.append(("command", command))
+        if command[1] == "stop" and prerequisite_failure == "stop":
+            raise subprocess.CalledProcessError(1, command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(release, "_run", run)
+
+    expected_error = (
+        "commit-bound health"
+        if prerequisite_failure is None
+        else "durable recovery was incomplete"
+    )
+    with pytest.raises(RuntimeError, match=expected_error):
         release._activate_for_test(args)
 
     commands = [value for kind, value in events if kind == "command"]
@@ -2003,11 +2026,18 @@ def test_inactive_predecessor_recovery_does_not_restart_a_known_broken_service(
         for index, event in enumerate(events)
         if event[0] == "command" and event[1][1] == "stop"
     )
-    restore_index = next(
-        index for index, event in enumerate(events) if event[0] == "restore"
-    )
-    assert stop_index < restore_index
-    assert args.current_link.resolve() == previous
+    journals = list(args.ledger_root.glob(".*activation.json"))
+    if prerequisite_failure is None:
+        restore_index = next(
+            index for index, event in enumerate(events) if event[0] == "restore"
+        )
+        assert stop_index < restore_index
+        assert args.current_link.resolve() == previous
+        assert journals == []
+    else:
+        assert not any(kind == "restore" for kind, _value in events)
+        assert args.current_link.resolve() == final_release
+        assert len(journals) == 1
 
 
 def test_profile_backup_cleanup_failure_resumes_healthy_release(
