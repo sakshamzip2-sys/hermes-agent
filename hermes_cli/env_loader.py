@@ -382,13 +382,19 @@ def _apply_external_secret_sources(home_path: Path) -> None:
     home_key = str(Path(home_path).resolve())
     if home_key in _APPLIED_HOMES:
         return
-    _APPLIED_HOMES.add(home_key)
 
     try:
         cfg = _load_secrets_config(home_path)
     except Exception:  # noqa: BLE001 — config errors must not block startup
+        # Deliberately NOT marked applied: a malformed config.yaml would
+        # otherwise permanently disable secret loading for this process
+        # even after the user fixes the file (#40597).
         return
-    if not isinstance(cfg, dict):
+    if not cfg or not isinstance(cfg, dict):
+        # No secrets section (or everything disabled at parse level).  Not
+        # marked applied either — the re-parse is a cheap fast_safe_load and
+        # leaving the home unmarked lets a process pick up a config change
+        # on its next load_hermes_dotenv() call instead of never.
         return
 
     try:
@@ -402,6 +408,19 @@ def _apply_external_secret_sources(home_path: Path) -> None:
         print(f"  Secret sources: {exc}", file=sys.stderr)
         return
 
+    if not report.sources:
+        # Config parsed but no source is enabled: keep retrying cheaply
+        # (no fetch happens for disabled sources) so flipping a source on
+        # mid-process takes effect on the next call.
+        return
+
+    # A real fetch attempt happened (success OR error).  Mark the home now
+    # so the 3-5 import-time load_hermes_dotenv() calls per startup don't
+    # re-fetch / re-print — error retries within one process are opt-in via
+    # reset_secret_source_cache().  Marking AFTER the attempt (not before,
+    # see #40597) is what lets the earlier failure paths stay retryable.
+    _APPLIED_HOMES.add(home_key)
+
     if report.applied_any:
         _sanitize_loaded_credentials()
         for name, provenance in report.provenance.items():
@@ -413,8 +432,7 @@ def _apply_external_secret_sources(home_path: Path) -> None:
             applied = sorted(source_report.applied)
             print(
                 f"  {label}: applied {len(applied)} "
-                f"secret{'s' if len(applied) != 1 else ''} "
-                f"({', '.join(applied)})",
+                f"secret{'s' if len(applied) != 1 else ''}",
                 file=sys.stderr,
             )
         if source_report.result.error:
