@@ -36,7 +36,7 @@ It intentionally excludes things that do not fit typical editor UX, such as mess
 Install OpenComputer normally, then add the ACP extra:
 
 ```bash
-pip install -e '.[acp]'
+cd ~/.hermes/hermes-agent && uv pip install -e '.[acp]'
 ```
 
 This installs the `agent-client-protocol` dependency and enables:
@@ -126,7 +126,7 @@ If you want to define OpenComputer manually, add it through VS Code settings und
 
 ### Zed
 
-Zed v0.221.x and newer installs external agents through the official ACP Registry.
+Configure Hermes as a custom agent server in Zed settings:
 
 1. Open the Agent Panel.
 2. Click **Add Agent**, or run the `zed: acp registry` command.
@@ -151,6 +151,12 @@ For local development before the registry entry is available, use a custom agent
   }
 }
 ```
+
+3. Start a new Hermes external-agent thread.
+
+Prerequisites:
+
+- Configure Hermes provider credentials first with `hermes model`, or set them in `~/.hermes/.env` / `~/.hermes/config.yaml`.
 
 ### JetBrains
 
