@@ -6434,11 +6434,11 @@ def _print_fts_optimize_available_notice() -> None:
         print()
         print("◆ Session database optimization incomplete")
         print(
-            "  A previous `hermes sessions optimize-storage` run was "
+            "  A previous `opencomputer sessions optimize-storage` run was "
             "interrupted. Search still works; re-run the command to resume "
             "and finish reclaiming disk:"
         )
-        print("    hermes sessions optimize-storage")
+        print("    opencomputer sessions optimize-storage")
         return
 
     # Concrete size framing — lead with the savings the user cares about.
@@ -6459,7 +6459,7 @@ def _print_fts_optimize_available_notice() -> None:
             f"typically frees ~60% of state.db — about {est_reclaim:.1f} GB "
             f"of your current {size_gb:.1f} GB."
         )
-    print("  Run when convenient:  hermes sessions optimize-storage")
+    print("  Run when convenient:  opencomputer sessions optimize-storage")
     print(
         "  It runs in the foreground with a progress bar, is safe to "
         "interrupt/re-run, and never changes your conversations."
@@ -15744,7 +15744,7 @@ def _main_impl():
             )
             if result.get("vacuumed") is False:
                 print("  (VACUUM was skipped or failed — run "
-                      "`hermes sessions optimize` later to reclaim freed space.)")
+                      "`opencomputer sessions optimize` later to reclaim freed space.)")
 
         elif action == "stats":
             total = db.session_count()
