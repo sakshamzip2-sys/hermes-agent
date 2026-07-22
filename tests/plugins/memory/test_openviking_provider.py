@@ -1168,7 +1168,15 @@ def test_post_setup_invalid_env_profile_can_create_new_config(tmp_path, monkeypa
     OpenVikingMemoryProvider().post_setup(str(hermes_home), config)
 
     assert ovcli_path.read_text(encoding="utf-8") == "{"
-    assert config["memory"]["openviking"] == {"use_ovcli_config": False}
+    assert config["memory"]["openviking"] == {
+        "use_ovcli_config": False,
+        "endpoint": "https://openviking.example",
+        "agent": "agent",
+    }
+    assert "api_key" not in config["memory"]["openviking"]
+    assert "OPENVIKING_API_KEY=user-secret" in (
+        hermes_home / ".env"
+    ).read_text(encoding="utf-8")
 
 
 def test_tool_search_sorts_by_raw_score_across_buckets():
