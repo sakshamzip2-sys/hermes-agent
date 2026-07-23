@@ -1651,6 +1651,106 @@ def test_precompile_release_bytecode_tolerates_uncompilable_vendored_files(
     assert not (site / "__pycache__" / f"broken.{tag}.pyc").exists()
 
 
+def test_precompile_release_bytecode_heals_a_bulk_pass_miss(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # A completeness guarantee: if the bulk compileall pass silently misses a
+    # compilable module (environmental hiccup — OOM, interrupt, transient FS
+    # error), the reconciliation pass must still produce its .pyc. Simulate the
+    # miss by neutering the bulk compileall invocation so ONLY the reconciliation
+    # can create bytecode.
+    site = tmp_path / "lib" / "python3.11" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "straggler.py").write_text("VALUE = 7\n", encoding="ascii")
+
+    real_run = release.subprocess.run
+
+    def _skip_bulk_compileall(args, **kwargs):
+        if any("compileall" in str(a) for a in args):
+            return subprocess.CompletedProcess(args, 0)
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(release.subprocess, "run", _skip_bulk_compileall)
+
+    release._precompile_release_bytecode(Path(sys.executable), tmp_path)
+
+    tag = sys.implementation.cache_tag
+    assert (site / "__pycache__" / f"straggler.{tag}.pyc").is_file()
+
+
+def test_precompile_release_bytecode_raises_when_a_module_cannot_be_written(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # A genuine non-syntax failure to produce bytecode (e.g. an unwritable
+    # __pycache__) must FAIL the deploy, not be swallowed — otherwise the
+    # release ships an incomplete .pyc set and a first-boot import re-arms the
+    # 2f5b3e0a self-invalidation. Distinguish this from a tolerated SyntaxError.
+    site = tmp_path / "lib" / "python3.11" / "site-packages"
+    site.mkdir(parents=True)
+    # A ``*.py`` path that is a DIRECTORY forces py_compile to raise
+    # IsADirectoryError (a non-SyntaxError OSError) when it tries to read the
+    # source — an injected environmental fault that root cannot bypass, so this
+    # exercises the fail-closed path on the Maya root deploy host too.
+    (site / "unbuildable.py").mkdir()
+
+    real_run = release.subprocess.run
+
+    def _skip_bulk_compileall(args, **kwargs):
+        if any("compileall" in str(a) for a in args):
+            return subprocess.CompletedProcess(args, 0)
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(release.subprocess, "run", _skip_bulk_compileall)
+    with pytest.raises(RuntimeError, match="bytecode"):
+        release._precompile_release_bytecode(Path(sys.executable), tmp_path)
+
+
+def test_prepared_bytecode_survives_a_scrubbed_cold_import(tmp_path: Path) -> None:
+    # The end-to-end regression for the rounds 1-3 outage: after precompile, a
+    # cold import from an env-scrubbed ``-I`` subprocess (which IGNORES
+    # PYTHONDONTWRITEBYTECODE, like the real _virtualenv.pth loader) must write
+    # NOTHING into the sealed tree, so the recorded tree digest stays stable.
+    site = tmp_path / "lib" / "python3.11" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "coldmod.py").write_text(
+        "import sys\nVALUE = 9\n", encoding="ascii"
+    )
+    pkg = site / "coldpkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("import json\nVALUE = 10\n", encoding="ascii")
+
+    release._precompile_release_bytecode(Path(sys.executable), tmp_path)
+
+    before = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*") if p.is_file()}
+
+    # Bytecode writing is ENABLED (PYTHONDONTWRITEBYTECODE unset) to mimic the
+    # scrubbed first-boot subprocess; the module is put on sys.path directly.
+    # If precompile shipped the .pyc, import finds it and writes nothing; if it
+    # missed one, import would write a new .pyc and this assertion fails.
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONNOUSERSITE": "1",
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import coldmod, coldpkg",
+            os.fspath(site),
+        ],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    after = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*") if p.is_file()}
+    new_files = sorted(str(p) for p in set(after) - set(before))
+    assert not new_files, f"cold import wrote into the sealed tree: {new_files}"
+
+
 def _write_legacy_manifest(release_dir: Path, commit: str) -> None:
     payload = {
         "artifact_basename": "hermes_agent-0.18.8-py3-none-any.whl",
