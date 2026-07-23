@@ -789,3 +789,42 @@ def test_guard_linear_read_text_never_leaks_into_kanban_or_issue_body(module, si
     links = link_comments(fake, task_id, module)
     assert len(links) == 1
     assert injected not in links[0]["body"]
+
+
+# ---------------------------------------------------------------------------
+# 16. Label-resolution fallback (discovered live on Maya, 2026-07-23)
+# ---------------------------------------------------------------------------
+
+
+class LabelRejectingLinear(FakeLinear):
+    """Rejects any save_issue carrying labels, like a workspace missing them."""
+
+    def dispatch(self, name, args):
+        if name == "mcp__linear__save_issue" and args.get("labels"):
+            self.calls.append((name, dict(args)))
+            raise RuntimeError('Error: Could not resolve label(s): "incident", "severity:SEV2", "auto-filed".')
+        return super().dispatch(name, args)
+
+
+def test_missing_workspace_labels_fall_back_to_labelless_create(module, sidecar, monkeypatch):
+    fake = FakeKanban()
+    wire_fake_kanban(monkeypatch, module, fake)
+    linear = LabelRejectingLinear()
+
+    task_id = "card-labels"
+    fake.add_comment(task_id, "coordinator", attestation_comment(task_id, BOARD, "gateway"))
+    marker, record = marker_for(make_draft(kanban={"board": BOARD, "monitor_card_id": "mon-1", "incident_card_id": task_id}))
+    fake.add_comment(task_id, "incident-validator", marker)
+
+    result = run_sync(module, linear, sidecar)
+
+    outcome = result["processed"][0]
+    # Visibility first: the issue is created WITHOUT labels rather than parked
+    # behind retry backoff; severity survives in title + native priority.
+    assert outcome["action"] == "created", outcome
+    issue = linear.issues[outcome["issue"]]
+    assert issue["labels"] == []
+    assert issue["priority"] == 2
+    assert issue["title"].startswith("[SEV2] gateway:")
+    row = module.get_incident_link(sidecar, record.incident_id)
+    assert row["state"] == "created"

@@ -600,6 +600,10 @@ def _backoff_minutes(retry_count: int, *, ratelimited: bool) -> int:
     return min(BACKOFF_BASE_MINUTES * (2**retry_count), BACKOFF_MAX_MINUTES)
 
 
+def _is_label_resolution_error(exc: Exception) -> bool:
+    return "could not resolve label" in str(exc).lower()
+
+
 def _create_issue(registry: Any, *, team_id: str, project: str, title: str, body: str, labels: list[str], priority: int) -> dict[str, Any]:
     args: dict[str, Any] = {
         "team": team_id,
@@ -609,10 +613,24 @@ def _create_issue(registry: Any, *, team_id: str, project: str, title: str, body
         "labels": labels,
         "priority": priority,
     }
-    response = bridge.mcp_call(registry, "mcp__linear__save_issue", args)
+    try:
+        response = bridge.mcp_call(registry, "mcp__linear__save_issue", args)
+    except Exception as exc:
+        # Visibility first: a workspace missing the incident labels must not
+        # defer the issue behind retry backoff — severity survives in the
+        # title and the native priority field. Discovered live 2026-07-23.
+        if not _is_label_resolution_error(exc):
+            raise
+        fallback = {key: value for key, value in args.items() if key != "labels"}
+        response = bridge.mcp_call(registry, "mcp__linear__save_issue", fallback)
+        response = dict(response) if isinstance(response, dict) else {"result": response}
+        response["labels_missing"] = True
     issue = bridge.find_issue(response)
     if not issue:
         raise RuntimeError(f"Linear save_issue returned no issue for incident create: {response}")
+    if isinstance(response, dict) and response.get("labels_missing"):
+        issue = dict(issue)
+        issue["labels_missing"] = True
     return issue
 
 
