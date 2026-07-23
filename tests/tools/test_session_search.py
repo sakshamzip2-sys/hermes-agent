@@ -1128,9 +1128,15 @@ class TestRewindExclusion:
         db.archive_and_compact("s_mixed", [
             {"role": "assistant", "content": "Summary of beta"},
         ])
-        # Now add a post-compaction message and rewind it
+        # Now add a post-compaction message and rewind it.
+        # NOTE(merge): the fork's session search is broader-recall than upstream
+        # by design (it avoids "recall blindness" — see _order_for_recall), so a
+        # multi-word query can surface a row sharing ANY term. The rewound and
+        # compacted fixtures therefore must not share a searchable token, or the
+        # compacted row would legitimately surface for the rewound query and mask
+        # what this test actually asserts: that the *rewound* row stays hidden.
         mid2 = db.append_message("s_mixed", role="user",
-                                 content="rewound content gamma")
+                                 content="rewound sidebar epsilon")
         db._conn.execute(
             "UPDATE messages SET active = 0, compacted = 0 WHERE id = ?",
             (mid2,),
@@ -1146,7 +1152,7 @@ class TestRewindExclusion:
 
         # Rewound content should NOT be discoverable
         result_rewind = json.loads(session_search(
-            query="rewound content gamma", db=db,
+            query="rewound sidebar epsilon", db=db,
             current_session_id="s_mixed",
         ))
         assert result_rewind["count"] == 0

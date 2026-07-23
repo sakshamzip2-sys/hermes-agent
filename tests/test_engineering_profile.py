@@ -748,10 +748,14 @@ def test_ci_aggregate_is_detector_bound_and_has_explicit_lane_policy():
         "history-check": "needs.detect.outputs.event_name == 'pull_request'",
         "contributor-check": "needs.detect.outputs.python == 'true'",
         "docker-lint": "needs.detect.outputs.docker_meta == 'true'",
+        # NOTE(merge): upstream PR-gated the reusable docker.yml call so its
+        # container-publish environment secrets never cross this call — trusted
+        # main pushes run docker.yml directly instead. Track that security change.
         "docker": (
-            "needs.detect.outputs.python == 'true' || "
+            "needs.detect.outputs.event_name == 'pull_request' && "
+            "(needs.detect.outputs.python == 'true' || "
             "needs.detect.outputs.frontend == 'true' || "
-            "needs.detect.outputs.docker_meta == 'true'"
+            "needs.detect.outputs.docker_meta == 'true')"
         ),
         "e2e-desktop": (
             "needs.detect.outputs.python == 'true' || "
