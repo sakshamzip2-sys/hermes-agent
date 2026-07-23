@@ -33,6 +33,7 @@ import Command from '@tabler/icons-react/dist/esm/icons/IconCommand.mjs'
 import Copy from '@tabler/icons-react/dist/esm/icons/IconCopy.mjs'
 import CopyIcon from '@tabler/icons-react/dist/esm/icons/IconCopy.mjs'
 import Cpu from '@tabler/icons-react/dist/esm/icons/IconCpu.mjs'
+import CreditCard from '@tabler/icons-react/dist/esm/icons/IconCreditCard.mjs'
 import Download from '@tabler/icons-react/dist/esm/icons/IconDownload.mjs'
 import Egg from '@tabler/icons-react/dist/esm/icons/IconEgg.mjs'
 import ExternalLink from '@tabler/icons-react/dist/esm/icons/IconExternalLink.mjs'
@@ -43,6 +44,8 @@ import FileText from '@tabler/icons-react/dist/esm/icons/IconFileText.mjs'
 import FolderOpen from '@tabler/icons-react/dist/esm/icons/IconFolderOpen.mjs'
 import GitBranch from '@tabler/icons-react/dist/esm/icons/IconGitBranch.mjs'
 import GitBranchIcon from '@tabler/icons-react/dist/esm/icons/IconGitBranch.mjs'
+import GitFork from '@tabler/icons-react/dist/esm/icons/IconGitFork.mjs'
+import GitForkIcon from '@tabler/icons-react/dist/esm/icons/IconGitFork.mjs'
 import Globe from '@tabler/icons-react/dist/esm/icons/IconGlobe.mjs'
 import Hash from '@tabler/icons-react/dist/esm/icons/IconHash.mjs'
 import HelpCircle from '@tabler/icons-react/dist/esm/icons/IconHelpCircle.mjs'
@@ -151,6 +154,7 @@ export {
   Copy,
   CopyIcon,
   Cpu,
+  CreditCard,
   Download,
   Egg,
   ExternalLink,
