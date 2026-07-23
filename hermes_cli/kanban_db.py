@@ -1882,24 +1882,33 @@ _HARDENED_BOARD_MARKER = ".hardened-approval-board"
 
 
 def _board_is_hardened(path) -> bool:
-    """True iff ``path``'s board directory (``…/kanban/boards/<slug>/``) is marked
-    hardened. Only genuine per-board dirs qualify; the default board (db directly
-    in HERMES_HOME) and any error resolve to False (unchanged legacy behavior)."""
+    """True iff ``path``'s board directory (``…/kanban/boards/<slug>/``) carries a
+    hardened-board marker owned by this process's user. Only genuine per-board dirs
+    qualify; the default board (db directly in HERMES_HOME) and any error resolve to
+    False (unchanged legacy behavior). The marker must be a non-symlink regular file
+    owned by the current euid — the root dispatcher, in production — so a
+    lower-privilege isolated worker cannot drop a marker in its own board and
+    thereby permanently lock (self-DoS) it, since there is no un-harden path."""
     try:
         from pathlib import Path as _Path
 
         parent = _Path(path).parent
         if not parent.name or parent.parent.name != "boards":
             return False
-        return (parent / _HARDENED_BOARD_MARKER).exists()
+        marker = parent / _HARDENED_BOARD_MARKER
+        if marker.is_symlink() or not marker.is_file():
+            return False
+        return marker.lstat().st_uid == os.geteuid()
     except Exception:
         return False
 
 
 def _harden_board_dir_and_db(path) -> None:
-    """Force owner-only root on a hardened board: 0600 on the db + WAL/SHM and
-    0700 on the per-board dir. Best-effort and idempotent; a non-root caller simply
-    fails the chmod. Only touches a genuine ``…/kanban/boards/<slug>/`` dir."""
+    """Force owner-only root on a hardened board: 0600 on the db + WAL/SHM
+    (unconditional — the sole caller, ``_sqlite_connect``, has already confirmed the
+    board is hardened) and 0700 on the per-board dir (gated to a genuine
+    ``…/kanban/boards/<slug>/`` dir). Best-effort and idempotent; a non-root caller
+    simply fails the chmod."""
     from hermes_state import tighten_db_permissions
     from pathlib import Path as _Path
 

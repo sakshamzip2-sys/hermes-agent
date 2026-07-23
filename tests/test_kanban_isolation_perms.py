@@ -207,3 +207,14 @@ def test_harden_board_dir_and_db_sets_owner_only(tmp_path, monkeypatch):
     assert (str(board), oct(0o700)) in chmodded
     # never a group-writable mode on a hardened board
     assert not any(m in (oct(0o2770), oct(0o660)) for _, m in chmodded)
+
+
+def test_hardened_marker_not_owned_by_euid_is_rejected(tmp_path, monkeypatch):
+    """A marker NOT owned by the checking process (e.g. dropped by a low-priv
+    isolated worker in its own board) must not harden the board — otherwise a
+    non-root worker could self-DoS its board (no un-harden path exists)."""
+    _board, db = _make_board(tmp_path, hardened=True)  # marker owned by test euid
+    assert kanban_db._board_is_hardened(str(db)) is True
+    # Simulate the dispatcher's euid differing from the marker owner.
+    monkeypatch.setattr(kanban_db.os, "geteuid", lambda: 0xDEADBEEF)
+    assert kanban_db._board_is_hardened(str(db)) is False
