@@ -1,0 +1,79 @@
+# Runbook registry — ops -> Linear incident intake (ADR-0004,
+# hermes_cli/incident_runbooks.py).
+#
+# SHIPS WITH ZERO ENTRIES AND NO EXECUTION WIRING. This file only defines the
+# *shape* a future runbook must have to be loadable; nothing in this repo
+# currently executes a runbook, and a `proposed_mitigation_class` of
+# `runbook:<id>` on an incident record is validated against whatever ids
+# exist here (hermes_cli.incident_schema.validate(..., runbook_ids=...)) —
+# with today's empty list, EVERY `runbook:<id>` reference fails validation.
+# A runbook is never a path around the human deploy-approval gate (ADR-0004).
+#
+# hermes_cli.incident_runbooks.load_runbook_registry() parses this file and
+# raises RunbookRegistryError for ANY entry that violates the invariants
+# below — the loader fails closed, it does not skip bad entries.
+#
+# Schema for one entry under `runbooks:`:
+#
+#   id: <string, required>
+#       Kebab-case identifier (regex ^[a-z0-9]+(-[a-z0-9]+)*$), unique
+#       within this file. Referenced by an incident's
+#       `proposed_mitigation_class: runbook:<id>`.
+#
+#   description: <string, required>
+#       One-line human-readable summary of what the runbook does.
+#
+#   argv: <list of strings, required, non-empty>
+#       The STATIC command to execute. Every element must be a literal
+#       string OR the single whole-element token `@param:<name>` referencing
+#       an entry in `params` below (never substring interpolation — an
+#       element like `"--host=@param:host"` is REJECTED, only a bare
+#       `"@param:host"` element is accepted). Rejected outright if any
+#       element contains a shell metacharacter (`; | & $ \` < >`), if
+#       `argv[0]`'s basename is `sh` or `bash` (no `sh -c "..."` escape
+#       hatches), or if any element contains a templating placeholder
+#       (`{{`, `}}`, `${`, `%s`, or a positional `{0}`-style brace).
+#
+#   params: <mapping name -> {type, values?}, optional>
+#       Typed parameters `argv`/`health_check_argv` may reference via
+#       `@param:<name>`. `type` is one of `enum` | `hex` | `int`. `enum`
+#       params require a non-empty `values` list (the closed set of
+#       strings the param may take). No free-text param type exists on
+#       purpose — a runbook can never accept arbitrary text into argv.
+#
+#   preconditions: <list of strings, optional>
+#       Human-readable checks that must hold before the runbook may run
+#       (e.g. "target board's incident record is status=open"). Prose only
+#       — not executable by this loader; the (future) execution engine is
+#       responsible for enforcing them.
+#
+#   timeout_seconds: <int, required, 1-600>
+#       Hard wall-clock bound on a single run.
+#
+#   health_check_argv: <list of strings, optional, same static rules as argv>
+#       Command run after the runbook to verify it worked. May be empty
+#       (no automated health check configured) but if present must obey
+#       every rule `argv` obeys.
+#
+#   rollback_behavior: <string, required>
+#       Human-readable description of how to undo this runbook's effect.
+#
+#   receipt_format: <string, required>
+#       Human-readable description of what a successful-run receipt records.
+#
+#   max_runs_per_24h: <int, required, 1-2>
+#       Per-runbook execution cap, independent of the incident-cap machinery
+#       in hermes_cli/kanban_incident.py.
+#
+#   signed: <bool, required>
+#       Whether this entry has been through the signed-release review that
+#       production runbook execution requires.
+#
+#   enabled: <bool, required>
+#       Whether this entry is currently eligible to run. The loader REFUSES
+#       to load the file at all if any entry has `enabled: true` and
+#       `signed: false` — an unsigned runbook can never be enabled.
+#
+# runbooks: intentionally empty. Add entries only alongside the (not yet
+# built) execution engine and its own signed-release review.
+runbooks: []
