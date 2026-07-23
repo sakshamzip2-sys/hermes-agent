@@ -280,16 +280,25 @@ def _cap_reached(existing_records: list[dict[str, Any]], component: str, now: da
     (ADR-0004: "closes hardening gap #1 with engine code").
     """
     window_start = now - timedelta(hours=24)
-    ids: set[str] = set()
+    # ADR-0004: the cap bounds OPEN chains. A chain's status is its LATEST
+    # record's status (records arrive in comment order), so a chain that was
+    # filed and later resolved no longer consumes cap budget, while its
+    # original open filing row cannot resurrect it (audit MINOR, 2026-07-23).
+    latest: dict[str, dict[str, Any]] = {}
     for record in existing_records:
         if record.get("component") != component:
+            continue
+        incident_id = record.get("incident_id")
+        if incident_id:
+            latest[incident_id] = record
+    ids: set[str] = set()
+    for incident_id, record in latest.items():
+        if record.get("status") == "resolved":
             continue
         validated_at = _parse_iso(record.get("validated_utc"))
         if validated_at is None or validated_at < window_start:
             continue
-        incident_id = record.get("incident_id")
-        if incident_id:
-            ids.add(incident_id)
+        ids.add(incident_id)
     return len(ids) >= 2
 
 

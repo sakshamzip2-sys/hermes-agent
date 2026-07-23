@@ -828,3 +828,41 @@ def test_missing_workspace_labels_fall_back_to_labelless_create(module, sidecar,
     assert issue["title"].startswith("[SEV2] gateway:")
     row = module.get_incident_link(sidecar, record.incident_id)
     assert row["state"] == "created"
+
+
+def test_escalation_label_fallback_still_updates_priority(module, sidecar, monkeypatch):
+    fake = FakeKanban()
+    wire_fake_kanban(monkeypatch, module, fake)
+    linear = FakeLinear()
+
+    task_id = "card-esc-fallback"
+    fake.add_comment(task_id, "coordinator", attestation_comment(task_id, BOARD, "gateway"))
+    marker, record = marker_for(make_draft(kanban={"board": BOARD, "monitor_card_id": "mon-1", "incident_card_id": task_id}))
+    fake.add_comment(task_id, "incident-validator", marker)
+    result = run_sync(module, linear, sidecar)
+    issue_key = result["processed"][0]["issue"]
+
+    # Escalate to SEV1 while the workspace suddenly cannot resolve labels.
+    marker2, _ = marker_for(
+        make_draft(
+            severity="SEV1",
+            impact={"customer_facing": True, "security": True, "data_loss": False, "scope": "platform"},
+            kanban={"board": BOARD, "monitor_card_id": "mon-1", "incident_card_id": task_id},
+        )
+    )
+    fake.add_comment(task_id, "incident-validator", marker2)
+
+    class RejectLabels:
+        def dispatch(self, name, args):
+            if name == "mcp__linear__save_issue" and args.get("labels"):
+                raise RuntimeError('Error: Could not resolve label(s): "severity:SEV1".')
+            return linear.dispatch(name, args)
+
+    result2 = run_sync(module, RejectLabels(), sidecar, run_id="run-2")
+    outcome = result2["processed"][0]
+    assert outcome["action"] == "updated"
+    assert linear.issues[issue_key]["priority"] == 1  # escalated despite label failure
+
+
+def test_fence_safe_escapes_backticks_in_render(module):
+    assert module._fence_safe("has ` tick and ``` fence") == "has ' tick and ''' fence"

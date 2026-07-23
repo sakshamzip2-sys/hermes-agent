@@ -55,6 +55,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
@@ -472,6 +473,9 @@ _INSTRUCTION_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"<system",
         r"\{\{",  # template injection
         r"\$\{",  # template injection
+        r"`",  # backticks: code-fence breakout of the Linear body's ```text fence
+        r"(?m)^\s{0,3}#{1,6}\s",  # markdown heading smuggled via embedded newline
+        r"\b(?:fixes|closes|resolves)\s+[A-Z][A-Z0-9]*-\d+\b",  # Linear magic words
     )
 )
 
@@ -481,11 +485,19 @@ def contains_instruction_content(text: Any) -> bool:
 
     Fail-closed: this is intentionally broad (any one pattern match is
     enough) — the policy is "uncertain -> drop", never "uncertain -> pass
-    through" (ADR-0004, security reviewer BLOCKER).
+    through" (ADR-0004, security reviewer BLOCKER). Input is NFKC-normalized
+    first so unicode homoglyphs cannot slip past the ASCII patterns
+    (independent-audit MINOR, 2026-07-23).
     """
     if not isinstance(text, str) or not text:
         return False
-    return any(pattern.search(text) for pattern in _INSTRUCTION_PATTERNS)
+    if not text.isascii():
+        # Free text in incident records is ops-model-authored English; any
+        # non-ASCII is treated as homoglyph smuggling and dropped outright —
+        # NFKC alone does not fold Cyrillic/Greek confusables.
+        return True
+    normalized = unicodedata.normalize("NFKC", text)
+    return any(pattern.search(normalized) for pattern in _INSTRUCTION_PATTERNS)
 
 
 # --------------------------------------------------------------------------
@@ -850,7 +862,7 @@ def validate(
     if component_entry is None:
         reasons.append(ValidationReason.UNKNOWN_COMPONENT.value)
 
-    symptom_class = parsed["symptom_class"]
+    symptom_class = normalize_component(parsed["symptom_class"])
     if symptom_class not in registry.symptom_classes:
         reasons.append(ValidationReason.UNKNOWN_SYMPTOM_CLASS.value)
 
@@ -871,6 +883,15 @@ def validate(
         suspected_cause["hypothesis"] = _INSTRUCTION_DROPPED_PLACEHOLDER
 
     if any(contains_topology_content(text) for text in (*symptom_facts, suspected_cause["hypothesis"])):
+        reasons.append(ValidationReason.TOPOLOGY_CONTENT_BLOCKED.value)
+
+    # evidence.refs are rendered into the Linear body, so they get the same
+    # deny-scans as free text — an IP/host/port-shaped "ref" is a topology
+    # leak, and an instruction-shaped one is smuggling (audit MAJOR, 2026-07-23).
+    if any(
+        contains_topology_content(ref) or contains_instruction_content(ref)
+        for ref in parsed["evidence"]["refs"]
+    ):
         reasons.append(ValidationReason.TOPOLOGY_CONTENT_BLOCKED.value)
 
     floor = severity_floor(parsed["impact"])

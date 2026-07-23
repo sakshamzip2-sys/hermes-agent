@@ -503,3 +503,25 @@ def test_concurrent_incident_file_no_lost_update(kanban_home):
     chain = [r for r in all_records if r.get("base_key") == seed_result["base_key"]]
     assert len(chain) == 3  # seed + two recurrences
     assert {r["recurrence_count"] for r in chain} == {0, 1, 2}
+
+
+def test_cap_ignores_resolved_records(kanban_home, monkeypatch):
+    """Audit MINOR 2026-07-23: the cap bounds OPEN chains; resolved incidents
+    in the 24h window no longer consume cap budget."""
+    # Two incidents filed then resolved out-of-band (coordinator-authored).
+    for symptom_class in ("http-5xx-rate", "crash-loop"):
+        task_id = _new_task()
+        _post_draft(task_id, _valid_record_dict(symptom_class=symptom_class))
+        code, result = _file(task_id, monkeypatch)
+        assert code == 0 and not result["escalate_human"]
+        resolved = _make_record(symptom_class=symptom_class, status="resolved")
+        _post_record_comment(task_id, resolved, author="eng-pipeline")
+
+    # Third filing for the same component: with both prior chains resolved,
+    # the cap must NOT escalate.
+    third = _new_task()
+    _post_draft(third, _valid_record_dict(symptom_class="latency-degradation"))
+    code, result = _file(third, monkeypatch)
+    assert code == 0
+    assert result["escalate_human"] is False
+    assert "CAP_REACHED_ESCALATE_HUMAN" not in result["reasons"]

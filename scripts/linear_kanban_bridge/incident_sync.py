@@ -509,6 +509,18 @@ def build_issue_title(record: ischema.IncidentRecord) -> str:
     return f"[{record.severity}] {record.component}: {record.symptom_class} — {sha8}"
 
 
+
+
+def _fence_safe(text: str) -> str:
+    """Render-side belt-and-braces for untrusted free text inside ```text fences.
+
+    The schema instruction-scan already drops backtick/heading-bearing text,
+    but records validated by older code (or any future scan gap) must still
+    not be able to break out of the fence (audit MAJOR, 2026-07-23).
+    """
+    return text.replace("`", "'")
+
+
 def build_issue_body(
     record: ischema.IncidentRecord,
     redacted: ischema.IncidentRecord,
@@ -530,14 +542,14 @@ def build_issue_body(
         "",
         f"Suspected cause (confidence: {redacted.suspected_cause.confidence}):",
         "```text",
-        redacted.suspected_cause.hypothesis,
+        _fence_safe(redacted.suspected_cause.hypothesis),
         "```",
     ]
     if redacted.symptom_facts:
         lines.append("")
         lines.append("Symptom facts:")
         for fact in redacted.symptom_facts:
-            lines.extend(["```text", fact, "```"])
+            lines.extend(["```text", _fence_safe(fact), "```"])
     lines.extend(
         [
             "",
@@ -635,7 +647,15 @@ def _create_issue(registry: Any, *, team_id: str, project: str, title: str, body
 
 
 def _update_issue_severity(registry: Any, *, issue_key: str, labels: list[str], priority: int) -> None:
-    bridge.mcp_call(registry, "mcp__linear__save_issue", {"id": issue_key, "labels": labels, "priority": priority})
+    try:
+        bridge.mcp_call(registry, "mcp__linear__save_issue", {"id": issue_key, "labels": labels, "priority": priority})
+    except Exception as exc:
+        # Same visibility-first fallback as _create_issue: a label-less
+        # workspace must not defer a severity ESCALATION behind retry backoff
+        # (audit MINOR, 2026-07-23) -- priority alone still escalates.
+        if not _is_label_resolution_error(exc):
+            raise
+        bridge.mcp_call(registry, "mcp__linear__save_issue", {"id": issue_key, "priority": priority})
 
 
 def _close_issue(registry: Any, *, issue_key: str) -> None:
@@ -753,7 +773,10 @@ def _process_non_sev4(ctx: SyncContext, raw: RawComment, record: ischema.Inciden
             raw.task_id,
             build_link_comment(incident_id=record.incident_id, issue_key=issue_key_out, issue_url=issue_url_out),
         )
-        return {"incident_id": record.incident_id, "action": action, "issue": issue_key_out, "escalated": escalated}
+        outcome = {"incident_id": record.incident_id, "action": action, "issue": issue_key_out, "escalated": escalated}
+        if isinstance(issue, dict) and issue.get("labels_missing"):
+            outcome["labels_missing"] = True
+        return outcome
     except Exception as exc:
         ratelimited = _is_ratelimited(exc)
         retry_count = int(row["retry_count"] or 0) + 1
