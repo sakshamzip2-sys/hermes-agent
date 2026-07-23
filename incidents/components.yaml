@@ -1,0 +1,72 @@
+# Closed registry — ops -> Linear incident intake (ADR-0004, hermes_cli/incident_schema.py).
+#
+# This file is the single source of truth for two closed enums used by
+# hermes_cli/incident_schema.py:
+#   - `component`: normalized (casefold + trim + internal-whitespace-to-dash,
+#     see incident_schema.normalize_component()) then looked up here. Unknown
+#     -> reject with reason UNKNOWN_COMPONENT. Never accept a free-typed
+#     component name — this registry is the ONLY source of valid values.
+#   - `symptom_class`: exact-match against the `symptom_classes` list below.
+#     Unknown -> reject with reason UNKNOWN_SYMPTOM_CLASS.
+#
+# Editing this file changes what incidents can be filed and where they route
+# in Linear (component -> linear_project is a hard, closed mapping — never
+# the prose classifier in scripts/linear_project_routing.py, per ADR-0004
+# panel finding, Dev-productivity reviewer BLOCKER). Treat additions here
+# with the same care as a schema migration: every `name` must be
+# canonical lowercase-kebab (regex: ^[a-z0-9]+(-[a-z0-9]+)*$), and every
+# `linear_project` must be one of the four values enumerated below — no
+# other project names are accepted, on purpose (prevents silent misrouting
+# to a default project the way the prose classifier does).
+#
+# components: list of {name, linear_project, description}
+#   name:          canonical lowercase-kebab identifier (unique).
+#   linear_project: one of "Workspace" | "Open Computer" | "Infrastructure" |
+#                    "OC Router" — the Linear project the incident issue is
+#                    filed into (scripts/linear_kanban_bridge/incident_sync.py
+#                    reads this mapping; it never falls back to a default).
+#   description:   human-readable, one line, shown nowhere but here and in
+#                    operator docs — never mirrored into Linear body text.
+components:
+  - name: gateway
+    linear_project: Open Computer
+    description: The Hermes gateway / messaging API surface (api_server, :8642).
+  - name: kanban-engine
+    linear_project: Workspace
+    description: The kanban board engine (kanban_db, task lifecycle, sidecar state).
+  - name: deploy-control
+    linear_project: Infrastructure
+    description: The signed-release / human-approval deploy pipeline.
+  - name: linear-bridge
+    linear_project: Workspace
+    description: scripts/linear_kanban_bridge — the kanban<->Linear sync process itself.
+  - name: frontend
+    linear_project: Workspace
+    description: The Onyx dashboard (workspace/, oc-onyx), served at /app.
+  - name: platform-api
+    linear_project: Infrastructure
+    description: oc-platform service-api (Hono on AWS App Runner) and its Workers.
+  - name: router
+    linear_project: OC Router
+    description: Model routing (oc-router) and provider fallback selection.
+  - name: vm-infra
+    linear_project: Infrastructure
+    description: Per-user Hetzner VM provisioning/lifecycle and host-level infra.
+  - name: monitoring
+    linear_project: Infrastructure
+    description: The external monitor (GitHub Actions + Cloudflare Worker) and its receipts.
+
+# symptom_classes: closed list of valid `symptom_class` values. Exact match
+# only (no normalization beyond what incident_schema.validate() already does
+# at the type level) — add new classes here before any worker can file an
+# incident using them.
+symptom_classes:
+  - health-endpoint-down
+  - http-5xx-rate
+  - crash-loop
+  - resource-exhaustion
+  - deploy-verify-failure
+  - monitor-receipt-failure
+  - latency-degradation
+  - data-integrity
+  - security-signal

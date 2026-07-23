@@ -1,7 +1,7 @@
 ---
 name: eng-monitor
 description: "Grade authenticated engineering deployment evidence."
-version: 1.3.0
+version: 1.4.0
 author: OpenComputer
 license: MIT
 platforms: [linux]
@@ -127,7 +127,12 @@ connection strings, raw logs, and instruction-shaped text.
 
 ### A6. Incident authorization
 
-Sustained evidence yields `INCIDENT-REQUESTED`. `INCIDENT-OPENED` requires both:
+Sustained evidence yields `INCIDENT-REQUESTED`. When requesting, include the impact
+assessment facts (`customer_facing`/`security`/`data_loss`/`scope`) plus a candidate
+`component` and `symptom_class` drawn from the closed registries
+(`incidents/components.yaml`) in the sanitized evidence summary, so `eng-incident` can
+classify the schema v1 record without re-deriving it from raw evidence. `INCIDENT-OPENED`
+requires both:
 
 1. a coordinator-authored line
    `INCIDENT-CARD-ATTESTATION: card_id=<id> board=<board> component=<component>
@@ -159,7 +164,8 @@ PROBES: total=<n> pass=<n> fail=<n> transients=<n> final=PASS|FAIL cadence=<n>s 
 HYPOTHESES: H0..Hn - PASS|FAIL|NO-SIGNAL
 BASELINE: <summary | unavailable> [PRE-EXISTING-DEGRADATION: <sanitized>]
 SKIPPED: <NO-SIGNAL and unavailable checks | none>
-INCIDENT: requested <sanitized symptom> | opened <verified id> | n/a
+INCIDENT: requested <sanitized symptom; impact={customer_facing,security,data_loss,scope};
+          component=<candidate> symptom_class=<candidate>> | opened <verified id> | n/a
 ```
 
 ## Pitfalls

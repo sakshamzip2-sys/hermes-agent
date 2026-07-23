@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_incident as ki
 from hermes_cli import kanban_swarm as ks
 from hermes_cli.profiles import get_active_profile_name
 
@@ -880,6 +881,17 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_gc.add_argument("--log-retention-days", type=int, default=30,
                       help="Delete worker log files older than N days (default: 30)")
 
+    # --- incident-file / incident-validate (ADR-0004: zero-data-argv; see
+    # hermes_cli/kanban_incident.py) ---
+    sub.add_parser(
+        "incident-file",
+        help="Atomically file the draft incident on this worker's own card (see HERMES_KANBAN_TASK)",
+    )
+    sub.add_parser(
+        "incident-validate",
+        help="Dry-run validate the draft incident on this worker's own card; writes nothing",
+    )
+
     # --- repair ---
     p_repair = sub.add_parser(
         "repair",
@@ -1023,6 +1035,8 @@ def kanban_command(args: argparse.Namespace) -> int:
             "specify":  _cmd_specify,
             "decompose":  _cmd_decompose,
             "gc":       _cmd_gc,
+            "incident-file":     ki.cmd_incident_file,
+            "incident-validate": ki.cmd_incident_validate,
         }
         handler = handlers.get(action)
         if not handler:

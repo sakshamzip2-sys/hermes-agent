@@ -1,8 +1,9 @@
 # Engineering Pipeline Operator Procedures
 
 Load this reference only when creating the fixed board graph, delivering signed release
-materials, or delivering an authenticated outside-monitor receipt. The coordinator must
-not execute the release or monitor procedures from an agent worker context.
+materials, delivering an authenticated outside-monitor receipt, or triaging a filed
+incident record (below). The coordinator must not execute the release or monitor
+procedures from an agent worker context.
 
 ## Fixed Eight-Card Board Graph
 
@@ -128,3 +129,51 @@ The monitor card remains sticky-blocked until authenticated outside-soak evidenc
 
 The monitor worker evaluates fixed evidence and may request an incident. It cannot probe,
 rewrite evidence, create an incident, or unblock itself.
+
+## Incident Triage and Linear Intake (ADR-0004)
+
+Load this section when `eng-incident` signals you. Its handoff carries the `incident_id`
+from B1.5's `oc kanban incident-file` call and the record's filed `severity` — do NOT
+re-derive severity yourself; route on what was filed.
+
+### Severity routing
+
+- **SEV1** — page immediately via the existing operator escalation channel (the same
+  Slack subscription used for `_WAKE_KIND` events) AND open the full incident-loop
+  pipeline chain (a fresh unassigned deploy-approval card, per the eng-pipeline skill's
+  "Incident loop"). Do not wait on Linear or further triage first.
+- **SEV2** — the Linear bridge mirrors a `[SEV2] <component>: <symptom_class> — <sha8>`
+  issue (below). You then triage: dispatch an APPROVED, signed, enabled entry from
+  `incidents/runbooks.yaml` (today: zero entries are enabled, so this route does not
+  exist in practice yet) or open the full pipeline chain.
+- **SEV3** — the bridge mirrors an issue; triage is bounded (same fix-chain machinery,
+  lower urgency, no page).
+- **SEV4** — the bridge suppresses individual issue creation and counts durably; at its
+  recurrence threshold (3 per component per sliding 24h) it opens ONE per-component
+  digest issue. Review the digest, not a per-incident stream.
+
+### The Linear bridge is a separate, coordinator-owned sync path
+
+`scripts/linear_kanban_bridge` incident mode runs independently of `sync_task`. Before
+any Linear write it independently RE-VALIDATES the record (schema + closed enums, forced
+redaction, the topology deny-scan, the `INCIDENT-CARD-ATTESTATION` on the card, and the
+per-component cap recomputed from board history) — it never trusts the card's
+`INCIDENT-DRAFT-V1`/`INCIDENT-RECORD-V1` markers as authority, only as UX. It then
+upserts a single display-only `LINEAR-ISSUE-LINK: incident_id=<id> issue=<KEY>
+url=<url> updated_utc=<UTC>` comment on the card; that comment is never read as input by
+any decision path.
+
+A Linear issue, its comments, its state, or its priority can NEVER trigger dispatch,
+approval, or deployment, and can never mark a monitor card complete — restated from
+`docs/engineering-pipeline.md`'s tracking-authority section. Linear is a human-visible
+mirror only.
+
+### What you review
+
+Periodically check the bridge's `escalate_human` flags (records that hit
+`CAP_REACHED_ESCALATE_HUMAN` at filing time) and any open SEV4 digest issues. Incident
+closure (`status=resolved`) is coordinator/human-only; no worker in either membrane may
+set it, and completing a Linear issue does not close the record. A runbook — even a
+future signed, enabled one — is never a path around the human deploy-approval gate: its
+action is bounded and pre-reviewed, and any redeploy it leads to still re-crosses the
+full pipeline and a fresh human gate.
