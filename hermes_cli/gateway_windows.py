@@ -1193,7 +1193,12 @@ def uninstall() -> None:
     script_path = get_task_script_path()
     vbs_script_path = script_path.with_suffix(".vbs")
     startup_entry = get_startup_entry_path()
-    legacy_startup_entry = _legacy_startup_entry_path()
+    try:
+        legacy_startup_entry = _legacy_startup_entry_path()
+    except RuntimeError:
+        # Service and recovery shells can lack the standard Windows home
+        # variables. Continue with every cleanup path we can resolve.
+        legacy_startup_entry = None
 
     scheduled_task_removed = False
     if is_task_registered():
@@ -1224,6 +1229,8 @@ def uninstall() -> None:
         (script_path, "Task script"),
         (vbs_script_path, "Task launcher"),
     ]:
+        if path is None:
+            continue
         try:
             path.unlink()
             print(f"✓ Removed {label}: {path}")

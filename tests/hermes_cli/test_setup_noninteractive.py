@@ -156,6 +156,6 @@ class TestNonInteractiveSetup:
         monkeypatch.setattr(main_mod, "cmd_setup", fake_cmd_setup)
         monkeypatch.setattr("sys.argv", ["hermes", "setup", "tts"])
 
-        main_mod.main()
+        main_mod._main_impl()
 
         assert received["section"] == "tts"

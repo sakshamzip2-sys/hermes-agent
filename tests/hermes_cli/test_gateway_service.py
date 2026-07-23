@@ -19,6 +19,14 @@ from gateway.restart import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _reset_launchd_domain_cache():
+    """Keep the process-scoped launchd probe cache isolated per test."""
+    gateway_cli._resolved_launchd_domain = None
+    yield
+    gateway_cli._resolved_launchd_domain = None
+
+
 class TestUserSystemdPrivateSocketPreflight:
     def test_preflight_accepts_private_socket_without_dbus_bus(self, monkeypatch):
         monkeypatch.setattr(gateway_cli, "_ensure_user_systemd_env", lambda: None)
@@ -238,6 +246,9 @@ class TestSystemdServiceRefresh:
             return True
 
         monkeypatch.setattr("gateway.run.start_gateway", fake_start_gateway)
+        monkeypatch.setattr(
+            "gateway.run._exit_after_graceful_shutdown", lambda _code: None
+        )
 
         gateway_cli.run_gateway()
 
@@ -886,6 +897,10 @@ class TestLaunchdServiceRecovery:
 
     def test_launchd_restart_self_requests_graceful_restart_without_kickstart(self, monkeypatch, capsys):
         calls = []
+
+        # Resolve the per-test launchd domain before forbidding subprocesses;
+        # the cache-isolation fixture intentionally clears this probe result.
+        gateway_cli._launchd_domain()
 
         monkeypatch.setattr(
             "gateway.status.get_running_pid",

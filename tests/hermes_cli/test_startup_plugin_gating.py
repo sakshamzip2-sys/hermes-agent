@@ -54,7 +54,7 @@ def _live_subcommand_names() -> set[str]:
         with patch.object(_main, "_plugin_cli_discovery_needed", return_value=False):
             with redirect_stdout(buf):
                 with pytest.raises(SystemExit):
-                    _main.main()
+                    _main._main_impl()
     finally:
         sys.argv = argv_backup
 

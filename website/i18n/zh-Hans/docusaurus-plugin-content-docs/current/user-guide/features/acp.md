@@ -36,7 +36,7 @@ OpenComputer 使用专为编辑器工作流设计的精选 `hermes-acp` 工具�
 正常安装 OpenComputer 后，添加 ACP 扩展：
 
 ```bash
-pip install -e '.[acp]'
+cd ~/.hermes/hermes-agent && uv pip install -e '.[acp]'
 ```
 
 这将安装 `agent-client-protocol` 依赖并启用：
@@ -124,7 +124,7 @@ opencomputer acp --setup-browser --yes     # 非交互式接受下载
 
 ### Zed
 
-Zed v0.221.x 及更新版本通过官方 ACP Registry 安装外部 agent。
+在 Zed 设置中将 Hermes 配置为自定义 agent 服务器：
 
 1. 打开 Agent 面板。
 2. 点击 **Add Agent**，或运行 `zed: acp registry` 命令。
@@ -149,6 +149,12 @@ Zed v0.221.x 及更新版本通过官方 ACP Registry 安装外部 agent。
   }
 }
 ```
+
+3. 启动新的 Hermes 外部 agent 线程。
+
+前提条件：
+
+- 先通过 `hermes model` 配置 Hermes provider 凭据，或在 `~/.hermes/.env` / `~/.hermes/config.yaml` 中设置。
 
 ### JetBrains
 

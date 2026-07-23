@@ -252,6 +252,17 @@ def _make_fake_mautrix():
 # ---------------------------------------------------------------------------
 
 class TestMatrixConfigLoading:
+    @pytest.fixture(autouse=True)
+    def _dependencies_available(self, monkeypatch):
+        """Keep config parsing independent from lazy SDK installation."""
+        from gateway.platform_registry import platform_registry
+        from hermes_cli.plugins import discover_plugins
+
+        discover_plugins()
+        entry = platform_registry.get("matrix")
+        assert entry is not None
+        monkeypatch.setattr(entry, "check_fn", lambda: True)
+
     def test_apply_env_overrides_with_access_token(self, monkeypatch):
         monkeypatch.setenv("MATRIX_ACCESS_TOKEN", "syt_abc123")
         monkeypatch.setenv("MATRIX_HOMESERVER", "https://matrix.example.org")

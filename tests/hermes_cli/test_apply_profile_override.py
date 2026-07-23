@@ -164,6 +164,21 @@ class TestApplyProfileOverrideHermesHomeGuard:
 
         assert os.environ.get("HERMES_HOME") is None
 
+    def test_invalid_active_profile_is_ignored(self, tmp_path, monkeypatch):
+        """A corrupted sticky profile must not prevent the CLI from starting."""
+        hermes_root = tmp_path / ".hermes"
+        hermes_root.mkdir(parents=True, exist_ok=True)
+
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.delenv("HERMES_HOME", raising=False)
+        monkeypatch.setattr(sys, "argv", ["hermes", "gateway", "start"])
+        (hermes_root / "active_profile").write_text("Invalid profile!")
+
+        from hermes_cli.main import _apply_profile_override
+        _apply_profile_override()
+
+        assert os.environ.get("HERMES_HOME") is None
+
     def test_subcommand_profile_flag_is_not_consumed(self, tmp_path, monkeypatch):
         """Command argv flags named --profile must stay with that command.
 

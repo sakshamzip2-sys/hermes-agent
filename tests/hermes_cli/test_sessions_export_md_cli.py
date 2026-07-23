@@ -47,7 +47,7 @@ def test_sessions_export_md_writes_single_session(monkeypatch, tmp_path, capsys)
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     output = capsys.readouterr().out
     files = list(tmp_path.glob("*.md"))
@@ -97,7 +97,7 @@ def test_sessions_export_md_reports_unknown_session(monkeypatch, tmp_path, capsy
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     output = capsys.readouterr().out
     assert "Session 'missing' not found." in output
@@ -134,7 +134,7 @@ def test_sessions_export_md_supports_qmd_format(monkeypatch, tmp_path, capsys):
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert len(list(tmp_path.glob("*.qmd"))) == 1
     assert "Exported 1 session" in capsys.readouterr().out
@@ -158,7 +158,7 @@ def test_sessions_export_md_rejects_stdout_target(monkeypatch, tmp_path, capsys)
         ["hermes", "sessions", "export", "--format", "md", "--session-id", "s1", "-"],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert "only supported with --format jsonl" in capsys.readouterr().out
 
@@ -177,7 +177,7 @@ def test_sessions_export_jsonl_requires_output_path(monkeypatch, capsys):
     monkeypatch.setattr(hermes_state, "SessionDB", lambda: FakeDB())
     monkeypatch.setattr(sys, "argv", ["hermes", "sessions", "export"])
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert "requires an output path" in capsys.readouterr().out
 
@@ -219,7 +219,7 @@ def test_sessions_export_md_bulk_dry_run_lists_candidates(monkeypatch, tmp_path,
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     output = capsys.readouterr().out
     assert "Would export 2 session(s)" in output
@@ -246,7 +246,7 @@ def test_sessions_export_md_bulk_requires_filter(monkeypatch, tmp_path, capsys):
         ["hermes", "sessions", "export", "--format", "md", str(tmp_path)],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert "Refusing bulk export without a filter" in capsys.readouterr().out
 
@@ -283,7 +283,7 @@ def test_sessions_export_md_bulk_writes_manifest(monkeypatch, tmp_path, capsys):
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert len(list(tmp_path.glob("*.md"))) == 2
     manifest = tmp_path / "manifest.jsonl"
@@ -318,7 +318,7 @@ def test_sessions_export_md_delete_after_verified_requires_yes(monkeypatch, tmp_
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert "requires --yes" in capsys.readouterr().out
 
@@ -361,7 +361,7 @@ def test_sessions_export_md_delete_after_verified_deletes_after_file_check(monke
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert captured == {"deleted": "s1"}
     assert len(list(tmp_path.glob("*.md"))) == 1
@@ -391,7 +391,7 @@ def test_sessions_export_md_accepts_duration_age_grammar(monkeypatch, tmp_path, 
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert "Would export 1 session(s)" in capsys.readouterr().out
 
@@ -422,7 +422,7 @@ def test_sessions_export_md_supports_extended_prune_filters(monkeypatch, tmp_pat
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert captured.get("model_like") == "sonnet"
     assert captured.get("min_messages") == 5
@@ -458,7 +458,7 @@ def test_sessions_export_jsonl_honors_filters(monkeypatch, tmp_path, capsys):
         ["hermes", "sessions", "export", "--source", "telegram", str(out)],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     lines = out.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
@@ -499,7 +499,7 @@ def test_sessions_export_redact_scrubs_secrets(monkeypatch, tmp_path):
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     text = next(tmp_path.glob("*.md")).read_text(encoding="utf-8")
     assert secret not in text
@@ -542,7 +542,7 @@ def test_sessions_export_trace_writes_claude_jsonl(monkeypatch, tmp_path, capsys
         ["hermes", "sessions", "export", "--format", "trace", "--session-id", "s1", str(out)],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert "Exported 1 session trace" in capsys.readouterr().out
     lines = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
@@ -566,7 +566,7 @@ def test_sessions_export_trace_stdout(monkeypatch, capsys):
         ["hermes", "sessions", "export", "--format", "trace", "--session-id", "s1", "-"],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert len(lines) == 2
@@ -596,7 +596,7 @@ def test_sessions_export_trace_upload_routes_to_uploader(monkeypatch, capsys):
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert captured["uploaded"] == "s1"
     assert captured["kwargs"]["private"] is False
@@ -619,6 +619,6 @@ def test_sessions_export_trace_only_flag_rejected(monkeypatch, capsys):
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert "--only user-prompts supports --format jsonl or md." in capsys.readouterr().out

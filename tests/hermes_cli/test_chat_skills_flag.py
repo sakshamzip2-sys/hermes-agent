@@ -17,7 +17,7 @@ def test_top_level_skills_flag_defaults_to_chat(monkeypatch):
         ["hermes", "-s", "hermes-agent-dev,github-auth"],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert captured == {
         "skills": ["hermes-agent-dev,github-auth"],
@@ -41,7 +41,7 @@ def test_chat_subcommand_accepts_skills_flag(monkeypatch):
         ["hermes", "chat", "-s", "github-auth", "-q", "hello"],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert captured == {
         "skills": ["github-auth"],
@@ -65,7 +65,7 @@ def test_chat_subcommand_accepts_image_flag(monkeypatch):
         ["hermes", "chat", "-q", "hello", "--image", "~/storage/shared/Pictures/cat.png"],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert captured == {
         "query": "hello",
@@ -91,7 +91,7 @@ def test_continue_worktree_and_skills_flags_work_together(monkeypatch):
         ["hermes", "-c", "-w", "-s", "hermes-agent-dev"],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert captured == {
         "continue_last": True,

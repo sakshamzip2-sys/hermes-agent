@@ -65,7 +65,9 @@ MULTIFILE_C = "nothing relevant here\n"
 @pytest.fixture
 def env(tmp_path):
     """A real LocalEnvironment rooted in a temp directory."""
-    return LocalEnvironment(cwd=str(tmp_path), timeout=15)
+    return LocalEnvironment(
+        cwd=str(tmp_path), timeout=15, trusted_startup_environment=True
+    )
 
 
 @pytest.fixture

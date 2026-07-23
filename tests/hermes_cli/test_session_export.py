@@ -186,7 +186,7 @@ def test_sessions_export_cli_prompt_only_stdout(monkeypatch, capsys):
         ["hermes", "sessions", "export", "-", "--session-id", "sess", "--only", "user-prompts"],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     output = capsys.readouterr().out
     records = [json.loads(line) for line in output.splitlines()]
@@ -234,7 +234,7 @@ def test_sessions_export_cli_prompt_only_markdown_file(monkeypatch, capsys, tmp_
         ],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert f"Exported 2 prompts to {output_path}" in capsys.readouterr().out
     content = output_path.read_text(encoding="utf-8")
@@ -261,6 +261,6 @@ def test_sessions_export_only_rejects_unsupported_format(monkeypatch, capsys):
         ["hermes", "sessions", "export", "-", "--format", "html", "--only", "user-prompts"],
     )
 
-    main_mod.main()
+    main_mod._main_impl()
 
     assert "--only user-prompts supports --format jsonl or md." in capsys.readouterr().out

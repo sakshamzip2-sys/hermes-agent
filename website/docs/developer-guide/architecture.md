@@ -217,7 +217,9 @@ Central tool registry (`tools/registry.py`) with 70+ registered tools across ~28
 
 ### Session Persistence
 
-SQLite-based session storage with FTS5 full-text search. Sessions have lineage tracking (parent/child across compressions), per-platform isolation, and atomic writes with contention handling.
+SQLite-based session storage with FTS5 full-text search. Sessions have lineage
+tracking for explicit branches and non-in-place compression, per-platform
+isolation, and atomic writes with contention handling.
 
 → [Session Storage](./session-storage.md)
 

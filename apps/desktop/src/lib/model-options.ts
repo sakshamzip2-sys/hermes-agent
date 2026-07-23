@@ -44,6 +44,12 @@ interface ModelOptionsRequest {
   sessionId?: null | string
 }
 
+export function modelOptionsQueryKey(profile: null | string | undefined, sessionId?: null | string) {
+  const profileKey = (profile ?? '').trim() || 'default'
+
+  return ['model-options', profileKey, sessionId || 'global'] as const
+}
+
 export function requestModelOptions({
   explicitOnly = false,
   gateway,
@@ -68,5 +74,8 @@ export function requestModelOptions({
     return gateway.request<ModelOptionsResponse>('model.options', params)
   }
 
-  return getGlobalModelOptions({ ...(explicitOnly ? { explicitOnly: true } : {}), ...(refresh ? { refresh: true } : {}) })
+  return getGlobalModelOptions({
+    ...(explicitOnly ? { explicitOnly: true } : {}),
+    ...(refresh ? { refresh: true } : {})
+  })
 }

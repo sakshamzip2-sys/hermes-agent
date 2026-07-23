@@ -169,6 +169,7 @@ def test_conversation_loop_halts_on_usd_cap(temp_spend_db, monkeypatch):
         should_review_memory=False,
         plugin_user_context=None,
         ext_prefetch_cache=None,
+        preflight_compression_blocked=False,
     )
     monkeypatch.setattr(cl, "build_turn_context", lambda *a, **k: ctx)
     monkeypatch.setattr(
@@ -230,6 +231,7 @@ def test_conversation_loop_under_cap_does_not_break_early(temp_spend_db, monkeyp
         should_review_memory=False,
         plugin_user_context=None,
         ext_prefetch_cache=None,
+        preflight_compression_blocked=False,
     )
     monkeypatch.setattr(cl, "build_turn_context", lambda *a, **k: ctx)
     monkeypatch.setattr(

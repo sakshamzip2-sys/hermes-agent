@@ -71,7 +71,9 @@ cannot override, via a system-level managed directory. See
 
 ## Environment Variable Substitution
 
-You can reference environment variables in `config.yaml` using `${VAR_NAME}` syntax:
+You can reference environment variables in `config.yaml` using either the
+legacy `${VAR_NAME}` syntax or the Cursor-style `${env:VAR_NAME}` SecretRef
+syntax:
 
 ```yaml
 auxiliary:
@@ -80,10 +82,14 @@ auxiliary:
     base_url: ${CUSTOM_VISION_URL}
 
 delegation:
-  api_key: ${DELEGATION_KEY}
+  api_key: ${env:DELEGATION_KEY}
 ```
 
-Multiple references in a single value work: `url: "${HOST}:${PORT}"`. If a referenced variable is not set, the placeholder is kept verbatim (`${UNDEFINED_VAR}` stays as-is). Only the `${VAR}` syntax is supported — bare `$VAR` is not expanded.
+Both forms resolve from the process environment after `~/.hermes/.env` is
+loaded. Multiple references in a single value work: `url:
+"${HOST}:${env:PORT}"`. If a referenced variable is not set, the placeholder
+is kept verbatim. Bare `$VAR` and non-environment SecretRef sources such as
+`${file:...}` or `${vault:...}` are not expanded in `config.yaml`.
 
 For AI provider setup (OpenRouter, Anthropic, Copilot, custom endpoints, self-hosted LLMs, fallback models, etc.), see [AI Providers](/integrations/providers).
 
@@ -744,9 +750,12 @@ All compression settings live in `config.yaml` (no environment variables).
 compression:
   enabled: true                                     # Toggle compression on/off
   threshold: 0.50                                   # Compress at this % of context limit
+  model_thresholds:                                 # Optional per-model threshold overrides
+    "glm-5.2": 0.80                                # Longest matching model substring wins
   target_ratio: 0.20                                # Fraction of threshold to preserve as recent tail
   protect_last_n: 20                                # Min recent messages to keep uncompressed
-  protect_first_n: 3                                # Non-system head messages pinned across compactions (0 = pin nothing)
+  protect_first_n: 3                                # Non-system head messages protected on the first compaction
+  max_attempts: 3                                   # Compression rounds per turn (valid 1-10)
   hygiene_hard_message_limit: 5000                  # Gateway safety valve — see below
 
 # The summarization model/provider is configured under auxiliary:
@@ -763,7 +772,22 @@ Older configs with `compression.summary_model`, `compression.summary_provider`, 
 
 `hygiene_hard_message_limit` is a gateway-only **pre-compression safety valve**. It exists to break a death spiral: when API calls keep disconnecting on an oversized session, the gateway never receives token-usage data, so the token-based threshold can't fire, so the transcript keeps growing and disconnects get worse. This count-based floor fires on message count alone (always known, regardless of API failures) to force compression and recover the session. Default `5000` — far above any normal session, including large-context (1M+) models doing thousands of short turns, which compress on the token threshold long before this. Raise it further for unusual platforms, lower it to force more aggressive compression. Editing this value on a running gateway takes effect on the next message (see below).
 
-`protect_first_n` controls how many **non-system** head messages are pinned across every compaction. Default `3` — the opening user/assistant exchange survives every summarizer pass so the original goal stays visible. On long-running rolling-compaction sessions where the opening turn is no longer relevant, set `protect_first_n: 0` to pin nothing but the system prompt + summary + tail. The system prompt itself is always preserved regardless of this setting.
+`model_thresholds` overrides the global threshold by model-name substring; the
+longest matching key wins. The small-context floor still applies: models below
+512K are raised to at least `0.75`.
+
+`protect_first_n` controls how many **non-system** head messages remain
+verbatim during the first compaction. Later compactions rely on the rolling
+summary and protect only the system prompt plus the recent tail, so old opening
+turns do not become permanent. Set it to `0` to skip the first-compaction head
+protection too. The system prompt itself is always preserved.
+
+`max_attempts` caps compression rounds within one turn. Values below `1` or
+invalid values fall back to `3`; values above `10` are capped at `10`.
+
+`threshold_tokens` sets an optional **absolute token cap** for the compression trigger. When set, compression fires at the lower of the ratio-based `threshold` and this absolute count — so compression never fires later than the user's preferred token number regardless of which model is active. This solves the problem where switching between models with different context windows (e.g. 1M → 400K) shifts the absolute trigger point. The cap is clamped to the model's context length, so setting it higher than the model supports is safe — the ratio-based threshold is used instead. Default `null` (disabled — ratio-based threshold only). The cap survives model switches and fallback activations.
+
+`idle_compact_after_seconds` is an **opt-in, time-based** trigger that complements the size-based `threshold`. Default `0` (disabled). When set above 0, a session that resumes after at least that many seconds of inactivity compacts its accumulated history up front, before the first reply — so a long-lived thread (e.g. a Telegram conversation you come back to hours later) doesn't re-read its full stale context on every subsequent turn. It never fires when the context is already at or below the post-compression target (`threshold × target_ratio`), and it honors the same failure-cooldown, anti-thrash, and per-session lock guards as every automatic compaction. Example: `idle_compact_after_seconds: 1800` compacts after 30 minutes idle.
 
 :::tip Gateway hot-reload of compression and context length
 As of recent releases, editing `model.context_length` or any `compression.*` key in `config.yaml` on a running gateway takes effect on the next message — no gateway restart, no `/reset`, no session rotation required. The cached-agent signature includes these keys, so the gateway transparently rebuilds the agent when it sees a change. API keys and tool/skill config still require the usual reload paths.
@@ -1767,7 +1791,7 @@ quick_commands:
     command: df -h /
   update:
     type: exec
-    command: cd ~/.hermes/hermes-agent && git pull && pip install -e .
+    command: cd ~/.hermes/hermes-agent && git pull && uv pip install -e .
   gpu:
     type: exec
     command: nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total --format=csv,noheader
