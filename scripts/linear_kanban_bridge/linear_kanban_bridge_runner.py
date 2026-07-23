@@ -27,6 +27,13 @@ except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from linear_project_routing import LinearProjectDecision, route_linear_project
 
+# NOTE: incident_sync is imported lazily inside run() (not here at module
+# scope) because incident_sync.py itself imports THIS module (it reuses this
+# module's Linear MCP call machinery, see its module docstring) -- importing
+# it eagerly at module scope would make the two files circularly import each
+# other while still mid-definition. By the time run() executes, this
+# module's own definitions are complete, so the lazy import is safe.
+
 
 KANBAN_TO_LINEAR_STATE = {
     "triage": "Backlog",
@@ -1350,6 +1357,28 @@ def run(args: argparse.Namespace) -> int:
         details["linear_marker_verified"] = marker_verified
         details["linear_team_verified"] = team_verified
         details["linear_project_verified"] = project_verified
+
+        # Incident intake (ADR-0004): a SEPARATE sync path with its own state
+        # machine (pending|created|updated|failed|skipped). Never allowed to
+        # fail the main visibility-mirror run above it. Lazy import: see the
+        # NOTE near the top of this file.
+        try:
+            try:
+                import incident_sync
+            except ModuleNotFoundError:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import incident_sync
+            details["incident_sync"] = incident_sync.run_incident_sync(
+                registry,
+                sidecar,
+                board=args.board,
+                team=team,
+                team_id=str(team.get("id") or team.get("key") or team.get("name")),
+                run_id=args.run_id,
+            )
+        except Exception as exc:
+            details["incident_sync_error"] = redact(str(exc))
+
         write_proof_items = [
             item
             for item in proven_items

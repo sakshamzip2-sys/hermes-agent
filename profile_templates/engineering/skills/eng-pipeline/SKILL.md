@@ -106,6 +106,34 @@ After human approval, load `references/operator-procedures.md` and hand its rele
 to a trusted operator outside every agent membrane. After deployment, load its monitor
 section. The coordinator verifies receipts; it never signs, stages, unblocks, or probes.
 
+## Coordinator incident triage (severity routing, ADR-0004)
+
+`eng-incident` files a schema v1 record via `oc kanban incident-file` (B1.5) before it
+signals you; its handoff also carries the sanitized spec. Route by the filed `severity` —
+load `references/operator-procedures.md` for the exact routing steps:
+
+| Severity | Route |
+|----------|-------|
+| SEV1 | Immediate human escalation via the operator channel + the full pipeline chain (the incident loop below); do not wait on triage. |
+| SEV2 | A Linear issue (via the bridge, below) + coordinator triage: an APPROVED allowlisted runbook (`incidents/runbooks.yaml`, only signed+enabled entries — currently ZERO enabled, so this route is dormant until one ships) or the full pipeline chain. |
+| SEV3 | A Linear issue + bounded triage: same fix-chain machinery, lower urgency. |
+| SEV4 | Recorded and suppressed from individual issue creation until the bridge's recurrence threshold; review the periodic per-component digest issue instead of a stream of SEV4 issues. |
+
+Unsure severity is never yours to lower — the classifier already defaults to higher, and
+the filed record binds it; you route on what was filed, you do not re-grade it.
+
+**The Linear bridge (`scripts/linear_kanban_bridge` incident mode) is coordinator-owned.**
+It independently RE-VALIDATES every record from engine facts before mirroring — it never
+trusts the card's `INCIDENT-DRAFT-V1`/`INCIDENT-RECORD-V1` markers as authority. Linear is
+visibility-only: a Linear issue, comment, or state change can never trigger dispatch,
+approval, or deploy (`docs/engineering-pipeline.md`). You periodically review
+`escalate_human` flags and SEV4 digest issues the bridge surfaces.
+
+**Incident closure** (`status=resolved`) is coordinator/human-only — no worker in either
+membrane may set it. **A runbook is never a path around the human deploy-approval gate**:
+even an enabled, signed runbook only performs a bounded, pre-reviewed static-argv action;
+any redeploy it triggers still re-crosses the full pipeline and a fresh human gate.
+
 ## Pitfalls
 ### The three bounded loops (never say "keep going" without a cap)
 
@@ -134,10 +162,11 @@ section. The coordinator verifies receipts; it never signs, stages, unblocks, or
    verify the postcondition. Then repeat the full prepare/sign/v3-token/receipt/operator-
    unblock lifecycle and authenticated monitor-receipt lifecycle; approval alone remains
    insufficient on every redeploy. Cap:
-   **2 incident chains per component per 24h**, tracked on the board-root blackboard
-   (`{component: count, window_start}`). The 3rd incident on the same component in 24h
-   opens no new pipeline: create an unassigned escalation card with the full history and
-   wake the human.
+   **2 incident chains per component per 24h**, now engine-enforced by `oc kanban
+   incident-file` (ADR-0004; `CAP_REACHED_ESCALATE_HUMAN` in its output) rather than a
+   board-root blackboard you track by hand. The 3rd incident on the same component in
+   24h opens no new pipeline: create an unassigned escalation card with the full history
+   and wake the human.
 
 ## Durable engineering lessons (coordinator-owned write path)
 
