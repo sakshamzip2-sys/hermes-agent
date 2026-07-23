@@ -135,3 +135,75 @@ def test_default_board_parent_home_is_never_relaxed(tmp_path, monkeypatch):
     kanban_db._relax_kanban_perms_for_isolation(str(db))
     # the db file itself may be relaxed, but the HOME parent dir must NOT be chowned
     assert str(home) not in chowned
+
+
+# ---------------------------------------------------------------------------
+# Hardened deploy-approval board opt-out (durable fix for the UNSAFE_APPROVAL_DB
+# collision: the gateway re-widened boards to 2770/0660 every 60s, undoing the
+# pre-gate hardening eng_deploy.sh requires). A board carrying the marker file
+# stays owner-only root and is NEVER widened, even under worker isolation.
+# ---------------------------------------------------------------------------
+
+
+def _make_board(tmp_path, slug="eng-release", hardened=False):
+    board = tmp_path / "kanban" / "boards" / slug
+    board.mkdir(parents=True)
+    db = board / "kanban.db"
+    db.write_bytes(b"x")
+    if hardened:
+        (board / kanban_db._HARDENED_BOARD_MARKER).write_text("")
+    return board, db
+
+
+def test_board_is_hardened_only_with_marker(tmp_path):
+    board, db = _make_board(tmp_path, hardened=False)
+    assert kanban_db._board_is_hardened(str(db)) is False
+    (board / kanban_db._HARDENED_BOARD_MARKER).write_text("")
+    assert kanban_db._board_is_hardened(str(db)) is True
+
+
+def test_default_board_is_never_hardened(tmp_path):
+    """The default board (db directly in HERMES_HOME, not under boards/) can never
+    be classified hardened even if a stray marker exists next to it."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    db = home / "kanban.db"
+    db.write_bytes(b"x")
+    (home / kanban_db._HARDENED_BOARD_MARKER).write_text("")
+    assert kanban_db._board_is_hardened(str(db)) is False
+
+
+def test_hardened_board_relax_is_noop_even_under_isolation(tmp_path, monkeypatch):
+    """With worker isolation configured, a NON-hardened board would be widened to
+    2770/0660. A hardened board must short-circuit _relax with zero chown/chmod."""
+    _reset_cache()
+    monkeypatch.setattr(
+        "hermes_cli.config.load_config",
+        lambda: {"kanban": {"worker_uid_map": {"engineering": "ocworker"}}},
+        raising=False,
+    )
+    monkeypatch.setattr("pwd.getpwnam", lambda u: mock.Mock(pw_gid=987), raising=False)
+    assert kanban_db._kanban_worker_group_gid() == 987
+
+    _board, db = _make_board(tmp_path, hardened=True)
+    with mock.patch("os.chown") as chown, mock.patch("pathlib.Path.chmod") as chmod:
+        kanban_db._relax_kanban_perms_for_isolation(str(db))
+    chown.assert_not_called()
+    chmod.assert_not_called()
+
+
+def test_harden_board_dir_and_db_sets_owner_only(tmp_path, monkeypatch):
+    """_harden_board_dir_and_db forces 0600 on the db and 0700 on the board dir."""
+    board, db = _make_board(tmp_path, hardened=True)
+    (board / "kanban.db-wal").write_bytes(b"y")
+
+    chmodded: list[tuple[str, str]] = []
+    monkeypatch.setattr(Path, "chmod", lambda self, m: chmodded.append((str(self), oct(m))))
+
+    kanban_db._harden_board_dir_and_db(str(db))
+
+    assert (str(db), oct(0o600)) in chmodded
+    assert (str(board / "kanban.db-wal"), oct(0o600)) in chmodded
+    assert (str(board), oct(0o700)) in chmodded
+    # never a group-writable mode on a hardened board
+    assert not any(m in (oct(0o2770), oct(0o660)) for _, m in chmodded)

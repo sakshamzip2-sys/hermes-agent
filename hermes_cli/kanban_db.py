@@ -1825,7 +1825,14 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
     # 0660 — keeps the file from ever flashing owner-only mid-connect, which a
     # separate worker process could otherwise hit. No-op-safe (best effort).
     try:
-        if _kanban_worker_group_gid() is None:
+        if _board_is_hardened(path):
+            # A board explicitly marked hardened (e.g. a deploy-approval board)
+            # must stay owner-only root even when worker isolation is globally
+            # configured, so eng_deploy.sh's non-group-writable approval-DB gate
+            # survives the dispatcher's periodic reconcile instead of being
+            # re-widened to 0660/2770 every tick. Never relax it.
+            _harden_board_dir_and_db(path)
+        elif _kanban_worker_group_gid() is None:
             from hermes_state import tighten_db_permissions
             tighten_db_permissions(path)
         else:
@@ -1865,6 +1872,46 @@ def _kanban_worker_group_gid() -> Optional[int]:
     return None if gid < 0 else gid
 
 
+# Marker file that opts a per-board directory out of worker-group widening and
+# keeps it owner-only root (0700 dir / 0600 db). Dropped into a board dir by the
+# deploy flow so a deploy-approval board satisfies eng_deploy.sh's
+# UNSAFE_APPROVAL_DB gate (no group/other write on any path component) and is not
+# re-widened by the dispatcher's periodic reconcile. Ordinary worker boards never
+# carry it, so their isolation behavior is unchanged.
+_HARDENED_BOARD_MARKER = ".hardened-approval-board"
+
+
+def _board_is_hardened(path) -> bool:
+    """True iff ``path``'s board directory (``…/kanban/boards/<slug>/``) is marked
+    hardened. Only genuine per-board dirs qualify; the default board (db directly
+    in HERMES_HOME) and any error resolve to False (unchanged legacy behavior)."""
+    try:
+        from pathlib import Path as _Path
+
+        parent = _Path(path).parent
+        if not parent.name or parent.parent.name != "boards":
+            return False
+        return (parent / _HARDENED_BOARD_MARKER).exists()
+    except Exception:
+        return False
+
+
+def _harden_board_dir_and_db(path) -> None:
+    """Force owner-only root on a hardened board: 0600 on the db + WAL/SHM and
+    0700 on the per-board dir. Best-effort and idempotent; a non-root caller simply
+    fails the chmod. Only touches a genuine ``…/kanban/boards/<slug>/`` dir."""
+    from hermes_state import tighten_db_permissions
+    from pathlib import Path as _Path
+
+    tighten_db_permissions(path)
+    parent = _Path(path).parent
+    try:
+        if parent.name and parent.parent.name == "boards":
+            parent.chmod(0o700)
+    except OSError:
+        pass
+
+
 def _relax_kanban_perms_for_isolation(path) -> None:
     """Re-grant the isolated worker's group rw on a board db + WAL/SHM (and, for a
     real per-board dir, group-write + setgid on the dir so the worker can create
@@ -1874,6 +1921,9 @@ def _relax_kanban_perms_for_isolation(path) -> None:
     grant that root's connects maintain. Scope guard: the parent dir is only
     relaxed for ``kanban/boards/<slug>/`` — NEVER the top-level home (the default
     board's db lives directly in HERMES_HOME and its parent must stay private)."""
+    # A hardened (deploy-approval) board is never widened, even under isolation.
+    if _board_is_hardened(path):
+        return
     gid = _kanban_worker_group_gid()
     if gid is None:
         return
