@@ -1681,10 +1681,24 @@ def _precompile_release_bytecode(release_python: Path, final_release: Path) -> N
     ``checked-hash`` invalidation embeds the source hash so a healthy runtime
     never rewrites them. Vendored files that do not compile are skipped: an
     uncompilable module cannot produce runtime bytecode either.
+
+    The bulk ``compileall`` pass is fast but its exit status conflates a
+    tolerable vendored ``SyntaxError`` with an environmental failure (OOM,
+    interrupt, transient FS error) that would silently leave a *compilable*
+    module without a ``.pyc``. Because the gateway runs as root — which bypasses
+    the sealed tree's read-only mode — a single such miss lets a first-boot
+    import write bytecode and re-arm the self-invalidation. A reconciliation
+    pass therefore proves completeness: every ``.py`` must end with a matching
+    ``.pyc``, except those that genuinely fail to compile; any other gap raises
+    and fails the deploy.
     """
     library_root = final_release / "lib"
     if not library_root.is_dir():
         raise RuntimeError("release library tree is missing before bytecode compilation")
+    compile_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONNOUSERSITE": "1",
+    }
     subprocess.run(
         [
             os.fspath(release_python),
@@ -1700,8 +1714,51 @@ def _precompile_release_bytecode(release_python: Path, final_release: Path) -> N
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONNOUSERSITE": "1"},
+        env=compile_env,
     )
+    # Completeness reconciliation: heal any compilable module the bulk pass
+    # missed, tolerate only genuine SyntaxError, and fail on anything else.
+    reconcile = (
+        "import sys, pathlib, py_compile\n"
+        "from importlib.util import cache_from_source\n"
+        "from py_compile import PycInvalidationMode, PyCompileError\n"
+        "root = pathlib.Path(sys.argv[1])\n"
+        "healed = tolerated = 0\n"
+        "failures = []\n"
+        "for src in root.rglob('*.py'):\n"
+        "    try:\n"
+        "        cache = pathlib.Path(cache_from_source(str(src)))\n"
+        "    except (NotImplementedError, ValueError):\n"
+        "        continue\n"
+        "    if cache.exists():\n"
+        "        continue\n"
+        "    try:\n"
+        "        py_compile.compile(str(src), doraise=True, quiet=1,\n"
+        "            invalidation_mode=PycInvalidationMode.CHECKED_HASH)\n"
+        "        healed += 1\n"
+        "    except PyCompileError:\n"
+        "        tolerated += 1\n"
+        "    except Exception as exc:\n"
+        "        failures.append('%s: %s: %s' % (src, type(exc).__name__, exc))\n"
+        "if failures:\n"
+        "    sys.stderr.write('\\n'.join(failures))\n"
+        "    sys.exit(3)\n"
+    )
+    result = subprocess.run(
+        [os.fspath(release_python), "-I", "-c", reconcile, os.fspath(library_root)],
+        check=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=compile_env,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip()
+        raise RuntimeError(
+            "release bytecode precompilation is incomplete; "
+            f"a first-boot import could self-invalidate the sealed tree: {detail}"
+        )
 
 
 def _entrypoint_is_bound(entrypoint: Path, python: Path) -> bool:
