@@ -32,6 +32,19 @@ Every engineering request uses the same parent-linked Kanban graph:
 signal and a fresh bounded chain from planning. It uses a new branch, a revised spec when scope
 changes, and a new human gate. A spent approval is never reused.
 
+`eng-incident` builds the signal as a versioned, closed-enum **incident record (schema v1**,
+`hermes_cli/incident_schema.py`; ADR-0004) — `component` and `symptom_class` are validated
+against the closed registry `incidents/components.yaml`, severity is `SEV1`-`SEV4` bound to a
+computed floor from structured impact facts, and free text is capped, redacted, and scanned for
+injected/topology content. Filing is **engine-enforced**: the worker posts a draft on its own
+card and runs `oc kanban incident-validate` (dry-run) then `oc kanban incident-file`
+(`hermes_cli/kanban_incident.py`) — a single atomic transaction that validates, redacts, hashes,
+enforces the per-component cap, and writes the final record. Ops can never set the record's
+`status` to `resolved`; closure authority is the coordinator/human. A separate,
+**coordinator-owned Linear intake** (`scripts/linear_kanban_bridge` incident mode) independently
+re-validates each filed record from engine facts — never trusting the card's markers as
+authority — and mirrors it into a routed Linear issue for human visibility.
+
 ## Tracking authority
 
 - The canonical Kanban database (`hermes_cli/kanban_db.py` and `kanban_swarm.py`) is the
@@ -42,6 +55,13 @@ changes, and a new human gate. A spent approval is never reused.
   state or direct Linear API writes as pipeline authority.
 - One request maps to one branch and one worktree. Incident tracking cards do not get a branch;
   only the fresh remediation chain does.
+- **Incident Linear intake** is a separate, coordinator-owned sync path
+  (`scripts/linear_kanban_bridge` incident mode; ADR-0004), distinct from the generic
+  status-keyed task mirror. It independently re-derives schema, redaction, the topology
+  deny-scan, and the per-component cap before every write, and upserts a single display-only
+  `LINEAR-ISSUE-LINK` comment on the card that no decision path ever reads as input. The same
+  rule applies: Linear state does not authorize dispatch, approval, deployment, or monitor
+  completion.
 
 ## Where it runs
 
@@ -154,13 +174,18 @@ health evidence, and monitor evidence from the actual Maya run.
 
 ## Known hardening gaps
 
-1. **Engine-enforced incident cap.** The two-incident-per-component-per-24-hour cap is derived from
-   board state but is still enforced by skill protocol rather than a Kanban engine primitive.
+1. **CLOSED — Engine-enforced incident cap.** The two-incident-per-component-per-24-hour cap is
+   now enforced by engine code, not skill protocol: `hermes_cli/kanban_incident.py`'s
+   `incident-file` verb performs a single `BEGIN IMMEDIATE` validate → redact → hash →
+   file-if-under-cap transaction and reports `CAP_REACHED_ESCALATE_HUMAN` when the cap is hit.
+   See ADR-0004 ("Atomic filing verb").
 2. **Engine-enforced monitor close.** The monitor protocol requires an authenticated immutable
    receipt, but card completion is not yet structurally gated by the Kanban engine on that bundle.
-3. **Structural untrusted-input boundary.** The skills and deploy backstops treat incident text as
-   untrusted, but the coordinator is not yet limited in engine code to a small enumerated incident
-   schema.
+3. **CLOSED — Structural untrusted-input boundary.** The coordinator is now limited in engine code
+   to a small enumerated incident schema: `hermes_cli/incident_schema.py` (schema v1) closes
+   `component` and `symptom_class` to the registry in `incidents/components.yaml`, bounds and
+   redacts all free text, and fail-closed scans it for injected/topology content before any
+   record is filed by `hermes_cli/kanban_incident.py`. See ADR-0004 ("Incident schema v1").
 4. **External scheduler cadence.** An outside monitor may be configured with a five-minute GitHub
    Actions cron, but observed scheduler delays mean that configuration must not be described as an
    actual five-minute run guarantee. Alerting and dead-man coverage still require operational

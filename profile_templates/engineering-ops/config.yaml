@@ -129,6 +129,11 @@ permissions:
     # The installer derives its exact profile and approval from the current card's
     # canonical direct parent. Never widen this to agent_install.sh*.
     - Bash(/opt/opencomputer/deploy-control/agent_install.sh)
+    # Ops-Linear incident intake (ADR-0004). Both are zero-argument by design: the
+    # draft/record payload rides the invoking worker's own kanban card comment, never
+    # argv, so there is nothing to widen or template here.
+    - Bash(oc kanban incident-validate)
+    - Bash(oc kanban incident-file)
   deny:
     # Human deploy gate — defense in depth (primary locks are the unassigned card +
     # the CLI-layer ownership guard in hermes_cli/kanban.py). Wildcards catch the

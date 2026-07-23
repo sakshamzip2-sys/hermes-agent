@@ -591,6 +591,44 @@ def test_ops_allowlists_exactly_one_deploy_launcher_and_eng_does_not():
     assert not any("eng_deploy" in a for a in eng_allow), "engineering (pre-deploy) must NOT allow the deploy script"
 
 
+def test_ops_allowlists_exactly_the_two_zero_arg_incident_cli_verbs():
+    """ADR-0004: the incident-filing CLI allow entries must be the literal zero-argument
+    forms — no wildcards, no argument templating — since the payload rides the card's own
+    INCIDENT-DRAFT-V1 comment, never argv."""
+    ops = yaml.safe_load(OPS_CONFIG.read_text(encoding="utf-8"))
+    allow = (ops.get("permissions") or {}).get("allow") or []
+    incident_rules = [a for a in allow if "incident" in a]
+    assert sorted(incident_rules) == sorted(
+        ["Bash(oc kanban incident-validate)", "Bash(oc kanban incident-file)"]
+    ), f"engineering-ops must allow exactly the two zero-argument incident CLI verbs, got {allow}"
+    for rule in incident_rules:
+        assert "*" not in rule, f"incident CLI allow rule must not be a wildcard: {rule!r}"
+
+    # The addition is two more allowlisted terminal commands, not a new toolset — the
+    # membrane's toolset stays byte-identical.
+    assert ops["platform_toolsets"]["cli"] == ["terminal", "no_mcp"]
+
+
+def test_ops_deny_rules_unchanged_by_incident_intake():
+    """The two new incident allow entries (ADR-0004) must not have touched any deny
+    rule — deny > allow still holds and the human-gate/destructive-git denies are exactly
+    what they were before the incident-intake work."""
+    ops = yaml.safe_load(OPS_CONFIG.read_text(encoding="utf-8"))
+    deny = (ops.get("permissions") or {}).get("deny") or []
+    assert deny == [
+        "Bash(*kanban*complete*)",
+        "Bash(*kanban*unblock*)",
+        "Bash(*kanban_db*)",
+        "kanban_unblock",
+        "Bash(*push*--force*)",
+        "Bash(*push*-f *)",
+        "Bash(*reset*--hard*)",
+        "Bash(*rm*-rf*)",
+        "Bash(*rm *-r *-f*)",
+        "Bash(*git clean*-fd*)",
+    ]
+
+
 def test_ops_terminal_is_approval_gated_except_reviewed_entrypoints():
     import tools.permission_rules as pr
 
