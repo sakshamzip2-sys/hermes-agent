@@ -1619,6 +1619,38 @@ def test_test_activation_refuses_filesystem_root_boundary(tmp_path: Path) -> Non
         release._activate_for_test(args)
 
 
+def test_precompile_release_bytecode_covers_every_importable_module(
+    tmp_path: Path,
+) -> None:
+    site = tmp_path / "lib" / "python3.11" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "_virtualenv.py").write_text("VALUE = 1\n", encoding="ascii")
+    nested = site / "pkg"
+    nested.mkdir()
+    (nested / "__init__.py").write_text("VALUE = 2\n", encoding="ascii")
+
+    release._precompile_release_bytecode(Path(sys.executable), tmp_path)
+
+    tag = sys.implementation.cache_tag
+    assert (site / "__pycache__" / f"_virtualenv.{tag}.pyc").is_file()
+    assert (nested / "__pycache__" / f"__init__.{tag}.pyc").is_file()
+
+
+def test_precompile_release_bytecode_tolerates_uncompilable_vendored_files(
+    tmp_path: Path,
+) -> None:
+    site = tmp_path / "lib" / "python3.11" / "site-packages"
+    site.mkdir(parents=True)
+    (site / "broken.py").write_text("def broken(:\n", encoding="ascii")
+    (site / "fine.py").write_text("VALUE = 3\n", encoding="ascii")
+
+    release._precompile_release_bytecode(Path(sys.executable), tmp_path)
+
+    tag = sys.implementation.cache_tag
+    assert (site / "__pycache__" / f"fine.{tag}.pyc").is_file()
+    assert not (site / "__pycache__" / f"broken.{tag}.pyc").exists()
+
+
 def _write_legacy_manifest(release_dir: Path, commit: str) -> None:
     payload = {
         "artifact_basename": "hermes_agent-0.18.8-py3-none-any.whl",
