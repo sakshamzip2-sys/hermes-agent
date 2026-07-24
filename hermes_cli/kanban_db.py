@@ -8488,6 +8488,25 @@ def has_spawnable_review(conn: sqlite3.Connection) -> bool:
     return False
 
 
+_WORKER_UID_MAP_CHECKED = False
+
+
+def _validate_worker_uid_map_once() -> None:
+    """One-time, root-only fail-closed check that ``worker_uid_map`` isn't wholly phantom.
+
+    Runs at the first dispatcher tick on a ROOT dispatcher (the only place isolation is
+    real). A non-root dispatcher (dev/test) cannot drop privileges anyway, so this is a
+    strict no-op there — keeping every existing non-root dispatch test unaffected.
+    """
+    global _WORKER_UID_MAP_CHECKED
+    if _WORKER_UID_MAP_CHECKED:
+        return
+    if getattr(os, "geteuid", lambda: -1)() != 0:
+        return
+    _WORKER_UID_MAP_CHECKED = True
+    assert_worker_uid_map_profiles()
+
+
 def dispatch_once(
     conn: sqlite3.Connection,
     *,
@@ -8517,6 +8536,7 @@ def dispatch_once(
     boards tick in parallel. See :func:`_dispatch_tick_lock` for the
     cross-process / cross-platform mechanics.
     """
+    _validate_worker_uid_map_once()
     try:
         db_path = kanban_db_path(board=board)
     except Exception:
@@ -10424,6 +10444,73 @@ def list_profiles_on_disk() -> list[str]:
             pass
 
     return sorted(names)
+
+
+def check_worker_uid_map_profiles(kanban_cfg=None) -> list[str]:
+    """Return ``worker_uid_map`` keys that do NOT name an installed on-disk profile.
+
+    A key that matches no real profile is dead config: it can never match a dispatched
+    worker, so the isolation the operator intended silently applies to nobody. The real
+    incident this catches: ``worker_uid_map: {swe-oc: ocworker}`` — ``swe-oc`` is not a
+    profile, so every untrusted stage (``engineering`` runs claude/codex on manufactured
+    personas) keeps the ROOT dispatcher uid, indistinguishable from a deliberately-empty
+    map (P1, 2026-07-24 review).
+
+    Pure and side-effect-free. Returns ``[]`` when the map is empty/malformed, or when
+    real profiles cannot be enumerated (so it never reports a false positive from an
+    enumeration failure).
+    """
+    if kanban_cfg is None:
+        try:
+            from hermes_cli.config import load_config
+
+            kanban_cfg = (load_config().get("kanban") or {})
+        except Exception:
+            return []
+    uid_map = (kanban_cfg or {}).get("worker_uid_map") or {}
+    if not isinstance(uid_map, dict) or not uid_map:
+        return []
+    try:
+        real_profiles = set(list_profiles_on_disk())
+    except Exception:
+        real_profiles = set()
+    if not real_profiles:
+        return []
+    return sorted(k for k in uid_map if k not in real_profiles)
+
+
+def assert_worker_uid_map_profiles(kanban_cfg=None) -> None:
+    """Fail CLOSED at dispatcher startup if the WHOLE ``worker_uid_map`` is phantom.
+
+    Only raises when EVERY key is a non-profile (the `swe-oc` shape) — i.e. the intended
+    isolation applies to no one and untrusted stages run as root. A partially-mistyped map
+    (some keys real) still isolates the real ones, so it is logged, not fatal. Enumeration
+    trouble or an empty map is a no-op. Call once, on a root dispatcher, before spawning.
+    """
+    uid_map = ((kanban_cfg or {}).get("worker_uid_map") or {}) if kanban_cfg is not None else None
+    problems = check_worker_uid_map_profiles(kanban_cfg)
+    if not problems:
+        return
+    if uid_map is None:
+        try:
+            from hermes_cli.config import load_config
+
+            uid_map = (load_config().get("kanban") or {}).get("worker_uid_map") or {}
+        except Exception:
+            uid_map = {}
+    all_phantom = isinstance(uid_map, dict) and bool(uid_map) and len(problems) == len(uid_map)
+    if all_phantom:
+        raise RuntimeError(
+            "kanban worker_uid_map has NO key that names an installed profile "
+            f"(keys={problems!r}); the intended worker isolation applies to nobody, so "
+            "every untrusted stage would run as the root dispatcher uid. Refusing to "
+            "dispatch (fail-closed). Fix the profile name(s) in config.yaml worker_uid_map."
+        )
+    _log.error(
+        "SECURITY: kanban worker_uid_map keys %r do not name installed profiles and "
+        "isolate no one; those stages run as root. Fix config.yaml worker_uid_map.",
+        problems,
+    )
 
 
 def known_assignees(conn: sqlite3.Connection) -> list[dict]:

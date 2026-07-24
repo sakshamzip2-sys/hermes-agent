@@ -155,6 +155,21 @@ permissions:
     - Bash(*rm*-rf*)
     - Bash(*rm *-r *-f*)
     - Bash(*git clean*-fd*)
+    # SECURITY (P1, 2026-07-24 review): this UNTRUSTED build/executor stage should run
+    # under a dropped uid (kanban.worker_uid_map: {engineering: <low-priv-user>}). As
+    # DEFENSE IN DEPTH, deny direct writes to the release control plane + systemd so that
+    # even a worker that ends up root (e.g. a mis-keyed worker_uid_map — see
+    # _worker_privilege_drop's entirely-phantom-map guard) cannot flip
+    # /opt/opencomputer/hermes-current, overwrite the launcher, or edit units — i.e. it
+    # cannot deploy arbitrary code by side-stepping the signed eng_deploy path. `Edit(...)`
+    # maps to the write_file/patch group at the central gate; `Bash(...)` catches shell
+    # writes/symlinks (ln/cp/install/tee) touching those paths.
+    - Edit(/opt/opencomputer/**)
+    - Edit(/etc/systemd/**)
+    - Bash(*/opt/opencomputer/*)
+    - Bash(*/etc/systemd/*)
+    - Bash(*hermes-current*)
+    - Bash(*systemctl *)
     # This membrane holds no prod credentials. Deny the obvious read paths to any
     # profile's .env (the ops deploy secrets live in engineering-ops/.env). Note:
     # env-scope already keeps those secrets out of this worker's process env; these

@@ -177,6 +177,74 @@ def test_explicit_empty_worker_uid_entry_fails_closed_as_root():
             assert kb._worker_privilege_drop("engineering", kanban_cfg={"worker_uid_map": bad}) is None
 
 
+# --- worker_uid_map "phantom map" guard (P1, 2026-07-24) ---------------------------
+# Catch the real incident `worker_uid_map: {swe-oc: ocworker}` where the key is not a
+# real profile, so isolation applies to no one and untrusted stages run as root.
+
+def test_check_worker_uid_map_flags_phantom_keys(monkeypatch):
+    monkeypatch.setattr(kb, "list_profiles_on_disk", lambda: ["default", "engineering", "engineering-ops"])
+    # the exact incident: swe-oc is not a real profile
+    assert kb.check_worker_uid_map_profiles({"worker_uid_map": {"swe-oc": "ocworker"}}) == ["swe-oc"]
+    # a real key is clean
+    assert kb.check_worker_uid_map_profiles({"worker_uid_map": {"engineering": "ocworker"}}) == []
+    # partial typo: reports only the bad key
+    assert kb.check_worker_uid_map_profiles(
+        {"worker_uid_map": {"engineering": "ocworker", "swe-oc": "x"}}
+    ) == ["swe-oc"]
+
+
+def test_check_worker_uid_map_no_false_positive(monkeypatch):
+    # empty / malformed map => clean
+    assert kb.check_worker_uid_map_profiles({}) == []
+    assert kb.check_worker_uid_map_profiles({"worker_uid_map": {}}) == []
+    # enumeration failure must NOT report a false positive
+    monkeypatch.setattr(kb, "list_profiles_on_disk", lambda: [])
+    assert kb.check_worker_uid_map_profiles({"worker_uid_map": {"swe-oc": "ocworker"}}) == []
+
+
+def test_assert_worker_uid_map_raises_on_wholly_phantom(monkeypatch):
+    monkeypatch.setattr(kb, "list_profiles_on_disk", lambda: ["default", "engineering"])
+    with pytest.raises(RuntimeError, match="names an installed profile"):
+        kb.assert_worker_uid_map_profiles({"worker_uid_map": {"swe-oc": "ocworker"}})
+
+
+def test_assert_worker_uid_map_partial_typo_logs_not_fatal(monkeypatch, caplog):
+    monkeypatch.setattr(kb, "list_profiles_on_disk", lambda: ["default", "engineering"])
+    # one real (engineering) + one phantom => isolates the real one, so log, don't raise
+    kb.assert_worker_uid_map_profiles(
+        {"worker_uid_map": {"engineering": "ocworker", "swe-oc": "x"}}
+    )
+    assert any("swe-oc" in r.getMessage() for r in caplog.records)
+
+
+def test_assert_worker_uid_map_clean_and_empty_are_noops(monkeypatch):
+    monkeypatch.setattr(kb, "list_profiles_on_disk", lambda: ["default", "engineering"])
+    kb.assert_worker_uid_map_profiles({"worker_uid_map": {"engineering": "ocworker"}})  # no raise
+    kb.assert_worker_uid_map_profiles({"worker_uid_map": {}})  # no raise
+    # enumeration failure => no raise (never blocks dispatch spuriously)
+    monkeypatch.setattr(kb, "list_profiles_on_disk", lambda: [])
+    kb.assert_worker_uid_map_profiles({"worker_uid_map": {"swe-oc": "ocworker"}})
+
+
+def test_engineering_template_denies_release_control_plane_writes():
+    """The engineering (untrusted, root-running) profile template must deny writes to the
+    release control plane + systemd (P1 blast-radius reduction)."""
+    import yaml
+
+    cfg = yaml.safe_load(
+        (REPO / "profile_templates" / "engineering" / "config.yaml").read_text(encoding="utf-8")
+    )
+    deny = set(cfg["permissions"]["deny"])
+    for rule in (
+        "Edit(/opt/opencomputer/**)",
+        "Edit(/etc/systemd/**)",
+        "Bash(*/opt/opencomputer/*)",
+        "Bash(*/etc/systemd/*)",
+        "Bash(*hermes-current*)",
+    ):
+        assert rule in deny, f"engineering template is missing deny rule {rule!r}"
+
+
 # --------------------------------------------------------------------------- #
 # Security regressions from the fresh review of commit 0d694e223
 # --------------------------------------------------------------------------- #
