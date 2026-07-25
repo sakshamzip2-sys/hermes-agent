@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -3770,3 +3771,72 @@ def test_prepare_builds_lock_bound_runtime_at_its_final_path(
     )
     assert verified["git_commit"] == commit
     assert not (final_release / release.release_manifest.SIGNATURE_NAME).exists()
+
+
+def _runner_policy():
+    from hermes_cli import runner_policy
+
+    return runner_policy
+
+
+def test_release_extras_ship_an_sdk_for_every_enabled_provider():
+    """The sealed release must be able to *start* every provider it may dispatch.
+
+    Policy enablement and runtime availability are separate facts and only the
+    first was ever checked. `ENABLED_PROVIDERS` decides what the engineering
+    dispatcher may spawn; `RELEASE_VENV_EXTRAS` decides what the production venv
+    can import. When those disagree, dispatch passes every policy gate and the
+    worker then dies at agent start-up -- a failure that cannot reproduce
+    locally, because a developer checkout installs the extra either way.
+
+    Asserting `import anthropic` here would pass in CI and prove nothing about
+    production. The invariant has to compare the *build recipe* against the
+    *policy*, which is what this does.
+    """
+    policy = _runner_policy()
+    extras = set(release.RELEASE_VENV_EXTRAS)
+
+    missing = {}
+    for provider in sorted(policy.ENABLED_PROVIDERS):
+        assert provider in policy.PROVIDER_REQUIRED_DISTRIBUTION, (
+            f"provider {provider!r} is enabled for dispatch but nothing records "
+            "which distribution it needs; add it to PROVIDER_REQUIRED_DISTRIBUTION"
+        )
+        required = policy.PROVIDER_REQUIRED_DISTRIBUTION[provider]
+        if required is not None and required not in extras:
+            missing[provider] = required
+
+    assert not missing, (
+        "release venv would not be able to start these enabled providers: "
+        f"{missing}. Add the extra to RELEASE_VENV_EXTRAS (and confirm it is in "
+        "uv.lock, since the release build runs --frozen --offline)."
+    )
+
+
+def test_release_extras_are_declared_in_pyproject():
+    """Every release extra must be a real extra, or the offline build breaks.
+
+    `uv sync --frozen --offline` fails on an unknown extra, which would take the
+    whole deploy down rather than degrade quietly -- but it would do so on the
+    production build host, long after review.
+    """
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    declared = set(re.findall(r"^([A-Za-z0-9_.-]+) = \[", pyproject, re.MULTILINE))
+    undeclared = [e for e in release.RELEASE_VENV_EXTRAS if e not in declared]
+    assert not undeclared, (
+        f"release extras not declared in pyproject optional-dependencies: {undeclared}"
+    )
+
+
+def test_release_sync_command_requests_every_declared_extra():
+    """The extras constant must actually reach the `uv sync` argv.
+
+    A constant that documents intent but is not wired into the command is worse
+    than no constant: it reads as a guarantee while changing nothing.
+    """
+    source = HELPER_PATH.read_text(encoding="utf-8")
+    assert "RELEASE_VENV_EXTRAS" in source
+    # The literal pair form `"--extra", "mcp"` must be gone -- if a hardcoded
+    # extra is reintroduced alongside the loop, the constant stops being the
+    # single source of truth and this test is the only thing that would notice.
+    assert '"--extra",\n                            "mcp",' not in source

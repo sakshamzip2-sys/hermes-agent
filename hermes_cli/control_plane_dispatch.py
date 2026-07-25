@@ -186,6 +186,22 @@ def prepare(conn: sqlite3.Connection, task: Any, workspace: str, profile: str) -
             "task model override disagrees with the versioned runner policy"
         )
     runner_policy.validate(spec, validator=validator)
+    # Policy approval is not runtime readiness.  A worker is spawned as a
+    # subprocess of *this* interpreter (``_resolve_hermes_argv`` falls through
+    # to ``sys.executable -m hermes_cli.main`` under the gateway's PATH), so
+    # what is importable here is what will be importable there.  Without this
+    # check a release whose venv lacks the provider SDK passes every policy
+    # gate, spawns a worker, and the worker dies at agent start-up -- burning
+    # an attempt and surfacing as a protocol violation rather than as the
+    # packaging fault it is.
+    if not runner_policy.provider_runtime_available(spec.provider):
+        raise ControlPlaneDispatchError(
+            f"provider {spec.provider!r} is approved by policy but its runtime "
+            f"is not installed in this release "
+            f"(missing distribution: "
+            f"{runner_policy.PROVIDER_REQUIRED_DISTRIBUTION.get(spec.provider)!r}); "
+            "refusing to spawn a worker that cannot start"
+        )
     identity = _identity(task, workspace, profile, stage)
     run = run_ledger.create_run(
         conn,

@@ -95,6 +95,24 @@ _NO_PROXY_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
     _NoRedirectHandler(),
 )
+#: Optional extras installed into the sealed release venv.
+#:
+#: This is the production dependency set, and it is *narrower* than any
+#: developer checkout: `uv sync` locally resolves far more extras, so a
+#: distribution can be present in every test run and every manual check while
+#: being absent from every release. That asymmetry is not hypothetical -- the
+#: 2026-07-25 release enabled `claude` in the runner policy while shipping only
+#: `mcp`, so an approved engineering dispatch would have spawned a worker that
+#: died at agent start-up with "the 'anthropic' package is required".
+#:
+#: `mcp`        -- Model Context Protocol client, used by the gateway.
+#: `anthropic`  -- native Anthropic SDK, required by the `claude` provider that
+#:                 `runner_policy.ENABLED_PROVIDERS` authorizes for dispatch.
+#:
+#: `tests/scripts/test_eng_deploy_release.py` asserts this tuple covers every
+#: provider in `ENABLED_PROVIDERS`, so the two cannot drift apart again.
+RELEASE_VENV_EXTRAS = ("mcp", "anthropic")
+
 RELEASE_LAUNCHER = Path("control/launch-hermes-release.sh")
 RELEASE_VERIFIER = Path("control/eng_release_manifest.py")
 RELEASE_UNIT = Path("control/hermes-gateway-release.conf")
@@ -1819,8 +1837,11 @@ def _prepare(args: argparse.Namespace) -> int:
                             "--frozen",
                             "--offline",
                             "--no-dev",
-                            "--extra",
-                            "mcp",
+                            *[
+                                arg
+                                for extra in RELEASE_VENV_EXTRAS
+                                for arg in ("--extra", extra)
+                            ],
                             "--no-install-project",
                             "--link-mode",
                             "copy",

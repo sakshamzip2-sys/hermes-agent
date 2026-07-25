@@ -17,6 +17,7 @@ validated blocks the dispatch instead of quietly becoming something else.
 from __future__ import annotations
 
 import copy
+import importlib.util
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
@@ -24,6 +25,8 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 __all__ = [
     "PROVIDERS",
     "ENABLED_PROVIDERS",
+    "PROVIDER_REQUIRED_DISTRIBUTION",
+    "provider_runtime_available",
     "ENV_ALLOWLIST",
     "TRACE_ENV_PREFIXES",
     "REASONING_EFFORTS",
@@ -52,6 +55,26 @@ PROVIDERS = ("claude", "codex")
 #: of it can be verified live.  Enabling it is a funded decision with its
 #: own evidence, not a side effect of this change.
 ENABLED_PROVIDERS = frozenset({"claude"})
+
+#: Import name of the SDK each provider needs before it can initialize.
+#: ``None`` means the provider is served by a core dependency and needs no
+#: optional extra.
+#:
+#: This exists because "the policy enables it" and "the runtime can actually
+#: start it" are different facts, and only the first one was ever checked.
+#: ``claude`` resolves to hermes' ``anthropic`` provider (see the alias map in
+#: ``providers.py``), which raises at agent start-up when the ``anthropic``
+#: distribution is absent.  Every developer checkout installs that extra, so
+#: the gap is invisible locally and total in production: the sealed release
+#: venv is built from a fixed extras list.  ``tests/scripts`` asserts that list
+#: covers every provider in :data:`ENABLED_PROVIDERS`, so enabling a provider
+#: without shipping its SDK now fails a test instead of a production dispatch.
+PROVIDER_REQUIRED_DISTRIBUTION: dict[str, Optional[str]] = {
+    # `codex` is vocabulary-only today (see ENABLED_PROVIDERS); it is driven as
+    # an external CLI rather than a Python SDK, so it needs no distribution.
+    "codex": None,
+    "claude": "anthropic",
+}
 
 REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
 
@@ -226,6 +249,27 @@ def resolve(
 #: or test that forgot to restore could install ``lambda s: True`` and
 #: every later dispatch would pass unverified.
 AliasValidator = Callable[[RunnerSpec], bool]
+
+
+def provider_runtime_available(provider: str) -> bool:
+    """True when the SDK ``provider`` needs in order to start is importable.
+
+    A pure importability probe -- it never imports the module, so it costs
+    nothing and cannot execute third-party code at dispatch time.  An unknown
+    provider returns ``False``: a provider nobody described the requirements
+    for is not one to gamble a dispatch on.
+    """
+    if provider not in PROVIDER_REQUIRED_DISTRIBUTION:
+        return False
+    distribution = PROVIDER_REQUIRED_DISTRIBUTION[provider]
+    if distribution is None:
+        return True
+    try:
+        return importlib.util.find_spec(distribution) is not None
+    except (ImportError, ValueError):
+        # A namespace package with a broken parent raises rather than
+        # returning None. Unimportable is unavailable.
+        return False
 
 
 def validate(spec: RunnerSpec, *, validator: Optional[AliasValidator] = None) -> RunnerSpec:

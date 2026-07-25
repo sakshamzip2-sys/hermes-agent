@@ -197,3 +197,47 @@ def test_default_spawn_uses_policy_argv_and_drops_parent_secrets(monkeypatch, co
     assert captured["env"]["HERMES_KANBAN_TASK"] == "t_control_plane"
     assert "ANTHROPIC_API_KEY" not in captured["env"]
     assert run_ledger.get_run(conn, 1).run_state == "running"
+
+
+def test_unavailable_provider_runtime_blocks_before_a_worker_is_spawned(
+    monkeypatch, conn, tmp_path
+):
+    """Policy approval is not runtime readiness.
+
+    A release that enables `claude` without shipping the anthropic SDK passes
+    every policy gate. Before this check it would spawn a worker that died at
+    agent start-up, consuming an attempt and surfacing as a protocol violation
+    rather than as the packaging fault it is.
+    """
+    workspace = _git_workspace(tmp_path)
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: _policy("plan"))
+    monkeypatch.setattr(
+        "hermes_cli.runner_policy.provider_runtime_available", lambda provider: False
+    )
+
+    with pytest.raises(
+        control_plane_dispatch.ControlPlaneDispatchError, match="runtime is not installed"
+    ):
+        control_plane_dispatch.prepare(
+            conn, _task(skill="eng-plan"), str(workspace), "engineering"
+        )
+
+    # No attempt row, and therefore no lease: the block happens before any
+    # durable state is created, so a packaging fault cannot burn the retry
+    # budget of a task that is otherwise fine.
+    assert conn.execute("SELECT COUNT(*) FROM control_plane_runs").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM worktree_leases").fetchone()[0] == 0
+
+
+def test_available_provider_runtime_still_dispatches(monkeypatch, conn, tmp_path):
+    """The gate must not block the healthy path -- guards that always fire are bugs."""
+    workspace = _git_workspace(tmp_path)
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: _policy("plan"))
+    monkeypatch.setattr(
+        "hermes_cli.runner_policy.provider_runtime_available", lambda provider: True
+    )
+
+    prepared = control_plane_dispatch.prepare(
+        conn, _task(skill="eng-plan"), str(workspace), "engineering"
+    )
+    assert prepared is not None

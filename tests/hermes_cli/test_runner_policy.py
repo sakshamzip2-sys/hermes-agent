@@ -481,3 +481,52 @@ def test_trace_hook_can_write_its_own_namespace():
     )
     assert env["TRACEPARENT"] == "00-abc-0-01"
     assert env["OTEL_X"] == "1"
+
+
+# --- provider runtime availability -----------------------------------------
+#
+# `validate` answers "does policy allow this runner?". These cover the separate
+# question "can this release actually start it?", which is what was missing when
+# a release shipped `claude` in ENABLED_PROVIDERS without the anthropic SDK.
+
+
+def test_every_enabled_provider_declares_its_distribution():
+    for provider in runner_policy.ENABLED_PROVIDERS:
+        assert provider in runner_policy.PROVIDER_REQUIRED_DISTRIBUTION
+
+
+def test_provider_runtime_available_true_when_sdk_importable(monkeypatch):
+    monkeypatch.setitem(
+        runner_policy.PROVIDER_REQUIRED_DISTRIBUTION, "claude", "json"
+    )
+    assert runner_policy.provider_runtime_available("claude") is True
+
+
+def test_provider_runtime_available_false_when_sdk_absent(monkeypatch):
+    monkeypatch.setitem(
+        runner_policy.PROVIDER_REQUIRED_DISTRIBUTION,
+        "claude",
+        "definitely_not_installed_sdk_xyz",
+    )
+    assert runner_policy.provider_runtime_available("claude") is False
+
+
+def test_provider_needing_no_distribution_is_available(monkeypatch):
+    monkeypatch.setitem(runner_policy.PROVIDER_REQUIRED_DISTRIBUTION, "codex", None)
+    assert runner_policy.provider_runtime_available("codex") is True
+
+
+def test_unknown_provider_is_never_assumed_available():
+    """Absence of a requirement record is not evidence of availability."""
+    assert runner_policy.provider_runtime_available("some-unlisted-provider") is False
+
+
+def test_find_spec_error_is_treated_as_unavailable(monkeypatch):
+    """A probe that raises must not read as 'available'."""
+
+    def boom(name):
+        raise ValueError("broken namespace parent")
+
+    monkeypatch.setitem(runner_policy.PROVIDER_REQUIRED_DISTRIBUTION, "claude", "x")
+    monkeypatch.setattr(runner_policy.importlib.util, "find_spec", boom)
+    assert runner_policy.provider_runtime_available("claude") is False
