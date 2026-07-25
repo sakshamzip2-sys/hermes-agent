@@ -8866,7 +8866,8 @@ def _dispatch_once_locked(
         # Persist the resolved workspace path so the worker can cd there.
         set_workspace_path(conn, claimed.id, str(workspace))
         if claimed.workspace_kind == "worktree":
-            set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
+            claimed.branch_name = resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}"
+            set_branch_name(conn, claimed.id, claimed.branch_name)
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
         _spawn = spawn_fn if spawn_fn is not None else _default_spawn
         try:
@@ -8876,7 +8877,9 @@ def _dispatch_once_locked(
             import inspect
             try:
                 sig = inspect.signature(_spawn)
-                if "board" in sig.parameters:
+                if "conn" in sig.parameters:
+                    pid = _spawn(claimed, str(workspace), board=board, conn=conn)
+                elif "board" in sig.parameters:
                     pid = _spawn(claimed, str(workspace), board=board)
                 else:
                     pid = _spawn(claimed, str(workspace))
@@ -8958,7 +8961,8 @@ def _dispatch_once_locked(
         # Persist the resolved workspace path so the worker can cd there.
         set_workspace_path(conn, claimed.id, str(workspace))
         if claimed.workspace_kind == "worktree":
-            set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
+            claimed.branch_name = resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}"
+            set_branch_name(conn, claimed.id, claimed.branch_name)
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
         # Force-load the sdlc-review skill for review agents — it carries
         # the review logic (AC verification, merge, etc.). The mandatory
@@ -8971,7 +8975,9 @@ def _dispatch_once_locked(
             import inspect
             try:
                 sig = inspect.signature(_spawn)
-                if "board" in sig.parameters:
+                if "conn" in sig.parameters:
+                    pid = _spawn(claimed, str(workspace), board=board, conn=conn)
+                elif "board" in sig.parameters:
                     pid = _spawn(claimed, str(workspace), board=board)
                 else:
                     pid = _spawn(claimed, str(workspace))
@@ -9457,6 +9463,7 @@ def _default_spawn(
     workspace: str,
     *,
     board: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> Optional[int]:
     """Fire-and-forget ``oc -p <profile> chat -q ...`` subprocess.
 
@@ -9479,7 +9486,12 @@ def _default_spawn(
     profile_arg = normalize_profile_name(task.assignee)
 
     prompt = f"work kanban task {task.id}"
-    env = dict(os.environ)
+    # Never hand a worker the gateway's complete environment.  Secrets and
+    # signing material arrive only through an explicit grant; operational
+    # Kanban context is added below after the allowlist has been applied.
+    from hermes_cli import runner_policy
+
+    env = runner_policy.build_child_env(os.environ)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml
     # (fallback_providers, toolsets, agent settings, etc.) instead of the root
@@ -9569,26 +9581,51 @@ def _default_spawn(
     # older hermes builds on PATH that predate the flag's precedence.
     env.pop("HERMES_TUI", None)
 
-    cmd = [
-        *_resolve_hermes_argv(),
-        "-p", profile_arg,
-        "--cli",
-        # Worker subprocesses switch to a profile-scoped HERMES_HOME above,
-        # so they see that profile's shell-hook allowlist instead of the
-        # dispatcher's root allowlist. Pass --accept-hooks explicitly so
-        # profile-local worker sessions still register configured hooks.
-        "--accept-hooks",
-    ]
+    prepared = None
+    if conn is not None:
+        from hermes_cli import control_plane_dispatch
+
+        prepared = control_plane_dispatch.prepare(conn, task, workspace, profile_arg)
+    else:
+        # Direct callers are common in tests and generic integrations.  They
+        # may use the legacy path, but never bypass the control-plane contract
+        # for a card that explicitly requested an engineering stage skill.
+        from hermes_cli.control_plane_dispatch import stage_for_skills
+
+        if stage_for_skills(task.skills) is not None:
+            raise RuntimeError("control-plane worker dispatch requires the board database")
+
+    if prepared is not None:
+        cmd = runner_policy.build_argv(
+            prepared.spec,
+            hermes_argv=_resolve_hermes_argv(),
+            profile=profile_arg,
+            task_id=task.id,
+            skills=task.skills or (),
+            toolsets=_resolve_worker_cli_toolsets(env.get("HERMES_HOME")) or (),
+            goal_mode=task.goal_mode,
+        )
+    else:
+        cmd = [
+            *_resolve_hermes_argv(),
+            "-p", profile_arg,
+            "--cli",
+            # Worker subprocesses switch to a profile-scoped HERMES_HOME above,
+            # so they see that profile's shell-hook allowlist instead of the
+            # dispatcher's root allowlist. Pass --accept-hooks explicitly so
+            # profile-local worker sessions still register configured hooks.
+            "--accept-hooks",
+        ]
     # Per-task force-loaded skills. Each name goes in its own
     # `--skills X` pair rather than a single comma-joined arg: the CLI
     # accepts both forms (action='append' + comma-split), but
     # per-name pairs are easier to read in `ps` output and avoid any
     # quoting ambiguity if a skill name ever contains unusual chars.
-    if task.skills:
+    if task.skills and prepared is None:
         for sk in task.skills:
             if sk:
                 cmd.extend(["--skills", sk])
-    if task.model_override:
+    if task.model_override and prepared is None:
         cmd.extend(["-m", task.model_override])
         # Pin the provider too when the override names one, so the worker
         # resolves the model against the intended backend instead of the
@@ -9597,13 +9634,14 @@ def _default_spawn(
         if task.provider_override:
             cmd.extend(["--provider", task.provider_override])
     worker_toolsets = _resolve_worker_cli_toolsets(env.get("HERMES_HOME"))
-    if worker_toolsets:
+    if worker_toolsets and prepared is None:
         cmd.extend(["--toolsets", ",".join(worker_toolsets)])
-    cmd.extend([
-        "chat",
-        "-q", prompt,
-    ])
-    if task.goal_mode:
+    if prepared is None:
+        cmd.extend([
+            "chat",
+            "-q", prompt,
+        ])
+    if task.goal_mode and prepared is None:
         # Goal-mode workers must take the fully-quiet single-query path:
         # the kanban goal-loop hook (_run_kanban_goal_loop_q) only runs in
         # cli.py's quiet branch. Without -Q the worker gets exactly one
@@ -9703,10 +9741,21 @@ def _default_spawn(
         )
     except FileNotFoundError:
         log_f.close()
+        if prepared is not None:
+            from hermes_cli import control_plane_dispatch
+
+            control_plane_dispatch.abort(conn, prepared)
         raise RuntimeError(
             "`hermes` executable not found on PATH. "
             "Install OpenComputer or activate its venv before running the kanban dispatcher."
         )
+    except Exception:
+        log_f.close()
+        if prepared is not None:
+            from hermes_cli import control_plane_dispatch
+
+            control_plane_dispatch.abort(conn, prepared)
+        raise
     # NOTE: we intentionally do NOT close log_f here — we want Popen's
     # child process to keep writing after this function returns.  The
     # handle is kept alive by the child's inheritance.  The parent's
