@@ -128,26 +128,58 @@ has no `anthropic`, so engineering dispatch stays fail-closed until a new releas
 signed, and deployed. **No release private key is reachable to me** — Maya holds only
 `public-key.pem` in both `release-manifest/` and `deploy-approval/`, which is correct.
 
-### 2. `approved_aliases` — the config block, and one honest gap
+### 2. `approved_aliases` — now live-verified (supersedes the earlier draft)
 
-To be applied *with* the release above:
+`ANTHROPIC_BASE_URL` is `https://router.tryopencomputer.com` — **the same OC Router**, via
+its Anthropic-compatible endpoint. Every model below was probed with a real 4-token
+completion on 2026-07-25.
+
+**`/v1/models` is not a usable source of truth here.** It *lists* three models that return
+400, and *omits* five Claude models that work. An allowlist derived from the catalog
+endpoint would be wrong in both directions; only live probing settles it.
+
+| Route | Verified working | Listed/expected but **400** |
+|---|---|---|
+| Anthropic (`/v1/messages`) | `claude-opus-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-haiku-4-5` | `claude-sonnet-5`, `claude-sonnet-4-5`, `claude-fable-5` |
+| OpenAI (`/chat/completions`) | `gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`, `codex-auto-review` | `gpt-5.3-codex`, `gpt-5.3-codex-spark`, `gpt-5.2` |
+
+Failures come back as `The '<some-other-model>' model is not supported when using Codex with
+a ChatGPT account` — the router falls unrouted aliases through to a Codex path, so the error
+names a model you never asked for. Do not read it as a bug in the caller.
+
+**`claude-sonnet-5` does not work on this router, and `DEFAULT_POLICY` uses it for `eval`
+and `monitor`.** Those two stages would fail at dispatch. The config below therefore
+restates the stage map with router-served models. `DEFAULT_POLICY` is left alone — it is
+generic policy, and `claude-sonnet-5` is a real Anthropic model that simply is not served
+*here*; pinning a router quirk into shared defaults would be the wrong fix.
+
+> ⚠️ **A configured `runner_policy` replaces `DEFAULT_POLICY` — it does not merge.**
+> Supplying only `approved_aliases` leaves `stages` empty and disables **every** stage.
+> The full stage map must be restated, as below. (An earlier draft of this document
+> omitted `stages` and would have broken all dispatch; `resolve()` now raises a message
+> naming this cause directly instead of the misleading "policy defines no stage 'plan'".)
 
 ```yaml
 kanban:
   runner_policy:
+    version: "1"
+    instruction_policy_version: "1"
     approved_aliases:
-      claude:
-        - claude-opus-4-8   # plan, build, assurance_review, assurance_security
-        - claude-sonnet-5   # eval, monitor
+      claude: [claude-opus-5, claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-haiku-4-5]
+    stages:
+      plan:                {provider: claude, model_alias: claude-opus-4-8, reasoning_effort: xhigh}
+      build:               {provider: claude, model_alias: claude-opus-4-8, reasoning_effort: xhigh}
+      assurance_review:    {provider: claude, model_alias: claude-opus-4-7, reasoning_effort: high}
+      assurance_security:  {provider: claude, model_alias: claude-opus-4-8, reasoning_effort: xhigh}
+      eval:                {provider: claude, model_alias: claude-opus-4-7, reasoning_effort: xhigh}
+      monitor:             {provider: claude, model_alias: claude-haiku-4-5, reasoning_effort: medium}
 ```
 
-**Unverified:** I could not confirm the engineering profile's Anthropic route actually
-serves those two aliases. The profile's `.env` does provision `ANTHROPIC_BASE_URL` +
-`ANTHROPIC_AUTH_TOKEN` — someone set that route up deliberately — but probing it required
-either reading those credentials into a request or installing `anthropic` on the production
-host, and both were correctly refused by policy. **Confirm the route serves these two
-aliases before signing them in.** If it does not, the alternative is an OC Router account
-change to serve Claude models on the `openai-api` route, which is the router owner's call.
+`claude-opus-5` is verified working and is in the allowlist, but no stage is pinned to it —
+promoting the pipeline's default tier is an operator call, not a side effect of this fix.
+`assurance_review` uses `claude-opus-4-7` so review sits on a different model from the
+`claude-opus-4-8` build it reviews; independence is still primarily enforced by fresh
+contexts and separate sessions in `assurance.py`, not by model diversity.
 
 ### 3. `/root/.hermes/config.yaml` is manifest-bound
 

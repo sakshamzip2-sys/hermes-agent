@@ -184,6 +184,19 @@ def resolve(
     exists to make impossible.
     """
     effective = copy.deepcopy(dict(policy)) if policy else copy.deepcopy(DEFAULT_POLICY)
+    # A configured policy REPLACES the defaults; it does not merge with them.
+    # That is deliberate -- a half-specified policy silently inheriting stage
+    # models is exactly the invisible drift this module exists to prevent. But
+    # the natural operator action is "add approved_aliases to config", and doing
+    # only that would disable every stage while reporting the misleading
+    # "policy defines no stage 'plan'". Name the real cause instead.
+    if policy and "stages" not in effective:
+        raise PolicyRejected(
+            "configured runner policy has no 'stages' key. A configured policy "
+            "replaces the built-in defaults rather than merging with them, so a "
+            "config supplying only 'approved_aliases' disables every stage. "
+            "Restate the full stages map alongside it."
+        )
     stages = effective.get("stages") or {}
     entry = stages.get(stage)
     if not isinstance(entry, Mapping):

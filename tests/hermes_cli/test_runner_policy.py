@@ -530,3 +530,44 @@ def test_find_spec_error_is_treated_as_unavailable(monkeypatch):
     monkeypatch.setitem(runner_policy.PROVIDER_REQUIRED_DISTRIBUTION, "claude", "x")
     monkeypatch.setattr(runner_policy.importlib.util, "find_spec", boom)
     assert runner_policy.provider_runtime_available("claude") is False
+
+
+# --- configured-policy completeness ----------------------------------------
+
+
+def test_configured_policy_without_stages_names_the_real_cause():
+    """The natural "just add approved_aliases" edit must not silently disable dispatch.
+
+    A configured policy replaces the defaults rather than merging, so a config
+    carrying only `approved_aliases` leaves `stages` empty. Before this check
+    every stage failed with "policy defines no stage 'plan'", which points at
+    the stage rather than at the missing key that actually caused it.
+    """
+    with pytest.raises(runner_policy.PolicyRejected, match="no 'stages' key"):
+        runner_policy.resolve({"approved_aliases": {"claude": ["claude-opus-4-8"]}}, "plan")
+
+
+def test_empty_policy_still_uses_defaults():
+    """`None`/empty means "no configured policy", which is not the same as a broken one."""
+    assert runner_policy.resolve(None, "plan").provider == "claude"
+    assert runner_policy.resolve({}, "plan").provider == "claude"
+
+
+def test_configured_policy_with_stages_is_accepted():
+    """The guard must not fire on a complete policy."""
+    spec = runner_policy.resolve(
+        {
+            "version": "1",
+            "instruction_policy_version": "1",
+            "approved_aliases": {"claude": ["claude-opus-5"]},
+            "stages": {
+                "plan": {
+                    "provider": "claude",
+                    "model_alias": "claude-opus-5",
+                    "reasoning_effort": "xhigh",
+                }
+            },
+        },
+        "plan",
+    )
+    assert spec.model_alias == "claude-opus-5"
