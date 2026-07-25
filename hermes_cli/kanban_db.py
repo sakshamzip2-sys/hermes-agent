@@ -4353,6 +4353,30 @@ def _end_run(
     return run_id
 
 
+def _finish_control_plane_attempt(
+    conn: sqlite3.Connection, task_id: str, *, succeeded: bool
+) -> None:
+    """Seal the control-plane attempt after a durable Kanban terminal event.
+
+    The Kanban status transition commits first. If finalization fails, the
+    lease remains live rather than releasing a writer without a sealed record.
+    The failure is written to the board event log for operator recovery.
+    """
+    try:
+        from hermes_cli import control_plane_dispatch
+
+        control_plane_dispatch.finish(conn, task_id, succeeded=succeeded)
+    except Exception as exc:
+        _log.error("control-plane finalization failed for %s: %s", task_id, exc)
+        with write_txn(conn):
+            _append_event(
+                conn,
+                task_id,
+                "control_plane_finalization_failed",
+                {"outcome": "succeeded" if succeeded else "blocked"},
+            )
+
+
 def _current_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     row = conn.execute(
         "SELECT current_run_id FROM tasks WHERE id = ?", (task_id,),
@@ -5348,6 +5372,7 @@ def complete_task(
     # just tracks "is there a current pathology the breaker should
     # care about", and a success resets that question.
     _clear_failure_counter(conn, task_id)
+    _finish_control_plane_attempt(conn, task_id, succeeded=True)
     # Recompute ready status for dependents (separate txn so children see done).
     recompute_ready(conn)
     # Clean up the scratch workspace and any stale tmux session for the worker.
