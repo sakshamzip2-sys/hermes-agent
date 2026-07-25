@@ -175,6 +175,15 @@ kanban:
       monitor:             {provider: claude, model_alias: claude-haiku-4-5, reasoning_effort: medium}
 ```
 
+**On the OpenAI side:** `gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini` and `codex-auto-review` are
+verified working on the router, but the runner policy cannot dispatch them today. Its
+provider vocabulary is `("claude", "codex")` and `ENABLED_PROVIDERS` contains `claude` only;
+there is no OpenAI provider to name in a stage. Enabling a second provider is the gated
+decision in ADR 0005 D6 (auth posture, sandbox posture, cost telemetry), so no `codex:` key
+is written above — an allowlist entry under a provider whose dispatch semantics are
+unproven would read as approval for something never evaluated. The models are recorded here
+so that decision starts from verified facts.
+
 `claude-opus-5` is verified working and is in the allowlist, but no stage is pinned to it —
 promoting the pipeline's default tier is an operator call, not a side effect of this fix.
 `assurance_review` uses `claude-opus-4-7` so review sits on a different model from the
