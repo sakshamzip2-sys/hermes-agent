@@ -152,7 +152,11 @@ def test_default_spawn_uses_policy_argv_and_drops_parent_secrets(monkeypatch, co
     class FakeProc:
         pid = 1234
 
+    real_popen = subprocess.Popen
+
     def fake_popen(argv, *args, **kwargs):
+        if argv[0] != "hermes":
+            return real_popen(argv, *args, **kwargs)
         captured["argv"] = list(argv)
         captured["env"] = dict(kwargs["env"])
         return FakeProc()
