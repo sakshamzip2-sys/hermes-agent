@@ -4377,6 +4377,18 @@ def _finish_control_plane_attempt(
             )
 
 
+@contextlib.contextmanager
+def _finish_control_plane_block(
+    conn: sqlite3.Connection, task_id: str, terminal: list[bool]
+):
+    """Run block finalization only after the enclosing write transaction commits."""
+    try:
+        yield
+    finally:
+        if terminal[0]:
+            _finish_control_plane_attempt(conn, task_id, succeeded=False)
+
+
 def _current_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     row = conn.execute(
         "SELECT current_run_id FROM tasks WHERE id = ?", (task_id,),
@@ -6002,7 +6014,8 @@ def block_task(
         )
     routed_to = "blocked"
     recurrences = 0
-    with write_txn(conn):
+    control_plane_terminal = [False]
+    with _finish_control_plane_block(conn, task_id, control_plane_terminal), write_txn(conn):
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?",
             (task_id,),
@@ -6061,6 +6074,7 @@ def block_task(
                 run_id=run_id,
                 reason=reason,
             )
+            control_plane_terminal[0] = True
             return True
 
         # Truly-blocked kinds. Increment the unblock-loop counter when this is a
@@ -6165,6 +6179,7 @@ def block_task(
                 run_id=run_id,
             )
         _blocked_task = get_task(conn, task_id)
+        control_plane_terminal[0] = True
     _fire_kanban_lifecycle_hook(
         "kanban_task_blocked",
         task_id,

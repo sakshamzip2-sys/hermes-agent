@@ -120,6 +120,31 @@ def test_build_prepare_holds_and_releases_an_exclusive_lease(monkeypatch, conn, 
     ).fetchone()[0] is not None
 
 
+def test_blocking_a_dispatched_build_seals_its_attempt_and_releases_lease(monkeypatch, conn, tmp_path):
+    workspace = _git_workspace(tmp_path)
+    (workspace / "SPEC.md").write_text("# Spec\n", encoding="utf-8")
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: _policy("build"))
+    task_id = kanban_db.create_task(
+        conn,
+        title="build fixture",
+        assignee="engineering",
+        workspace_kind="worktree",
+        workspace_path=str(workspace),
+        branch_name="feat/block-finalize",
+        skills=["eng-build"],
+    )
+    task = kanban_db.get_task(conn, task_id)
+    assert task is not None
+    prepared = control_plane_dispatch.prepare(conn, task, str(workspace), "engineering")
+    assert prepared is not None and prepared.lease_id is not None
+
+    assert kanban_db.block_task(conn, task_id, reason="needs operator", kind="needs_input")
+    assert run_ledger.get_run(conn, prepared.run_id).run_state == "failed"
+    assert conn.execute(
+        "SELECT released_at FROM worktree_leases WHERE lease_id = ?", (prepared.lease_id,)
+    ).fetchone()[0] is not None
+
+
 def test_missing_alias_approval_blocks_before_a_worker_is_spawned(monkeypatch, conn, tmp_path):
     workspace = _git_workspace(tmp_path)
     monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"kanban": {}})
