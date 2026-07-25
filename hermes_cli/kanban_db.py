@@ -3091,6 +3091,17 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
 
     _rebuild_drifted_tables(conn)
 
+    # Control-plane run ledger (ADR 0005). Imported lazily: ``run_ledger``
+    # imports this module for ``write_txn``, so a module-level import here
+    # would be a cycle. ``ensure_schema`` is additive and idempotent, and
+    # runs AFTER the column-add pass because its indexes cover columns this
+    # pass may have only just created.
+    from hermes_cli import run_ledger as _run_ledger
+    from hermes_cli import worktree_lease as _worktree_lease
+
+    _run_ledger.ensure_schema(conn)
+    _worktree_lease.ensure_schema(conn)
+
 
 # Legacy DBs defined these tables with a ``TEXT PRIMARY KEY`` id (or, for
 # ``kanban_notify_subs``, a nullable ``TEXT last_event_id``). The current
