@@ -127,3 +127,44 @@ def test_missing_alias_approval_blocks_before_a_worker_is_spawned(monkeypatch, c
     with pytest.raises(control_plane_dispatch.ControlPlaneDispatchError, match="approved_aliases"):
         control_plane_dispatch.prepare(conn, _task(skill="eng-plan"), str(workspace), "engineering")
     assert conn.execute("SELECT COUNT(*) FROM control_plane_runs").fetchone()[0] == 0
+
+
+def test_default_spawn_uses_policy_argv_and_drops_parent_secrets(monkeypatch, conn, tmp_path):
+    """The live dispatcher seam cannot fall back to ``dict(os.environ)``."""
+    workspace = _git_workspace(tmp_path)
+    root = tmp_path / ".hermes"
+    (root / "profiles" / "engineering").mkdir(parents=True)
+    root.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    (root / "profiles" / "engineering" / "config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-for-the-child")
+    monkeypatch.setattr(
+        control_plane_dispatch,
+        "_policy_and_validator",
+        lambda: (
+            _policy("plan")["kanban"]["runner_policy"],
+            lambda spec: spec.model_alias == "claude-opus-4-8",
+        ),
+    )
+    monkeypatch.setattr(kanban_db, "_resolve_hermes_argv", lambda: ["hermes"])
+    captured = {}
+
+    class FakeProc:
+        pid = 1234
+
+    def fake_popen(argv, *args, **kwargs):
+        captured["argv"] = list(argv)
+        captured["env"] = dict(kwargs["env"])
+        return FakeProc()
+
+    monkeypatch.setattr("subprocess.Popen", fake_popen)
+    pid = kanban_db._default_spawn(
+        _task(skill="eng-plan"), str(workspace), conn=conn
+    )
+
+    assert pid == 1234
+    assert captured["argv"][captured["argv"].index("-m") + 1] == "claude-opus-4-8"
+    assert captured["argv"][captured["argv"].index("--provider") + 1] == "claude"
+    assert captured["env"]["HERMES_KANBAN_TASK"] == "t_control_plane"
+    assert "ANTHROPIC_API_KEY" not in captured["env"]
+    assert run_ledger.get_run(conn, 1).run_state == "running"
