@@ -87,5 +87,13 @@ follow-up, not a privilege escalation or a gateway-health failure.
 - No private key was copied to Maya.
 - No secret values are recorded in this report.
 - The old public keys and prior root config remain root-only forensic backups.
-- The recovery source clone is isolated from the dirty `/root/eng-work`
-  checkout; the live release is built from the exact merged Git object.
+- The recovery source clone was isolated from the dirty `/root/eng-work`
+  checkout and was removed after verification. Maya retains the exact merged
+  Git objects and the sealed live release.
+
+## Post-Deployment Cleanup
+
+Removed only the disposable recovery clone, two transferred Git bundles, and
+the rejected first-build artifact. The live release, active staged wheel,
+signature, manifests, ledger, trust-anchor backups, and configuration backups
+were preserved. Disk usage remained at 85% after cleanup.
