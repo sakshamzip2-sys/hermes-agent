@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 
 import pytest
 
@@ -79,6 +80,30 @@ def test_stage_skill_is_the_explicit_control_plane_opt_in():
     assert control_plane_dispatch.stage_for_skills(["sdlc-review"]) is None
     with pytest.raises(control_plane_dispatch.ControlPlaneDispatchError):
         control_plane_dispatch.stage_for_skills(["eng-plan", "eng-build"])
+
+
+def test_instruction_bundle_uses_sealed_release_operator_source(monkeypatch, tmp_path):
+    """Wheels keep profile templates in the sealed release, not site-packages."""
+    release = tmp_path / "release"
+    executable = release / "bin" / "python"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    skill = (
+        release
+        / "operator-source"
+        / "profile_templates"
+        / "engineering"
+        / "skills"
+        / "eng-plan"
+        / "SKILL.md"
+    )
+    skill.parent.mkdir(parents=True)
+    skill.write_text("sealed instruction bundle\n", encoding="utf-8")
+    package_file = tmp_path / "site-packages" / "hermes_cli" / "control_plane_dispatch.py"
+    monkeypatch.setattr(control_plane_dispatch, "__file__", str(package_file))
+    monkeypatch.setattr(sys, "executable", str(executable))
+
+    assert control_plane_dispatch._instruction_bundle_digest("engineering", ["eng-plan"])
 
 
 def test_plan_prepare_records_sanitized_identity_and_finishes(monkeypatch, conn, tmp_path):

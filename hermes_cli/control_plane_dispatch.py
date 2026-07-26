@@ -12,6 +12,7 @@ import hashlib
 import json
 import sqlite3
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -105,11 +106,19 @@ def _repository_name(workspace: str) -> str:
 
 
 def _instruction_bundle_digest(profile: str, skills: Optional[list]) -> str:
-    root = Path(__file__).resolve().parents[1] / "profile_templates" / profile / "skills"
+    package_root = Path(__file__).resolve().parents[1]
+    release_root = Path(sys.executable).resolve().parent.parent
+    roots = (
+        package_root / "profile_templates" / profile / "skills",
+        release_root / "operator-source" / "profile_templates" / profile / "skills",
+    )
     payload: list[bytes] = []
     for skill in sorted(str(skill) for skill in (skills or [])):
-        path = root / skill / "SKILL.md"
-        if not path.is_file():
+        path = next(
+            (root / skill / "SKILL.md" for root in roots if (root / skill / "SKILL.md").is_file()),
+            None,
+        )
+        if path is None:
             raise ControlPlaneDispatchError(
                 f"required instruction bundle is missing: {profile}/{skill}"
             )
