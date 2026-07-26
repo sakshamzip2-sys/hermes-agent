@@ -46,7 +46,7 @@ __all__ = [
 #: Vocabulary the policy may express.  ``codex`` is a legitimate term --
 #: naming it is how the enablement decision stays explicit -- but see
 #: :data:`ENABLED_PROVIDERS`.
-PROVIDERS = ("claude", "codex", "openai-api")
+PROVIDERS = ("claude", "codex", "custom")
 
 #: Providers that may actually dispatch today.  ``codex`` is deliberately
 #: absent: it reports no cost anywhere in this repository (so a Codex leg
@@ -54,7 +54,7 @@ PROVIDERS = ("claude", "codex", "openai-api")
 #: untrusted build stage is unproven here, and the gateway is down so none
 #: of it can be verified live.  Enabling it is a funded decision with its
 #: own evidence, not a side effect of this change.
-ENABLED_PROVIDERS = frozenset({"claude", "openai-api"})
+ENABLED_PROVIDERS = frozenset({"claude", "custom"})
 
 #: Import name of the SDK each provider needs before it can initialize.
 #: ``None`` means the provider is served by a core dependency and needs no
@@ -74,9 +74,11 @@ PROVIDER_REQUIRED_DISTRIBUTION: dict[str, Optional[str]] = {
     # an external CLI rather than a Python SDK, so it needs no distribution.
     "codex": None,
     "claude": "anthropic",
-    # OC Router implements the OpenAI-compatible protocol in Hermes' core
-    # runtime, so router-backed Claude model aliases need no optional SDK.
-    "openai-api": None,
+    # OC Router is a configured OpenAI-compatible custom endpoint.  It must
+    # use ``custom`` rather than ``openai-api``: the latter deliberately only
+    # accepts OPENAI_API_KEY and api.openai.com, while the router endpoint and
+    # its profile-scoped key live in config.yaml.
+    "custom": None,
 }
 
 REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
@@ -89,7 +91,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "instruction_policy_version": "1",
     "stages": {
         "plan": {
-            "provider": "openai-api",
+            "provider": "custom",
             "model_alias": "claude-opus-4-8",
             "reasoning_effort": "xhigh",
         },
@@ -105,27 +107,27 @@ DEFAULT_POLICY: dict[str, Any] = {
         # diversity. `codex` remains valid policy vocabulary so the decision
         # stays reversible without a code change.
         "build": {
-            "provider": "openai-api",
+            "provider": "custom",
             "model_alias": "claude-opus-4-8",
             "reasoning_effort": "xhigh",
         },
         "assurance_review": {
-            "provider": "openai-api",
+            "provider": "custom",
             "model_alias": "claude-opus-4-8",
             "reasoning_effort": "high",
         },
         "assurance_security": {
-            "provider": "openai-api",
+            "provider": "custom",
             "model_alias": "claude-opus-4-8",
             "reasoning_effort": "xhigh",
         },
         "eval": {
-            "provider": "openai-api",
+            "provider": "custom",
             "model_alias": "claude-sonnet-5",
             "reasoning_effort": "xhigh",
         },
         "monitor": {
-            "provider": "openai-api",
+            "provider": "custom",
             "model_alias": "claude-sonnet-5",
             "reasoning_effort": "medium",
         },
@@ -466,8 +468,8 @@ def declared_build_provider(skill_text: str) -> Optional[str]:
     lowered = declaration.lower()
     if "codex" in lowered:
         return "codex"
-    if "openai-api" in lowered or "oc router" in lowered:
-        return "openai-api"
+    if "custom" in lowered or "oc router" in lowered:
+        return "custom"
     if "claude" in lowered:
         return "claude"
     return None

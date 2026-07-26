@@ -113,8 +113,8 @@ def test_executor_policy_uses_oc_router_for_claude_models():
     provider -- independence now rests on fresh contexts and separate
     sessions (enforced in assurance.py), not on provider diversity.
     """
-    assert DEFAULT_POLICY["stages"]["build"]["provider"] == "openai-api"
-    assert runner_policy.resolve(None, "build").provider == "openai-api"
+    assert DEFAULT_POLICY["stages"]["build"]["provider"] == "custom"
+    assert runner_policy.resolve(None, "build").provider == "custom"
 
 
 def test_codex_remains_reversible_vocabulary():
@@ -149,8 +149,8 @@ def test_declared_build_provider_detects_a_codex_declaration():
 
 
 def test_declared_build_provider_detects_oc_router_declaration():
-    sample = "- **build**: Claude-class models run through OC Router's `openai-api` provider.\n"
-    assert runner_policy.declared_build_provider(sample) == "openai-api"
+    sample = "- **build**: Claude-class models run through OC Router's `custom` provider.\n"
+    assert runner_policy.declared_build_provider(sample) == "custom"
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +296,7 @@ def test_run_record_captures_runner_identity(tmp_path):
             runner=spec.as_run_record_runner(),
             model_policy_version=spec.policy_version,
         )
-        assert record.runner["provider"] == "openai-api"
+        assert record.runner["provider"] == "custom"
         assert record.runner["model_alias"] == spec.model_alias
         assert record.runner["reasoning_effort"] == spec.reasoning_effort
         assert record.runner["instruction_policy_version"] == "1"
@@ -527,7 +527,7 @@ def test_provider_needing_no_distribution_is_available(monkeypatch):
 
 
 def test_oc_router_provider_needs_no_optional_distribution():
-    assert runner_policy.provider_runtime_available("openai-api") is True
+    assert runner_policy.provider_runtime_available("custom") is True
 
 
 def test_unknown_provider_is_never_assumed_available():
@@ -563,8 +563,8 @@ def test_configured_policy_without_stages_names_the_real_cause():
 
 def test_empty_policy_still_uses_defaults():
     """`None`/empty means "no configured policy", which is not the same as a broken one."""
-    assert runner_policy.resolve(None, "plan").provider == "openai-api"
-    assert runner_policy.resolve({}, "plan").provider == "openai-api"
+    assert runner_policy.resolve(None, "plan").provider == "custom"
+    assert runner_policy.resolve({}, "plan").provider == "custom"
 
 
 def test_configured_policy_with_stages_is_accepted():

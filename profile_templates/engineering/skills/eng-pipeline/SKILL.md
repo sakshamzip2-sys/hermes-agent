@@ -40,7 +40,7 @@ plan -> build -> review -> security -> eval -> deploy-approval -> deploy-execute
 
 - **plan** (`engineering`, `eng-plan`): Claude Code, read-only, writes `SPEC.md` (task
   breakdown + runnable acceptance commands + technical approach) into the workspace.
-- **build** (`engineering`, `eng-build`): OC Router's OpenAI-compatible `openai-api`
+- **build** (`engineering`, `eng-build`): OC Router's OpenAI-compatible `custom`
   provider routes a Claude-class model to implement the spec on a feature branch with a
   bounded fix loop. The runtime is resolved from versioned runner policy
   (`hermes_cli/runner_policy.py`), not from this prose; `test_declared_build_provider_
