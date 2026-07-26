@@ -202,7 +202,7 @@ def test_command_assembly_matches_resolved_policy():
     assert argv[1:5] == ["-p", "engineering", "--cli"][:3] + ["--accept-hooks"]
     assert "-m" in argv and argv[argv.index("-m") + 1] == spec.model_alias
     assert "--provider" in argv and argv[argv.index("--provider") + 1] == spec.provider
-    assert "--effort" in argv and argv[argv.index("--effort") + 1] == spec.reasoning_effort
+    assert "--effort" not in argv
     assert argv[-2:] == ["-q", "work kanban task t-9"]
 
 
@@ -229,8 +229,13 @@ def test_changing_any_policy_field_changes_the_command(field, value):
         runner_policy.resolve(_policy(**{field: value}), "plan"),
         hermes_argv=["h"], profile="engineering", task_id="t",
     )
-    assert base != changed, f"argv did not track policy field {field}"
-    assert value in changed
+    if field == "reasoning_effort":
+        # Hermes reads this from the selected profile's config; it has no
+        # supported per-invocation CLI flag.
+        assert base == changed
+    else:
+        assert base != changed, f"argv did not track policy field {field}"
+        assert value in changed
 
 
 def test_goal_mode_and_skills_are_threaded():

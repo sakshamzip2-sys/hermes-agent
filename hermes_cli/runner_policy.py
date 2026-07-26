@@ -335,11 +335,11 @@ def build_argv(
         argv.extend(["--skills", skill])
     argv.extend(["-m", spec.model_alias])
     argv.extend(["--provider", spec.provider])
-    # Emitted, not merely recorded. Writing reasoning_effort into the run
-    # record while never passing it to the worker produces a *false audit
-    # record* -- the ledger attesting "this ran at xhigh" for a process
-    # that received no effort flag -- which is worse than no record.
-    argv.extend(["--effort", spec.reasoning_effort])
+    # Hermes has no per-invocation reasoning-effort CLI flag. Passing an
+    # invented flag causes argparse to treat the effort as a command and the
+    # worker exits before it can contact the provider. The profile config is
+    # the runtime source of reasoning effort; the policy value remains in the
+    # signed run record for admission and audit.
     toolset_list = list(toolsets)
     if toolset_list:
         argv.extend(["--toolsets", ",".join(toolset_list)])
