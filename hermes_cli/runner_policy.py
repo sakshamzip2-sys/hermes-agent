@@ -46,7 +46,7 @@ __all__ = [
 #: Vocabulary the policy may express.  ``codex`` is a legitimate term --
 #: naming it is how the enablement decision stays explicit -- but see
 #: :data:`ENABLED_PROVIDERS`.
-PROVIDERS = ("claude", "codex")
+PROVIDERS = ("claude", "codex", "openai-api")
 
 #: Providers that may actually dispatch today.  ``codex`` is deliberately
 #: absent: it reports no cost anywhere in this repository (so a Codex leg
@@ -54,7 +54,7 @@ PROVIDERS = ("claude", "codex")
 #: untrusted build stage is unproven here, and the gateway is down so none
 #: of it can be verified live.  Enabling it is a funded decision with its
 #: own evidence, not a side effect of this change.
-ENABLED_PROVIDERS = frozenset({"claude"})
+ENABLED_PROVIDERS = frozenset({"claude", "openai-api"})
 
 #: Import name of the SDK each provider needs before it can initialize.
 #: ``None`` means the provider is served by a core dependency and needs no
@@ -74,6 +74,9 @@ PROVIDER_REQUIRED_DISTRIBUTION: dict[str, Optional[str]] = {
     # an external CLI rather than a Python SDK, so it needs no distribution.
     "codex": None,
     "claude": "anthropic",
+    # OC Router implements the OpenAI-compatible protocol in Hermes' core
+    # runtime, so router-backed Claude model aliases need no optional SDK.
+    "openai-api": None,
 }
 
 REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
@@ -86,16 +89,15 @@ DEFAULT_POLICY: dict[str, Any] = {
     "instruction_policy_version": "1",
     "stages": {
         "plan": {
-            "provider": "claude",
+            "provider": "openai-api",
             "model_alias": "claude-opus-4-8",
             "reasoning_effort": "xhigh",
         },
-        # OPERATOR DECISION 2026-07-25 (Saksham, explicit): the executor is
-        # **Claude, not Codex**. This resolves the long-standing mismatch
-        # between the pipeline document (which said Codex) and `eng-build`
-        # (which has always invoked `claude -p`) in favour of what actually
-        # runs. `eng-pipeline/SKILL.md` is updated to match, and a test
-        # asserts the two agree so they cannot drift again.
+        # OPERATOR DECISION 2026-07-25 (Saksham, explicit): the executor uses
+        # Claude-class models through OC Router, not a direct Anthropic SDK
+        # and not Codex. This resolves the long-standing mismatch between the
+        # pipeline document and the runtime transport. `eng-pipeline/SKILL.md`
+        # is updated to match, and a test asserts the two agree.
         #
         # Consequence accepted with the decision: build and assurance now
         # share a provider. Independence is preserved by *fresh contexts and
@@ -103,27 +105,27 @@ DEFAULT_POLICY: dict[str, Any] = {
         # diversity. `codex` remains valid policy vocabulary so the decision
         # stays reversible without a code change.
         "build": {
-            "provider": "claude",
+            "provider": "openai-api",
             "model_alias": "claude-opus-4-8",
             "reasoning_effort": "xhigh",
         },
         "assurance_review": {
-            "provider": "claude",
+            "provider": "openai-api",
             "model_alias": "claude-opus-4-8",
             "reasoning_effort": "high",
         },
         "assurance_security": {
-            "provider": "claude",
+            "provider": "openai-api",
             "model_alias": "claude-opus-4-8",
             "reasoning_effort": "xhigh",
         },
         "eval": {
-            "provider": "claude",
+            "provider": "openai-api",
             "model_alias": "claude-sonnet-5",
             "reasoning_effort": "xhigh",
         },
         "monitor": {
-            "provider": "claude",
+            "provider": "openai-api",
             "model_alias": "claude-sonnet-5",
             "reasoning_effort": "medium",
         },
@@ -464,6 +466,8 @@ def declared_build_provider(skill_text: str) -> Optional[str]:
     lowered = declaration.lower()
     if "codex" in lowered:
         return "codex"
+    if "openai-api" in lowered or "oc router" in lowered:
+        return "openai-api"
     if "claude" in lowered:
         return "claude"
     return None

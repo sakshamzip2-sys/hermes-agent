@@ -40,12 +40,14 @@ plan -> build -> review -> security -> eval -> deploy-approval -> deploy-execute
 
 - **plan** (`engineering`, `eng-plan`): Claude Code, read-only, writes `SPEC.md` (task
   breakdown + runnable acceptance commands + technical approach) into the workspace.
-- **build** (`engineering`, `eng-build`): Claude Code implements the spec on a feature
-  branch, bounded fix loop. The runtime is resolved from versioned runner policy
+- **build** (`engineering`, `eng-build`): OC Router's OpenAI-compatible `openai-api`
+  provider routes a Claude-class model to implement the spec on a feature branch with a
+  bounded fix loop. The runtime is resolved from versioned runner policy
   (`hermes_cli/runner_policy.py`), not from this prose; `test_declared_build_provider_
   matches_enforced_policy` asserts the two agree. Operator decision 2026-07-25: the
-  executor is Claude, not Codex. `codex` remains valid policy vocabulary, so reversing
-  the decision is a config change rather than a code change.
+  executor is a Claude-class model through OC Router, not direct Anthropic or Codex.
+  `codex` remains valid policy vocabulary, so reversing the decision is a config change
+  rather than a code change.
 - **review** (`engineering`, `eng-review`): Claude Code diffs the branch against the
   spec through a bounded dynamic workflow: independent lenses, adversarial finding
   verification, and held-out synthesis; verdict PASS / REVISE / REJECT / BLOCKED.

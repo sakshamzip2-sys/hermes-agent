@@ -105,16 +105,16 @@ def test_codex_is_valid_vocabulary_but_not_enabled():
         runner_policy.resolve(policy, "build")
 
 
-def test_executor_policy_is_claude_by_operator_decision():
-    """Operator decision 2026-07-25: the executor is Claude, not Codex.
+def test_executor_policy_uses_oc_router_for_claude_models():
+    """Claude-class execution must use the OC Router transport, not direct Anthropic.
 
     This resolves the mismatch in favour of what actually runs. The
     consequence accepted with it is that build and assurance share a
     provider -- independence now rests on fresh contexts and separate
     sessions (enforced in assurance.py), not on provider diversity.
     """
-    assert DEFAULT_POLICY["stages"]["build"]["provider"] == "claude"
-    assert runner_policy.resolve(None, "build").provider == "claude"
+    assert DEFAULT_POLICY["stages"]["build"]["provider"] == "openai-api"
+    assert runner_policy.resolve(None, "build").provider == "openai-api"
 
 
 def test_codex_remains_reversible_vocabulary():
@@ -146,6 +146,11 @@ def test_declared_build_provider_detects_a_codex_declaration():
     """The parser must actually be able to see 'Codex', or the guard is fake."""
     sample = "- **build** (`engineering`, `eng-build`): Codex implements the spec.\n"
     assert runner_policy.declared_build_provider(sample) == "codex"
+
+
+def test_declared_build_provider_detects_oc_router_declaration():
+    sample = "- **build**: Claude-class models run through OC Router's `openai-api` provider.\n"
+    assert runner_policy.declared_build_provider(sample) == "openai-api"
 
 
 # ---------------------------------------------------------------------------
@@ -291,7 +296,7 @@ def test_run_record_captures_runner_identity(tmp_path):
             runner=spec.as_run_record_runner(),
             model_policy_version=spec.policy_version,
         )
-        assert record.runner["provider"] == "claude"
+        assert record.runner["provider"] == "openai-api"
         assert record.runner["model_alias"] == spec.model_alias
         assert record.runner["reasoning_effort"] == spec.reasoning_effort
         assert record.runner["instruction_policy_version"] == "1"
@@ -521,6 +526,10 @@ def test_provider_needing_no_distribution_is_available(monkeypatch):
     assert runner_policy.provider_runtime_available("codex") is True
 
 
+def test_oc_router_provider_needs_no_optional_distribution():
+    assert runner_policy.provider_runtime_available("openai-api") is True
+
+
 def test_unknown_provider_is_never_assumed_available():
     """Absence of a requirement record is not evidence of availability."""
     assert runner_policy.provider_runtime_available("some-unlisted-provider") is False
@@ -554,8 +563,8 @@ def test_configured_policy_without_stages_names_the_real_cause():
 
 def test_empty_policy_still_uses_defaults():
     """`None`/empty means "no configured policy", which is not the same as a broken one."""
-    assert runner_policy.resolve(None, "plan").provider == "claude"
-    assert runner_policy.resolve({}, "plan").provider == "claude"
+    assert runner_policy.resolve(None, "plan").provider == "openai-api"
+    assert runner_policy.resolve({}, "plan").provider == "openai-api"
 
 
 def test_configured_policy_with_stages_is_accepted():
