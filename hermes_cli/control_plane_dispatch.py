@@ -106,12 +106,24 @@ def _repository_name(workspace: str) -> str:
 
 
 def _instruction_bundle_digest(profile: str, skills: Optional[list]) -> str:
-    package_root = Path(__file__).resolve().parents[1]
-    release_root = Path(sys.executable).resolve().parent.parent
-    roots = (
-        package_root / "profile_templates" / profile / "skills",
-        release_root / "operator-source" / "profile_templates" / profile / "skills",
+    module_path = Path(__file__).resolve()
+    roots = [module_path.parents[1] / "profile_templates" / profile / "skills"]
+    # A release venv's ``bin/python`` normally resolves to the host interpreter,
+    # so it cannot identify the sealed release directory.  The installed module
+    # remains beneath that directory, which makes its ancestor chain the stable
+    # source of the operator payload.
+    release_root = next(
+        (
+            parent
+            for parent in module_path.parents
+            if (parent / "operator-source" / "profile_templates").is_dir()
+        ),
+        None,
     )
+    if release_root is not None:
+        roots.append(
+            release_root / "operator-source" / "profile_templates" / profile / "skills"
+        )
     payload: list[bytes] = []
     for skill in sorted(str(skill) for skill in (skills or [])):
         path = next(

@@ -83,11 +83,8 @@ def test_stage_skill_is_the_explicit_control_plane_opt_in():
 
 
 def test_instruction_bundle_uses_sealed_release_operator_source(monkeypatch, tmp_path):
-    """Wheels keep profile templates in the sealed release, not site-packages."""
+    """The module path finds a sealed release despite a symlinked interpreter."""
     release = tmp_path / "release"
-    executable = release / "bin" / "python"
-    executable.parent.mkdir(parents=True)
-    executable.touch()
     skill = (
         release
         / "operator-source"
@@ -99,9 +96,17 @@ def test_instruction_bundle_uses_sealed_release_operator_source(monkeypatch, tmp
     )
     skill.parent.mkdir(parents=True)
     skill.write_text("sealed instruction bundle\n", encoding="utf-8")
-    package_file = tmp_path / "site-packages" / "hermes_cli" / "control_plane_dispatch.py"
+    package_file = (
+        release
+        / "lib"
+        / "python3.11"
+        / "site-packages"
+        / "hermes_cli"
+        / "control_plane_dispatch.py"
+    )
     monkeypatch.setattr(control_plane_dispatch, "__file__", str(package_file))
-    monkeypatch.setattr(sys, "executable", str(executable))
+    # Mirrors the production venv where python resolves outside the release.
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "host-python"))
 
     assert control_plane_dispatch._instruction_bundle_digest("engineering", ["eng-plan"])
 
